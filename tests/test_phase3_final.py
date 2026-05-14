@@ -36,12 +36,22 @@ orig_project_name = project.GetName()
 orig_db = pm.GetCurrentDatabase()
 tmpdir = tempfile.mkdtemp()
 
-# Media paths
-VIDEO_DIR = "/Volumes/ExampleMedia/video"
-AUDIO_DIR = "/Volumes/ExampleMedia/audio"
-VIDEO_FILE = os.path.join(VIDEO_DIR, "interview_000.MOV")
-VIDEO_FILE_2 = os.path.join(VIDEO_DIR, "interview_001.MOV")
-AUDIO_FILE = os.path.join(AUDIO_DIR, "interview-000.aiff")
+# Media paths can be supplied by the local live-test environment. Defaults stay
+# generic so this script never embeds project-specific source media paths.
+VIDEO_DIR = os.environ.get("RESOLVE_MCP_PHASE3_VIDEO_DIR", "/Volumes/ExampleMedia/video")
+AUDIO_DIR = os.environ.get("RESOLVE_MCP_PHASE3_AUDIO_DIR", "/Volumes/ExampleMedia/audio")
+VIDEO_FILE = os.environ.get(
+    "RESOLVE_MCP_PHASE3_VIDEO_FILE",
+    os.path.join(VIDEO_DIR, "example_video_000.mov"),
+)
+VIDEO_FILE_2 = os.environ.get(
+    "RESOLVE_MCP_PHASE3_VIDEO_FILE_2",
+    os.path.join(VIDEO_DIR, "example_video_001.mov"),
+)
+AUDIO_FILE = os.environ.get(
+    "RESOLVE_MCP_PHASE3_AUDIO_FILE",
+    os.path.join(AUDIO_DIR, "example_audio_000.aiff"),
+)
 
 print(f"Project: {orig_project_name}")
 print(f"Timeline: {tl.GetName() if tl else 'None'}")
