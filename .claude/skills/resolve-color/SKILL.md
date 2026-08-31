@@ -3,8 +3,7 @@ name: resolve-color
 description: Color grading and look work in the DaVinci Resolve MCP. Apply when grading, correcting, matching shots, developing looks, or applying/modifying LUTs, CDLs, DRX grades, or copied grades — live in a running Resolve OR offline against .drx/.drp files. Routes to the live Python color tools, the offline advanced grading/QC catalog, and the project's color craft guidance.
 ---
 
-# Resolve Color / Grade — Claude Code Skill
-
+# Resolve Color / Grade
 Bridges color *craft* to this repo's *tools*. This skill does not duplicate the
 manuals — it tells you which one to open and the rules that cross both servers.
 

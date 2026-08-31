@@ -3,8 +3,7 @@ name: resolve-rough-cut
 description: Assembling a short-form social rough cut from raw behind-the-scenes or vlog footage in the DaVinci Resolve MCP. Apply when asked for a rough cut, first cut, assembly, or "make me a timeline" from a folder of footage — day-in-the-life, BTS, process, or product-shoot material destined for Reels, TikTok, or Shorts. Covers ingest, shot finding at scale, vertical timeline setup, and gapless assembly.
 ---
 
-# Resolve Rough Cut — Claude Code Skill
-
+# Resolve Rough Cut
 Turns a folder of raw footage into an assembled, gapless timeline. **The
 timeline is the deliverable, not a finished video.**
 

@@ -3,8 +3,7 @@ name: resolve-fusion
 description: Fusion composition work in the DaVinci Resolve MCP. Apply when building or editing Fusion comps — titles, motion graphics, VFX, merges, masks, trackers — on a timeline item live in a running Resolve OR authoring a .comp declaratively offline. Routes to the live fusion_comp tools and the offline fusion authoring tool.
 ---
 
-# Resolve Fusion — Claude Code Skill
-
+# Resolve Fusion
 Thin router; depth stays in the kernel.
 
 - **Live tool mechanics** — `docs/kernels/fusion-composition-kernel.md` (the

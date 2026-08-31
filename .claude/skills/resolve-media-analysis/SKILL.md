@@ -3,8 +3,7 @@ name: resolve-media-analysis
 description: Media intelligence layer for the DaVinci Resolve MCP. Uses FFprobe, FFmpeg, and optionally Whisper to READ and ANALYZE source media — never modify, transcode, convert, or create derivatives. Provides the MCP with full context of what footage actually is so it can take informed actions within Resolve.
 ---
 
-# Resolve Media Analysis — Claude Code Skill
-
+# Resolve Media Analysis
 This skill wraps the project's canonical media analysis guide with Claude Code-specific integration.
 
 **Read `docs/guides/media-analysis-guide.md` for the complete guide.** Everything below is Claude Code-specific context.

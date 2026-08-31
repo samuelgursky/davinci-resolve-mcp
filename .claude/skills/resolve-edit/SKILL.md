@@ -3,8 +3,7 @@ name: resolve-edit
 description: Editing, cutting, trimming, pacing, and timeline restructuring in the DaVinci Resolve MCP. Apply when duplicating/moving clips, copying ranges, building variants, tightening or restructuring a cut, editing selects, or generating an editorial changelist/turnover — live in a running Resolve OR offline against .drt timeline files. Routes to the live edit tools, the offline editorial tools, and the project's editorial craft guidance.
 ---
 
-# Resolve Timeline Edit — Claude Code Skill
-
+# Resolve Timeline Edit
 Bridges editorial *craft* to this repo's *tools*. Open the right manual; don't
 re-derive it here.
 

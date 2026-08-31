@@ -3,8 +3,7 @@ name: resolve-conform
 description: Conforming, relinking, and finishing prep in the DaVinci Resolve MCP. Apply when importing/relinking editorial, checking a conform against a reference, repairing reversed/retimed subclips, tracing grades across a re-conform, building relink plans, or QCing a conformed timeline frame-by-frame — live in a running Resolve OR offline against .drt/.drp files and the project DB. Routes to the live conform tools, the offline conform QC engine, and the online-editor craft skill.
 ---
 
-# Resolve Conform / Interchange — Claude Code Skill
-
+# Resolve Conform / Interchange
 Bridges online-editing / finishing *craft* to this repo's *tools*.
 
 - **Craft / finishing** — the global `online-editor` skill (conform, relink,

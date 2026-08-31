@@ -3,8 +3,7 @@ name: resolve-audio
 description: Audio and Fairlight work in the DaVinci Resolve MCP. Apply when setting audio properties, syncing audio, isolating voice, generating subtitles, planning Fairlight track/bus layouts, checking loudness, routing buses, or splitting/trimming/converting audio — live in a running Resolve OR offline. Routes to the live audio tools, the offline audio planning/bus-routing tools, and the Fairlight kernel.
 ---
 
-# Resolve Audio / Fairlight — Claude Code Skill
-
+# Resolve Audio / Fairlight
 Thin router; depth stays in the kernel.
 
 - **Live tool mechanics** — `docs/kernels/audio-fairlight-kernel.md` (the
