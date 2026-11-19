@@ -17196,9 +17196,8 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
     # render is NOT given a CustomName (see the docstring), so the file comes
     # out under the project's own naming and cannot be picked out of a shared
     # folder by prefix; whatever appears in here is the frame.
-    base = _resolve_safe_dir(os.path.join(tempfile.gettempdir(), "resolve-frame-captures"))
-    folder = os.path.join(base, f"{STILL_STAGING_PREFIX}{_uuid.uuid4().hex}")
-    os.makedirs(folder, exist_ok=True)
+    # (The folder itself is made below, once the format/codec readback has
+    # passed, so a refused capture leaves nothing behind.)
 
     # Where the user is comes FIRST, before any render call. Issue #270: this
     # was read after GetCurrentRenderMode(), and that getter itself switches
@@ -17222,7 +17221,33 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
     try:
         original_fc = proj.GetCurrentRenderFormatAndCodec()
     except Exception:
-        pass
+        original_fc = None
+    # Fail closed when the prior format/codec cannot be read. The capture
+    # switches the project to a still format, and without a real value to put
+    # back the user's next render job inherits it. Observed on Studio 19.1.3.7
+    # (macOS): the capture rendered, then reported "restoring unknown/ failed"
+    # and left the project on jpg. Refuse before ANY render setting changes.
+    if not _render_format_codec_restorable(original_fc):
+        if original_page and original_page != "deliver":
+            try:
+                _restore_page(resolve, original_page, what="the refused render capture")
+            except Exception:
+                pass
+        return _err(
+            "quality='render' needs the project's current render format and codec "
+            "so it can put them back after the capture, and "
+            f"GetCurrentRenderFormatAndCodec returned {_ser(original_fc)!r}. "
+            "Nothing was changed.",
+            code="RENDER_SETTINGS_UNREADABLE", category="precondition",
+            remediation="Capture with quality='frame' (the default), which exports the "
+                        "viewer's frame with ExportCurrentFrameAsStill and changes no "
+                        "render settings. Or set a render format on the Deliver page "
+                        "and retry.",
+            state={"render_format_codec": _ser(original_fc)},
+        )
+    base = _resolve_safe_dir(os.path.join(tempfile.gettempdir(), "resolve-frame-captures"))
+    folder = os.path.join(base, f"{STILL_STAGING_PREFIX}{_uuid.uuid4().hex}")
+    os.makedirs(folder, exist_ok=True)
     # Render MODE is project state too, and it decides whether the capture can
     # work at all. In "Individual clips" mode (0) Resolve renders the WHOLE
     # clip under its own per-clip file naming, and the single-frame file this
@@ -22871,6 +22896,24 @@ def _render_codec_id(proj, fmt: str, codec: str, formats: Optional[Dict[str, Any
     except Exception:
         return codec
     return _render_codec_id_from_codecs(codecs, codec)
+
+
+def _render_format_codec_restorable(fc) -> bool:
+    """True when a GetCurrentRenderFormatAndCodec reading can be put back.
+
+    Both keys must be non-empty strings, and neither may be the placeholder
+    'unknown' (what a failed readback looked like on Studio 19.1.3.7, which
+    then made the restore fail and left the capture's format in place).
+    """
+    if not isinstance(fc, dict):
+        return False
+    for key in ("format", "codec"):
+        value = fc.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return False
+        if value.strip().lower() in ("unknown", "none", "null"):
+            return False
+    return True
 
 
 def _canonical_render_format_codec(proj, fmt, codec):
@@ -29856,7 +29899,10 @@ def timeline_frame(action: str, params: Optional[Dict[str, Any]] = None) -> Any:
             "render_settings_caveat": (
                 "A project that has never had a render TargetDir keeps the capture's "
                 "temporary folder. Removing it would leave Deliver pointing at a "
-                "missing path, which raises Resolve's 'Render Path Inaccessible' dialog."
+                "missing path, which raises Resolve's 'Render Path Inaccessible' dialog. "
+                "quality='render' refuses up front (RENDER_SETTINGS_UNREADABLE) when "
+                "GetCurrentRenderFormatAndCodec cannot be read, rather than render and "
+                "leave the capture's format in place."
             ),
             "subtitles_included": False,
         }

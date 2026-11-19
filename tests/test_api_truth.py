@@ -133,6 +133,27 @@ class LookupTest(unittest.TestCase):
         self.assertNotIn("destructive", offset["tags"])
         self.assertNotIn("submit", offset)
 
+    def test_color_truths_2026_11_18_recorded(self):
+        # Measured on Studio 19.1.3.7 (macOS). Each must be findable by the
+        # term an agent would search for, and carry its build stamp.
+        expected = {
+            "GetToolsInNode": "Graph.GetToolsInNode / Graph.GetNumNodes",
+            "stale": "Project.ExportCurrentFrameAsStill (stale",
+            "D-Log": "MediaPoolItem.SetClipProperty('IDT'",
+            "ACEScct - CSC": "ACES IDT 'No Input Transform' vs 'ACEScct - CSC'",
+            "unknown": "Project.GetCurrentRenderFormatAndCodec",
+        }
+        for query, prefix in expected.items():
+            hits = [e for e in lookup_api_truth(query) if e["symbol"].startswith(prefix)]
+            self.assertEqual(len(hits), 1, (query, prefix))
+            self.assertEqual(hits[0]["verified_on"], "DaVinci Resolve Studio 19.1.3.7")
+            self.assertIn("2026-11-18", hits[0]["measured"])
+        # Null control: a term none of them carries finds none of them.
+        self.assertFalse([
+            e for e in lookup_api_truth("nonexistent-zzz")
+            if any(e["symbol"].startswith(p) for p in expected.values())
+        ])
+
     def test_entries_well_formed(self):
         for e in API_TRUTH:
             self.assertIn("symbol", e)
