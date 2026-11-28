@@ -17,6 +17,7 @@ import {
   parseEbur128,
   deliverableQc,
   loudnessQc,
+  renderFilename,
 } from '../server/deliverable-qc.mjs';
 import { buildManifest, reconcileManifest } from '../server/render-manifest.mjs';
 import { expandDeliverable } from '../server/deliverable-entities.mjs';
@@ -205,6 +206,26 @@ test('deliverable_qc probes a real render and checks its spec', { skip: !FF }, a
   assert.equal(res.pass, true, JSON.stringify(res.failed));
   const bad = deliverableQc(f, { video: { width: 1920 } });
   assert.equal(bad.pass, false);
+});
+
+test('renderFilename splits a Windows render path on both separators and keeps a POSIX backslash name', () => {
+  const BS = String.fromCharCode(92);
+  const win = (...parts) => parts.join(BS);
+  // Windows host: drive, UNC, mixed separators, extended-length prefix and a plain name all give the file name
+  assert.equal(renderFilename(win('D:', 'Renders', 'EP012_master.mp4'), 'win32'), 'EP012_master.mp4');
+  assert.equal(renderFilename(win('', '', 'nas', 'share', 'out', 'EP012_master.mp4'), 'win32'), 'EP012_master.mp4');
+  assert.equal(renderFilename('D:/Renders/' + win('Final', 'EP012_master.mp4'), 'win32'), 'EP012_master.mp4');
+  assert.equal(renderFilename(win('', '', '?', 'C:', 'Renders', 'EP012_master.mp4'), 'win32'), 'EP012_master.mp4');
+  assert.equal(renderFilename('EP012_master.mp4', 'win32'), 'EP012_master.mp4');
+  // macOS and Linux: only '/' separates folders, a backslash is part of the file name and stays
+  assert.equal(renderFilename('/Volumes/Out/EP012_master.mp4', 'darwin'), 'EP012_master.mp4');
+  assert.equal(renderFilename('/out/EP012' + BS + '_master.mp4', 'linux'), 'EP012' + BS + '_master.mp4');
+  assert.equal(renderFilename(win('C:', 'out', 'EP012_master.mp4'), 'linux'), win('C:', 'out', 'EP012_master.mp4'));
+  // no platform given: the host's own path.join result gives the file name on every OS
+  assert.equal(renderFilename(path.join(os.tmpdir(), 'dq', 'EP012_master.mp4')), 'EP012_master.mp4');
+  // the anchored regex that spec_from_authored writes now matches a Windows render path
+  const name = renderFilename(win('C:', 'Renders', 'EP012_master.mp4'), 'win32');
+  assert.equal(checkDeliverable({}, { filenameRegex: '^EP\\d{3}_master\\.mp4$' }, { filename: name }).pass, true);
 });
 
 test('loudness_qc measures a real file vs a target', { skip: !FF }, async () => {
