@@ -12,6 +12,7 @@
 
 import fs from 'node:fs/promises';
 import JSZip from 'jszip';
+import { hostBasename } from './host-path.mjs';
 
 const UUID_RE = /^[0-9a-fA-F-]{36}$/;
 
@@ -44,7 +45,7 @@ function findTimelineClips(xml) {
 function resolveReferenceDbId(xml, { referenceDbId, referenceMovie }) {
   if (referenceDbId) return referenceDbId;
   if (!referenceMovie) return null;
-  const needle = referenceMovie.split('/').pop(); // basename
+  const needle = hostBasename(referenceMovie); // basename
   // Find the nearest Sm2MpVideoClip DbId whose block mentions the path/basename.
   const clipRe = /<Sm2MpVideoClip\b[^>]*\bDbId="([^"]+)"/g;
   let best = null,

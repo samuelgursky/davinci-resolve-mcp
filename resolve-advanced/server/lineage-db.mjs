@@ -16,6 +16,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 import { requireBetterSqlite3 } from './capabilities.mjs';
+import { hostBasename } from './host-path.mjs';
 const V = '../vendor/conform-qc';
 const parse = require(`${V}/parse/index.js`);
 const resolveTarget = require(`${V}/oracle/resolve.js`);
@@ -281,7 +282,7 @@ export async function ingestLiveTimeline(dbPath, opts = {}) {
       cut_index: i,
       record_start: rec,
       record_end: raw[i + 1] ? raw[i + 1].rec : null,
-      source_basename: r.path ? r.path.split('/').pop() : null,
+      source_basename: r.path ? hostBasename(r.path) : null,
       source_path: r.path || null,
       xml_in: numOrNull(r.inv),
       xml_out: null,

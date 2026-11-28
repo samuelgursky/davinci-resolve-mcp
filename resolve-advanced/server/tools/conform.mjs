@@ -37,6 +37,7 @@ const { surgicalRelink } = require(`${V}/packaging/surgical-relink.js`);
 const { analyzeMediaList } = require(`${V}/repair/media-analysis.js`);
 import { locateReverseClip, writeReverseClip, calibrateK, inForTarget } from '../reverse-clip-db.mjs';
 import * as lineage from '../lineage-db.mjs';
+import { hostBasename } from '../host-path.mjs';
 
 const pgScope = z
   .object({
@@ -208,7 +209,7 @@ export const conformTool = {
         const roots = p.footageDirs && p.footageDirs.length ? p.footageDirs : [p.footageDir];
         media = await indexFootageRoots(roots, excludeMarkers);
       } else {
-        media = media.map((m) => ({ ...m, basename: m.basename || m.path.split('/').pop() }));
+        media = media.map((m) => ({ ...m, basename: m.basename || hostBasename(m.path) }));
       }
       const index = new MediaIndex(media);
       const res = surgicalRelink(xml, index, { sequenceWidth: p.sequenceWidth, sequenceHeight: p.sequenceHeight, minScore: p.minScore });
