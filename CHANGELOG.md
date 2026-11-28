@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.4 — Windows file names in more advanced tools
+
+A follow-up to #404, which fixed this for `deliverable_qc`.
+
+### Fixed
+
+- **More advanced tools took a Windows path as a file name.** They split on `/` only, so `D:\Refs\ref.mov` stayed whole. They now split the way the host OS does, through one shared helper: on Windows both `\` and `/` separate folders, and on macOS and Linux the split is unchanged, because a backslash is a legal file-name character there.
+  - `offline_ref` link in project: a Windows `referenceName` path now finds the media-pool clip by its file name (SQLite and Postgres). Before, the lookup failed with "not found".
+  - `offline_ref` on a .drp/.drt, `conform` → `relink_scalefix` with a caller `media` list, `editorial` → `verify_roundtrip` source aliases, and the lineage snapshot's `source_basename` take the file name from a Windows path.
+  - The provenance labels from `match_to_reference`, `tone_curve_transfer` and `grade_transfer` show the file name, not the whole path.
+- Paths read out of EDL, XML, OTIO and AAF files keep their own parsing, since those files may come from another OS.
+
+### Validation
+
+- The advanced suite passes (852 tests, 0 failures, against 849 and 0 on v5.7.3). A new guard test fails if any of the eight changed sites goes back to splitting on `/`, and the new Postgres case fails on the old code. No Resolve behavior changed, so no live run. Not run on a Windows host: the Windows cases set the platform in the test.
+
 ## What's New in v5.7.3 — Windows render paths pass the deliverable file-name check
 
 From #404 by @goranai, fixing #403.
