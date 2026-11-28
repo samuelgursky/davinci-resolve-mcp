@@ -21,6 +21,7 @@ import { drxTool } from './tools/drx.mjs';
 import { provenanceLabel } from './node-provenance.mjs';
 import { shouldExcludeFromNeutralize } from './shot-intent.mjs';
 import { outputFileIn } from './safe-path.mjs';
+import { hostBasename } from './host-path.mjs';
 
 const require = createRequire(import.meta.url);
 function loadSharp() {
@@ -171,7 +172,7 @@ export async function computeToneCurveTransfer(clips, opts = {}) {
     const drxPath = outputFileIn(opts.outDir, { id: c.id }, '_tonecurve.drx');
     await generateAssertedYCurveDRX(
       points,
-      provenanceLabel('tone_curve_transfer', { source: `ref:${refPath.split('/').pop()}`, gist: `Δ${(100 * maxDelta).toFixed(0)}%` }),
+      provenanceLabel('tone_curve_transfer', { source: `ref:${hostBasename(refPath)}`, gist: `Δ${(100 * maxDelta).toFixed(0)}%` }),
       drxPath,
     );
     grades.push({ id: c.id, points, maxDeltaPct: +(100 * maxDelta).toFixed(2), drxPath });

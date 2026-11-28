@@ -33,6 +33,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import { requireBetterSqlite3 } from './capabilities.mjs';
 import { binaryFromEnv } from './spawn-guard.mjs';
+import { hostBasename } from './host-path.mjs';
 
 const DISK_DB_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Disk Database/Resolve Projects');
 // Modern Studio installs keep the local library under "Resolve Project
@@ -112,7 +113,7 @@ function listInProjectSqlite(opts = {}) {
 function resolveRefId(db, { referenceDbId, referenceName }) {
   if (referenceDbId) return referenceDbId;
   if (!referenceName) throw new Error('provide referenceDbId or referenceName');
-  const base = referenceName.split('/').pop();
+  const base = hostBasename(referenceName);
   const row = db.prepare('SELECT Sm2MpMedia_id AS id, Name FROM Sm2MpMedia WHERE Name = ? OR Name = ?').get(referenceName, base);
   if (!row) throw new Error(`reference clip not found in media pool by name: ${referenceName}`);
   return row.id;
@@ -302,7 +303,7 @@ async function pgResolveRefId(client, { referenceDbId, referenceName, referenceF
       'referenceName on a shared Postgres DB is unreliable (cross-project name collisions) — pass referenceFolderRoot (any folder uuid in the target project) or an MCP-verified referenceDbId',
     );
   }
-  const base = referenceName.split('/').pop();
+  const base = hostBasename(referenceName);
   const { rows } = await client.query(
     'SELECT "Sm2MpMedia_id" AS id, "Name" FROM "Sm2MpMedia" WHERE ("Name" = $1 OR "Name" = $2) AND "Sm2MpFolder_id" = ANY($3::uuid[])',
     [referenceName, base, projectFolderIds],

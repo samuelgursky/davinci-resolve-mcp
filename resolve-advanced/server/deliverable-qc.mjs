@@ -17,7 +17,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import path from 'node:path';
+import { hostBasename } from './host-path.mjs';
 import { probeMedia } from './ffprobe-media.mjs';
 import { requireFfmpeg } from './capabilities.mjs';
 
@@ -37,7 +37,7 @@ const near = (a, b, tol) => Math.abs(Number(a) - Number(b)) <= tol;
  * @param {string} [platform] defaults to process.platform
  */
 export function renderFilename(file, platform = process.platform) {
-  return platform === 'win32' ? path.win32.basename(String(file)) : String(file).split('/').pop();
+  return hostBasename(file, platform);
 }
 
 /**

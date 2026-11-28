@@ -112,6 +112,19 @@ test('referenceName + referenceFolderRoot resolves the IN-PROJECT clip (not the 
   assert.equal(fake.state.offlineClip, '2c4eb2e5');
 });
 
+test('a Windows referenceName path resolves by its file name on a Windows host', async () => {
+  const fake = client();
+  const real = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...real, value: 'win32' });
+  try {
+    const ref = ['D:', 'Refs', 'ref.mov'].join(String.fromCharCode(92));
+    const r = await linkInProject(opts(fake, { referenceName: ref, referenceFolderRoot: 'sA' }));
+    assert.equal(r.linkedTo, '2c4eb2e5');
+  } finally {
+    Object.defineProperty(process, 'platform', real);
+  }
+});
+
 test('bare referenceName (no folder scope) is REFUSED on Postgres', async () => {
   const fake = client();
   await assert.rejects(() => linkInProject(opts(fake, { referenceName: 'ref.mov' })), /unreliable|referenceFolderRoot/i);

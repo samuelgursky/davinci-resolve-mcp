@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import { readProjectXml, groupSegment, groupBodies } from './group-grade-read.mjs';
 import { drxEnvelope } from './tools/color_trace.mjs';
 import { drxTool } from './tools/drx.mjs';
+import { hostBasename } from './host-path.mjs';
 
 /** Count nodes a raw body decodes to, via the parse-safe Resolve_Color_Exchange envelope. */
 async function bodyNodeCount(bodyHex) {
@@ -50,7 +51,7 @@ export async function transferGrade(source = {}, opts = {}) {
     const m = xml.match(/<Body>([0-9a-fA-F]+)<\/Body>/);
     if (!m) throw new Error('no <Body> blob in source.drx');
     bodyHex = m[1];
-    srcLabel = source.drxPath ? source.drxPath.split('/').pop() : 'drx';
+    srcLabel = source.drxPath ? hostBasename(source.drxPath) : 'drx';
     srcKind = `drx:${srcLabel}`;
   } else {
     throw new Error('provide source.drpPath+group, or source.drxPath/content');

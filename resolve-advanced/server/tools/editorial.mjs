@@ -18,6 +18,7 @@ import { parseAAF, parseAafDocument } from '../aaf.mjs';
 import { parsePrproj, parsePrprojDoc } from '../prproj.mjs';
 import { listSequences, detectFormat } from '../sequences.mjs';
 import { authorInterchange, verifyRoundtrip } from '../author-interchange.mjs';
+import { hostBasename } from '../host-path.mjs';
 
 const eventArray = z.array(z.object({}).passthrough());
 
@@ -181,7 +182,7 @@ export const editorialTool = {
       // sourceMap that drove the assemble (the one authority linking them).
       const sourceAliases = {};
       for (const [reel, src] of Object.entries(p.sourceMap || {})) {
-        const base = String(src.mediaFilePath).split('/').pop();
+        const base = hostBasename(src.mediaFilePath);
         if (base) sourceAliases[reel] = base;
       }
       return verifyRoundtrip(p.input, p.exported, { recTol: p.recTol, srcTol: p.srcTol, sourceAliases, exportedFormat: p.exportedFormat, inferAliases: p.inferAliases });

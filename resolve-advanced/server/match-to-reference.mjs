@@ -21,6 +21,7 @@ import { generateAssertedAffineDRX } from './contrast-normalize.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { isSkin } from './skin-match.mjs';
 import { outputFileIn } from './safe-path.mjs';
+import { hostBasename } from './host-path.mjs';
 
 const require = createRequire(import.meta.url);
 function loadSharp() {
@@ -159,7 +160,7 @@ export async function computeMatchToReference(clips, opts = {}) {
     await generateAssertedAffineDRX(
       gain,
       offset,
-      provenanceLabel('match_to_reference', { source: `ref:${refPath.split('/').pop()}`, gist: gist('gain', gain) }),
+      provenanceLabel('match_to_reference', { source: `ref:${hostBasename(refPath)}`, gist: gist('gain', gain) }),
       drxPath,
       warnings,
     );
