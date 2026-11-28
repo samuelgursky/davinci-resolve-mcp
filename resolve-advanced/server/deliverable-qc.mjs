@@ -17,6 +17,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { probeMedia } from './ffprobe-media.mjs';
 import { requireFfmpeg } from './capabilities.mjs';
 
@@ -25,6 +26,19 @@ const require = createRequire(import.meta.url);
 // ── deliverable_qc ─────────────────────────────────────────────────────
 const eq = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const near = (a, b, tol) => Math.abs(Number(a) - Number(b)) <= tol;
+
+/**
+ * The file name of a render path, split the way the host OS splits it. `probeMedia` reads the file on
+ * this machine, so the path is in this machine's form. On Windows both `\` and `/` separate folders
+ * (`D:\Renders\EP012.mov` has no '/', so splitting on '/' alone left the whole path as the name and
+ * every anchored filenameRegex, the kind `spec_from_authored` writes, failed). On macOS and Linux
+ * only '/' does, and `\` is an ordinary file-name character, so it is kept.
+ * @param {string} file
+ * @param {string} [platform] defaults to process.platform
+ */
+export function renderFilename(file, platform = process.platform) {
+  return platform === 'win32' ? path.win32.basename(String(file)) : String(file).split('/').pop();
+}
 
 /**
  * Compare a probed media object to a deliverable spec → per-field pass/fail. PURE.
@@ -86,7 +100,7 @@ export function checkDeliverable(probe, spec = {}, opts = {}) {
 export function deliverableQc(file, spec = {}, opts = {}) {
   const probe = probeMedia(file, opts);
   if (!probe) throw new Error(`deliverable_qc: could not probe '${file}' (unreadable/not media — skip-not-fake)`);
-  const filename = opts.filename ?? file.split('/').pop();
+  const filename = opts.filename ?? renderFilename(file);
   const result = checkDeliverable(probe, spec, { filename, fpsTol: opts.fpsTol });
   return { file, probe, ...result, gate: 'review', note: 'measurement only — the producer/online signs off; never auto-pass-clear' };
 }
