@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.3 — Windows render paths pass the deliverable file-name check
+
+From #404 by @goranai, fixing #403.
+
+### Fixed
+
+- **`deliverable_qc` checked the file-name pattern against the whole path on Windows.** It took the name by splitting on `/` only, so a render at `C:\Renders\EP012_master.mp4` (or a UNC path) was checked as the full path, and every anchored `filenameRegex`, the kind `spec_from_authored` writes, failed on a correctly named render. On Windows the name now comes from `path.win32.basename`, so both `\` and `/` separate folders. On macOS and Linux the split is unchanged, because a backslash is a legal file-name character there. An explicit `filename` option still wins.
+
+### Validation
+
+- The advanced suite's `deliverable-qc` tests pass 14 of 14 with the PR merged into main. The new test fails on the old split and on a split-on-both-separators-everywhere variant. GitHub CI passed on the PR, including Windows. No Resolve behavior changed, so no live run.
+
 ## What's New in v5.7.2 — Stricter Host and Origin checks in the control panel
 
 From #402 by @FFXFF1.
