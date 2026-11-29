@@ -752,5 +752,88 @@ class SwapAudioAccountingHelperTests(unittest.TestCase):
         self.assertIn("not found", note)
 
 
+class PlanIdConfinementTests(EditEngineBase):
+    """plan_id must never escape memory/edit_plans/ on load, save, or mark."""
+
+    def test_load_plan_and_panel_reject_traversal_and_nul(self) -> None:
+        from src import analysis_dashboard as dash
+
+        # Place both a generic JSON file and a valid fingerprinted plan outside
+        # memory/edit_plans/ (sibling directory under tmp root).
+        outside_json = os.path.join(self.root, "secret.json")
+        with open(outside_json, "w", encoding="utf-8") as handle:
+            json.dump({"token": "do-not-probe"}, handle)
+
+        other_project = tempfile.mkdtemp(prefix="edit-engine-other-")
+        self.addCleanup(shutil.rmtree, other_project, True)
+        other_plan = edit_engine.save_plan(other_project, {"kind": "selects", "summary": "other"})
+        rel_to_other = os.path.relpath(
+            os.path.join(edit_engine._plan_dir(other_project), other_plan["plan_id"]),
+            edit_engine._plan_dir(self.root),
+        )
+
+        traversal_ids = [
+            "../../secret",
+            "..\\..\\secret",
+            rel_to_other,
+            os.path.splitext(outside_json)[0],
+            "bad\x00id",
+            ".",
+            "..",
+            "",
+            "   ",
+        ]
+        for bad_id in traversal_ids:
+            with self.subTest(plan_id=bad_id):
+                self.assertIsNone(edit_engine.load_plan(self.root, bad_id))
+                payload = dash.get_edit_plan_payload(self.root, bad_id)
+                self.assertFalse(payload["success"], payload)
+                self.assertIn("not found", payload["error"])
+
+    def test_save_plan_rejects_traversal_and_writes_nothing_outside(self) -> None:
+        escaped_target = os.path.join(self.root, "escaped.json")
+        for bad_id in ("../../escaped", "..\\..\\escaped", os.path.splitext(escaped_target)[0], "bad\x00id", "..", ""):
+            with self.subTest(plan_id=bad_id), self.assertRaises(ValueError):
+                edit_engine.save_plan(self.root, {"plan_id": bad_id, "kind": "selects"})
+        self.assertFalse(os.path.exists(escaped_target))
+
+    def test_mark_plan_executed_refuses_traversal(self) -> None:
+        other_project = tempfile.mkdtemp(prefix="edit-engine-exec-")
+        self.addCleanup(shutil.rmtree, other_project, True)
+        other_plan = edit_engine.save_plan(other_project, {"kind": "selects", "summary": "keep"})
+        rel_to_other = os.path.relpath(
+            os.path.join(edit_engine._plan_dir(other_project), other_plan["plan_id"]),
+            edit_engine._plan_dir(self.root),
+        )
+
+        edit_engine.mark_plan_executed(self.root, rel_to_other, {"timeline_name": "PWN"})
+        reloaded = edit_engine.load_plan(other_project, other_plan["plan_id"])
+        self.assertIsNotNone(reloaded)
+        self.assertNotIn("executed_at", reloaded)
+
+    def test_valid_plan_ids_continue_to_work(self) -> None:
+        saved = edit_engine.save_plan(self.root, {"plan_id": "plan-v1.2_selects", "kind": "selects"})
+        loaded = edit_engine.load_plan(self.root, "plan-v1.2_selects")
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["fingerprint"], saved["fingerprint"])
+        edit_engine.mark_plan_executed(self.root, "plan-v1.2_selects", {"timeline_name": "OK"})
+        executed = edit_engine.load_plan(self.root, "plan-v1.2_selects")
+        self.assertIsNotNone(executed)
+        self.assertIn("executed_at", executed)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_symlinked_plan_outside_plan_dir_is_refused(self) -> None:
+        outside = os.path.join(self.root, "outside_plan.json")
+        with open(outside, "w", encoding="utf-8") as handle:
+            json.dump({"kind": "selects"}, handle)
+        os.makedirs(edit_engine._plan_dir(self.root), exist_ok=True)
+        link = os.path.join(edit_engine._plan_dir(self.root), "linked.json")
+        os.symlink(outside, link)
+
+        self.assertIsNone(edit_engine.load_plan(self.root, "linked"))
+        with self.assertRaises(ValueError):
+            edit_engine.save_plan(self.root, {"plan_id": "linked", "kind": "selects"})
+
+
 if __name__ == "__main__":
     unittest.main()

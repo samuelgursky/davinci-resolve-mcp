@@ -55,20 +55,55 @@ def _plan_dir(project_root: str) -> str:
     return os.path.join(analysis_memory.memory_dir(project_root), PLAN_DIR_NAME)
 
 
+def _plan_path(project_root: str, plan_id: Any) -> Optional[str]:
+    """Resolve ``<plan_id>.json`` strictly inside ``memory/edit_plans/``.
+
+    Rejects non-strings, blank values, ``.``/``..``, path separators, drive
+    prefixes, NUL bytes, and symlinks so caller-supplied IDs cannot read or
+    write files outside the project's edit plans directory.
+    """
+    if not isinstance(plan_id, str):
+        return None
+    if (
+        not plan_id.strip()
+        or plan_id in (".", "..")
+        or "\x00" in plan_id
+        or "/" in plan_id
+        or "\\" in plan_id
+        or ":" in plan_id
+    ):
+        return None
+    plan_dir = os.path.realpath(_plan_dir(project_root))
+    candidate = os.path.join(plan_dir, f"{plan_id}.json")
+    if os.path.islink(candidate):
+        return None
+    resolved = os.path.realpath(candidate)
+    try:
+        if os.path.commonpath([plan_dir, resolved]) != plan_dir or resolved == plan_dir:
+            return None
+    except ValueError:
+        return None
+    return resolved
+
+
 def _plan_fingerprint(plan: Dict[str, Any]) -> str:
     body = {k: v for k, v in plan.items() if k not in ("fingerprint", "saved_at")}
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
 def save_plan(project_root: str, plan: Dict[str, Any]) -> Dict[str, Any]:
-    analysis_memory.ensure_memory_structure(project_root)
-    os.makedirs(_plan_dir(project_root), exist_ok=True)
     plan = dict(plan)
     plan.setdefault("plan_id", uuid.uuid4().hex[:12])
+    path = _plan_path(project_root, plan["plan_id"])
+    if path is None:
+        raise ValueError(f"Invalid plan_id: {plan['plan_id']!r}")
+    analysis_memory.ensure_memory_structure(project_root)
+    os.makedirs(_plan_dir(project_root), exist_ok=True)
     plan["saved_at"] = _now()
     plan["fingerprint"] = _plan_fingerprint(plan)
-    path = os.path.join(_plan_dir(project_root), f"{plan['plan_id']}.json")
     tmp = path + ".tmp"
+    if os.path.islink(tmp):
+        raise ValueError(f"Refusing to write plan through symlink: {tmp}")
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(plan, handle, indent=2, default=str)
     os.replace(tmp, path)
@@ -76,7 +111,9 @@ def save_plan(project_root: str, plan: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load_plan(project_root: str, plan_id: str) -> Optional[Dict[str, Any]]:
-    path = os.path.join(_plan_dir(project_root), f"{str(plan_id)}.json")
+    path = _plan_path(project_root, plan_id)
+    if path is None:
+        return None
     try:
         with open(path, "r", encoding="utf-8") as handle:
             plan = json.load(handle)
@@ -119,14 +156,18 @@ def list_plans(project_root: str, *, limit: int = 20, include_corrupt: bool = Fa
 
 
 def mark_plan_executed(project_root: str, plan_id: str, result_summary: Dict[str, Any]) -> None:
+    path = _plan_path(project_root, plan_id)
+    if path is None:
+        return
     plan = load_plan(project_root, plan_id)
     if not plan or plan.get("_corrupt"):
         return
     plan["executed_at"] = _now()
     plan["execution_summary"] = result_summary
     plan["fingerprint"] = _plan_fingerprint(plan)
-    path = os.path.join(_plan_dir(project_root), f"{plan_id}.json")
     tmp = path + ".tmp"
+    if os.path.islink(tmp):
+        return
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(plan, handle, indent=2, default=str)
     os.replace(tmp, path)
