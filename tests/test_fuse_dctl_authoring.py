@@ -27,6 +27,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from src.utils import fuse_templates, dctl_templates  # noqa: E402
+import src.server as server_module  # noqa: E402
 from src.server import fuse_plugin, dctl  # noqa: E402
 
 
@@ -357,6 +358,17 @@ class TestFusePluginAction(unittest.TestCase):
         # If luac unavailable, the validator returns valid=True with checker=unavailable
         self.assertIn('valid', r)
         self.assertIn('checker', r)
+
+    def test_luac_discovery_is_cached(self):
+        server_module._find_luac.cache_clear()
+        with patch('src.server.subprocess.run') as run:
+            run.return_value.returncode = 0
+            first = server_module._find_luac()
+            second = server_module._find_luac()
+        self.assertEqual(first, 'luac')
+        self.assertEqual(second, 'luac')
+        self.assertEqual(run.call_count, 1)
+        server_module._find_luac.cache_clear()
 
     def test_validate_lua_bad(self):
         if LUAC is None:
