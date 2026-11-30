@@ -2401,17 +2401,47 @@ def _confirm_token_gc():
     _CONFIRM_TOKEN_STORE.gc()
 
 
-def _issue_confirm_token(*, action: str, params: Optional[Dict[str, Any]], preview: Dict[str, Any]) -> Dict[str, Any]:
+_TIMELINE_SCOPED_CONFIRM_ACTIONS = frozenset({
+    "safe_copy_grade",
+    "safe_apply_drx",
+    "apply_trace_plan",
+})
+
+
+def _confirm_target_timeline(action: str, timeline=None) -> Optional[Dict[str, Any]]:
+    """Resolve the target timeline for timeline-scoped confirm tokens (#408)."""
+    if timeline is None:
+        tool = action.partition(".")[0]
+        if action not in _TIMELINE_SCOPED_CONFIRM_ACTIONS and tool not in _TIMELINE_SCOPED_TOOLS:
+            return None
+        timeline = _pinned_timeline.get() or _acted_timeline.get() or _current_timeline_of()
+    return _timeline_ref(timeline) if timeline is not None else None
+
+
+def _issue_confirm_token(
+    *, action: str, params: Optional[Dict[str, Any]], preview: Dict[str, Any], timeline=None,
+) -> Dict[str, Any]:
     """Mint a token. Returns the pending_user_decision response shape."""
-    return _CONFIRM_TOKEN_STORE.issue(action=action, params=params, preview=preview)
+    return _CONFIRM_TOKEN_STORE.issue(
+        action=action,
+        params=params,
+        preview=preview,
+        target_timeline=_confirm_target_timeline(action, timeline),
+    )
 
 
-def _consume_confirm_token(*, action: str, params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def _consume_confirm_token(
+    *, action: str, params: Optional[Dict[str, Any]], timeline=None,
+) -> Optional[Dict[str, Any]]:
     """If a valid token is present, consume it and return None (proceed).
-    If missing/expired/mismatched, return a destructive_blocked error.
+    If missing/expired/mismatched, return a destructive_blocked or TIMELINE_CHANGED error.
     If gating is disabled, return None (proceed).
     """
-    return _CONFIRM_TOKEN_STORE.consume(action=action, params=params)
+    return _CONFIRM_TOKEN_STORE.consume(
+        action=action,
+        params=params,
+        target_timeline=_confirm_target_timeline(action, timeline),
+    )
 
 
 def _activate_resolve_window() -> Dict[str, Any]:
@@ -6408,12 +6438,12 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
         return refused
     if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
         return _issue_confirm_token(
-            action="timeline.replace_source_range", params=p,
+            action="timeline.replace_source_range", params=p, timeline=tl,
             preview={"operation": "timeline.replace_source_range",
                      "warning": "Deletes the item and re-appends it with the new source range; "
                                 "grade and sizing are carried, retime and Inspector keyframes are not.",
                      **plan})
-    blocked = _consume_confirm_token(action="timeline.replace_source_range", params=p)
+    blocked = _consume_confirm_token(action="timeline.replace_source_range", params=p, timeline=tl)
     if blocked:
         return blocked
 
@@ -6799,6 +6829,7 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
         return _issue_confirm_token(
             action="timeline.ripple_insert",
             params=p,
+            timeline=tl,
             preview={
                 "operation": "timeline.ripple_insert",
                 "warning": "Deletes and re-appends every later item shifted right; grades/keyframes/"
@@ -6809,7 +6840,7 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
                 "tail_items_shifted": len(tail_rows),
             },
         )
-    blocked = _consume_confirm_token(action="timeline.ripple_insert", params=p)
+    blocked = _consume_confirm_token(action="timeline.ripple_insert", params=p, timeline=tl)
     if blocked:
         return blocked
 
@@ -28930,13 +28961,14 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
             return _issue_confirm_token(
                 action="timeline.delete_track",
                 params=p,
+                timeline=tl,
                 preview={"operation": "timeline.delete_track",
                          "warning": "Deletes a track AND every clip on it.",
                          "track_type": p.get("track_type"),
                          "track_index": p.get("index"),
                          "items_lost": item_count},
             )
-        blocked = _consume_confirm_token(action="timeline.delete_track", params=p)
+        blocked = _consume_confirm_token(action="timeline.delete_track", params=p, timeline=tl)
         if blocked:
             return blocked
         return {"success": bool(tl.DeleteTrack(p["track_type"], p["index"]))}
@@ -28979,13 +29011,14 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                 return _issue_confirm_token(
                     action="timeline.delete_clips_ripple",
                     params=p,
+                    timeline=tl,
                     preview={"operation": "timeline.delete_clips",
                              "ripple": True,
                              "warning": "ripple=True closes the gap left by deleted items; cannot be selectively undone.",
                              "clip_count": len(found),
                              "clip_ids_found": [it.GetUniqueId() for it in found]},
                 )
-            blocked = _consume_confirm_token(action="timeline.delete_clips_ripple", params=p)
+            blocked = _consume_confirm_token(action="timeline.delete_clips_ripple", params=p, timeline=tl)
             if blocked:
                 return blocked
         return {"success": _timeline_delete_clips_verified(tl, found, ripple, resolve=get_resolve())}
@@ -29210,7 +29243,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
 
         if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
             return _issue_confirm_token(
-                action="timeline.apply_cuts", params=p,
+                action="timeline.apply_cuts", params=p, timeline=tl,
                 preview={
                     "operation": "timeline.apply_cuts",
                     "warning": "Applies lift/ripple deletes to the timeline; ripple closes "
@@ -29221,7 +29254,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                     "skipped": skipped,
                 },
             )
-        blocked = _consume_confirm_token(action="timeline.apply_cuts", params=p)
+        blocked = _consume_confirm_token(action="timeline.apply_cuts", params=p, timeline=tl)
         if blocked:
             return blocked
 

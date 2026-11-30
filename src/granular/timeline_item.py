@@ -2063,10 +2063,13 @@ def ti_copy_grades(
             ],
             "retry_with": {"acknowledge_trap": True},
         }
+    from src.utils.confirm_tokens import timeline_ref as _timeline_ref
+    tl_ref = _timeline_ref(tl)
     if confirm_token is None and CONFIRM_TOKENS.required():
         return CONFIRM_TOKENS.issue(
             action="ti_copy_grades",
             params=gate_params,
+            target_timeline=tl_ref,
             preview={
                 "operation": "ti_copy_grades",
                 "warning": "Replaces the entire node graph on every target item.",
@@ -2076,7 +2079,7 @@ def ti_copy_grades(
             },
         )
     blocked = CONFIRM_TOKENS.consume(action="ti_copy_grades", params={
-        **gate_params, "confirm_token": confirm_token})
+        **gate_params, "confirm_token": confirm_token}, target_timeline=tl_ref)
     if blocked:
         return blocked
     return {"success": bool(source.CopyGrades(targets)),

@@ -66,6 +66,30 @@ def gate_required_from(preferences: Optional[Dict[str, Any]]) -> bool:
     return bool(value)
 
 
+def timeline_ref(tl: Any) -> Optional[Dict[str, str]]:
+    """Return ``{"name", "id"}`` for a Resolve Timeline handle, or None if unreadable."""
+    if tl is None:
+        return None
+    try:
+        uid = tl.GetUniqueId()
+        if uid is None or str(uid) == "":
+            return None
+        name = tl.GetName()
+        return {"name": str(name) if name is not None else "?", "id": str(uid)}
+    except Exception:
+        return None
+
+
+def _normalized_timeline_ref(ref: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    if not isinstance(ref, dict):
+        return None
+    uid = ref.get("id")
+    if uid is None or str(uid) == "":
+        return None
+    name = ref.get("name")
+    return {"name": str(name) if name is not None else "?", "id": str(uid)}
+
+
 def plain_error(message: str, **fields: Any) -> Dict[str, Any]:
     """Error builder for surfaces with no structured envelope (the granular server).
 
@@ -143,18 +167,23 @@ class ConfirmTokenStore:
         action: str,
         params: Optional[Dict[str, Any]],
         preview: Dict[str, Any],
+        target_timeline: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Mint a token and return the pending_user_decision response shape."""
         token = uuid.uuid4().hex
         expires_at = time.time() + self.ttl_seconds
+        bound_timeline = _normalized_timeline_ref(target_timeline)
+        rec: Dict[str, Any] = {
+            "action": action,
+            "fingerprint": self.fingerprint(action, params),
+            "expires_at": expires_at,
+            "issued_at": time.time(),
+        }
+        if bound_timeline is not None:
+            rec["target_timeline"] = bound_timeline
         with self.lock:
             self.gc()
-            self.tokens[token] = {
-                "action": action,
-                "fingerprint": self.fingerprint(action, params),
-                "expires_at": expires_at,
-                "issued_at": time.time(),
-            }
+            self.tokens[token] = rec
         body = self._err(
             "This action is destructive. Re-call with confirm_token to proceed.",
             code="CONFIRMATION_REQUIRED",
@@ -172,6 +201,8 @@ class ConfirmTokenStore:
             "expires_at_epoch": expires_at,
             "ttl_seconds": self.ttl_seconds,
         })
+        if bound_timeline is not None:
+            body["target_timeline"] = dict(bound_timeline)
         return body
 
     def consume(
@@ -179,6 +210,7 @@ class ConfirmTokenStore:
         *,
         action: str,
         params: Optional[Dict[str, Any]],
+        target_timeline: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Redeem a token.
 
@@ -227,5 +259,32 @@ class ConfirmTokenStore:
                     "Either re-issue the token with current params or roll back "
                     "the params change."
                 ),
+            )
+        expected_tl = _normalized_timeline_ref(rec.get("target_timeline"))
+        current_tl = _normalized_timeline_ref(target_timeline)
+        if (
+            expected_tl is not None
+            and current_tl is not None
+            and current_tl["id"] != expected_tl["id"]
+        ):
+            exp_name, exp_id = expected_tl["name"], expected_tl["id"]
+            cur_name, cur_id = current_tl["name"], current_tl["id"]
+            return self._err(
+                f"confirm_token was issued for timeline {exp_name!r} (id={exp_id!r}), "
+                f"but {cur_name!r} (id={cur_id!r}) is current now; refusing rather than "
+                f"mutating {cur_name!r}",
+                code="TIMELINE_CHANGED",
+                category="busy",
+                retryable=False,
+                remediation=(
+                    f"Switch back to timeline {exp_name!r} (or pass timeline_id={exp_id!r} "
+                    f"to pin the call), then re-call {action} without confirm_token to "
+                    "obtain a fresh token."
+                ),
+                state={
+                    "expected_timeline": dict(expected_tl),
+                    "current_timeline": dict(current_tl),
+                    "stage": "confirm_token validation",
+                },
             )
         return None  # OK to proceed
