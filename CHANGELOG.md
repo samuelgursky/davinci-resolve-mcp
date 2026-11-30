@@ -2,6 +2,21 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.7 — Confirm tokens stay on the timeline they were issued for
+
+From #409 by @FFXFF1, fixing #408.
+
+### Fixed
+
+- **A confirm token could be redeemed on a different timeline.** A token was tied to the action and its params, but not to the timeline that was current when it was issued. If another session switched the current timeline between the dry run and the confirmed call, the edit landed on the new timeline with no warning. That's what happened in #408: two agents shared one Resolve, and a `ripple_insert` previewed on one timeline was applied to the other.
+- A token now records its timeline, and redeeming it on a different one is refused with `TIMELINE_CHANGED`. The refusal names both timelines and spends the token. To continue, switch back (or pin the call with `timeline_id`) and get a fresh token.
+- Covered: `timeline` → `ripple_insert`, `replace_source_range`, `delete_track`, `delete_clips` with ripple, and `apply_cuts`; the granular `ti_copy_grades`; and every other confirm-gated action in a timeline-scoped tool, plus `safe_copy_grade`, `safe_apply_drx` and `apply_trace_plan`. Project and media-pool actions are unaffected.
+- If a timeline's ID can't be read, the check is skipped rather than blocking the edit, as before.
+
+### Validation
+
+- Full Python suite with the PR merged into main. Its 7 new tests fail when the timeline check is disabled. GitHub CI passed on the PR, including Windows. Not run against a live Resolve with two sessions; the switch is simulated in the tests.
+
 ## What's New in v5.7.6 — Lua syntax checks find luac once
 
 From #406 by @federicosada-pixel.
