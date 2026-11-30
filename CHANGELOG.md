@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.6 — Lua syntax checks find luac once
+
+From #406 by @federicosada-pixel.
+
+### Changed
+
+- **Lua syntax checks no longer search for `luac` every time.** Each check in `fuse_plugin` and `dctl` probed up to four compiler names (`luac`, `luac5.1`, `luac5.3`, `luac5.4`) with `luac -v` before checking anything. The result is now cached for the life of the server, so the probing happens once.
+- If no `luac` is found, that is cached too, so a `luac` installed while the server is running is picked up only after a restart. Until then, checks return what they always have without `luac`: `valid: true` with `checker: "unavailable"`, meaning the source was not checked.
+
+### Validation
+
+- Full Python suite with the PR merged into main. Its new test fails when the cache is removed. GitHub CI passed on the PR, including Windows. No Resolve behavior changed, so no live run.
+
 ## What's New in v5.7.5 — Edit plans stay inside their folder
 
 From #405 by @FFXFF1.
