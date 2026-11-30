@@ -30909,18 +30909,22 @@ def _fuse_path(name: str) -> str:
     return os.path.join(_fuses_dir(), f"{name}.fuse")
 
 
-def _validate_lua_syntax(source: str) -> Dict[str, Any]:
-    """Run `luac -p` if available. Returns {'valid': bool, 'errors': str|None,
-    'checker': 'luac'|'unavailable'}."""
-    luac = None
+@functools.lru_cache(maxsize=1)
+def _find_luac() -> Optional[str]:
     for candidate in ("luac", "luac5.1", "luac5.3", "luac5.4"):
         try:
             subprocess.run([candidate, "-v"], capture_output=True, check=True, timeout=5,
                            stdin=subprocess.DEVNULL)
-            luac = candidate
-            break
+            return candidate
         except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             continue
+    return None
+
+
+def _validate_lua_syntax(source: str) -> Dict[str, Any]:
+    """Run `luac -p` if available. Returns {'valid': bool, 'errors': str|None,
+    'checker': 'luac'|'unavailable'}."""
+    luac = _find_luac()
     if luac is None:
         return {"valid": True, "errors": None, "checker": "unavailable"}
 
