@@ -11,7 +11,7 @@ Usage:
     python src/server.py --full       # Start the 377-tool granular server instead
 """
 
-VERSION = "5.7.8"
+VERSION = "5.7.9"
 
 import base64
 import os

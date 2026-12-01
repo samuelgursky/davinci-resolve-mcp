@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.9 — The offline suite runs clean on Windows
+
+From #410 by @lootsgideon-eng. Tests only; nothing under `src/` changed.
+
+### Fixed
+
+- **Temp-dir cleanup failed at random on Windows.** Antivirus and the search indexer open freshly written files to scan them, so a test's `TemporaryDirectory` cleanup could hit WinError 145, 32 or 5 on files that were already deleted but still held open. Whichever test finished next to the scan failed, and none failed on its own. On Windows only, the suite now retries those three errors for about 2 s with backoff, then raises the original error. Only test temp dirs are affected; code under test still gets the real `shutil.rmtree`.
+- **`test_platform_paths` failed on any machine with Resolve installed.** Two tests expect the platform default library path, but when it was missing, discovery found the real Resolve on the host. Discovery is now stubbed in that class, as `test_doctor_paths` already does.
+
+### Validation
+
+- GitHub CI passed on the PR, including the Windows job. The full Python suite with the PR merged into main. No Resolve behavior changed, so no live run.
+
 ## What's New in v5.7.8 — Picture and sound sync across frame rates
 
 From #407 by @Dev-next-gen.
