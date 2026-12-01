@@ -27,6 +27,17 @@ def _env_without_overrides():
 
 
 class ResolvePathEnvOverrideTest(unittest.TestCase):
+    def setUp(self):
+        # When the platform default is missing, get_resolve_paths() searches the
+        # machine: the running Resolve first, then conventional install roots.
+        # On a computer with Resolve installed or running, that finds the real
+        # library and these tests saw it instead of the default they check. They
+        # test the env-override and fallback rules, not discovery, so discovery
+        # finds nothing here, the same on every machine.
+        patcher = patch.object(platform_utils, "discover_scripting_lib", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_defaults_used_when_env_unset(self):
         with patch.object(platform_utils, "get_platform", return_value="darwin"), \
                 patch.dict(os.environ, _env_without_overrides(), clear=True):

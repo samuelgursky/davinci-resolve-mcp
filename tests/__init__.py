@@ -47,3 +47,9 @@ if "RESOLVE_MCP_LOG_FILE" not in os.environ:
 from . import offline_guard  # noqa: E402 - after the log redirect above
 
 offline_guard.install()
+
+# Windows only: temp-dir cleanup retries files that antivirus still holds open,
+# instead of failing whichever test happened to finish next to the scan.
+from . import windows_tempdir  # noqa: E402
+
+windows_tempdir.install()
