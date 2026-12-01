@@ -2,6 +2,28 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.10 — Install as an agent plugin
+
+From #411 by @GamerDubz.
+
+### Added
+
+- **One-step install for Claude Code and Codex.** The repo is now a plugin marketplace. One install brings the user-facing domain skills and both MCP servers (`davinci-resolve` and `davinci-resolve-advanced`, launched through `npx`):
+
+  ```sh
+  claude plugin marketplace add samuelgursky/davinci-resolve-mcp
+  claude plugin install davinci-resolve-mcp@davinci-resolve-mcp
+
+  codex plugin marketplace add samuelgursky/davinci-resolve-mcp
+  codex plugin add davinci-resolve-mcp@davinci-resolve-mcp
+  ```
+
+- The plugin ships real copies of the 12 `resolve-*` skills from `.agents/skills`, with doc links rewritten to GitHub URLs so they resolve outside a checkout. `scripts/agent-rules/sync_plugin_skills.py` regenerates the copies, and `tests/test_plugin_skills.py` fails the suite when they drift. `release-check` (maintainer-only) and `house-style` (a per-project file the agent appends to, which an installed plugin would lose on update) are not shipped.
+
+### Validation
+
+- The contributor installed the plugin from the branch on Claude Code and Codex: both registered the skills and both servers. The servers were not run against Resolve in that test. GitHub CI passed on the PR, including Windows. The full Python and advanced suites with the PR and the `house-style` exclusion merged into main.
+
 ## What's New in v5.7.9 — The offline suite runs clean on Windows
 
 From #410 by @lootsgideon-eng. Tests only; nothing under `src/` changed.
