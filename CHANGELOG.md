@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.8 — Picture and sound sync across frame rates
+
+From #407 by @Dev-next-gen.
+
+### Fixed
+
+- **`media` → `sync` never paired picture and sound recorded at different rates.** It turned each clip's timecode into frames at that clip's own rate, then compared the numbers across clips. A 24 fps picture and a 30 fps sound roll that both start at `14:30:00:00` landed on different frame counts, so they never overlapped: the picture was flagged MOS and the sound was left unmatched.
+- Each sound span is now converted to the picture's timecode frames before the overlap, offset and length comparisons, using nominal rates as timecode itself does (24 for 23.976, 30 for 29.97). Clips at the same rate give the same result as before.
+
+### Validation
+
+- The advanced suite with the PR merged into main. Its new test (24 fps picture, 30 fps sound, one in sync and one 0.5 s late) fails on the previous code. GitHub CI passed on the PR. No Resolve behavior changed, so no live run.
+
 ## What's New in v5.7.7 — Confirm tokens stay on the timeline they were issued for
 
 From #409 by @FFXFF1, fixing #408.
