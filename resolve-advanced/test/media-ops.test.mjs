@@ -197,6 +197,24 @@ test('sync pairs picture↔sound by TC and flags MOS + drift on long takes', () 
   assert.ok(r.mos.some((m) => m.id === 'P2'));
 });
 
+test('sync compares timecode across clips of different frame rates', () => {
+  // 24fps picture, sound recorder at 30fps TC: same start, same 10 s.
+  const r = syncByTC([
+    { id: 'P1', type: 'picture', tcStart: '14:30:00:00', durationFrames: 240, fps: 24 },
+    { id: 'S1', type: 'sound', tcStart: '14:30:00:00', durationFrames: 300, fps: 30 },
+    { id: 'P2', type: 'picture', tcStart: '14:31:00:00', durationFrames: 240, fps: 24 },
+    { id: 'S2', type: 'sound', tcStart: '14:31:00:15', durationFrames: 300, fps: 30 }, // +0.5 s
+  ]);
+  assert.deepEqual(
+    r.pairs.map((p) => [p.picture, p.sound, p.offsetFrames, p.drift.lenDeltaFrames]),
+    [
+      ['P1', 'S1', 0, 0],
+      ['P2', 'S2', 12, 0],
+    ],
+  );
+  assert.deepEqual(r.mos, []);
+});
+
 // ── media_inventory (gated) ───────────────────────────────────────────
 test('media_inventory probes cards and flags mixed fps', { skip: !FF }, async () => {
   const dir = tmp();
