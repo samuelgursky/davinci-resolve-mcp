@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.11 — Real source names removed from the repository
+
+Tests, comments and docs only; no tool behaviour changed.
+
+### Changed
+
+- Test fixtures, code comments, docs and the control-panel tour screenshots carried real source-media file names, production identifiers and camera roll IDs from development material. They are replaced with synthetic equivalents. The media-index fixtures were renamed token for token, so their matching scores are unchanged. Frames, summaries and transcript text from a third-party clip are redacted in four screenshots.
+- The same replacements were applied to the git history, so commit SHAs and `v*` tags from 2025-03-27 onward have changed. If you have a clone or fork from before 2026-12-01, re-clone, or rebase your work onto the new `main` (`git rebase --onto origin/main <old-base> <branch>`). Releases and their notes are unchanged.
+
+### Validation
+
+- Full Python suite and the advanced Node suite, run on this tree and on v5.7.10: the same results on both (Node 1296 tests, 0 failures). No Resolve behaviour changed, so no live run was needed.
+
 ## What's New in v5.7.10 — Install as an agent plugin
 
 From #411 by @GamerDubz.
