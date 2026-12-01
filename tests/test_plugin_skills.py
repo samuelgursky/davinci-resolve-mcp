@@ -36,6 +36,7 @@ class PluginSkills(unittest.TestCase):
         actual = {p.name for p in PLUGIN_SKILLS.iterdir() if p.is_dir()}
         self.assertEqual(actual, expected)
         self.assertNotIn("release-check", actual)
+        self.assertNotIn("house-style", actual)
         for name in EXCLUDE:
             self.assertNotIn(name, actual)
 

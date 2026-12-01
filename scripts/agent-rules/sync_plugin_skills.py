@@ -29,8 +29,11 @@ REPO = Path(__file__).resolve().parents[2]
 AGENT_SKILLS = REPO / ".agents" / "skills"
 PLUGIN_SKILLS = REPO / "plugins" / "davinci-resolve-mcp" / "skills"
 
-# Maintainer / repo-internal skills — never ship in the marketplace plugin.
-EXCLUDE = frozenset({"release-check"})
+# Never ship in the marketplace plugin:
+# - release-check: maintainer-only, for cutting releases of this repository.
+# - house-style: a per-project file the agent appends corrections to; in an installed
+#   plugin those appends would land in the client's plugin cache and be lost on update.
+EXCLUDE = frozenset({"release-check", "house-style"})
 
 GITHUB_BLOB = "https://github.com/samuelgursky/davinci-resolve-mcp/blob/main/"
 
