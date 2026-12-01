@@ -1,0 +1,26 @@
+{
+  "name": "davinci-resolve-mcp",
+  "description": "Skills and MCP servers for grading, editing, conforming, delivery, Fusion, Fairlight, media pool, and source-safe media analysis in DaVinci Resolve.",
+  "author": {
+    "name": "Samuel Gursky",
+    "email": "samgursky@gmail.com",
+    "url": "https://github.com/samuelgursky"
+  },
+  "homepage": "https://github.com/samuelgursky/davinci-resolve-mcp",
+  "repository": "https://github.com/samuelgursky/davinci-resolve-mcp",
+  "license": "MIT",
+  "keywords": [
+    "davinci-resolve",
+    "resolve",
+    "mcp",
+    "color",
+    "editorial",
+    "conform",
+    "delivery",
+    "fusion",
+    "fairlight",
+    "media-analysis",
+    "agent-skills"
+  ],
+  "mcpServers": "./.mcp.json"
+}

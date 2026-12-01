@@ -38,6 +38,29 @@ For platform paths, client-specific config, and manual setup, see [Installation 
 
 The installer and server check the latest GitHub release for MCP updates. Checks are best-effort and throttled; the server never blocks MCP startup for a prompt. The installer can prompt, snooze, ignore a release, disable checks, or apply an opt-in safe auto-update for clean git checkouts.
 
+## Agent skills marketplace
+
+Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)
+for Codex; Claude Code reads [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json)
+([Claude Code marketplace reference](https://code.claude.com/docs/en/plugins/marketplace-reference)).
+Both install the user-facing domain skills under
+`plugins/davinci-resolve-mcp/skills/` (standalone copies of `.agents/skills/`,
+excluding maintainer-only skills such as `release-check`; doc links are rewritten
+to absolute GitHub URLs so they work outside a checkout) plus the live and
+advanced MCP servers from `plugins/davinci-resolve-mcp/`. After editing a
+canonical skill, refresh the plugin copies with
+`python scripts/agent-rules/sync_plugin_skills.py`.
+
+Tested install clients: Claude Code and Codex.
+
+```sh
+codex plugin marketplace add samuelgursky/davinci-resolve-mcp
+codex plugin add davinci-resolve-mcp@davinci-resolve-mcp
+
+claude plugin marketplace add samuelgursky/davinci-resolve-mcp
+claude plugin install davinci-resolve-mcp@davinci-resolve-mcp
+```
+
 ## Free edition (in-app bridge)
 
 Blackmagic gates *external* scripting to Studio: on the free edition

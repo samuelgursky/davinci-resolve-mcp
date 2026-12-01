@@ -61,7 +61,15 @@ cannot drift.
 ```bash
 node scripts/agent-rules/generate.mjs          # write/update all outputs
 node scripts/agent-rules/generate.mjs --check   # exit 1 if anything is stale (CI/release gate)
+python scripts/agent-rules/sync_portable_assets.py   # .agents ↔ .claude skill/role parity
+python scripts/agent-rules/sync_plugin_skills.py     # refresh marketplace plugin skill copies
 ```
+
+The installable plugin at `plugins/davinci-resolve-mcp/skills/` ships
+**standalone** copies of user-facing `.agents/skills/` (no symlink; excludes
+maintainer-only skills such as `release-check`). Doc citations are rewritten to
+absolute GitHub URLs so they resolve outside a checkout.
+`tests/test_plugin_skills.py` guards that invariant.
 
 ## Adding a domain or a platform
 

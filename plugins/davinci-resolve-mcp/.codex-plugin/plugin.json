@@ -1,0 +1,41 @@
+{
+  "name": "davinci-resolve-mcp",
+  "description": "Skills and MCP servers for grading, editing, conforming, delivery, Fusion, Fairlight, media pool, and source-safe media analysis in DaVinci Resolve.",
+  "author": {
+    "name": "Samuel Gursky",
+    "email": "samgursky@gmail.com",
+    "url": "https://github.com/samuelgursky"
+  },
+  "homepage": "https://github.com/samuelgursky/davinci-resolve-mcp",
+  "repository": "https://github.com/samuelgursky/davinci-resolve-mcp",
+  "license": "MIT",
+  "keywords": [
+    "davinci-resolve",
+    "resolve",
+    "mcp",
+    "color",
+    "editorial",
+    "conform",
+    "delivery",
+    "fusion",
+    "fairlight",
+    "media-analysis",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "DaVinci Resolve MCP",
+    "shortDescription": "Drive DaVinci Resolve from coding agents",
+    "longDescription": "Installable agent skills and bundled MCP servers for DaVinci Resolve Studio. Covers live scripting control (compound and granular tools) plus the offline advanced server for .drp/.drt/.drx authoring. Domain skills route color, edit, conform, delivery, Fusion, Fairlight, media pool, and source-safe media analysis work to the matching tools and kernels. Start with npx davinci-resolve-mcp setup (or doctor) so Resolve paths and clients are configured, open Resolve with External scripting set to Local (or the free-edition in-app bridge), then load resolve-mcp for orientation or the domain skill that matches the task.",
+    "category": "development",
+    "developerName": "Samuel Gursky",
+    "websiteURL": "https://github.com/samuelgursky/davinci-resolve-mcp",
+    "supportURL": "https://github.com/samuelgursky/davinci-resolve-mcp/issues",
+    "defaultPrompt": [
+      "Set up DaVinci Resolve MCP and confirm the live server can see my open project.",
+      "Analyze the selected Media Pool clips with the default visual and transcription writeback path.",
+      "Tighten this talking-head recording by removing dead air on the timeline."
+    ]
+  }
+}

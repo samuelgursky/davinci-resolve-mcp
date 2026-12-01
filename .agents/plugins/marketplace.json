@@ -1,0 +1,20 @@
+{
+  "name": "davinci-resolve-mcp",
+  "interface": {
+    "displayName": "DaVinci Resolve MCP"
+  },
+  "plugins": [
+    {
+      "name": "davinci-resolve-mcp",
+      "source": {
+        "source": "local",
+        "path": "./plugins/davinci-resolve-mcp"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "development"
+    }
+  ]
+}
