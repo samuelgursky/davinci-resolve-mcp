@@ -52,8 +52,10 @@ logs/*
 
 # Configuration files with sensitive info
 # Don't ignore templates
-.mcp.json
-.mcp.json.backup
+# Root-only: local Claude Code / client config. Plugin-bundled copies under
+# plugins/**/.mcp.json must remain tracked for marketplace installs.
+/.mcp.json
+/.mcp.json.backup
 claude_desktop_config.json
 !config-templates/*.template.json
 

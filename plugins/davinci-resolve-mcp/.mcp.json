@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "davinci-resolve": {
+      "command": "npx",
+      "args": ["-y", "davinci-resolve-mcp", "server"]
+    },
+    "davinci-resolve-advanced": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "--package",
+        "davinci-resolve-mcp",
+        "davinci-resolve-advanced-mcp"
+      ]
+    }
+  }
+}
