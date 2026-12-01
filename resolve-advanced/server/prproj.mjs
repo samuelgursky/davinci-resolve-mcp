@@ -227,7 +227,14 @@ function realClipSource(clipNode, byId) {
     const master = byId.get(ref(sub.node, 'MasterClip') || '');
     name = (master && nodeName(master.node)) || nodeName(sub.node) || null;
   }
-  return { inPt, outPt, name, generator };
+  // Clip > Speed/Duration > Reverse Speed writes <PlayBackwards>true</PlayBackwards> and keeps
+  // In < Out, both measured from the END of the media (In 300 s on a 1000 s file is the shot
+  // 700 s in). The media's length is the source's <OriginalDuration>. Without it the window
+  // cannot be placed, and the caller says so.
+  const playBackwards = inner ? String(childText(inner, 'PlayBackwards')).toLowerCase() === 'true' : false;
+  const odRaw = srcEntry ? childText(srcEntry.node, 'OriginalDuration') : null;
+  const mediaDurationTicks = odRaw != null && Number.isFinite(Number(odRaw)) && Number(odRaw) > 0 ? Number(odRaw) : null;
+  return { inPt, outPt, name, generator, playBackwards, mediaDurationTicks };
 }
 
 function clipEvent(clipNode, byId, track, fps, index) {
@@ -235,8 +242,24 @@ function clipEvent(clipNode, byId, track, fps, index) {
   const real = realClipSource(clipNode, byId);
   const start = timing.start;
   const end = timing.end;
-  const inPt = real && real.inPt != null ? real.inPt : childText(clipNode, 'InPoint');
-  const outPt = real && real.outPt != null ? real.outPt : childText(clipNode, 'OutPoint');
+  let inPt = real && real.inPt != null ? real.inPt : childText(clipNode, 'InPoint');
+  let outPt = real && real.outPt != null ? real.outPt : childText(clipNode, 'OutPoint');
+  // Reverse Speed (PlayBackwards): mirror the end-relative In/Out into head-relative media
+  // positions and express it the way a geometric reverse is expressed (in > out), so every
+  // reader below — speed, srcIn/srcOut, the raw ticks — sees one convention.
+  const flaggedReverse = Boolean(real && real.playBackwards);
+  let reverseOriginUnknown = false;
+  if (flaggedReverse) {
+    const d = real.mediaDurationTicks;
+    if (d != null && Number.isFinite(Number(inPt)) && Number.isFinite(Number(outPt))) {
+      const a = d - Number(inPt);
+      const b = d - Number(outPt);
+      inPt = a; // plays FROM here (later in the media)…
+      outPt = b; // …back to here
+    } else {
+      reverseOriginUnknown = true;
+    }
+  }
   const recIn = ticksToFrames(start, fps);
   const recOut = ticksToFrames(end, fps);
   const srcIn = ticksToFrames(inPt, fps);
@@ -250,6 +273,7 @@ function clipEvent(clipNode, byId, track, fps, index) {
     speed = +(Math.abs(srcSpan / recSpan) * 100).toFixed(2);
     reverse = srcSpan < 0;
   }
+  if (flaggedReverse) reverse = true;
   return {
     index,
     track,
@@ -269,6 +293,10 @@ function clipEvent(clipNode, byId, track, fps, index) {
     // move a source in-point by ~0.6 of a media frame. Convert ticks at the MEDIA's rate.
     ...(Number.isFinite(Number(inPt)) ? { srcInTicks: Number(reverse ? outPt : inPt) } : {}),
     ...(Number.isFinite(Number(outPt)) ? { srcOutTicks: Number(reverse ? inPt : outPt) } : {}),
+    ...(flaggedReverse ? { playBackwards: true } : {}),
+    // A PlayBackwards clip whose media length is unknown: srcIn/srcOut are still Premiere's
+    // END-relative numbers, so they are NOT head-relative positions. Say so; never place it.
+    ...(reverseOriginUnknown ? { reverseOriginUnknown: true } : {}),
   };
 }
 

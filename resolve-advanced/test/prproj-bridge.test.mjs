@@ -473,6 +473,51 @@ test('prproj: no rate anywhere still falls back to 24 (null control)', () => {
   assert.notEqual(v2.recIn, 133105);
 });
 
+// Reverse Speed in Premiere: <PlayBackwards>true</PlayBackwards> on the VideoClip, In < Out,
+// both measured from the END of the media; the length is the source's <OriginalDuration>.
+// The fixture gives BLACK_02's clip (In 2296728000000, Out 2804760000000) a 60 s media length
+// (15240960000000 ticks) and flags it backwards.
+function reversedShape({ withDuration }) {
+  let xml = REAL_SHAPE_XML.replace(
+    '<VideoClip ObjectID="101129" ClassID="vc" Version="11"><Clip Version="18"><Source ObjectRef="5079"/>',
+    '<VideoClip ObjectID="101129" ClassID="vc" Version="11"><Clip Version="18"><Source ObjectRef="5079"/><PlaybackSpeed>1</PlaybackSpeed><PlayBackwards>true</PlayBackwards>',
+  );
+  if (withDuration) {
+    xml = xml.replace(
+      '<VideoMediaSource ObjectID="5079" ClassID="ms" Version="1"><MediaSource Version="4"><Media ObjectURef="0bd72032-c2ce-49e8-833a-ecc000e12509"/></MediaSource></VideoMediaSource>',
+      '<VideoMediaSource ObjectID="5079" ClassID="ms" Version="1"><MediaSource Version="4"><Media ObjectURef="0bd72032-c2ce-49e8-833a-ecc000e12509"/></MediaSource><OriginalDuration>15240960000000</OriginalDuration></VideoMediaSource>',
+    );
+  }
+  const p = path.join(os.tmpdir(), `prproj-rev-${withDuration}-${process.pid}.prproj`);
+  fs.writeFileSync(p, zlib.gzipSync(Buffer.from(xml, 'utf8')));
+  return parsePrprojDoc(p).sequences.find((s) => s.name === 'REAL_REEL').events;
+}
+
+test('prproj: PlayBackwards mirrors the end-relative In/Out into the media and reverses', () => {
+  const v2 = reversedShape({ withDuration: true }).find((e) => e.track === 'V2');
+  assert.equal(v2.reverse, true);
+  assert.equal(v2.playBackwards, true);
+  // window = [60 s - Out, 60 s - In] = [48.958 s, 50.958 s] → 24 fps frames 1175..1223
+  assert.equal(v2.srcInTicks, 15240960000000 - 2804760000000);
+  assert.equal(v2.srcOutTicks, 15240960000000 - 2296728000000);
+  assert.deepEqual([v2.srcIn, v2.srcOut], [1175, 1223]);
+  assert.equal(v2.speed, 100);
+  assert.equal(v2.reverseOriginUnknown, undefined);
+});
+
+test('prproj: a clip without PlayBackwards is untouched (null control)', () => {
+  const v2 = parsePrprojDoc(PRPROJ_REAL).sequences.find((s) => s.name === 'REAL_REEL').events.find((e) => e.track === 'V2');
+  assert.equal(v2.reverse, false);
+  assert.equal(v2.playBackwards, undefined);
+  assert.deepEqual([v2.srcIn, v2.srcOut], [217, 265]);
+});
+
+test('prproj: PlayBackwards with no media length is flagged, never placed as head-relative', () => {
+  const v2 = reversedShape({ withDuration: false }).find((e) => e.track === 'V2');
+  assert.equal(v2.reverse, true);
+  assert.equal(v2.reverseOriginUnknown, true);
+});
+
 test('prproj: events carry raw source ticks so mixed-rate media convert at the MEDIA rate', () => {
   const seq = shapeWithRate(10594584000);
   const clip = seq.events.find((e) => e.track === 'V' && /0001/.test(e.source) && !e.fromCompound);
