@@ -60,12 +60,33 @@ function ticksToFrames(ticks, fps) {
 }
 
 /** Sequence FrameRate is a rate (e.g. 25) OR ticks-per-frame (huge); normalize to fps. */
-function deriveFps(seqNode) {
-  const raw = childText(seqNode?.Node?.Properties, 'FrameRate');
+function normalizeFps(raw) {
   const v = Number(raw);
-  if (!Number.isFinite(v) || v <= 0) return 24;
+  if (raw == null || raw === '' || !Number.isFinite(v) || v <= 0) return null;
   if (v > 100000) return +(TICKS_PER_SECOND / v).toFixed(3); // stored as ticks-per-frame
   return v;
+}
+
+/**
+ * The sequence's video rate. Older/synthetic files keep it in Node/Properties/FrameRate;
+ * Premiere 2026 projects (Project Version 43) keep it ONLY on the VideoTrackGroup that
+ * TrackGroups/TrackGroup/Second references. Missing both used to return a silent 24 — on a
+ * 23.976 sequence that put every record position 0.1% late, which grows to over a hundred
+ * frames across a feature-length reel. Still 24 when neither exists, but only then.
+ */
+function deriveFps(seqNode, byId) {
+  const direct = normalizeFps(childText(seqNode?.Node?.Properties, 'FrameRate'));
+  if (direct != null) return direct;
+  if (byId) {
+    for (const tg of asArray(seqNode?.TrackGroups?.TrackGroup)) {
+      const second = asArray(tg.Second)[0];
+      const grp = byId.get(second ? String(second['@_ObjectRef'] ?? second['@_ObjectURef'] ?? '') : '');
+      if (!grp || !/^Video/.test(grp.tag)) continue;
+      const fromGroup = normalizeFps(childText(grp.node?.TrackGroup, 'FrameRate') ?? childText(grp.node, 'FrameRate'));
+      if (fromGroup != null) return fromGroup;
+    }
+  }
+  return 24;
 }
 
 /** Parse the XML into an ObjectID → {tag, node} index. Objects are flat children of PremiereData. */
@@ -243,11 +264,16 @@ function clipEvent(clipNode, byId, track, fps, index) {
     reverse,
     transition: null,
     fps,
+    // Raw tick positions (254,016,000,000/s), kept because srcIn/srcOut above are
+    // rounded to SEQUENCE frames: on 29.97 media in a 23.976 sequence that rounding can
+    // move a source in-point by ~0.6 of a media frame. Convert ticks at the MEDIA's rate.
+    ...(Number.isFinite(Number(inPt)) ? { srcInTicks: Number(reverse ? outPt : inPt) } : {}),
+    ...(Number.isFinite(Number(outPt)) ? { srcOutTicks: Number(reverse ? inPt : outPt) } : {}),
   };
 }
 
 function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
-  const fps = deriveFps(seqEntry.node);
+  const fps = deriveFps(seqEntry.node, byId);
   const events = [];
   let idx = 1;
   const seqKey = String(seqEntry.node['@_ObjectUID'] ?? seqEntry.node['@_ObjectID'] ?? '');
@@ -470,7 +496,7 @@ export function parsePrprojDoc(pathOrBuffer) {
   const xml = readPrprojXml(pathOrBuffer);
   const { byId, projectVersion } = indexObjects(xml);
   const sequences = sequenceEntries(byId).map((entry) => {
-    const fps = deriveFps(entry.node);
+    const fps = deriveFps(entry.node, byId);
     const events = walkSequence(entry, byId);
     return {
       id: String(entry.node['@_ObjectID'] ?? entry.node['@_ObjectUID']),

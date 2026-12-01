@@ -438,3 +438,44 @@ test('parsePrproj walks the real Premiere 2025 shape: UID/URef graph, TrackGroup
   assert.equal(ev[0].generatorName, 'Universal Counting Leader');
   assert.equal(ev.find((e) => e.source === 'BLACK_02' || /0001/.test(e.source)).generatorName, undefined);
 });
+
+// Premiere 2026 projects (Project Version 43) write the sequence rate ONLY on the
+// VideoTrackGroup — Node/Properties has no FrameRate. The reader used to fall back to a silent
+// 24, so on a 23.976 sequence every record position ran 0.1% late. The fixture moves one V2
+// item to record frame 133105 at 23.976 (133238 if read at 24), so the two rates cannot agree
+// by rounding.
+function shapeWithRate(rateTicks) {
+  let xml = REAL_SHAPE_XML.replace(
+    '<Start>1016064000000</Start><End>1524096000000</End>',
+    `<Start>${133105 * 10594584000}</Start><End>${133150 * 10594584000}</End>`,
+  );
+  xml = xml.replace(
+    '<Track Index="1" ObjectURef="6f2d4adc-1632-4dec-afaf-183607bd6699"/></Tracks><FrameRate>10584000000</FrameRate>',
+    `<Track Index="1" ObjectURef="6f2d4adc-1632-4dec-afaf-183607bd6699"/></Tracks>${rateTicks == null ? '' : `<FrameRate>${rateTicks}</FrameRate>`}`,
+  );
+  const p = path.join(os.tmpdir(), `prproj-rate-${rateTicks}-${process.pid}.prproj`);
+  fs.writeFileSync(p, zlib.gzipSync(Buffer.from(xml, 'utf8')));
+  return parsePrprojDoc(p).sequences.find((s) => s.name === 'REAL_REEL');
+}
+
+test('prproj: sequence rate read from the VideoTrackGroup when Node/Properties has none (23.976)', () => {
+  const seq = shapeWithRate(10594584000);
+  assert.equal(seq.fps, 23.976);
+  const v2 = seq.events.find((e) => e.track === 'V2');
+  assert.deepEqual([v2.recIn, v2.recOut], [133105, 133150]);
+});
+
+test('prproj: no rate anywhere still falls back to 24 (null control)', () => {
+  const seq = shapeWithRate(null);
+  assert.equal(seq.fps, 24);
+  const v2 = seq.events.find((e) => e.track === 'V2');
+  assert.equal(v2.recIn, Math.round((133105 * 10594584000) / (254016000000 / 24)));
+  assert.notEqual(v2.recIn, 133105);
+});
+
+test('prproj: events carry raw source ticks so mixed-rate media convert at the MEDIA rate', () => {
+  const seq = shapeWithRate(10594584000);
+  const clip = seq.events.find((e) => e.track === 'V' && /0001/.test(e.source) && !e.fromCompound);
+  assert.equal(clip.srcInTicks, 2296728000000);
+  assert.equal(clip.srcOutTicks, 2804760000000);
+});
