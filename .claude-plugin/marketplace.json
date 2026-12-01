@@ -1,0 +1,31 @@
+{
+  "name": "davinci-resolve-mcp",
+  "description": "Agent skills and MCP servers for DaVinci Resolve post-production",
+  "owner": {
+    "name": "Samuel Gursky",
+    "email": "samgursky@gmail.com",
+    "url": "https://github.com/samuelgursky"
+  },
+  "plugins": [
+    {
+      "name": "davinci-resolve-mcp",
+      "displayName": "DaVinci Resolve MCP",
+      "source": "./plugins/davinci-resolve-mcp",
+      "description": "Skills and MCP servers for grading, editing, conforming, delivery, Fusion, Fairlight, media pool, and source-safe media analysis in DaVinci Resolve.",
+      "category": "development",
+      "keywords": [
+        "davinci-resolve",
+        "resolve",
+        "mcp",
+        "color",
+        "editorial",
+        "conform",
+        "delivery",
+        "fusion",
+        "fairlight",
+        "media-analysis",
+        "agent-skills"
+      ]
+    }
+  ]
+}
