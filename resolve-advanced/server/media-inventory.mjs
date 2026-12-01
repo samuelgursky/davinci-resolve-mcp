@@ -132,11 +132,15 @@ export function syncByTC(clips, opts = {}) {
   const longTake = opts.longTakeFrames ?? 3600; // ~2min @30 → "long take" where drift matters
   const pics = clips.filter((c) => c.type === 'picture');
   const sounds = clips.filter((c) => c.type === 'sound');
-  const spanOf = (c) => {
+  // Spans are in timecode frames of `baseFps` (the picture's rate), so a sound clip at another
+  // rate is compared at the same timecode, not at the same frame count.
+  const spanOf = (c, baseFps = c.fps) => {
     const start = tcToFrames(c.tcStart, c.fps);
     if (start == null) return null;
     const len = c.durationFrames ?? (c.tcEnd ? tcToFrames(c.tcEnd, c.fps) - start : null);
-    return { start, end: len != null ? start + len : null, len };
+    const k = Math.round(baseFps) / Math.round(c.fps);
+    const at = (n) => (k === 1 ? n : Math.round(n * k));
+    return { start: at(start), end: len != null ? at(start + len) : null, len: len != null ? at(len) : null };
   };
   const pairs = [];
   const mos = [];
@@ -151,7 +155,7 @@ export function syncByTC(clips, opts = {}) {
       bestOverlap = -1;
     for (const snd of sounds) {
       if (usedSound.has(snd.id)) continue;
-      const ss = spanOf(snd);
+      const ss = spanOf(snd, pic.fps);
       if (!ps || !ss || ps.end == null || ss.end == null) continue;
       const overlap = Math.min(ps.end, ss.end) - Math.max(ps.start, ss.start);
       if (overlap > bestOverlap) {
