@@ -79,3 +79,20 @@ test('end to end: a container with a choice and a color comes back through extra
   assert.equal(tools.length, 1);
   assert.deepEqual(tools[0].params, { aspect: { choice: 10 }, fill: { rgb: [0.5, 0.5, 0.5] }, scale: 90 });
 });
+
+// The generator writes {choice: n} in the same measured shape, so a generated node round-trips.
+test('generator: {choice} encodes as F4 zigzag (index 0 = empty F4) and decodes back', () => {
+  const { buildOFXToolEntry } = require('../drx-generator');
+  const { extractOFXTools } = require('../extract-ofx-params');
+  // buildOFXToolEntry returns the whole F10 field (tag + length); extractOFXTools takes its payload.
+  const payload = (b) => { let o = 1, l = 0, s = 0; for (;;) { const x = b[o++]; l |= (x & 0x7f) << s; if (!(x & 0x80)) break; s += 7; } return b.subarray(o, o + l); };
+  assert.equal(typeof buildOFXToolEntry, 'function');
+  for (const idx of [0, 1, 5, 10]) {
+    const buf = buildOFXToolEntry('com.example.plugin', { aspect: { choice: idx }, scale: 100 });
+    const tools = extractOFXTools(payload(buf));
+    const t = tools.find((x) => x.pluginId === 'com.example.plugin');
+    assert.ok(t, 'tool decoded');
+    assert.deepEqual(t.params.aspect, { choice: idx });
+    assert.equal(t.params.scale, 100);
+  }
+});

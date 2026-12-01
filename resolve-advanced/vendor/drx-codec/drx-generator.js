@@ -4143,6 +4143,12 @@ function buildOFXToolEntry(pluginId, params, options = {}) {
     } else if (value && typeof value === 'object' && Number.isInteger(value.int)) {
       // Integer/choice params (e.g. CST doFwdOOTF) are varint F3 on the wire, not F2 doubles.
       valueBuf = protoVarint(3, value.int);
+    } else if (value && typeof value === 'object' && Number.isInteger(value.choice) && value.choice >= 0) {
+      // An OFX CHOICE param as Resolve 19.1.3 saves it (measured on stills; extract-ofx-params
+      // decodes the same): F4 { F1 = zigzag varint(index) }, and index 0 is an EMPTY F4. A third-party
+      // plugin's choice written as an F3 int is not this, and may be read back as the default.
+      const zz = value.choice * 2;
+      valueBuf = protoBytes(4, zz === 0 ? Buffer.alloc(0) : protoVarint(1, zz));
     } else {
       valueBuf = protoFloat64(2, value);
     }
@@ -4223,6 +4229,8 @@ const cdlExporter = require('./cdl-exporter');
 
 module.exports = {
   generateDRX,
+  // OFX node encoder (F7.F10), exported for round-trip tests and single-plugin grades
+  buildOFXToolEntry,
   generateDRXBody,
   generateProtobuf,
   generateMultiNodeDRX,
