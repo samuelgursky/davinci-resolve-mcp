@@ -40,6 +40,29 @@ python install.py
 
 安裝程式與伺服器會到 GitHub 最新的 release 檢查 MCP 是否有更新。檢查採盡力而為並有頻率限制；伺服器絕不會為了跳出提示而卡住 MCP 啟動。安裝程式可以提示、稍後再提醒、略過某個版本、停用檢查，或對乾淨的 git 工作目錄啟用可選的安全自動更新。
 
+## Agent skills marketplace
+
+Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)
+for Codex; Claude Code reads [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json)
+([Claude Code marketplace reference](https://code.claude.com/docs/en/plugins/marketplace-reference)).
+Both install the user-facing domain skills under
+`plugins/davinci-resolve-mcp/skills/` (standalone copies of `.agents/skills/`,
+excluding maintainer-only skills such as `release-check`; doc links are rewritten
+to absolute GitHub URLs so they work outside a checkout) plus the live and
+advanced MCP servers from `plugins/davinci-resolve-mcp/`. After editing a
+canonical skill, refresh the plugin copies with
+`python scripts/agent-rules/sync_plugin_skills.py`.
+
+Tested install clients: Claude Code and Codex.
+
+```sh
+codex plugin marketplace add samuelgursky/davinci-resolve-mcp
+codex plugin add davinci-resolve-mcp@davinci-resolve-mcp
+
+claude plugin marketplace add samuelgursky/davinci-resolve-mcp
+claude plugin install davinci-resolve-mcp@davinci-resolve-mcp
+```
+
 ## 免費版（應用程式內橋接）
 
 Blackmagic 把*外部*腳本限定給 Studio 使用：在免費版上，不論偏好設定怎麼設，

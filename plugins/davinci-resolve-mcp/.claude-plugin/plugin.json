@@ -1,6 +1,5 @@
 {
   "name": "davinci-resolve-mcp",
-  "version": "5.7.8",
   "description": "Skills and MCP servers for grading, editing, conforming, delivery, Fusion, Fairlight, media pool, and source-safe media analysis in DaVinci Resolve.",
   "author": {
     "name": "Samuel Gursky",

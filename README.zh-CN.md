@@ -40,6 +40,29 @@ python install.py
 
 安装器和服务器会检查 GitHub 最新 release 是否有 MCP 更新。检查是尽力而为且有节流的；服务器绝不会为了弹提示而阻塞 MCP 启动。安装器支持提示更新、稍后再问、忽略某个版本、关闭检查，或对干净的 git checkout 启用可选的安全自动更新。
 
+## Agent skills marketplace
+
+Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)
+for Codex; Claude Code reads [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json)
+([Claude Code marketplace reference](https://code.claude.com/docs/en/plugins/marketplace-reference)).
+Both install the user-facing domain skills under
+`plugins/davinci-resolve-mcp/skills/` (standalone copies of `.agents/skills/`,
+excluding maintainer-only skills such as `release-check`; doc links are rewritten
+to absolute GitHub URLs so they work outside a checkout) plus the live and
+advanced MCP servers from `plugins/davinci-resolve-mcp/`. After editing a
+canonical skill, refresh the plugin copies with
+`python scripts/agent-rules/sync_plugin_skills.py`.
+
+Tested install clients: Claude Code and Codex.
+
+```sh
+codex plugin marketplace add samuelgursky/davinci-resolve-mcp
+codex plugin add davinci-resolve-mcp@davinci-resolve-mcp
+
+claude plugin marketplace add samuelgursky/davinci-resolve-mcp
+claude plugin install davinci-resolve-mcp@davinci-resolve-mcp
+```
+
 ## 免费版（应用内桥接）
 
 Blackmagic 把*外部*脚本控制限定给了 Studio 版：在免费版上，无论偏好设置怎么调，`scriptapp("Resolve")` 都会拒绝外部进程。但 **Workspace ▸ Scripts** 菜单不受此限制——从该菜单启动的脚本在任何版本上都能拿到活的 `resolve` 对象——所以服务器可以通过一个在 Resolve *内部*运行的小脚本触达免费版：它把 `resolve` 对象经由一个带认证的本地回环监听器重新导出。

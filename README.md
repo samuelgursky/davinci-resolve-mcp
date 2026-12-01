@@ -40,16 +40,18 @@ The installer and server check the latest GitHub release for MCP updates. Checks
 
 ## Agent skills marketplace
 
-Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
-It installs the domain skills under `.agents/skills/` plus the live and advanced
-MCP servers from `plugins/davinci-resolve-mcp/`.
+Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)
+for Codex; Claude Code reads [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json)
+([Claude Code marketplace reference](https://code.claude.com/docs/en/plugins/marketplace-reference)).
+Both install the user-facing domain skills under
+`plugins/davinci-resolve-mcp/skills/` (standalone copies of `.agents/skills/`,
+excluding maintainer-only skills such as `release-check`; doc links are rewritten
+to absolute GitHub URLs so they work outside a checkout) plus the live and
+advanced MCP servers from `plugins/davinci-resolve-mcp/`. After editing a
+canonical skill, refresh the plugin copies with
+`python scripts/agent-rules/sync_plugin_skills.py`.
 
-```sh
-# any agent that reads .agents/plugins/marketplace.json:
-# add this repo as a marketplace, then install davinci-resolve-mcp@davinci-resolve-mcp
-```
-
-Codex and Claude Code can use the same marketplace:
+Tested install clients: Claude Code and Codex.
 
 ```sh
 codex plugin marketplace add samuelgursky/davinci-resolve-mcp
