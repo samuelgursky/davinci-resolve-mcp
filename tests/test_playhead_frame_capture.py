@@ -278,6 +278,7 @@ def _restored_range(calls):
 
 
 USER_TARGET = "/Volumes/Deliveries/reel one"
+_DEFAULT_FC = {"format": "mov", "codec": "H.264"}
 
 
 class _RenderCapture:
@@ -302,7 +303,7 @@ class _RenderCapture:
                  resolve=None, range_restore_ok=True, user_target=USER_TARGET,
                  user_name="userA", target_restore_ok=True, job_delete_ok=True,
                  existing=None, render_formats=None, codecs_for=None,
-                 subtitle_tracks=0):
+                 subtitle_tracks=0, current_fc=_DEFAULT_FC):
         """Returns (result, project mock, list of SetRenderSettings payloads)."""
         resolve = resolve or _FakeResolve(page="color")
         tl = _fake_timeline(resolve)
@@ -321,7 +322,12 @@ class _RenderCapture:
 
         proj.GetCurrentRenderMode.side_effect = _mode
         proj.SetCurrentRenderMode.return_value = mode_switch
-        proj.GetCurrentRenderFormatAndCodec.return_value = {"format": "mov", "codec": "H.264"}
+        if isinstance(current_fc, Exception):
+            proj.GetCurrentRenderFormatAndCodec.side_effect = current_fc
+        else:
+            proj.GetCurrentRenderFormatAndCodec.return_value = (
+                dict(current_fc) if isinstance(current_fc, dict) else current_fc
+            )
         if render_formats is not None:
             proj.GetRenderFormats.return_value = render_formats
         if codecs_for is not None:
@@ -841,6 +847,68 @@ class CaptureTeardownReportTest(_RenderCapture, unittest.TestCase):
         self.assertIsInstance(out[0], Image)
         self.assertIn("subtitle track", out[1]["warnings"][0])
         self.assertIn("ExportSubtitle", out[1]["warnings"][0])
+
+
+class CaptureRenderFormatReadbackTest(_RenderCapture, unittest.TestCase):
+    """The prior format/codec is read BEFORE the switch, and put back after.
+
+    Observed on Studio 19.1.3.7 (macOS): the capture rendered with no usable
+    reading, then reported "restoring unknown/ failed" and left the project on
+    jpg for the next render job. With no readback the route now refuses before
+    touching any render setting.
+    """
+
+    def test_readback_happens_before_the_switch_and_is_restored(self):
+        out, proj, _ = self._capture({}, current_fc={"format": "tif", "codec": "RGB16LZW"})
+        self.assertIsInstance(out, Image)
+        names = [c[0] for c in proj.method_calls]
+        first_read = names.index("GetCurrentRenderFormatAndCodec")
+        first_set = names.index("SetCurrentRenderFormatAndCodec")
+        self.assertLess(first_read, first_set)
+        sets = [c.args for c in proj.SetCurrentRenderFormatAndCodec.call_args_list]
+        self.assertEqual(sets[0], ("jpg", "YUV420_8"))   # the capture's format
+        self.assertEqual(sets[-1], ("tif", "RGB16LZW"))   # the user's, put back
+        self.assertEqual(len(sets), 2)
+
+    def _assert_refused_untouched(self, current_fc):
+        resolve = _FakeResolve(page="color")
+        out, proj, calls = self._capture({}, current_fc=current_fc, resolve=resolve)
+        self.assertIsInstance(out, dict, f"expected a refusal for {current_fc!r}")
+        self.assertEqual(out["error"]["code"], "RENDER_SETTINGS_UNREADABLE")
+        self.assertIn("quality='frame'", out["error"]["remediation"])
+        # Nothing about the project's render state was touched.
+        proj.SetCurrentRenderFormatAndCodec.assert_not_called()
+        proj.SetCurrentRenderMode.assert_not_called()
+        proj.AddRenderJob.assert_not_called()
+        proj.StartRendering.assert_not_called()
+        self.assertEqual(calls, [])
+        # The user's page was left alone (GetCurrentRenderFormatAndCodec does
+        # not switch pages; api_truth 'Project.GetCurrentRenderMode').
+        self.assertEqual(resolve.page, "color")
+        self.assertEqual(resolve.opened, [])
+        # No staging folder was created for the refused capture.
+        self.assertFalse(os.path.exists(self.capture_base)
+                         and os.listdir(self.capture_base))
+        return out
+
+    def test_null_control_none_readback_refuses(self):
+        self._assert_refused_untouched(None)
+
+    def test_null_control_empty_dict_readback_refuses(self):
+        self._assert_refused_untouched({})
+
+    def test_null_control_unknown_and_empty_codec_refuses(self):
+        # The exact shape behind the observed "restoring unknown/ failed".
+        self._assert_refused_untouched({"format": "unknown", "codec": ""})
+
+    def test_null_control_getter_raising_refuses(self):
+        self._assert_refused_untouched(RuntimeError("scripting call failed"))
+
+    def test_helper_accepts_real_values_and_rejects_placeholders(self):
+        self.assertTrue(s._render_format_codec_restorable({"format": "mov", "codec": "H.264"}))
+        for bad in (None, {}, [], "mov", {"format": "mov"}, {"format": "", "codec": "H264"},
+                    {"format": "Unknown", "codec": "H264"}, {"format": "mov", "codec": "  "}):
+            self.assertFalse(s._render_format_codec_restorable(bad), bad)
 
 
 class ToolSurfaceTest(unittest.TestCase):

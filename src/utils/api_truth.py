@@ -4030,7 +4030,10 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "reads it again after (a moving playhead means the still "
                        "is some other frame), and restores it. Keep the "
                        "single-frame render (quality='render') for when it is "
-                       "asked for.",
+                       "asked for. After a grade change made only in the Color page "
+                       "UI the export can be stale; see the entry 'Project."
+                       "ExportCurrentFrameAsStill (stale after Color-page UI grade "
+                       "changes)'.",
         "tags": ["frame-capture", "timeline", "readback"],
         "verified_on": "DaVinci Resolve Studio 19.1.3.7",
         "measured": "2026-10-20/21, a 16-clip conform session on a real project; "
@@ -4227,6 +4230,116 @@ API_TRUTH: List[Dict[str, Any]] = [
                     "connected then SetKeyFrames(replace=True) -> [0, 10, 20]; "
                     "DeleteKeyFrames(0.0) then -> [10, 20]; spline keyed before connect -> "
                     "[10, 20].",
+    },
+    {
+        "symbol": "Graph.GetToolsInNode / Graph.GetNumNodes (blind to ResolveFX nodes and UI-built graphs)",
+        "object": "Graph",
+        "signature": "GetToolsInNode(nodeIndex) -> [str] | None; GetNumNodes() -> int",
+        "reality": "Neither call can confirm what a clip's grade actually contains. "
+                   "GetToolsInNode returned None/empty for a node whose only tool is a "
+                   "ResolveFX OFX plugin (Color Space Transform), so an OFX node reads "
+                   "the same as an empty one. GetNumNodes on the clip's node graph was "
+                   "observed to report 1 for clips whose graph had 2 nodes after the "
+                   "nodes were added in the Color page UI. Not established: whether the "
+                   "count catches up after a project save/reload or a scripting call "
+                   "that touches the graph.",
+        "recommended": "Do not use either as proof that an OFX node exists or that a "
+                       "UI-built graph has the expected shape. Grab a gallery still "
+                       "and decode its exported .drx (OFX plugin parameters are "
+                       "self-describing in the file), or confirm the effect in a "
+                       "rendered frame.",
+        "tags": ["color", "node-graph", "ofx", "readback-lies", "unreliable-return"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "measured": "2026-11-18 on macOS: Color Space Transform as the only tool in a "
+                    "node -> GetToolsInNode None/empty; clips with 2 UI-added nodes -> "
+                    "GetNumNodes 1.",
+    },
+    {
+        "symbol": "Project.ExportCurrentFrameAsStill (stale after Color-page UI grade changes)",
+        "object": "Project",
+        "signature": "(filePath) -> Bool",
+        "reality": "After grade changes made only in the Color page UI (an OFX node "
+                   "added and its parameters changed), the export returned a "
+                   "byte-identical, stale frame several times in a row. A later "
+                   "scripting call that touched the grade (Graph.SetNodeEnabled, or "
+                   "ApplyGradeFromDRX) was followed by exports that reflected the "
+                   "grade. The True return and a well-formed file say nothing about "
+                   "whether the pixels are current. Not established: which UI action "
+                   "or scripting call is the minimal one that refreshes it.",
+        "recommended": "Do not treat an export as proof of a UI-made grade change. "
+                       "Keep a pre-change export and diff against it; when they "
+                       "match, re-export after a scripting touch of the grade, or "
+                       "render the frame (timeline_frame quality='render').",
+        "tags": ["frame-capture", "color", "stale-cache", "readback-lies"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "measured": "2026-11-18 on macOS: repeated exports byte-identical after "
+                    "UI-only OFX node edits; exports changed after SetNodeEnabled / "
+                    "ApplyGradeFromDRX.",
+    },
+    {
+        "symbol": "MediaPoolItem.SetClipProperty('IDT', ...) (ACES input transform names)",
+        "object": "MediaPoolItem",
+        "signature": "('IDT', name) -> bool",
+        "reality": "SetClipProperty validates the IDT name: an unknown name returns "
+                   "False and GetClipProperty('IDT') reads back unchanged, so a wrong "
+                   "string fails loudly rather than silently. The 19.1.3 ACES input "
+                   "transform list contains no DJI entry, although the Color Space "
+                   "Transform plugin and Resolve Color Management both list 'DJI "
+                   "D-Gamut' / 'DJI D-Log'. 'DJI D-Log' and 'DJI D-Gamut/D-Log' both "
+                   "returned False. Accepted names include 'No Input Transform', "
+                   "'ACEScct - CSC', 'Fujifilm F-Log' and 'Sony SLog3 SGamut3Cine'.",
+        "recommended": "Check the return and read the property back. For a camera "
+                       "log that the IDT list lacks, set IDT 'ACEScct - CSC' and do "
+                       "the camera-log -> ACEScct conversion with a Color Space "
+                       "Transform on node 1 (see the 'No Input Transform' vs "
+                       "'ACEScct - CSC' entry for why not 'No Input Transform').",
+        "tags": ["color", "aces", "idt", "clip-property", "color-management"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "measured": "2026-11-18 on macOS, ACEScct project: the DJI names -> False and "
+                    "unchanged readback; the listed names -> True and read back.",
+    },
+    {
+        "symbol": "ACES IDT 'No Input Transform' vs 'ACEScct - CSC' (what node 1 receives)",
+        "object": "MediaPoolItem / Color page",
+        "signature": "SetClipProperty('IDT', 'No Input Transform' | 'ACEScct - CSC')",
+        "reality": "In an ACEScct project, IDT 'No Input Transform' is not a "
+                   "pass-through of the file's code values: the node graph receives "
+                   "a re-encoded version. A log clip came out flat/lifted, and a "
+                   "camera-log -> ACEScct Color Space Transform on node 1 still "
+                   "rendered flat. IDT 'ACEScct - CSC' does hand node 1 the file's "
+                   "code values unchanged (its CSC input and the working-space "
+                   "encode cancel), so a node-level CST from a camera log that is "
+                   "not in the IDT list works with that IDT.",
+        "recommended": "To grade a camera log through a node-level CST in an "
+                       "ACEScct project, set the clip IDT to 'ACEScct - CSC', not "
+                       "'No Input Transform'. Confirm with a rendered frame.",
+        "tags": ["color", "aces", "idt", "color-management", "cst"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "measured": "2026-11-18 on macOS, rendered frames compared across the two "
+                    "IDTs with the same node-1 CST.",
+    },
+    {
+        "symbol": "Project.GetCurrentRenderFormatAndCodec (readback not always restorable)",
+        "object": "Project",
+        "signature": "() -> {'format': str, 'codec': str}",
+        "reality": "The single-frame render capture relies on this reading to put "
+                   "the project's render format/codec back. On Studio 19.1.3.7 "
+                   "(macOS) a capture recorded the prior value as 'unknown' with an "
+                   "empty codec, rendered anyway, then failed to restore and left "
+                   "the project on jpg for the next render job. Not captured: the "
+                   "raw value the getter returned (None, an empty dict, or a "
+                   "literal 'unknown') or what project state produced it.",
+        "recommended": "Validate the reading BEFORE switching formats: both keys "
+                       "non-empty and not a placeholder. When it is not restorable, "
+                       "refuse rather than change the setting. timeline_frame "
+                       "quality='render' now does this (RENDER_SETTINGS_UNREADABLE) "
+                       "and points at quality='frame', which changes no render "
+                       "settings.",
+        "tags": ["render", "deliver", "readback", "frame-capture"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "measured": "2026-11-18 on macOS: capture warning 'restoring unknown/ failed', "
+                    "project left on jpg. Fixed in the MCP by refusing up front.",
+        "mitigation": ["_render_format_codec_restorable", "_playhead_frame_render"],
     },
 
 ]
