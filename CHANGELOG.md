@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.13 — Frame-capture errors name the page; the live harness tests the render route again
+
+From #414.
+
+### Fixed
+
+- **`timeline_frame` capture (`quality='frame'`, the default) names the page when it cannot export.** On the Fairlight and Deliver pages `ExportCurrentFrameAsStill` returns False and writes no file; the error used to say to put a video item under the playhead, which is not the cause there. It now names the page (category `precondition`) and points to the Edit, Cut or Color page, or to `quality='render'`, which works from any page and puts the page back. The route still switches no page. On other pages the advice is unchanged; both errors carry `page` in `state`.
+- **The live page-restore harness tests the route it was written for.** `tests/live_frame_capture_page_restore_validation.py` passed `quality='frame'`, which meant the single-frame render when it was written and has meant the `ExportCurrentFrameAsStill` route since 2026-10-21, so the render route went unexercised (noted in v5.7.12). Its page-restore and render-settings steps now pass `quality='render'` by name, and a new step runs the default route from every page and checks that it moves no page and changes no render settings. `tests/test_live_capture_harness_route.py` fails offline if the harness's route stops being the render route.
+
+### Documentation
+
+- `api_truth`: the `ExportCurrentFrameAsStill` entry records where it writes a frame (Edit, Cut, Color) and where it does not (Fairlight, Deliver), measured on Studio 19.1.3.7.
+
+### Validation
+
+- Two new export-route unit tests (they fail with the page branch removed) and the harness-route guard (it fails against the previous harness). Full Python suite (4589 tests, OK) and advanced Node suite (1296 tests, 0 failures); GitHub CI green on the PR, including Windows.
+- Live on Studio 19.1.3.7 (macOS): the corrected harness passed, render route and default route alike, and showed the new message on Fairlight and Deliver.
+
 ## What's New in v5.7.12 — Render-route frame capture refuses when it cannot restore the render format
 
 From #413.
