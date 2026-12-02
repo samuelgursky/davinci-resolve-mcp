@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.12 — Render-route frame capture refuses when it cannot restore the render format
+
+From #413.
+
+### Fixed
+
+- **`timeline_frame` capture with `quality='render'` no longer leaves the project on the still format.** The capture switches the render format/codec to a still format and puts the prior value back afterwards. When `GetCurrentRenderFormatAndCodec` returned something that could not be put back (`'unknown'` with an empty codec, `None`, `{}`, or an exception), the capture rendered anyway, the restore failed, and the next render job inherited the still format. The readback is now validated before any render setting changes; when it is not restorable the capture refuses with `RENDER_SETTINGS_UNREADABLE`, points to `quality='frame'` (which changes no render settings), and changes nothing — no render-mode switch, no `SetRenderSettings`, no job, and no staging folder. The capabilities caveat says so.
+
+### Documentation
+
+- `api_truth` ledger: five entries measured on Studio 19.1.3.7 (macOS) — `Graph.GetToolsInNode`/`GetNumNodes` under-reporting OFX-only nodes, `ExportCurrentFrameAsStill` going stale after UI-only Color page grade edits, `SetClipProperty('IDT', …)` name validation, ACEScct IDT pass-through, and the render format/codec readback.
+
+### Validation
+
+- New unit tests cover the readback ordering and four unreadable-readback controls; the refusal tests fail against the previous server. Full Python suite (4585 tests, OK) and advanced Node suite (1296 tests, 0 failures); GitHub CI green on the PR.
+- Live on Studio 19.1.3.7 (macOS): the frame-capture page-restore harness run through the render route passed — every starting page restored and every queued job inherited the user's render format, folder, name and range. The refusal path itself is covered by unit tests only, since a live readback could not be made unreadable on demand.
+- `tests/live_frame_capture_page_restore_validation.py` now captures through `quality='frame'`, so it no longer exercises the render route its docstring describes, and its frame-route run fails on the Fairlight and Deliver pages and with no output folder on this build. That harness is unchanged by this release.
+
 ## What's New in v5.7.11 — Real source names removed from the repository
 
 Tests, comments and docs only; no tool behaviour changed.
