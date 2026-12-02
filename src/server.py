@@ -17678,6 +17678,10 @@ def _playhead_frame_full(proj, tl, p: Dict[str, Any]):
 #: ~0.2 s for a 3840x2160 frame on Studio 19.1.3.7; the margin is for a cold
 #: cache or a slow volume, not for a call that already failed.
 _EXPORT_STILL_WAIT_SECONDS = 10.0
+#: Pages where ExportCurrentFrameAsStill returns False and writes nothing
+#: (Studio 19.1.3.7, three live runs, 2026-12-01). Media and Fusion fail
+#: earlier: they report no timeline playhead.
+_EXPORT_STILL_DEAD_PAGES = ("fairlight", "deliver")
 
 
 def _timeline_frame_of(tl, timecode) -> Optional[int]:
@@ -17840,12 +17844,33 @@ def _playhead_frame_export(proj, tl, p: Dict[str, Any], teardown: Optional[List[
             time.sleep(0.05)
             waited += 0.05
         if not os.path.isfile(path):
+            # The page is read only now, on the failure path: a plain getter,
+            # unlike GetCurrentRenderMode (which switches to Deliver).
+            page = None
+            try:
+                _r = get_resolve()
+                page = _r.GetCurrentPage() if _r else None
+            except Exception:
+                page = None
+            if page in _EXPORT_STILL_DEAD_PAGES:
+                # Measured on Studio 19.1.3.7: False and no file on every call
+                # from these pages, while Edit, Cut and Color wrote the frame.
+                # The route promises no page switch, so say so instead.
+                return _err(
+                    f"ExportCurrentFrameAsStill returned {exported!r} and wrote no file "
+                    f"on the {page.capitalize()} page, where it does not export a frame",
+                    code="EXPORT_FRAME_FAILED", category="precondition",
+                    remediation="Open the Edit, Cut or Color page and retry, or capture "
+                                "with quality='render', which works from any page and "
+                                "puts the page back.",
+                    state={"timecode": at_tc, "path": path, "page": page},
+                )
             return _err(
                 f"ExportCurrentFrameAsStill returned {exported!r} and wrote no file",
                 code="EXPORT_FRAME_FAILED", category="api_error",
                 remediation="Make sure a video item sits under the playhead, then retry, "
                             "or capture through a single-frame render with quality='render'.",
-                state={"timecode": at_tc, "path": path},
+                state={"timecode": at_tc, "path": path, "page": page},
             )
         # Read the playhead once more. A frame the transport ran past is not the
         # frame the caller named, and the file gives no way to tell.

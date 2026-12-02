@@ -31,6 +31,15 @@ generator-only timeline, then:
   3. render(action="get_mode") from the Edit page must leave the page alone.
   4. One capture with the project in Individual-clips render mode: the mode,
      and everything in B, must come back.
+  5. The default route, quality='frame' (ExportCurrentFrameAsStill), from each
+     starting page. It promises no page switch and no render-settings change,
+     so the page, the job readback and the queue must be unchanged. Whether the
+     export itself succeeds on each page is printed as a finding, not asserted.
+
+Steps 1-4 capture with quality='render' by name. Until v5.7.13 they passed
+quality='frame', which meant the single-frame render when this harness was
+written (v4.8.23) and has meant the ExportCurrentFrameAsStill route since
+2026-10-21, so the render route went unexercised.
 
 A pass needs every page read back to be the starting page, every job readback
 to match B, and no capture made after a render path exists to carry a warnings
@@ -59,6 +68,9 @@ USER_NAME = "user reel A"
 # parked frame: if the capture renders the frame the playhead is already on, a
 # playhead left on the rendered frame is indistinguishable from one put back.
 CAPTURE_OFFSET = 120
+# Steps 1-4 test the single-frame render route, the one that switches pages and
+# render settings. Name it: the default ('frame') is a different route.
+CAPTURE_QUALITY = "render"
 
 
 def _install_mcp_stubs() -> None:
@@ -212,7 +224,7 @@ def main() -> int:
         resolve.OpenPage("edit")
         unset = _inherits()
         first, first_warnings = _image_of(server.timeline_frame(
-            "capture", {"quality": "frame", "format": "jpg", "frame": tl_start + CAPTURE_OFFSET}))
+            "capture", {"quality": CAPTURE_QUALITY, "format": "jpg", "frame": tl_start + CAPTURE_OFFSET}))
         print(
             f"A. no output folder yet: a job queues -> {unset is not None}; capture -> "
             f"{type(first).__name__}, warnings {first_warnings}"
@@ -264,7 +276,7 @@ def main() -> int:
                     t0 = time.monotonic()
                     result = server.timeline_frame(
                         "capture",
-                        {"quality": "frame", "format": "jpg", "frame": tl_start + CAPTURE_OFFSET},
+                        {"quality": CAPTURE_QUALITY, "format": "jpg", "frame": tl_start + CAPTURE_OFFSET},
                     )
                     elapsed = time.monotonic() - t0
                     ended = resolve.GetCurrentPage()
@@ -336,7 +348,7 @@ def main() -> int:
             raise AssertionError("could not select Individual-clips render mode")
         resolve.OpenPage("edit")
         image, warnings = _image_of(server.timeline_frame(
-            "capture", {"quality": "frame", "format": "jpg", "frame": tl_start + CAPTURE_OFFSET}))
+            "capture", {"quality": CAPTURE_QUALITY, "format": "jpg", "frame": tl_start + CAPTURE_OFFSET}))
         page_after = resolve.GetCurrentPage()
         mode_after = proj.GetCurrentRenderMode()
         proj.SetCurrentRenderMode(1)
@@ -357,6 +369,37 @@ def main() -> int:
         queued = len(proj.GetRenderJobList() or [])
         if queued != queue_baseline:
             failures.append(f"mode 0: render queue holds {queued} job(s), was {queue_baseline}")
+
+        # 5. The default export route: no page switch, no render settings.
+        export_findings = []
+        for page in PAGES:
+            resolve.OpenPage("edit")
+            _park(tl)
+            if not resolve.OpenPage(page):
+                print(f"  export    {page:<9} skipped: OpenPage({page!r}) refused on this build")
+                continue
+            started = resolve.GetCurrentPage()
+            result = server.timeline_frame(
+                "capture", {"quality": "frame", "format": "jpg", "frame": tl_start + CAPTURE_OFFSET})
+            time.sleep(0.5)  # a late move must not pass as no move
+            ended = resolve.GetCurrentPage()
+            image, warnings = _image_of(result)
+            if isinstance(image, dict):
+                err = image.get("error") or {}
+                outcome = f"refused {err.get('code')} ({err.get('message')})"
+            else:
+                outcome = f"{len(getattr(image, 'data', b'') or b'')} bytes"
+            export_findings.append((page, outcome))
+            print(f"  export    {page:<9} started {started!r}, ended {ended!r}: {outcome}")
+            if ended != started:
+                failures.append(f"export {page}: ended on {ended!r}, started on {started!r}")
+            inherited = _inherits()
+            if inherited != baseline:
+                failures.append(f"export {page}: a job would inherit {inherited}, not {baseline}")
+            queued = len(proj.GetRenderJobList() or [])
+            if queued != queue_baseline:
+                failures.append(f"export {page}: render queue holds {queued} job(s), was {queue_baseline}")
+        print("  export route findings: " + "; ".join(f"{pg} {o}" for pg, o in export_findings))
 
         if not rows:
             failures.append("no capture ran")

@@ -4022,7 +4022,11 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "so there is no project state to put back. The image format "
                    "follows the file extension. Not measured: whether a subtitle "
                    "track is burned in. The Media and Fusion pages report no "
-                   "timeline playhead, so a named frame cannot be sought there.",
+                   "timeline playhead, so a named frame cannot be sought there. "
+                   "On the Fairlight and Deliver pages it returns False and "
+                   "writes no file, on every call (three runs of the live "
+                   "page-restore harness, 2026-12-01); Edit, Cut and Color "
+                   "write the frame.",
         "recommended": "Use it for frame evidence: timeline_frame capture "
                        "(quality='frame', the default) seeks, reads the playhead "
                        "back BY FRAME before exporting (a True from "
@@ -4037,8 +4041,10 @@ API_TRUTH: List[Dict[str, Any]] = [
         "tags": ["frame-capture", "timeline", "readback"],
         "verified_on": "DaVinci Resolve Studio 19.1.3.7",
         "measured": "2026-10-20/21, a 16-clip conform session on a real project; "
-                    "the render route failed every time, this call worked every time.",
-        "mitigation": ["_playhead_frame_export", "_seek_and_confirm"],
+                    "the render route failed every time, this call worked every time. "
+                    "Per-page behaviour: tests/live_frame_capture_page_restore_validation.py "
+                    "step 5, 2026-12-01.",
+        "mitigation": ["_playhead_frame_export", "_seek_and_confirm", "_EXPORT_STILL_DEAD_PAGES"],
     },
     {
         "symbol": "TimelineItem.SetProperty (Inspector-keyframed property)",
