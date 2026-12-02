@@ -157,6 +157,30 @@ class ExportCaptureTest(unittest.TestCase):
         self.assertEqual(out["error"]["code"], "EXPORT_FRAME_FAILED")
         self.assertIn("quality='render'", out["error"]["remediation"])
 
+    def test_a_false_export_on_fairlight_or_deliver_names_the_page(self):
+        for page in ("fairlight", "deliver"):
+            with self.subTest(page=page):
+                tl = _ExportTimeline()
+                proj = _ExportProject(tl, writes=False, returns=False)
+                resolve = _Resolve(page=page)
+                out, _, _, resolve = self._capture({}, tl=tl, proj=proj, resolve=resolve)
+                err = out["error"]
+                self.assertEqual(err["code"], "EXPORT_FRAME_FAILED")
+                self.assertEqual(err["category"], "precondition")
+                self.assertIn(page.capitalize(), err["message"])
+                self.assertIn("Edit, Cut or Color", err["remediation"])
+                self.assertNotIn("video item", err["remediation"])
+                self.assertEqual(err["state"]["page"], page)
+                self.assertEqual(resolve.opened, [])  # still no page switch
+
+    def test_a_false_export_on_a_viewer_page_keeps_the_generic_advice(self):
+        tl = _ExportTimeline()
+        proj = _ExportProject(tl, writes=False, returns=False)
+        out, _, _, _ = self._capture({}, tl=tl, proj=proj, resolve=_Resolve(page="color"))
+        self.assertEqual(out["error"]["category"], "resolve_api_failed")
+        self.assertIn("video item", out["error"]["remediation"])
+        self.assertEqual(out["error"]["state"]["page"], "color")
+
     def test_an_unreadable_playhead_names_the_page(self):
         out, _, _, _ = self._capture({}, tl=_ExportTimeline(unreadable=True))
         self.assertEqual(out["error"]["code"], "PLAYHEAD_UNREADABLE")
