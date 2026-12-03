@@ -139,6 +139,54 @@ class TimelineMarkerParamTest(unittest.TestCase):
             (12, "Green", "Marker", "", 1, ""),
         )
 
+    def _bounds(self, length, markers=None):
+        self.timeline.GetEndFrame = lambda: self.timeline.start_frame + length
+        self.timeline.GetMarkers = lambda: markers or {}
+
+    def test_add_warns_on_a_raw_absolute_frame_but_still_writes_it(self):
+        self._bounds(500)
+        out = compound.timeline_markers("add", {"frame": 86460})
+        self.assertTrue(out["success"])
+        self.assertEqual(self.timeline.add_calls[-1][0], 86460)
+        self.assertEqual(out["warnings"][0]["code"], "MARKER_FRAME_OUT_OF_RANGE")
+        self.assertEqual(out["warnings"][0]["if_absolute_then_frame"], 60)
+
+    def test_add_dry_run_carries_the_same_warning(self):
+        self._bounds(500)
+        out = compound.timeline_markers("add", {"frame": 86460, "dry_run": True})
+        self.assertEqual(out["warnings"][0]["if_absolute_then_frame"], 60)
+        self.assertEqual(self.timeline.add_calls, [])
+
+    def test_add_is_silent_at_both_ends_of_the_timeline(self):
+        self._bounds(500)
+        for frame in (0, 499):
+            self.assertNotIn("warnings", compound.timeline_markers("add", {"frame": frame}))
+        self.assertIn("warnings", compound.timeline_markers("add", {"frame": 500}))
+
+    def test_get_all_flags_only_the_key_outside_the_timeline(self):
+        self._bounds(500, {60: {"name": "a"}, 86460: {"name": "b"}})
+        out = compound.timeline_markers("get_all")
+        self.assertEqual({int(k) for k in out["markers"]}, {60, 86460})
+        self.assertEqual(out["frame_convention"], "relative_to_timeline_start")
+        self.assertEqual([r["frame"] for r in out["out_of_range"]], [86460])
+        self.assertEqual(out["out_of_range"][0]["if_absolute_then_frame"], 60)
+
+    def test_get_all_does_not_flag_a_long_timeline_past_its_start_frame(self):
+        # Two hours long: frame 86460 is a real marker an hour in.
+        self._bounds(172800, {86460: {"name": "b"}})
+        self.assertNotIn("out_of_range", compound.timeline_markers("get_all"))
+
+    def test_out_of_range_frame_that_is_not_absolute_offers_no_conversion(self):
+        self._bounds(500, {900: {"name": "past the end"}})
+        row = compound.timeline_markers("get_all")["out_of_range"][0]
+        self.assertNotIn("if_absolute_then_frame", row)
+
+    def test_unreadable_or_empty_bounds_flag_nothing(self):
+        self._bounds(0, {86460: {}})
+        self.assertNotIn("out_of_range", compound.timeline_markers("get_all"))
+        self.timeline.start_frame = None
+        self.assertNotIn("out_of_range", compound.timeline_markers("get_all"))
+
     def test_add_dry_run_returns_preview_without_adding_marker(self):
         out = compound.timeline_markers(
             "add",

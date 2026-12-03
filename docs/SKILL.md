@@ -1915,6 +1915,13 @@ helpers:
 
 **`timeline_markers`** — Markers and playhead on the current timeline.
 
+Marker frames count from the timeline start (frame 0 is the first frame), here and
+in Resolve's own `Timeline.AddMarker`. `TimelineItem.GetStart()` and `recordFrame`
+are absolute, so subtract `GetStartFrame()` before passing one as a marker frame.
+Resolve stores any number without checking it. `add` returns a `warnings` entry for
+a frame outside the timeline, and `get_all` lists such keys in `out_of_range`, with
+`if_absolute_then_frame` when the key looks like an absolute frame.
+
 `export_cue_sheet(color?)` returns read-only `film-cues/v1` picture cues with
 relative integer frames, rational frame rate, seconds and production metadata.
 Use it for Ableton scoring handoff; never add the timeline's absolute start frame

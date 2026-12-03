@@ -3054,6 +3054,61 @@ def _marker_display_frame(tl, frame):
     return frame
 
 
+def _timeline_marker_out_of_range(tl, frame) -> Optional[Dict[str, Any]]:
+    """Describe a timeline marker frameId outside the timeline, else None.
+
+    Resolve stores any frameId unvalidated (#415). The test is the timeline's
+    length, not its start frame: on a timeline longer than its start offset, a
+    relative frame at or past the start frame is a legitimate marker. None when
+    the bounds are unreadable or the timeline is empty, where nothing can be
+    told apart.
+    """
+    try:
+        frame = int(frame)
+        start = int(tl.GetStartFrame())
+        end = int(tl.GetEndFrame())  # exclusive
+    except Exception:
+        return None
+    length = end - start
+    if length <= 0 or 0 <= frame < length:
+        return None
+    out: Dict[str, Any] = {
+        "frame": frame,
+        "code": "MARKER_FRAME_OUT_OF_RANGE",
+        "timeline_length_frames": length,
+        "timeline_start_frame": start,
+    }
+    if start > 0 and start <= frame < end:
+        out["if_absolute_then_frame"] = frame - start
+        out["message"] = (
+            f"Marker frame {frame} is past the end of the timeline ({length} frames). "
+            "Timeline marker frames count from the timeline start; this one looks like "
+            f"an absolute frame that includes the start frame ({start}). If so, the "
+            f"intended marker frame is {frame - start}."
+        )
+    else:
+        out["message"] = (
+            f"Marker frame {frame} is outside the timeline (0..{length - 1}). "
+            "Timeline marker frames count from the timeline start."
+        )
+    return out
+
+
+def _timeline_markers_readback(tl) -> Dict[str, Any]:
+    """get_all payload: raw stored keys, plus any key outside the timeline."""
+    markers = tl.GetMarkers()
+    out: Dict[str, Any] = {
+        "markers": _ser(markers),
+        "frame_convention": "relative_to_timeline_start",
+    }
+    if isinstance(markers, dict):
+        flagged = [_timeline_marker_out_of_range(tl, key) for key in markers]
+        flagged = [row for row in flagged if row]
+        if flagged:
+            out["out_of_range"] = flagged
+    return out
+
+
 def _playhead_absolute_timecode(tl, timecode):
     """Lift an elapsed timecode to the absolute timecode SetCurrentTimecode wants.
 
@@ -29586,7 +29641,10 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
     Actions:
       add(frame|frame_id|frameId|timecode?, color?, name?, note?, duration?, custom_data?, dry_run?/dryRun?) -> {success, frame} or dry-run preview
         If frame/timecode is omitted, add uses the current playhead timecode.
-      get_all() -> {markers}
+        A frame outside the timeline is still written, with a warnings entry.
+      get_all() -> {markers, frame_convention, out_of_range?}
+        Keys are Resolve's own. out_of_range lists keys outside the timeline,
+        which a script that passed an absolute frame to AddMarker leaves behind.
       export_cue_sheet(color?) -> film-cues/v1 JSON; read-only picture-to-score handoff
       compare_cue_sheets(before, after, identity_map?, before_snapshot?, after_snapshot?) -> offline film-picture-changes/v1 with optional structural picture impact; no automatic reconform
       get_by_custom_data(custom_data) -> {markers}
@@ -29648,11 +29706,13 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
         marker, marker_err = _marker_add_payload(p, tl=tl, default_to_current=True)
         if marker_err:
             return marker_err
+        range_warning = _timeline_marker_out_of_range(tl, marker["frame"])
         if _explicit_bool_param(p, "dry_run", "dryRun") is True:
             return {
                 "success": True,
                 "dry_run": True,
                 "executed": False,
+                **({"warnings": [range_warning]} if range_warning else {}),
                 "would_change": {
                     "operation": "timeline_markers.add",
                     "frame": marker["frame"],
@@ -29663,9 +29723,12 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
                     "custom_data": marker["custom_data"],
                 },
             }
-        return _add_marker(tl, marker)
+        result = _add_marker(tl, marker)
+        if range_warning and result.get("success"):
+            result["warnings"] = [range_warning]
+        return result
     elif action == "get_all":
-        return {"markers": _ser(tl.GetMarkers())}
+        return _timeline_markers_readback(tl)
     elif action == "export_cue_sheet":
         try:
             return _export_film_cue_sheet(tl, color=p.get("color"))

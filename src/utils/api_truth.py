@@ -2289,6 +2289,27 @@ API_TRUTH: List[Dict[str, Any]] = [
         "tags": ["timeline", "edit", "off-by-one", "readback"],
     },
     {
+        "symbol": "Timeline.AddMarker (frameId is timeline-relative and unvalidated)",
+        "object": "Timeline",
+        "signature": "(frameId, color, name, note, duration, customData) -> bool",
+        "reality": "frameId counts from the timeline start: frame 0 is the first "
+                   "frame even when the timeline starts at 01:00:00:00 (checked "
+                   "visually on Studio 21.0.0.48, PR #66). It is not validated: "
+                   "AddMarker(GetStartFrame() + 60) returns True and GetMarkers() "
+                   "echoes the absolute key back (reported on Studio 21.2.1, "
+                   "#415), so a readback does not show that the marker is past "
+                   "the end of the timeline. Placement was not re-measured on "
+                   "21.2.1.",
+        "recommended": "Pass relative frames. TimelineItem.GetStart() and "
+                       "recordFrame are absolute: subtract GetStartFrame() first. "
+                       "timeline_markers add warns, and get_all lists in "
+                       "out_of_range, any frame outside the timeline.",
+        "tags": ["timeline", "marker", "readback", "silent-failure"],
+        "issue": 415,
+        "verified_on": "Placement: Studio 21.0.0.48 (PR #66). Unvalidated storage: reporter, Studio 21.2.1 (macOS); not re-measured here",
+        "mitigation": ["_timeline_marker_out_of_range"],
+    },
+    {
         "symbol": "Timeline.GetEndFrame (exclusive bound)",
         "object": "Timeline",
         "signature": "() -> int",
