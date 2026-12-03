@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.14 — Marker frames outside the timeline are flagged
+
+From #415.
+
+### Fixed
+
+- **`timeline_markers` no longer stays silent about marker frames outside the timeline.** Timeline marker frames count from the timeline start, but Resolve stores any number unvalidated, so an absolute frame (`GetStartFrame() + 60`) is accepted and read back as if it were fine. `get_all` now states `frame_convention` and lists any key outside the timeline in `out_of_range`, with `if_absolute_then_frame` when the key looks absolute; stored keys are returned unchanged. `add` still writes such a frame and returns a `warnings` entry, in dry runs too. The check uses the timeline's length, so relative markers on a timeline longer than its start offset are not flagged. The granular server's marker tools are unchanged.
+
+### Documentation
+
+- `docs/SKILL.md` states the marker frame convention and which calls are absolute.
+- `api_truth`: a `Timeline.AddMarker` entry. Placement was checked visually on Studio 21.0.0.48 (#66); the unvalidated storage was reported on Studio 21.2.1.
+
+### Validation
+
+- Seven new unit tests; some fail when the range check is replaced by a start-frame test. Full Python and advanced Node suites pass.
+- Not validated live. A headless run on Studio 19.1.3.7 failed before any marker was written: scripting calls returned None after a disposable project was created or loaded. Marker placement on 21.2.1 has not been confirmed.
+
 ## What's New in v5.7.13 — Frame-capture errors name the page; the live harness tests the render route again
 
 From #414.
