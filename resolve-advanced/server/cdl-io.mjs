@@ -53,9 +53,14 @@ export async function importCDL(cdlContent, opts = {}) {
 
   const grades = [];
   const warnings = [];
+  const used = new Set();
   let i = 0;
   for (const c of corrections) {
-    const id = (c.id || `cc${i}`).replace(/[^\w.-]/g, '_');
+    const base = (c.id || `cc${i}`).replace(/[^\w.-]/g, '_');
+    // Distinct ids can sanitize to the same name (镜头01, 场景01 -> __01); each keeps its own .drx.
+    let id = base;
+    for (let n = 2; used.has(id); n++) id = `${base}_${n}`;
+    used.add(id);
     const values = c.cdlValues || c; // parseCDL nests under cdlValues
     const params = cdl.cdlToDRX(values);
     const out = await drxGenerator().generateDRX(params, { label: `CDL ${id}` });
