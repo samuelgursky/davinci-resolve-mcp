@@ -2,6 +2,23 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.15 — CDL import keeps every look when ids sanitize alike
+
+From #416. Thanks to @Dev-next-gen.
+
+### Fixed
+
+- **`drx` `cdl_io` no longer loses a look when two correction ids sanitize to the same name.** Each `.drx` is named after its correction id, with characters outside `[A-Za-z0-9_.-]` replaced by `_`, so ids such as `镜头01` and `场景01` (or `A001 C002` and `A001/C002`) both became `__01`. The second look overwrote the first, and both `grades` entries pointed at the same file. A name already taken in the same import now gets `_2`, `_3` and so on; imports without a collision produce the same names and paths as before.
+
+### Documentation
+
+- `docs/SKILL.md`: `timeline_markers` `add` on a frame that already holds a marker returns `success: false` and a `reason` (raised on #415).
+
+### Validation
+
+- New advanced-suite test runs the `cdl_io` handler on a two-correction CCC whose ids collide; it fails on the previous release. Full Python and advanced Node suites pass; GitHub CI green on the PR, including Windows.
+- No Resolve behavior changed (offline `.drx` authoring); live test not required.
+
 ## What's New in v5.7.14 — Marker frames outside the timeline are flagged
 
 From #415.
