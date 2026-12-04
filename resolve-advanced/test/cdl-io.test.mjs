@@ -77,3 +77,21 @@ test('importCDL keeps a correction with an empty or missing id', async () => {
   assert.deepEqual(r.grades.map((g) => g.id), ['cc0', 'cc1']);
   assert.ok(r.grades.every((g) => !g.identity && fs.existsSync(g.drxPath)));
 });
+
+test('cdl_io writes one .drx per correction when two ids sanitize to the same name', async () => {
+  const { drxTool } = await import('../server/tools/drx.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdl-'));
+  const ccc = `<ColorCorrectionCollection xmlns="urn:ASC:CDL:v1.2">
+ <ColorCorrection id="镜头01">
+ <SOPNode><Slope>1.2 1.0 0.8</Slope><Offset>0 0 0</Offset><Power>1 1 1</Power></SOPNode>
+ </ColorCorrection>
+ <ColorCorrection id="场景01">
+ <SOPNode><Slope>0.8 1.0 1.2</Slope><Offset>0 0 0</Offset><Power>1 1 1</Power></SOPNode>
+ </ColorCorrection>
+</ColorCorrectionCollection>`;
+  const r = await drxTool.handler({ action: 'cdl_io', args: { content: ccc, outDir: dir } });
+  assert.equal(r.imported, 2);
+  const [a, b] = r.grades.map((g) => g.drxPath);
+  assert.notEqual(a, b);
+  assert.notEqual(fs.readFileSync(a, 'utf8'), fs.readFileSync(b, 'utf8'));
+});
