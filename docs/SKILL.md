@@ -1921,6 +1921,8 @@ are absolute, so subtract `GetStartFrame()` before passing one as a marker frame
 Resolve stores any number without checking it. `add` returns a `warnings` entry for
 a frame outside the timeline, and `get_all` lists such keys in `out_of_range`, with
 `if_absolute_then_frame` when the key looks like an absolute frame.
+A frame that already holds a marker is refused: `add` returns `success: false` and a
+`reason` saying a marker already exists at that frame.
 
 `export_cue_sheet(color?)` returns read-only `film-cues/v1` picture cues with
 relative integer frames, rational frame rate, seconds and production metadata.
