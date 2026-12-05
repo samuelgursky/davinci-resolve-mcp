@@ -9,12 +9,27 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  # The publish workflow calls this file and will not publish until every job
+  # here has passed for the ref being published. Before that, a `v*` tag ran a
+  # handful of static guards and went to npm whatever state main was in: the
+  # full suite, the Node suite, the Windows job and the install checks only ever
+  # ran on the branch push, and nothing made the publish wait for them.
+  workflow_call:
+    inputs:
+      ref:
+        description: "Ref to test. Empty means the ref that triggered the caller."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A publish calls this with a commit SHA, so its run has a group of its own
+  # and no branch, pull-request or manual run can cancel the CI it waits on.
+  # (Two publishes of the same commit still share one: the later wins.)
+  group: ci-${{ github.event_name }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,6 +47,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
+        with:
+          # Empty except when the publish workflow is dispatched for a named
+          # ref; checkout reads empty as "the triggering ref".
+          ref: ${{ inputs.ref || '' }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -144,6 +163,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
+        with:
+          # Empty except when the publish workflow is dispatched for a named
+          # ref; checkout reads empty as "the triggering ref".
+          ref: ${{ inputs.ref || '' }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -201,6 +224,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
+        with:
+          # Empty except when the publish workflow is dispatched for a named
+          # ref; checkout reads empty as "the triggering ref".
+          ref: ${{ inputs.ref || '' }}
 
       - name: Set up Node
         uses: actions/setup-node@v5

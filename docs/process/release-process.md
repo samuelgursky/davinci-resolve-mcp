@@ -270,6 +270,22 @@ should say that no behavior changed.
 9. Verify the result:
 
    The `Publish npm package` workflow publishes the npm package from `v*` tags.
+   It first runs the whole `CI` workflow against the tagged ref (the Python
+   suite on every supported version and on Windows, the Node suite, the drift
+   guards and the install checks) and publishes only if every job passed. So a
+   publish takes about as long as a CI run plus a minute or two, and a tag on a
+   commit that fails the suite anywhere does not reach npm: fix `main`, bump,
+   and tag again. Re-dispatching the workflow (`gh workflow run "Publish npm
+   package" -f ref=vX.Y.Z`) runs CI again before publishing; there is no
+   switch to skip it. If only the `ci` job failed, for a reason that is not the
+   code (a package mirror, a runner), "re-run failed jobs" is enough: the
+   publish job never started. The workflow resolves the ref to one commit
+   first and tests and publishes that commit, so a push to a branch named in a
+   dispatch cannot slip in between. To re-publish an *older* tag, dispatch the
+   workflow as of that tag (`gh workflow run "Publish npm package" --ref
+   vX.Y.Z`): the checks are loaded from the dispatching ref, and `main`'s are
+   not guaranteed to pass against an older tree. `tests.test_publish_gate` fails the suite if either half
+   of that link is removed.
    The npm package should use trusted publishing/OIDC and provenance, not a
    long-lived npm token.
 

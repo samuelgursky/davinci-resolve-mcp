@@ -7,9 +7,16 @@ on:
   # Manual re-trigger. A tag push is single-shot: if Actions cannot allocate a
   # runner (2026-08-06 outage — the v2.84.0 tag registered no run at all), there
   # is nothing to re-run and the only other recovery is deleting and re-pushing
-  # a published tag. `gh run rerun` is not a substitute either: it re-presents
-  # the consumed single-use OIDC token and fails provenance with
-  # IDENTITY_TOKEN_READ_ERROR. A fresh dispatch mints a fresh token.
+  # a published tag. `gh run rerun` is not a substitute once the publish job
+  # has started: it re-presents the consumed single-use OIDC token and fails
+  # provenance with IDENTITY_TOKEN_READ_ERROR. A fresh dispatch mints a fresh
+  # token. (When it was the `ci` job that failed, on a flaky package mirror
+  # say, the publish job never ran and "re-run failed jobs" is fine.)
+  #
+  # To re-publish an OLD tag, dispatch the workflow as it was at that tag
+  # (`gh workflow run "Publish npm package" --ref vX.Y.Z`), not from main with
+  # `-f ref=`: the checks called below are loaded from the dispatching ref, and
+  # main's checks are not guaranteed to pass against an older tree.
   workflow_dispatch:
     inputs:
       ref:
@@ -22,14 +29,47 @@ permissions:
   id-token: write
 
 jobs:
-  publish:
+  commit:
+    # Pin the commit once. A dispatch may name a branch, and every job below
+    # checks out separately: resolved one at a time, a push to that branch
+    # during the CI run would have the suite test one commit and the publish
+    # job ship the next. Both now get this SHA.
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
         with:
           # Empty on a tag push, which checkout treats as "use the triggering ref".
           ref: ${{ inputs.ref || '' }}
+      - name: Resolve the commit to test and publish
+        id: resolve
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  ci:
+    # Everything a pull request has to pass, run against the commit being
+    # published. `publish` needs it, so a tag on a commit that fails the suite
+    # on any platform never reaches npm. The steps below this job are the
+    # publish-specific checks; they are not a substitute for it.
+    #
+    # This is a job in THIS workflow calling a reusable one, on purpose: npm
+    # trusted publishing checks the workflow file the publishing job runs in,
+    # so the publish job itself has to stay here.
+    needs: commit
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.commit.outputs.sha }}
+
+  publish:
+    needs: [commit, ci]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          # The commit CI just passed on, not whatever the ref points at now.
+          ref: ${{ needs.commit.outputs.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
