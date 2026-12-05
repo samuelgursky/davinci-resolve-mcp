@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.9.2 — The advanced server installs the dependency versions it was tested with
+
+### Fixed
+
+- **A managed install now gets pinned Node dependencies.** `npx davinci-resolve-mcp setup` provisions the advanced server with `npm install` in `resolve-advanced/`, and that directory's lockfile was not in the published package, so each machine resolved the dependency ranges on the day. Measured against today's registry, 24 of the 116 packages resolve to a different version than the lockfile holds. The lockfile is now published and synced, so the same command installs the locked versions.
+- **An upgrade re-installs when the dependencies changed.** The advanced server's `node_modules` is kept when the tree around it is updated, and "every dependency directory exists" was the whole test for "already provisioned", so an upgraded install would have kept the previous release's dependencies indefinitely. The launcher now records which lockfile the dependencies were installed from, and `setup` or `sync` installs again when the shipped one differs. If that install fails (offline, say), the dependencies already there keep working and it is retried next time.
+- **The two dependency manifests agree.** The advanced server's runtime dependencies are declared in the root `package.json` and in `resolve-advanced/package.json`, and had drifted: `@modelcontextprotocol/sdk` `^1.30.0` against `^1.32.2`, `fast-xml-parser` `^5.11.2` against `^5.12.1`. The root is raised to match, and a test fails when they differ.
+- **Provisioning on Windows passes a shell to npm.** `npm` is `npm.cmd` there, and current Node refuses to spawn a `.cmd` without one, so the launcher's dependency install would fail and setup fell back to registering an `npx` command.
+
+### Validation
+
+- The packed-install check compares what npm installed with the lockfile: 116 packages, all at their locked versions, and the lockfile unchanged afterwards. The re-install rule is tested with a stand-in npm (first install, unchanged lockfile, new lockfile, a record missing from an older install, a failed install); three of those five tests fail against the previous launcher. Full Python suite passes.
+- Not pinned, and now stated in the README: a plain `npm install davinci-resolve-mcp` and the `npx` fallback resolve the root ranges with no lockfile. A server launch never installs dependencies, so after an upgrade the new versions arrive at the next `setup` or `sync`. Running `python install.py` in a checkout is unchanged.
+- The Windows change was not run on Windows.
+- No Resolve behavior changed; live test not required.
+
 ## What's New in v5.9.1 — A scripted version bump, and counts that have to agree
 
 ### Added
