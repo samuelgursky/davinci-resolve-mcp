@@ -178,14 +178,26 @@ test('the deliver apply-contract carries the QC spec for each deliverable', () =
     stage: 'deliver',
     config: { deliverables: [PRORES_MASTER, YOUTUBE_MAIN] },
   });
-  const args = contract.actions[0].args;
-  assert.equal(contract.actions[0].action, 'render.add_job');
-  assert.equal(args.qc.length, 2);
-  assert.equal(args.qc[0].id, 'prores_master');
-  assert.equal(args.qc[0].spec.video.codec, 'prores');
-  assert.equal(args.qc[0].loudnessTarget.integrated, -16);
-  assert.equal(args.qc[1].spec.video.codec, 'h264');
-  assert.ok(/deliverable_qc/.test(args.note));
+  // One step per deliverable. It names the action that takes a delivery target, and it is
+  // advisory: `render.add_job` (what this used to say) queues the current render settings and
+  // reads none of this, and an authored deliverable is not a render argument.
+  assert.equal(contract.actions.length, 2);
+  for (const action of contract.actions) {
+    assert.equal(action.action, 'render.prepare_delivery_job');
+    assert.equal(action.server, 'live');
+    assert.equal(action.executable, false);
+    assert.deepEqual(action.args, {});
+    assert.ok(/deliverable_qc/.test(action.reason));
+  }
+  assert.equal(contract.executable, false);
+  // The QC spec travels with the step that produces the file, and is gathered on the stage.
+  assert.equal(contract.actions[0].context.qc.id, 'prores_master');
+  assert.deepEqual(contract.actions[0].context.deliverable, PRORES_MASTER);
+  assert.equal(contract.qc.length, 2);
+  assert.equal(contract.qc[0].id, 'prores_master');
+  assert.equal(contract.qc[0].spec.video.codec, 'prores');
+  assert.equal(contract.qc[0].loudnessTarget.integrated, -16);
+  assert.equal(contract.qc[1].spec.video.codec, 'h264');
 });
 
 test('the deliver contract surfaces unmapped fields rather than emitting a silent gap', () => {
@@ -193,13 +205,15 @@ test('the deliver contract surfaces unmapped fields rather than emitting a silen
     stage: 'deliver',
     config: { deliverables: [{ id: 'weird', video: { codec: 'Cinepak' } }] },
   });
-  assert.ok(contract.actions[0].args.unmapped.some((u) => u.startsWith('weird: ')));
+  assert.ok(contract.unmapped.some((u) => u.startsWith('weird: ')));
+  assert.ok(contract.actions[0].context.unmapped.length > 0);
 });
 
 test('the deliver contract still tolerates a null/absent config', () => {
   const contract = toApplyContract({ stage: 'deliver', config: null });
-  assert.equal(contract.actions[0].action, 'render.add_job');
-  assert.deepEqual(contract.actions[0].args.qc, []);
+  assert.equal(contract.actions[0].action, 'render.prepare_delivery_job');
+  assert.equal(contract.actions[0].executable, false);
+  assert.deepEqual(contract.qc, []);
 });
 
 test('deliverable tool dispatches spec_from_authored for one and for many', async () => {

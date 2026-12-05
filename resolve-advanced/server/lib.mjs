@@ -42,7 +42,7 @@ export { deepMerge, validateResolved, resolveDeliverableInherits, compileSpecs, 
 export { getByPath, recordReadback, detectDrift, reconcile, driftReport } from './readback.mjs';
 export { planRun, executeStage, runAll, approveGate, markStageApplied, rerunStage, resumeRun } from './runner.mjs';
 export { descriptorSchema, CATALOG, getDescriptor, listCatalog, STAGE_PLAN } from './tool-catalog.mjs';
-export { APPLY_CONTRACT, toApplyContract } from './runner-apply-contract.mjs';
+export { APPLY_CONTRACT, CONTRACT_ACTIONS, CONTRACT_VERSION, toApplyContract } from './runner-apply-contract.mjs';
 
 // ── tools — MCP tool handlers (programmatic dispatch: tool.handler({action, args})) ─
 export { drpTool } from './tools/drp.mjs';

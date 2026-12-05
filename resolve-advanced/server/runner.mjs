@@ -146,8 +146,9 @@ export async function executeStage(db, runId, stageIndex, { executor, actor = 's
     return { stageIndex, status: 'done', result };
   }
 
-  // resolve-apply stage: emit the plan + the directly-consumable apply CONTRACT (P2b), mark
-  // awaiting live apply. The contract maps 1:1 to the Python live server's actions — no glue.
+  // resolve-apply stage: emit the plan + its apply CONTRACT, mark awaiting live apply. Each action
+  // in the contract says which server owns it and whether it can be called as written; most need
+  // something only the open project can supply (see runner-apply-contract.mjs).
   const actionPlan = { mode: 'resolve', stage: st.stage, note: plan.note, config: stageConfig, apply: toApplyContract({ stage: st.stage, config: stageConfig }) };
   upsertRunStage(db, {
     runId,
