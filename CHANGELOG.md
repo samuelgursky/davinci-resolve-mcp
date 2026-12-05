@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.8.1 — npm publish waits for the full CI run
+
+### Changed
+
+- **A release is published only after the whole CI workflow passes on the commit being published.** A `v*` tag used to run an import test and a handful of static guards and then publish, whatever state the branch was in; the full Python suite, the Node suite, the Windows job and the install checks ran on the branch push only, and nothing connected the two. `npm-publish.yml` now calls `ci.yml` and the publish job needs it.
+- **The commit is resolved once.** A dispatched publish can name a branch. CI and the publish job each checked out separately, so a push in between would have tested one commit and shipped the next. Both now use one resolved SHA.
+- **Publishing takes about one CI run longer** (roughly nine minutes). To re-publish an older tag, dispatch the workflow as of that tag (`gh workflow run "Publish npm package" --ref vX.Y.Z`), since the checks are loaded from the dispatching ref.
+
+### Validation
+
+- `tests/test_publish_gate.py` fails when the `ci` job, the `needs`, the shared commit, or the unconditional `ci` job is removed; two of its tests fail against the previous workflow. Both workflows pass `actionlint` apart from two existing shellcheck warnings. Full Python suite passes.
+- This release is the first to go through the gate, so its own publish is the test that a clean tag still publishes. That a failing tag is blocked has not been rehearsed: it would need a tag pushed on a deliberately broken commit.
+- No Resolve behavior changed (CI workflows only); live test not required.
+
 ## What's New in v5.8.0 — The launcher updates the managed install only when it has to
 
 ### Changed
