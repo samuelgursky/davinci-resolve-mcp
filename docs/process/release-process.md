@@ -87,8 +87,19 @@ venv/bin/python -m unittest tests.test_static_undefined_names tests.test_duplica
 node bin/davinci-resolve-mcp.mjs --help
 node bin/davinci-resolve-mcp.mjs --version
 npm pack --dry-run
+venv/bin/python scripts/packed_install_smoke.py
 git diff --check
 ```
+
+`packed_install_smoke.py` is the only check that starts from the tarball instead
+of the checkout. It packs, unpacks, runs the packed launcher's `sync` into a
+temporary root, and checks from that root alone that the knowledge corpus is
+whole, `requirements.txt` arrived, and the advanced server completes an MCP
+handshake. Every other install check reads a checkout, where a file left out of
+`files` in `package.json` still exists: v5.7.18 and earlier shipped without the
+workflow skills and `requirements.txt` while all of them passed. It needs the
+network for the Node dependency install; `--no-deps` skips that and the
+handshake. It also runs in CI and in the publish workflow.
 
 `test_import` carries `test_package_lock_in_sync`, which is the actual gate on the
 lockfile: it asserts both version fields and the root dependency blocks match

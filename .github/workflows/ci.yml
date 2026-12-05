@@ -119,6 +119,15 @@ jobs:
           print(f"advanced server booted from the managed install: {len(tools)} tools")
           PY
 
+      - name: Check an install from the packed tarball
+        # The step above syncs from the checkout, where every file exists. A
+        # user installs from the tarball, which holds only what package.json
+        # `files` lists: the workflow skills and requirements.txt were missing
+        # from it while every checkout-based check passed. Pack, unpack, sync
+        # from the packed launcher, and check the result with no checkout in
+        # reach.
+        run: python scripts/packed_install_smoke.py
+
       - name: Check npm package contents
         run: npm pack --dry-run
 

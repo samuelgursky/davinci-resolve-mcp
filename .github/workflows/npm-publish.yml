@@ -112,6 +112,12 @@ jobs:
           fi
           echo "summary line and exit status agree"
 
+      - name: Check an install from the packed tarball
+        # The tarball about to be published, installed with no checkout in
+        # reach: a path missing from package.json `files` or from the launcher's
+        # sync list fails here instead of on a user's machine.
+        run: python scripts/packed_install_smoke.py
+
       - name: Check npm package contents
         run: npm pack --dry-run
 
