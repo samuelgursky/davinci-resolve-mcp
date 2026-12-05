@@ -2,6 +2,23 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.9.1 — A scripted version bump, and counts that have to agree
+
+### Added
+
+- **`scripts/bump_version.py` writes the version everywhere a release carries it.** One command sets `package.json`, the three `VERSION` constants, the README badges, the two translation lines and the plugin pins, regenerates `package-lock.json`, and says whether `CHANGELOG.md` has the entry. Each surface is found by its own pattern, and the script stops before writing anything if one is missing. `--check` reports whether they all agree. It keeps each file's line endings and refuses a prerelease version, which a badge and the release guard cannot carry. It does not write the changelog, README prose or translations.
+
+### Fixed
+
+- **Counts that contradicted themselves.** The API coverage page said 36 compound and 365 granular tools in its stats table and 37 and 390 in the next section. `src/server.py` logged "Starting full 377-tool granular server" on a server with 390 tools, and `docs/contributing.md` said 377 as well. The README badges (all three languages) said 93.6% live-tested above a table saying 349/361, which is 96.7%. All now say 37, 390 and 96.7%.
+- **The guard that should have caught them.** It checked that the right figure appeared somewhere in each file, which a stale figure beside it survives. It now requires every quoted figure of a kind to agree, in every file expected to quote it, and checks the badge against the table and the coverage page it links to.
+
+### Validation
+
+- This release's own bump was done with the script. The new count tests fail against the previous docs. Full Python suite passes.
+- Not resolved: `docs/SKILL.md` and the `src/server.py` module docstring say 336 methods covered and 331 live-tested, where the README and coverage page say 361 and 349. They may describe different baselines; left as they are until that is confirmed.
+- No Resolve behavior changed; live test not required.
+
 ## What's New in v5.9.0 — The offline runner's apply plan names real actions
 
 ### Fixed
