@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.8.3 — One connect-or-launch decision for both servers
+
+### Fixed
+
+- **The granular server (`--full`) no longer launches Resolve on top of one that is already running.** When a connection attempt failed it started the application, whatever was already open. On a machine where only the free edition is running, which refuses external scripting by design, that opened Studio on every tool call. The compound server had this fixed; the granular server had its own copy of the code and never got the fix. Both now call one shared decision (`src/utils/resolve_acquire.py`): use a cached handle that still answers, else connect, and launch only when nothing is running. When Resolve is up but not answering, or it cannot be told whether it is up, nothing is launched and the log says why.
+- **The in-app bridge is found automatically on a machine without Blackmagic's scripting module.** With no `DaVinciResolveScript` and `DAVINCI_RESOLVE_BRIDGE` unset, both servers gave up before the step that falls back to a running bridge. So a free-edition-only machine reached the bridge only with the variable set, while the README and the server's own error message say none is needed. Both servers now always make the attempt.
+- **A launched Resolve cannot write into the MCP stream.** The launched process inherited the server's stdout, which is the JSON-RPC channel, and the Resolve binary logs when it is run directly (a headless launch, and every launch on Windows and Linux). Its stdout is now discarded.
+
+### Changed
+
+- **The granular server's launcher matches the compound server's.** It refuses to launch when the in-app bridge is requested (launching cannot start the bridge), honours `DAVINCI_RESOLVE_HEADLESS`, and finds the install through the same lookup instead of a second path table. Its connect step takes a lock.
+
+### Validation
+
+- Each decision case (running but not scriptable, state unknown, nothing running, live cached handle, dead cached handle) and each connect and launch rule is tested against both servers. With the previous granular module, 13 of those checks fail or error. The compound server's behaviour is unchanged apart from the two fixes above. Full Python suite passes.
+- Live, read-only, on Resolve Studio 19.1.3.7 (macOS) with Resolve already running: both servers' `get_resolve()` returned a handle and neither reached its launcher. Nothing in the project was touched.
+- Not live-tested: the cases that decide not to launch (Resolve up but refusing scripting, state unknown) and the launch itself, which were exercised with the connection, the detector and the launcher mocked. The bridge fallback on a machine with no scripting module was not reproduced on real hardware.
+
 ## What's New in v5.8.2 — The server says when tools cannot be moved off the event loop
 
 ### Fixed
