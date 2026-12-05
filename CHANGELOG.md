@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.9.4 — The new CI cells that pass are required
+
+### Changed
+
+- **Three of the cells added in v5.9.3 are now required.** Python 3.13 on Linux, the advanced server's suite on macOS, and the install-from-tarball check on Windows each passed their first two runs. A failure in any of them now blocks a publish.
+- **Two stay non-blocking, with what they report recorded in the workflow.** The macOS Python job passes 4,772 tests and fails the same 3 on both runs, all "Control panel did not start accepting connections within 4s". The advanced server's suite on Windows passes 1,231 and fails 15, across the AAF bridge tests, relink path prefixes, the nested-media symlink index, the nvm node-binary lookup, DRT/DRP container naming and two conform-QC ingest tests. Neither has been investigated: these are first results from platforms the suites had never run on, not regressions from this release.
+
+### Validation
+
+- The Windows install check also confirms v5.9.2's `npm.cmd` fix on a real Windows runner: the launcher provisioned the advanced server and all 116 packages were at their locked versions.
+- A forgiven failing cell did not block v5.9.3's publish, as intended; that is the first time the behaviour was observed rather than assumed.
+- `tests/test_ci_matrix.py` now lists every `continue-on-error` in the workflow. Full Python suite passes.
+- No Resolve behavior changed (CI workflow only); live test not required.
+
 ## What's New in v5.9.3 — CI runs on macOS, and the Node suite on Windows
 
 ### Added
