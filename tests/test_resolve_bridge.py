@@ -2493,15 +2493,34 @@ class ServerReachesTheBridgeTests(unittest.TestCase):
         # And it was handed None, which is exactly what bridge mode expects.
         connect.assert_called_once_with(None)
 
-    def test_without_the_bridge_a_missing_module_still_short_circuits(self) -> None:
+    def test_a_missing_module_reaches_the_automatic_bridge_fallback(self) -> None:
+        """No module and no DAVINCI_RESOLVE_BRIDGE: the documented default.
+
+        This used to short-circuit before `connect_resolve`, whose last step is
+        the automatic fallback to a running bridge. So on a free-edition-only
+        machine the bridge worked only with the variable set, while the README
+        and the server's own error message both say none is needed.
+        """
+        from unittest import mock
+
+        server = self._server_module()
+        sentinel = mock.MagicMock(name="bridge-proxy")
+        with mock.patch.object(server, "dvr_script", None), \
+                mock.patch.object(server, "_bridge_requested", return_value=False), \
+                mock.patch.object(server, "connect_resolve", return_value=sentinel) as connect, \
+                mock.patch.object(server, "_is_resolve_handle_live", return_value=True):
+            self.assertIs(server._try_connect(), sentinel)
+        connect.assert_called_once_with(None)
+
+    def test_a_missing_module_and_no_bridge_is_simply_not_connected(self) -> None:
         from unittest import mock
 
         server = self._server_module()
         with mock.patch.object(server, "dvr_script", None), \
                 mock.patch.object(server, "_bridge_requested", return_value=False), \
-                mock.patch.object(server, "connect_resolve") as connect:
+                mock.patch.object(server, "connect_resolve", return_value=None) as connect:
             self.assertIsNone(server._try_connect())
-        connect.assert_not_called()
+        connect.assert_called_once_with(None)
 
     def test_bridge_mode_never_auto_launches_resolve(self) -> None:
         """Launching cannot produce a bridge, and opens a window nobody asked for.

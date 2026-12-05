@@ -493,6 +493,14 @@ def _guard_granular_server() -> None:
     # A handle cached before the guard ran is unreachable once `get_resolve` is
     # stubbed, but a test reading `common.resolve` directly would still find it.
     common.resolve = None
+    # Pinned for the same reason as on `src.server`: the real `get_resolve`
+    # (which a few tests put back on purpose) asks whether Resolve is running,
+    # and the answer must not depend on what the developer has open. Only
+    # `common` reads it, through the shared decision, so only `common` is set.
+    if hasattr(common, "resolve_is_running"):
+        _originals["granular_resolve_is_running"] = common.resolve_is_running
+        common._resolve_is_running_unpatched = common.resolve_is_running
+        common.resolve_is_running = _offline_resolve_is_running
 
     _originals["granular_rebound"] = rebound
     _originals["granular_common"] = common
@@ -504,6 +512,9 @@ def _unguard_granular_server() -> None:
         setattr(module, name, real)
     common = _originals.pop("granular_common", None)
     if common is not None:
+        real_detector = _originals.pop("granular_resolve_is_running", None)
+        if real_detector is not None:
+            common.resolve_is_running = real_detector
         setattr(common, _INSTALLED_FLAG, False)
 
 

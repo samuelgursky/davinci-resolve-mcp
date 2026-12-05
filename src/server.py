@@ -884,6 +884,7 @@ sys.path.insert(0, RESOLVE_MODULES_PATH)
 resolve = None
 dvr_script = None
 _resolve_lock = threading.RLock()
+from src.utils import resolve_acquire as _resolve_acquire  # noqa: E402
 # Serializes synchronous tool bodies once they run off the event loop (see
 # _install_threaded_tool_dispatch): the Resolve scripting bridge executes one
 # call at a time, so two sync tool bodies must never enter it concurrently. No
@@ -958,13 +959,20 @@ def _try_connect():
         # not the App Store build — a free-edition-only machine has no
         # Developer/Scripting/Modules tree at all, so the import fails. Bailing
         # here made the bridge unreachable on precisely the configuration it
-        # exists for: `connect_resolve` accepts None in bridge mode, and this
-        # returned before ever calling it. Verified by blocking the import with a
-        # healthy bridge listening — get_resolve() answered None.
-        if dvr_script is None and not _bridge_requested():
-            return None
+        # exists for. It was first fixed only for an explicitly requested bridge
+        # (DAVINCI_RESOLVE_BRIDGE=1), which left the documented default broken:
+        # with no module and no variable set this still returned before
+        # `connect_resolve`, whose last step is the automatic bridge fallback.
+        # `connect_resolve` accepts None and answers None when there is nothing
+        # to reach, so there is no case in which skipping it helps.
         try:
-            candidate = connect_resolve(dvr_script)
+            # Spelled as a branch so the optional-dependency guard can see the
+            # module is only handed over when it loaded; None is a valid
+            # argument and means "no direct transport, try the bridge".
+            if dvr_script is not None:
+                candidate = connect_resolve(dvr_script)
+            else:
+                candidate = connect_resolve(None)
             if candidate and _is_resolve_handle_live(candidate):
                 resolve = candidate
                 logger.info(f"Connected: {resolve.GetProductName()} {resolve.GetVersionString()}")
@@ -1034,7 +1042,11 @@ def _launch_resolve(headless: Optional[bool] = None):
     if command is None:
         logger.error("DaVinci Resolve not found on this platform's known install paths")
         return False
-    subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    # stdout as well as stdin: this process's stdout is the JSON-RPC channel,
+    # and a child that inherits it can write into the protocol stream. On macOS
+    # the UI launch goes through `open`, but a headless launch (and every launch
+    # on Windows and Linux) runs the Resolve binary directly, and it logs.
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     logger.info(
         "Launched DaVinci Resolve (%s), waiting for it to respond...",
         "headless" if headless else "with UI",
@@ -1059,44 +1071,20 @@ def resolve_is_running() -> Optional[bool]:
 
 
 def get_resolve():
-    """Lazy connection to Resolve — connects on first tool call, auto-launches if needed."""
-    global resolve
+    """Lazy connection to Resolve — connects on first tool call, auto-launches if needed.
+
+    The decision (cached handle, then connect, then launch only when nothing is
+    running) is `resolve_acquire.decide`, shared with the granular server so
+    the two cannot drift apart again. It reads `resolve`, `_try_connect`,
+    `resolve_is_running` and `_resolve_runtime` from this
+    module at call time, so they stay the names to patch.
+    """
     with _resolve_lock:
-        if resolve is not None and _is_resolve_handle_live(resolve):
+        handle, should_launch = _resolve_acquire.decide(sys.modules[__name__])
+        if should_launch:
+            _launch_resolve()
             return resolve
-        resolve = None
-        # Try to connect to an already-running Resolve.
-        if _try_connect():
-            return resolve
-        # Failing to connect is NOT the same as nothing running, and conflating
-        # them opened an application nobody asked for. The free edition refuses
-        # external scripting by design, so on a machine where only it is running
-        # `_try_connect` always fails — and this then launched *Studio*, a second,
-        # different application, on every tool call. Reported three times before
-        # it was traced.
-        already_running = resolve_is_running()
-        if already_running:
-            if _resolve_runtime.scripting_preference()["local"]:
-                logger.error(
-                    "DaVinci Resolve is already running but is not answering the scripting API, "
-                    "so it will NOT be launched again. External scripting is already set to "
-                    "Local, so quit and relaunch Resolve; the preference needs no change."
-                )
-                return None
-            logger.error(
-                "DaVinci Resolve is already running but is not answering the scripting API, "
-                "so it will NOT be launched again. Either enable Preferences > General > "
-                "'External scripting using' = Local (Studio only), or, on the free edition, "
-                "use the in-app bridge: install it and run Workspace > Scripts > resolve_bridge "
-                "— once running it is used automatically, no environment variable needed."
-            )
-            return None
-        if already_running is None:
-            logger.warning("Could not determine whether Resolve is running; not launching it.")
-            return None
-        logger.info("Resolve not running, attempting to launch automatically...")
-        _launch_resolve()
-        return resolve
+        return handle
 
 
 def _not_connected_error():

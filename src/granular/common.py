@@ -6,6 +6,7 @@ import platform
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Union
 
@@ -56,6 +57,8 @@ from src.utils.render_ids import (
     render_format_id_from_formats,
 )
 from src.utils.resolve_connection import connect_resolve
+from src.utils import resolve_acquire as _resolve_acquire
+from src.utils import resolve_runtime as _resolve_runtime
 from src.utils.resolve_probe import api_constant as _api_constant, has_method
 from src.utils.resolve_versions import availability, gates_unavailable_on
 from src.utils.project_properties import (
@@ -405,44 +408,81 @@ def _is_resolve_handle_live(candidate) -> bool:
         return False
 
 
+# Re-entrant: `get_resolve` holds it across `_try_connect`, which takes it too.
+_resolve_lock = threading.RLock()
+
+
+def _bridge_requested() -> bool:
+    """Has the operator asked for the in-app bridge? Read at call time."""
+    try:
+        from src.utils import resolve_bridge_client
+
+        return resolve_bridge_client.bridge_enabled()
+    except Exception:  # pragma: no cover - the client is optional
+        return False
+
+
+def resolve_is_running() -> Optional[bool]:
+    """Is a Resolve application already up? None when it cannot be determined.
+
+    `None` rather than `False` on failure, so an unanswerable question never
+    becomes "nothing is running", which is the answer that leads to launching.
+    """
+    return _resolve_runtime.runtime_mode()["running"]
+
+
 def _try_connect():
     """Attempt to connect to Resolve once. Returns resolve object or None."""
     global resolve
-    try:
-        candidate = connect_resolve(dvr_script)
-        if candidate and _is_resolve_handle_live(candidate):
-            resolve = candidate
-            logger.info(f"Connected: {resolve.GetProductName()} {resolve.GetVersionString()}")
-        else:
+    with _resolve_lock:
+        # Blackmagic's module is absent on a free-edition-only machine, which is
+        # the configuration the in-app bridge exists for. `connect_resolve`
+        # accepts None and falls back to a running bridge by itself, so a
+        # missing module is never a reason to skip it.
+        try:
+            candidate = connect_resolve(dvr_script)
+            if candidate and _is_resolve_handle_live(candidate):
+                resolve = candidate
+                logger.info(f"Connected: {resolve.GetProductName()} {resolve.GetVersionString()}")
+            else:
+                resolve = None
+            return resolve
+        except Exception as e:
+            logger.error(f"Connection error: {e}")
             resolve = None
-        return resolve
-    except Exception as e:
-        logger.error(f"Connection error: {e}")
-        resolve = None
-        return None
+            return None
 
-def _launch_resolve():
-    """Launch DaVinci Resolve and wait for it to become available."""
-    sys_name = platform.system().lower()
-    if sys_name == "darwin":
-        from src.utils.resolve_runtime import MACOS_RESOLVE_APPS
-        app_path = next((p for p in MACOS_RESOLVE_APPS if os.path.exists(p)), None)
-        if not app_path:
-            return False
-        subprocess.Popen(["open", app_path], stdin=subprocess.DEVNULL)
-    elif sys_name == "windows":
-        app_path = r"C:\Program Files\Blackmagic Design\DaVinci Resolve\Resolve.exe"
-        if not os.path.exists(app_path):
-            return False
-        subprocess.Popen([app_path], stdin=subprocess.DEVNULL)
-    elif sys_name == "linux":
-        app_path = "/opt/resolve/bin/resolve"
-        if not os.path.exists(app_path):
-            return False
-        subprocess.Popen([app_path], stdin=subprocess.DEVNULL)
-    else:
+def _launch_resolve(headless: Optional[bool] = None):
+    """Launch DaVinci Resolve and wait for it to become available.
+
+    `headless=None` defers to DAVINCI_RESOLVE_HEADLESS, as on the compound
+    server. The install path comes from `resolve_runtime.launch_command`, the
+    same lookup the compound server uses, instead of a second hard-coded table.
+    """
+    if _bridge_requested():
+        # Launching cannot produce a bridge: the listener only exists once
+        # someone runs Workspace > Scripts > resolve_bridge inside a running
+        # Resolve, so starting the application would open a window nobody asked
+        # for and still fail to connect.
+        logger.error(
+            "The in-app bridge is enabled but not answering. Start it from "
+            "Workspace > Scripts > resolve_bridge inside the running Resolve; "
+            "launching the application cannot start it."
+        )
         return False
-    logger.info("Launched DaVinci Resolve, waiting for it to respond...")
+    if headless is None:
+        headless = _resolve_runtime.prefers_headless()
+    command = _resolve_runtime.launch_command(bool(headless))
+    if command is None:
+        logger.error("DaVinci Resolve not found on this platform's known install paths")
+        return False
+    # stdout as well as stdin: it is the JSON-RPC channel, and the Resolve
+    # binary logs to it when run directly (see the compound server's launcher).
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    logger.info(
+        "Launched DaVinci Resolve (%s), waiting for it to respond...",
+        "headless" if headless else "with UI",
+    )
     for i in range(30):
         time.sleep(2)
         if _try_connect():
@@ -452,16 +492,19 @@ def _launch_resolve():
     return False
 
 def get_resolve():
-    """Lazy connection to Resolve — connects on first tool call, auto-launches if needed."""
-    global resolve
-    if resolve is not None and _is_resolve_handle_live(resolve):
-        return resolve
-    resolve = None
-    if _try_connect():
-        return resolve
-    logger.info("Resolve not running, attempting to launch automatically...")
-    _launch_resolve()
-    return resolve
+    """Lazy connection to Resolve — connects on first tool call, auto-launches if needed.
+
+    The decision is `resolve_acquire.decide`, shared with the compound server.
+    This server's own copy launched Resolve whenever a connection attempt
+    failed, including on top of a Resolve that was already open but not
+    scriptable: the bug the compound server had fixed and this one had not.
+    """
+    with _resolve_lock:
+        handle, should_launch = _resolve_acquire.decide(sys.modules[__name__])
+        if should_launch:
+            _launch_resolve()
+            return resolve
+        return handle
 
 def get_project_manager():
     """Get ProjectManager with lazy connection and null guard."""
