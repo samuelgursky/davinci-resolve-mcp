@@ -48,6 +48,21 @@ class CiMatrixTest(unittest.TestCase):
             with self.subTest(runner=runner):
                 self.assertIn(runner, cells, f"the advanced suite's matrix has no {runner} cell")
 
+    def test_only_the_cells_known_to_fail_are_forgiven(self):
+        # `continue-on-error` is how a new cell reports without blocking a
+        # publish. It also shows a green tick on a failing job, so one left on
+        # a cell that passes hides the day it stops passing. Each use is listed
+        # here; adding or removing one is a decision, not a side effect.
+        forgiven = re.findall(r"(?m)^ +continue-on-error: (.+)$", self.text)
+        self.assertEqual(sorted(forgiven), sorted([
+            "true",                                     # test-macos: 3 control-panel startup failures
+            "${{ matrix.os == 'windows-latest' }}",     # advanced suite on Windows: 15 failures
+        ]))
+        # Python 3.13, the macOS Node cell and the Windows install check passed
+        # their first runs and are required.
+        self.assertNotIn("matrix.python-version == '3.13'", self.text)
+        self.assertNotIn("matrix.os != 'ubuntu-latest'", self.text)
+
     def test_no_job_can_hold_a_publish_open_indefinitely(self):
         # A publish waits for every job here, forgiven or not.
         jobs = re.findall(r"(?m)^  ([\w-]+):\n((?:    .*\n|\s*\n)+?)    steps:", self.text.split("\njobs:\n", 1)[1])

@@ -10,9 +10,9 @@ on:
     branches: [main]
   workflow_dispatch:
   # The publish workflow calls this file and will not publish until every
-  # required job here has passed for the ref being published. (Jobs and steps
-  # marked `continue-on-error` are new cells that report without blocking.) Before that, a `v*` tag ran a
-  # handful of static guards and went to npm whatever state main was in: the
+  # required job here has passed for the ref being published. (Jobs marked
+  # `continue-on-error` are new cells that report without blocking.) Before
+  # that link existed, a `v*` tag ran a handful of static guards and went to npm whatever state main was in: the
   # full suite, the Node suite, the Windows job and the install checks only ever
   # ran on the branch push, and nothing made the publish wait for them.
   workflow_call:
@@ -50,8 +50,6 @@ jobs:
     # `continue-on-error` forgives a failure, not a hang, and a publish waits
     # for every job in this file. The suite takes a few minutes; 30 is the cap.
     timeout-minutes: 30
-    # 3.13 is a new cell and not yet required; see the note on `test-macos`.
-    continue-on-error: ${{ matrix.python-version == '3.13' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -217,9 +215,7 @@ jobs:
 
       - name: Check an install from the packed tarball
         # The launcher's dependency install spawns npm.cmd here, which is the
-        # one path no other job runs. New, and not yet required: a failure is
-        # reported on the step without failing the job.
-        continue-on-error: true
+        # one path no other job runs. Passed its first two runs (v5.9.3).
         run: python scripts/packed_install_smoke.py
 
   test-macos:
@@ -230,11 +226,18 @@ jobs:
     # and the install-from-tarball check.
     #
     # Not yet required: `continue-on-error` reports this job without failing
-    # the workflow, so a first run that finds macOS-only failures does not
-    # block a publish (the publish workflow needs this whole file to pass).
-    # A job forgiven this way still shows a green tick, with the failure only
-    # as an annotation, so "seen green" means its log was read. Remove that
-    # line once it has been.
+    # the workflow, so macOS-only failures do not block a publish (the publish
+    # workflow needs this whole file to pass). A job forgiven this way still
+    # shows a green tick, with the failure only as an annotation, so its state
+    # has to be read from its log.
+    #
+    # As of v5.9.3 (two runs): 4,772 pass and the same 3 fail, all with
+    # "Control panel did not start accepting connections within 4s":
+    # test_control_panel_ipv6_loopback (2) and
+    # test_offline_guard_child_process::ControlPanelChildTests (1). The
+    # install-from-tarball step is skipped as a result. Not yet investigated;
+    # they pass on a developer Mac. Remove `continue-on-error` when they pass
+    # here.
     runs-on: macos-latest
     continue-on-error: true
     timeout-minutes: 40
@@ -282,9 +285,13 @@ jobs:
     # ran `npm test`, so code needing Node 22.15+ zlib zstd passed a green
     # check while failing on the declared >=20.9 floor (PR #312).
     runs-on: ${{ matrix.os }}
-    # The Windows and macOS cells are new and not yet required, for the reason
-    # given on `test-macos`: this suite had only ever run on Linux.
-    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+    # The macOS cell passed its first two runs (v5.9.3) and is required. The
+    # Windows cell is not yet: it reports without blocking, for the reason given
+    # on `test-macos`. As of v5.9.3, 1,231 pass and 15 fail there, in the AAF
+    # bridge tests (aaf-sequences, assemble), relink_manifest path prefixes,
+    # the nested-media symlink index, the nvm node-binary candidates, DRT/DRP
+    # container naming, and two conform-qc ingest tests. Not yet investigated.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
