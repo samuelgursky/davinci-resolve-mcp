@@ -714,7 +714,8 @@ export const drxTool = {
         }
       }
       const toolBreakdown = drxParser().extractToolBreakdown ? drxParser().extractToolBreakdown(result.nodes) : undefined;
-      return { ...result, toolBreakdown, valueFidelity: computeValueFidelity(result.nodes) };
+      // _raw is the parser's debug tree; on large grades it makes the reply too big to serialize.
+      return { ...result, _raw: undefined, toolBreakdown, valueFidelity: computeValueFidelity(result.nodes) };
     }
 
     if (action === 'generate') {

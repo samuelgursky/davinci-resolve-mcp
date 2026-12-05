@@ -20,6 +20,11 @@ test('parse output carries a calibrated-subset-only valueFidelity marker', async
   assert.match(r.valueFidelity.note, /NOT ground truth/);
 });
 
+test('parse output leaves out the _raw debug tree', async () => {
+  const r = await drxTool.handler({ action: 'parse', args: { content: colorWarper } });
+  assert.equal(r._raw, undefined);
+});
+
 test('a non-keyframed grade is not flagged as keyframed', async () => {
   const r = await drxTool.handler({ action: 'parse', args: { content: colorWarper } });
   assert.ok(!r.valueFidelity.keyframed, 'clean grade not flagged keyframed');
