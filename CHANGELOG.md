@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.18 — Plugin MCP servers pin their release
+
+For #412.
+
+### Fixed
+
+- **The plugin's MCP servers run the release they ship with.** `plugins/davinci-resolve-mcp/.mcp.json` launched `npx davinci-resolve-mcp` with no version, which the Claude plugin directory refuses because the package could change after review. Both servers now run `davinci-resolve-mcp@<this release>`, and plugin updates move the pin.
+
+### Validation
+
+- New `test_release_surface_drift` check fails when the pin lags `package.json`; it fails with the pin removed. Full Python suite passes.
+- No Resolve behavior changed (plugin packaging only); live test not required.
+
 ## What's New in v5.7.17 — Plugin icon and listing contact
 
 For #412.
