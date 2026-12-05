@@ -36918,6 +36918,28 @@ def _resource_install_guidance() -> Dict[str, Any]:
 # Server Startup
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _mcp_sdk_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("mcp")
+    except Exception:
+        return "unknown version"
+
+
+def _report_dispatch_problem(message: str) -> None:
+    """Log it, and say it on stderr.
+
+    The server log is a file most users never open, and it is off entirely when
+    RESOLVE_MCP_LOG_FILE is empty. stderr is what an MCP client shows or keeps
+    for a server that misbehaves, and unlike stdout it is not the protocol.
+    """
+    logger.warning(message)
+    try:
+        print(f"davinci-resolve-mcp: {message}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 def _install_threaded_tool_dispatch(fastmcp) -> int:
     """Run synchronous tool bodies in a worker thread instead of inline on the
     event loop.
@@ -36933,8 +36955,17 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     and its result is then discarded rather than sent.
 
     Couples to mcp SDK private attrs (ToolManager._tools, Tool.fn /
-    Tool.is_async; verified on mcp 1.27 and 1.30). Best-effort: if that shape
+    Tool.is_async; verified on mcp 1.30). Best-effort: if that shape
     changes, leave the tools as-is, falling back to the current inline behavior.
+
+    That fallback is a real regression (one slow Resolve call freezes the
+    transport again), and requirements.txt allows any mcp 1.x, so an SDK minor
+    can cause it with no change here. So it is reported: an unknown shape, or
+    any sync tool left unwrapped, is written to the server log and to stderr
+    (stdout is the protocol channel) naming the installed SDK, and
+    tests/test_threaded_tool_dispatch.py runs this against the real FastMCP so
+    the suite, which CI runs on the newest allowed SDK, fails on one that no
+    longer fits. Nothing here stops an install from resolving such an SDK.
     """
     import functools
     import anyio
@@ -36942,7 +36973,13 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
 
     manager = getattr(fastmcp, "_tool_manager", None)
     tools = getattr(manager, "_tools", None)
-    if not isinstance(tools, dict) or not tools:
+    if isinstance(tools, dict) and not tools:
+        return 0  # a server with no tools registered: nothing to wrap, nothing wrong
+    if not isinstance(tools, dict):
+        _report_dispatch_problem(
+            f"Threaded tool dispatch NOT installed: this MCP SDK ({_mcp_sdk_version()}) does not "
+            "expose its tools the way this server expects. Tools will run inline on the event "
+            "loop, so a slow Resolve call blocks the connection until it returns.")
         return 0
 
     def _offloaded(fn):
@@ -36969,13 +37006,27 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     for tool in tools.values():
         if getattr(tool, "is_async", False):
             continue
+        original = getattr(tool, "fn", None)
         try:
-            tool.fn = _offloaded(tool.fn)
+            tool.fn = _offloaded(original)
             tool.is_async = True
         except Exception as exc:  # unexpected SDK shape — keep the original tool
+            # Both or neither: an async function the SDK still believes is sync
+            # would be called without being awaited and return a coroutine.
+            try:
+                tool.fn = original
+            except Exception:
+                pass
             logger.warning(f"threaded tool dispatch skipped for {getattr(tool, 'name', '?')}: {exc}")
             continue
         wrapped += 1
+    left_inline = sorted(
+        str(getattr(tool, "name", "?")) for tool in tools.values()
+        if not getattr(tool, "is_async", False))
+    if left_inline:
+        _report_dispatch_problem(
+            f"Threaded tool dispatch left {len(left_inline)} tool(s) running inline on MCP SDK "
+            f"{_mcp_sdk_version()}: {', '.join(left_inline)}")
     logger.info(f"Threaded tool dispatch installed for {wrapped} tools")
     return wrapped
 

@@ -25,6 +25,131 @@ class FakeMCP:
         self._tool_manager = FakeManager(tools)
 
 
+class RealSdkShapeTest(unittest.TestCase):
+    """The hook reaches into SDK private attributes; check it still fits the SDK installed.
+
+    The other tests here use stand-ins shaped like the SDK was when they were
+    written, so they keep passing on an SDK that has moved on. requirements.txt
+    allows any mcp 1.x, and on a mismatch the hook falls back to inline dispatch,
+    which looks like a working server until a slow call freezes it.
+    """
+
+    def _app(self):
+        from mcp.server.fastmcp import FastMCP
+
+        app = FastMCP("threaded-dispatch-shape")
+
+        @app.tool()
+        def first(value: int = 0) -> dict:
+            return {"value": value}
+
+        @app.tool()
+        def second() -> dict:
+            return {}
+
+        @app.tool()
+        async def already_async() -> dict:
+            return {}
+
+        return app
+
+    def test_every_sync_tool_on_a_real_fastmcp_is_wrapped(self):
+        app = self._app()
+        self.assertEqual(_install_threaded_tool_dispatch(app), 2)
+        tools = anyio.run(app.list_tools)
+        self.assertEqual(sorted(tool.name for tool in tools), ["already_async", "first", "second"])
+        for tool in app._tool_manager._tools.values():
+            self.assertTrue(tool.is_async, f"{tool.name} still runs inline")
+
+    def test_a_wrapped_real_tool_runs_off_the_event_loop_thread(self):
+        from mcp.server.fastmcp import FastMCP
+
+        app = FastMCP("threaded-dispatch-thread")
+
+        @app.tool()
+        def where(value: int = 0) -> str:
+            return f"{value}|{threading.current_thread().name}"
+
+        async def call():
+            return threading.current_thread().name, await app.call_tool("where", {"value": 7})
+
+        inline_thread, inline = anyio.run(call)
+        self.assertIn(f"7|{inline_thread}", repr(inline), "control: an unwrapped tool runs inline")
+
+        self.assertEqual(_install_threaded_tool_dispatch(app), 1)
+        loop_thread, offloaded = anyio.run(call)
+        self.assertIn("7|", repr(offloaded))
+        self.assertNotIn(f"7|{loop_thread}", repr(offloaded),
+                         "the wrapped tool still ran on the event-loop thread")
+
+    def test_both_servers_register_tools_the_hook_can_rewrite(self):
+        # Not installed here (that would rewrap the shared servers for every
+        # later test). The hook needs a dict of tools whose `fn` and `is_async`
+        # can be assigned, so assign each its own value back.
+        import src.server as server
+        from src.granular import mcp as granular_mcp
+
+        for name, app, floor in (("compound", server.mcp, 37), ("granular", granular_mcp, 300)):
+            with self.subTest(server=name):
+                tools = app._tool_manager._tools
+                self.assertIsInstance(tools, dict)
+                self.assertGreaterEqual(len(tools), floor)
+                for tool in tools.values():
+                    self.assertTrue(callable(tool.fn))
+                    self.assertIsInstance(tool.is_async, bool)
+                    tool.fn = tool.fn
+                    tool.is_async = tool.is_async
+
+    def test_an_sdk_that_hides_its_tools_is_reported_not_ignored(self):
+        import contextlib
+        import io
+
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with self.assertLogs("resolve-mcp", level="WARNING") as logs, \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            self.assertEqual(_install_threaded_tool_dispatch(object()), 0)
+        self.assertTrue(any("NOT installed" in line for line in logs.output), logs.output)
+        # Said where a user can see it, and never on the protocol channel.
+        self.assertIn("NOT installed", stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), "")
+
+    def test_a_server_with_no_tools_is_not_reported_as_a_broken_sdk(self):
+        with self.assertNoLogs("resolve-mcp", level="WARNING"):
+            self.assertEqual(_install_threaded_tool_dispatch(FakeMCP({})), 0)
+
+    def test_a_half_wrapped_tool_is_put_back(self):
+        # `fn` took the async wrapper and `is_async` refused: left like that the
+        # SDK would call a coroutine function without awaiting it.
+        original = lambda **kwargs: "ran"  # noqa: E731
+
+        class RefusesTheFlag:
+            name = "refuses"
+
+            @property
+            def is_async(self):
+                return False
+
+        tool = RefusesTheFlag()
+        tool.fn = original
+        with self.assertLogs("resolve-mcp", level="WARNING"):
+            self.assertEqual(_install_threaded_tool_dispatch(FakeMCP({"refuses": tool})), 0)
+        self.assertIs(tool.fn, original)
+
+    def test_a_tool_that_could_not_be_wrapped_is_named(self):
+        class Frozen:
+            name = "frozen_tool"
+            is_async = False
+
+            @property
+            def fn(self):
+                return lambda **kwargs: None
+
+        with self.assertLogs("resolve-mcp", level="WARNING") as logs:
+            self.assertEqual(_install_threaded_tool_dispatch(FakeMCP({"frozen_tool": Frozen()})), 0)
+        self.assertTrue(any("left 1 tool" in line and "frozen_tool" in line for line in logs.output),
+                        logs.output)
+
+
 class ThreadedToolDispatchTest(unittest.TestCase):
     def test_wraps_sync_tools_and_skips_async(self):
         sync_tool = FakeTool(lambda **kw: {"ok": True}, is_async=False, name="sync")
