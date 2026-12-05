@@ -2,6 +2,23 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.17 — Plugin icon and listing contact
+
+For #412.
+
+### Added
+
+- **The Claude plugin has an icon.** `plugins/davinci-resolve-mcp/.claude-plugin/icon.png` (1024 px, with its `icon.svg` source) is a white node-graph glyph on a blue tile, and `plugin.json` points at it. The marketplace keeps the icon from the first submission, so it is in place before the plugin is listed.
+
+### Changed
+
+- **The plugin manifests list samuel@bradfordoperations.com as the contact**, in `.claude-plugin/marketplace.json` and both `plugin.json` files. The README and npm author lines are unchanged.
+
+### Validation
+
+- `claude plugin validate` passes; the missing-icon warning is gone (the remaining warning is the deliberately omitted `version`). Full Python suite passes.
+- No Resolve behavior changed (plugin packaging only); live test not required.
+
 ## What's New in v5.7.16 — DRX parse no longer crashes the server on large grades
 
 From #417. Thanks to @tgrushka.
