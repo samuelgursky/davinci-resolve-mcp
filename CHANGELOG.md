@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.8.2 — The server says when tools cannot be moved off the event loop
+
+### Fixed
+
+- **A mismatch with the MCP SDK is reported instead of ignored.** At startup the server rewrites each synchronous tool so its body runs in a worker thread; otherwise one slow Resolve call (or the up-to-60-second launch wait) freezes the connection, including the read loop. That rewrite reaches into private attributes of the SDK's tool objects, and when they were not the expected shape it returned without a word and left every tool running inline. `requirements.txt` allows any `mcp` 1.x, so an SDK minor could cause that with no change here. An unknown shape, or any tool left unwrapped, is now written to the server log and to stderr with the installed SDK version.
+- **A tool that could only be half-rewritten is put back.** If the function was replaced and the SDK then refused the matching flag, the tool was left as an async function the SDK believed was sync, and would have returned an un-awaited coroutine.
+
+### Validation
+
+- The tests now run the rewrite against a real `FastMCP` from the installed SDK (1.30.0 here; CI installs the newest 1.x) and check a rewritten tool runs off the event-loop thread, with the same call on an unrewritten tool as the control. They also check both servers register tools of the shape the rewrite needs. Full Python suite passes.
+- This reports a mismatch; it does not prevent one. Nothing stops an install from resolving a later SDK that does not fit.
+- No Resolve behavior changed; live test not required.
+
 ## What's New in v5.8.1 — npm publish waits for the full CI run
 
 ### Changed
