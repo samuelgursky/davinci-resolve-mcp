@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.20 — Installs are checked from the packed tarball
+
+### Added
+
+- **`scripts/packed_install_smoke.py` installs from the npm tarball and checks the result.** It runs `npm pack`, unpacks the tarball, runs the packed launcher's `sync` into a temporary root, and then checks from that root alone: the knowledge corpus is whole and serves a workflow skill, the topic count matches the checkout's (less the two maintainer-only skills), `requirements.txt` arrived and still requires `pyaaf2`, and the advanced server answers `initialize` and `tools/list` with nothing but JSON on stdout. `--no-deps` skips the Node dependency install and the handshake so it can run offline.
+- **It runs in CI and in the publish workflow, before `npm publish`.** Every earlier install check started from a checkout, where a file missing from `package.json` `files` still exists; that is how v5.7.18 and earlier shipped without the workflow skills. The release process lists it with the other pre-tag checks.
+
+### Validation
+
+- Run against the v5.7.18 tarball, the script fails on the missing skills and `requirements.txt`; on this tree it passes with 39 topics, 12 workflow skills and 18 advanced tools. Its tests remove the skills directory, one skill, and `requirements.txt` from an unpacked package in turn and assert each is reported. Full Python suite passes.
+- No Resolve behavior changed (a test script and workflow steps only); live test not required.
+
 ## What's New in v5.7.19 — The npm package ships the workflow skills and Python requirements
 
 ### Fixed
