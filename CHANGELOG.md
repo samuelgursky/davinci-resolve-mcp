@@ -2,6 +2,32 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.8.0 — The launcher updates the managed install only when it has to
+
+### Changed
+
+- **Launching no longer re-copies the managed install every time.** `server`, `setup`, `control-panel` and `batch` each deleted and re-copied the whole install before running, with no version check and no lock. The launcher now reads the installed version from its marker and copies on first use, on an upgrade, after an update that did not finish, when a shipped top-level item is missing, when the marker's version cannot be read or is not exactly this one, and always from a git checkout (its files change without its version changing). Launching at the installed version copies nothing.
+- **A launcher older than the install runs the newer install and leaves it alone.** A plugin pins the release it launches, so an older pinned launcher used to write its files over a newer install on every start. It now keeps the newer install, runs it, and says so on stderr. `npx davinci-resolve-mcp@<version> sync --force` is the way to put an older version back. Versions are compared in semver order, so a release candidate is older than its final.
+- **`doctor` does not rewrite an existing install.** It diagnoses, and used to replace the tree under a server that might be running from it. It now says when the installed version differs from the launcher's and when the last update did not finish. From a git checkout it still syncs first, since there the point is to check the code being worked on.
+- **`sync` is still the repair command**, and re-copies at the same version. `sync --if-needed` applies the rule a server launch uses.
+
+### Fixed
+
+- **Two clients starting together no longer break the install.** Updates run under a lock file, one launcher at a time; the others wait and then find the work done. Each item is copied beside its destination and renamed into place, with a copy-in-place fallback where a rename is refused; this is per item, not one atomic step for the whole install. The advanced server's provisioned `node_modules` is never moved. A lock whose holder has died, or has not confirmed it is alive for 90 seconds, is taken over; a launcher that finds its lock taken stops instead of carrying on, and releases a lock only if it still holds it.
+- **A first launch interrupted before its marker was written is recoverable.** The next launcher used to refuse the directory as "non-managed".
+
+### Added
+
+- `DAVINCI_RESOLVE_MCP_SYNC_COPY_ONLY=1` updates by copying in place instead of renaming, for filesystems where directory renames misbehave.
+
+### Validation
+
+- Six launchers started at once against one install, 50 rounds, on a 400-file stand-in package: the v5.7.20 launcher left a broken install in all 50 rounds (249 of 300 launches failed); this one in none.
+- 29 new launcher tests, covering each rule above, a lock lost part-way, an update that cannot write (provisioned dependencies survive and the next launch repairs it), and eight launchers meeting one abandoned lock. 10 of the first 14 written fail against the v5.7.20 launcher. Full Python suite passes.
+- Not covered: Windows rename behaviour beyond what CI runs, and the branch that falls back to copying after a rename is refused (the copy-only switch runs the same copy without the failed rename before it). From a git checkout several clients starting together still re-copy one after another.
+- Launchers from v5.7.20 and earlier know none of this: one of them sharing the directory still overwrites it on every start.
+- No Resolve behavior changed (the npm launcher only); live test not required.
+
 ## What's New in v5.7.20 — Installs are checked from the packed tarball
 
 ### Added
