@@ -153,7 +153,8 @@ npx davinci-resolve-mcp setup --clients all   # Configure all clients
 npx davinci-resolve-mcp doctor                # Dry-run environment/config check
 npx davinci-resolve-mcp server                # Launch the managed MCP server
 npx davinci-resolve-mcp control-panel         # Launch the local control panel
-npx davinci-resolve-mcp sync                  # Refresh the managed install only
+npx davinci-resolve-mcp sync                  # Re-copy the managed install (repair)
+npx davinci-resolve-mcp sync --force          # Also replace a newer install with this version
 
 python install.py                              # Interactive mode
 python install.py --clients all                # Configure all clients
@@ -162,6 +163,20 @@ python install.py --clients manual             # Just print the config
 python install.py --dry-run --clients all      # Preview without writing
 python install.py --no-venv --clients cursor   # Skip venv creation
 ```
+
+The `npx` commands run from a managed copy of the package. A launcher copies
+itself into that directory only when it has to: on first use, when it is newer
+than what is installed, when the last update did not finish, or when something
+that version ships is missing. Launching at the installed version copies
+nothing, and two clients starting together take turns. A git checkout is the
+exception and copies on every launch, since its files change without its
+version changing.
+A launcher **older** than the install (a plugin pins its version) leaves the
+newer install in place and runs it, saying so on stderr; `sync --force` is the
+way to put the older version back. `doctor` reports on the install as it is and
+does not update it (from a git checkout it syncs first). `sync --if-needed`
+applies the rule a server launch uses, and `DAVINCI_RESOLVE_MCP_SYNC_COPY_ONLY=1`
+updates by copying in place on filesystems where directory renames misbehave.
 
 ### Server Modes
 

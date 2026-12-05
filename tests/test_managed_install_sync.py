@@ -135,9 +135,9 @@ class ManagedSyncTest(unittest.TestCase):
         self.assertFalse((self.root / "resolve-advanced" / "node_modules").exists())
 
     def test_resync_preserves_provisioned_dependencies(self):
-        # Every command syncs before it runs. If the sync cleared this
-        # directory, provisioned deps would be destroyed on the next launch
-        # and the server would be unbootable again. Its own root, so the
+        # A sync replaces the tree this directory lives in. If it took the
+        # directory with it, provisioned deps would be gone after the next
+        # update and nothing on the server path installs them again. Its own root, so the
         # sentinel does not leak into the sibling tests' shared install.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "managed"
@@ -152,6 +152,469 @@ class ManagedSyncTest(unittest.TestCase):
             # ...and the tree itself is still refreshed around it.
             self.assertTrue(
                 (root / "resolve-advanced" / "server" / "index.mjs").is_file())
+
+
+def _make_package(parent, version):
+    """A stand-in for an installed npm package: the real launcher, no `.git`.
+
+    The launcher treats a git checkout as always out of date (its files change
+    without its version changing), so the version rules can only be exercised
+    from a package directory. SYNC_ITEMS entries with no source are skipped, so
+    the launcher, a manifest, and the two files that mark an install are enough.
+    """
+    package = Path(parent) / f"package-{version}"
+    (package / "bin").mkdir(parents=True)
+    (package / "src").mkdir()
+    shutil.copy2(BOOTSTRAP, package / "bin" / BOOTSTRAP.name)
+    (package / "package.json").write_text(
+        json.dumps({"name": "davinci-resolve-mcp", "version": version}), encoding="utf-8")
+    (package / "install.py").write_text("print('stub install.py')\n", encoding="utf-8")
+    (package / "src" / "server.py").write_text(f"VERSION = {version!r}\n", encoding="utf-8")
+    return package
+
+
+@requires_node
+class SyncDecisionTest(unittest.TestCase):
+    """When a launcher copies the managed install, and when it leaves it alone."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.root = self.tmp / "managed"
+        self.addCleanup(self._tmp.cleanup)
+
+    def run_launcher(self, package, *args, env=None):
+        full_env = dict(os.environ)
+        full_env["DAVINCI_RESOLVE_MCP_INSTALL_ROOT"] = str(self.root)
+        full_env.update(env or {})
+        return subprocess.run(
+            [NODE, str(package / "bin" / BOOTSTRAP.name), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=full_env, timeout=120, check=False)
+
+    def marker(self):
+        return json.loads((self.root / ".davinci-resolve-mcp-managed.json").read_text(encoding="utf-8"))
+
+    def installed_version(self):
+        return (self.root / "src" / "server.py").read_text(encoding="utf-8").strip()
+
+    def plant_sentinel(self):
+        # A file only a re-copy removes: the tree is swapped whole.
+        sentinel = self.root / "src" / "SENTINEL"
+        sentinel.write_text("left by the test", encoding="utf-8")
+        return sentinel
+
+    def test_first_sync_records_a_finished_install(self):
+        proc = self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps", "--if-needed")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.marker()["version"], "1.0.0")
+        self.assertIs(self.marker()["complete"], True)
+
+    def test_the_same_version_is_not_copied_again(self):
+        package = _make_package(self.tmp, "1.0.0")
+        self.run_launcher(package, "sync", "--no-deps")
+        sentinel = self.plant_sentinel()
+        self.run_launcher(package, "sync", "--no-deps", "--if-needed")
+        self.assertTrue(sentinel.exists(), "a launch at the installed version re-copied the install")
+
+    def test_plain_sync_is_still_a_repair(self):
+        package = _make_package(self.tmp, "1.0.0")
+        self.run_launcher(package, "sync", "--no-deps")
+        sentinel = self.plant_sentinel()
+        self.run_launcher(package, "sync", "--no-deps")
+        self.assertFalse(sentinel.exists(), "`sync` no longer repairs an install at the same version")
+
+    def test_a_newer_launcher_upgrades(self):
+        self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps")
+        sentinel = self.plant_sentinel()
+        self.run_launcher(_make_package(self.tmp, "1.1.0"), "sync", "--no-deps", "--if-needed")
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(self.marker()["version"], "1.1.0")
+        self.assertEqual(self.installed_version(), "VERSION = '1.1.0'")
+
+    def test_an_older_launcher_keeps_the_newer_install(self):
+        self.run_launcher(_make_package(self.tmp, "2.0.0"), "sync", "--no-deps")
+        sentinel = self.plant_sentinel()
+        older = _make_package(self.tmp, "1.0.0")
+        for args in (("sync", "--no-deps", "--if-needed"), ("sync", "--no-deps")):
+            with self.subTest(args=args):
+                proc = self.run_launcher(older, *args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(sentinel.exists(), "an older launcher overwrote a newer install")
+                self.assertEqual(self.marker()["version"], "2.0.0")
+                self.assertIn("newer than this launcher", proc.stderr)
+                # stdout is the JSON-RPC channel on the server path.
+                self.assertNotIn("newer than this launcher", proc.stdout)
+
+    def test_force_is_the_way_to_downgrade(self):
+        self.run_launcher(_make_package(self.tmp, "2.0.0"), "sync", "--no-deps")
+        self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps", "--force")
+        self.assertEqual(self.marker()["version"], "1.0.0")
+        self.assertEqual(self.installed_version(), "VERSION = '1.0.0'")
+
+    def test_an_unfinished_sync_is_redone_even_when_it_was_newer(self):
+        self.run_launcher(_make_package(self.tmp, "2.0.0"), "sync", "--no-deps")
+        marker_path = self.root / ".davinci-resolve-mcp-managed.json"
+        marker = self.marker()
+        marker["complete"] = False
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps", "--if-needed")
+        self.assertEqual(self.marker()["version"], "1.0.0")
+        self.assertIs(self.marker()["complete"], True)
+
+    def test_a_marker_from_before_this_field_is_synced_once(self):
+        package = _make_package(self.tmp, "1.0.0")
+        self.run_launcher(package, "sync", "--no-deps")
+        marker_path = self.root / ".davinci-resolve-mcp-managed.json"
+        marker = self.marker()
+        del marker["complete"]
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        sentinel = self.plant_sentinel()
+        self.run_launcher(package, "sync", "--no-deps", "--if-needed")
+        self.assertFalse(sentinel.exists())
+        self.assertIs(self.marker()["complete"], True)
+
+    def test_a_live_lock_is_waited_for_then_reported(self):
+        self.root.mkdir()
+        lock = self.root / ".davinci-resolve-mcp-sync.lock"
+        import time
+        # This test process is alive for the whole run, so the lock is live.
+        lock.write_text(json.dumps({"pid": os.getpid(), "startedAt": int(time.time() * 1000)}),
+                        encoding="utf-8")
+        (self.root / ".davinci-resolve-mcp-managed.json").write_text("{}", encoding="utf-8")
+        proc = self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps",
+                                 env={"DAVINCI_RESOLVE_MCP_SYNC_LOCK_WAIT_MS": "400"})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("still updating", proc.stderr)
+        self.assertFalse((self.root / "src").exists(), "the launcher copied without holding the lock")
+        self.assertTrue(lock.exists(), "the launcher removed a lock it did not own")
+
+    def test_a_dead_holders_lock_is_taken_over(self):
+        self.root.mkdir()
+        lock = self.root / ".davinci-resolve-mcp-sync.lock"
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        import time
+        lock.write_text(json.dumps({"pid": dead.pid, "startedAt": int(time.time() * 1000)}),
+                        encoding="utf-8")
+        (self.root / ".davinci-resolve-mcp-managed.json").write_text("{}", encoding="utf-8")
+        proc = self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIs(self.marker()["complete"], True)
+        self.assertFalse(lock.exists())
+
+    def test_a_root_holding_only_a_lock_is_still_ours(self):
+        # The lock exists before the marker does. A second first-launch, or the
+        # launch after a crash in that window, must not be told the directory
+        # belongs to someone else.
+        self.root.mkdir()
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        (self.root / ".davinci-resolve-mcp-sync.lock").write_text(
+            json.dumps({"pid": dead.pid, "startedAt": 0}), encoding="utf-8")
+        (self.root / ".sync-staging-999").mkdir()
+        proc = self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps", "--if-needed")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("non-managed", proc.stderr)
+        self.assertIs(self.marker()["complete"], True)
+
+    def test_a_directory_that_is_not_an_install_is_still_refused(self):
+        self.root.mkdir()
+        (self.root / "somebody-elses-file.txt").write_text("not ours", encoding="utf-8")
+        proc = self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("non-managed", proc.stderr)
+        self.assertTrue((self.root / "somebody-elses-file.txt").exists())
+
+    def test_a_prerelease_and_its_final_are_not_the_same_install(self):
+        self.run_launcher(_make_package(self.tmp, "1.0.0-rc.1"), "sync", "--no-deps")
+        sentinel = self.plant_sentinel()
+        self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps", "--if-needed")
+        self.assertFalse(sentinel.exists(), "a final release did not replace its release candidate")
+        self.assertEqual(self.marker()["version"], "1.0.0")
+
+    def test_a_release_candidate_launcher_keeps_the_final(self):
+        # If these two compared as "different, so replace", a launcher of each
+        # would overwrite the other's install on every start.
+        self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps")
+        sentinel = self.plant_sentinel()
+        proc = self.run_launcher(_make_package(self.tmp, "1.0.0-rc.2"), "sync", "--no-deps", "--if-needed")
+        self.assertTrue(sentinel.exists(), "a release candidate replaced its own final release")
+        self.assertEqual(self.marker()["version"], "1.0.0")
+        self.assertIn("newer than this launcher", proc.stderr)
+
+    def test_release_candidates_are_ordered(self):
+        rc2 = _make_package(self.tmp, "1.0.0-rc.2")
+        self.run_launcher(rc2, "sync", "--no-deps")
+        self.run_launcher(_make_package(self.tmp, "1.0.0-rc.10"), "sync", "--no-deps", "--if-needed")
+        self.assertEqual(self.marker()["version"], "1.0.0-rc.10", "rc.10 was not treated as newer than rc.2")
+        self.run_launcher(rc2, "sync", "--no-deps", "--if-needed")
+        self.assertEqual(self.marker()["version"], "1.0.0-rc.10")
+
+    def _bulky(self, version, files=2500):
+        package = _make_package(self.tmp, version)
+        bulk = package / "src" / "bulk"
+        bulk.mkdir()
+        for index in range(files):
+            (bulk / f"module_{index}.py").write_text("x = 1\n" * 40, encoding="utf-8")
+        return package
+
+    def test_a_launcher_that_loses_the_lock_stops(self):
+        # A holder whose lock is taken mid-copy (a laptop that slept) must not
+        # carry on installing over the new holder, and must not release or
+        # remove a lock that is no longer its own.
+        import time
+        package = self._bulky("1.0.0")
+        env = dict(os.environ)
+        env["DAVINCI_RESOLVE_MCP_INSTALL_ROOT"] = str(self.root)
+        proc = subprocess.Popen([NODE, str(package / "bin" / BOOTSTRAP.name), "sync", "--no-deps"],
+                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        lock = self.root / ".davinci-resolve-mcp-sync.lock"
+        deadline = time.time() + 30
+        while not lock.exists() and proc.poll() is None and time.time() < deadline:
+            time.sleep(0.002)
+        foreign = json.dumps({"pid": os.getpid(), "startedAt": int(time.time() * 1000),
+                              "token": "held-by-the-test"})
+        try:
+            lock.write_text(foreign, encoding="utf-8")
+        except OSError:
+            pass
+        _, stderr = proc.communicate(timeout=120)
+        if proc.returncode == 0:
+            self.skipTest("the sync finished before the lock could be replaced")
+        self.assertIn("lost the update lock", stderr.decode("utf-8", "replace"))
+        self.assertEqual(lock.read_text(encoding="utf-8"), foreign,
+                         "the launcher removed or rewrote a lock it no longer held")
+        self.assertIsNot(self.marker().get("complete"), True)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions and a non-root user")
+    def test_a_failed_update_keeps_provisioned_dependencies_and_heals(self):
+        # Make the swap inside resolve-advanced impossible. The update fails; the
+        # dependencies nothing on the server path would reinstall are still
+        # there; the install is marked unfinished; the next launch repairs it.
+        self.run_launcher(self._advanced_package("1.0.0"), "sync", "--no-deps")
+        provisioned = self._provision()
+        advanced = self.root / "resolve-advanced"
+        newer = self._advanced_package("1.1.0")
+        advanced.chmod(0o555)
+        try:
+            failed = self.run_launcher(newer, "sync", "--no-deps", "--if-needed")
+        finally:
+            advanced.chmod(0o755)
+        self.assertNotEqual(failed.returncode, 0, "an update that could not write reported success")
+        self.assertTrue(provisioned.is_file(), "a failed update lost provisioned Node dependencies")
+        self.assertIsNot(self.marker().get("complete"), True)
+        self.assertEqual([entry.name for entry in self.root.iterdir() if entry.name.startswith(".sync-")], [])
+
+        healed = self.run_launcher(newer, "sync", "--no-deps", "--if-needed")
+        self.assertEqual(healed.returncode, 0, healed.stderr)
+        self.assertTrue(provisioned.is_file())
+        self.assertIs(self.marker()["complete"], True)
+        self.assertEqual((advanced / "server" / "index.mjs").read_text(encoding="utf-8").strip(), "// 1.1.0")
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions and a non-root user")
+    def test_an_unwritable_root_fails_at_once(self):
+        import time
+        self.root.mkdir()
+        (self.root / ".davinci-resolve-mcp-managed.json").write_text("{}", encoding="utf-8")
+        self.root.chmod(0o555)
+        try:
+            started = time.time()
+            proc = self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps")
+            elapsed = time.time() - started
+        finally:
+            self.root.chmod(0o755)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertLess(elapsed, 15, "the launcher spun waiting on a lock it could never create")
+
+    def test_many_launchers_meeting_a_dead_lock_leave_a_whole_install(self):
+        # All of them judge the same lock abandoned at the same moment. If two
+        # could take it, one would clear the other's scratch directory mid-copy.
+        import time
+        package = self._bulky("1.0.0", files=400)
+        env = dict(os.environ)
+        env["DAVINCI_RESOLVE_MCP_INSTALL_ROOT"] = str(self.root)
+        command = [NODE, str(package / "bin" / BOOTSTRAP.name), "sync", "--no-deps"]
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        for _ in range(4):
+            self.root.mkdir(exist_ok=True)
+            (self.root / ".davinci-resolve-mcp-sync.lock").write_text(
+                json.dumps({"pid": dead.pid, "startedAt": int(time.time() * 1000), "token": "dead"}),
+                encoding="utf-8")
+            running = [subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE) for _ in range(8)]
+            failures = []
+            for proc in running:
+                _, stderr = proc.communicate(timeout=180)
+                if proc.returncode != 0:
+                    failures.append(stderr.decode("utf-8", "replace")[-300:])
+            self.assertEqual(failures, [])
+            self.assertEqual(len(list((self.root / "src" / "bulk").iterdir())), 400)
+            self.assertIs(self.marker()["complete"], True)
+
+    def test_launchers_starting_together_on_a_fresh_root_copy_once(self):
+        # The server path: everyone but the first waits, then finds it done.
+        package = self._bulky("1.0.0", files=400)
+        env = dict(os.environ)
+        env["DAVINCI_RESOLVE_MCP_INSTALL_ROOT"] = str(self.root)
+        command = [NODE, str(package / "bin" / BOOTSTRAP.name), "sync", "--no-deps", "--if-needed"]
+        running = [subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE) for _ in range(6)]
+        failures = []
+        for proc in running:
+            _, stderr = proc.communicate(timeout=180)
+            if proc.returncode != 0:
+                failures.append(stderr.decode("utf-8", "replace")[-300:])
+        self.assertEqual(failures, [])
+        self.assertEqual(len(list((self.root / "src" / "bulk").iterdir())), 400)
+        self.assertIs(self.marker()["complete"], True)
+
+    def test_an_install_missing_a_shipped_item_is_healed(self):
+        package = _make_package(self.tmp, "1.0.0")
+        (package / "docs").mkdir()
+        (package / "docs" / "guide.md").write_text("# guide\n", encoding="utf-8")
+        self.run_launcher(package, "sync", "--no-deps")
+        shutil.rmtree(self.root / "docs")
+        self.run_launcher(package, "sync", "--no-deps", "--if-needed")
+        self.assertTrue((self.root / "docs" / "guide.md").is_file(),
+                        "a same-version install missing a shipped directory was left as it was")
+
+    def _advanced_package(self, version):
+        package = _make_package(self.tmp, version)
+        server = package / "resolve-advanced" / "server"
+        server.mkdir(parents=True)
+        (server / "index.mjs").write_text(f"// {version}\n", encoding="utf-8")
+        (package / "resolve-advanced" / "package.json").write_text("{}", encoding="utf-8")
+        return package
+
+    def _provision(self):
+        modules = self.root / "resolve-advanced" / "node_modules" / "sentinel-pkg"
+        modules.mkdir(parents=True)
+        (modules / "package.json").write_text('{"name":"sentinel-pkg"}', encoding="utf-8")
+        return modules / "package.json"
+
+    def test_an_upgrade_replaces_the_tree_around_provisioned_dependencies(self):
+        self.run_launcher(self._advanced_package("1.0.0"), "sync", "--no-deps")
+        provisioned = self._provision()
+        stale = self.root / "resolve-advanced" / "removed-in-1.1.txt"
+        stale.write_text("old", encoding="utf-8")
+        self.run_launcher(self._advanced_package("1.1.0"), "sync", "--no-deps", "--if-needed")
+        self.assertTrue(provisioned.is_file(), "the upgrade lost provisioned Node dependencies")
+        self.assertEqual((self.root / "resolve-advanced" / "server" / "index.mjs")
+                         .read_text(encoding="utf-8").strip(), "// 1.1.0")
+        self.assertFalse(stale.exists(), "a file the new version no longer ships was left behind")
+
+    def test_the_copy_only_path_gives_the_same_result(self):
+        # What the launcher falls back to when a rename is refused (Windows
+        # will not move a directory with an open file in it).
+        copy_only = {"DAVINCI_RESOLVE_MCP_SYNC_COPY_ONLY": "1"}
+        self.run_launcher(self._advanced_package("1.0.0"), "sync", "--no-deps", env=copy_only)
+        provisioned = self._provision()
+        sentinel = self.plant_sentinel()
+        proc = self.run_launcher(self._advanced_package("1.1.0"), "sync", "--no-deps", "--if-needed",
+                                 env=copy_only)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(provisioned.is_file())
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(self.installed_version(), "VERSION = '1.1.0'")
+        self.assertIs(self.marker()["complete"], True)
+
+    def test_the_server_path_keeps_stdout_for_the_protocol(self):
+        # `server` runs the installed src/server.py. The stub prints one line;
+        # anything else on stdout would be read by a client as JSON-RPC.
+        newer = _make_package(self.tmp, "2.0.0")
+        (newer / "src" / "server.py").write_text("print('{\"from\": \"2.0.0\"}')\n", encoding="utf-8")
+        self.run_launcher(newer, "sync", "--no-deps")
+        proc = self.run_launcher(_make_package(self.tmp, "1.0.0"), "server",
+                                 env={"DAVINCI_RESOLVE_MCP_PYTHON": sys.executable})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), '{"from": "2.0.0"}')
+        self.assertIn("newer than this launcher", proc.stderr)
+
+    def test_a_sync_leaves_no_scratch_directories(self):
+        self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps")
+        leftovers = [entry.name for entry in self.root.iterdir()
+                     if entry.name.startswith(".sync-") or entry.name.endswith(".lock")]
+        self.assertEqual(leftovers, [])
+
+    def test_doctor_does_not_rewrite_an_existing_install(self):
+        self.run_launcher(_make_package(self.tmp, "1.0.0"), "sync", "--no-deps")
+        sentinel = self.plant_sentinel()
+        proc = self.run_launcher(_make_package(self.tmp, "1.1.0"), "doctor",
+                                 env={"DAVINCI_RESOLVE_MCP_PYTHON": sys.executable})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(sentinel.exists(), "doctor replaced the install it was asked to diagnose")
+        self.assertEqual(self.marker()["version"], "1.0.0")
+        self.assertIn("does not update it", proc.stdout)
+
+    def test_simultaneous_launchers_leave_a_whole_install(self):
+        package = _make_package(self.tmp, "1.0.0")
+        # Enough files that a copy takes long enough to overlap another.
+        bulk = package / "src" / "bulk"
+        bulk.mkdir()
+        for index in range(400):
+            (bulk / f"module_{index}.py").write_text("x = 1\n" * 50, encoding="utf-8")
+        env = dict(os.environ)
+        env["DAVINCI_RESOLVE_MCP_INSTALL_ROOT"] = str(self.root)
+        command = [NODE, str(package / "bin" / BOOTSTRAP.name), "sync", "--no-deps"]
+        for _ in range(3):
+            running = [subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE) for _ in range(6)]
+            failures = []
+            for proc in running:
+                _, stderr = proc.communicate(timeout=120)
+                if proc.returncode != 0:
+                    failures.append(stderr.decode("utf-8", "replace")[-300:])
+            self.assertEqual(failures, [])
+            self.assertEqual(len(list((self.root / "src" / "bulk").iterdir())), 400)
+            self.assertIs(self.marker()["complete"], True)
+
+
+@requires_node
+class CheckoutAlwaysSyncsTest(unittest.TestCase):
+    """A development checkout is re-copied on every launch, version or not."""
+
+    def setUp(self):
+        if not (PROJECT_ROOT / ".git").exists():
+            self.skipTest("not a git checkout (an exported tree is treated as a package)")
+
+    def _launch(self, root):
+        env = dict(os.environ)
+        env["DAVINCI_RESOLVE_MCP_INSTALL_ROOT"] = str(root)
+        proc = subprocess.run([NODE, str(BOOTSTRAP), "sync", "--no-deps", "--if-needed"],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env=env, timeout=300, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_an_edited_checkout_reaches_the_managed_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "managed"
+            self._launch(root)
+            sentinel = root / "src" / "SENTINEL"
+            sentinel.write_text("left by the test", encoding="utf-8")
+            self._launch(root)
+            self.assertFalse(
+                sentinel.exists(),
+                "a launch from a git checkout skipped the copy because the version matched")
+
+    def test_a_checkout_behind_the_installed_version_still_runs_its_own_code(self):
+        # An old branch or a bisect: the developer's tree, not the newer install.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "managed"
+            self._launch(root)
+            marker_path = root / ".davinci-resolve-mcp-managed.json"
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            marker["version"] = "999.0.0"
+            marker_path.write_text(json.dumps(marker), encoding="utf-8")
+            sentinel = root / "src" / "SENTINEL"
+            sentinel.write_text("left by the test", encoding="utf-8")
+            self._launch(root)
+            self.assertFalse(sentinel.exists())
+            self.assertNotEqual(
+                json.loads(marker_path.read_text(encoding="utf-8"))["version"], "999.0.0")
 
 
 class PackedFileListTest(unittest.TestCase):

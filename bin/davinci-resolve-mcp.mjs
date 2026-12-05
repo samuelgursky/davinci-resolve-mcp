@@ -10,6 +10,19 @@ const APP_NAME = "davinci-resolve-mcp";
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VERSION = readPackageVersion();
 const MANAGED_MARKER = ".davinci-resolve-mcp-managed.json";
+const SYNC_LOCK = ".davinci-resolve-mcp-sync.lock";
+// A lock older than this is treated as abandoned even if its pid is alive (pids
+// are reused). A full sync is a few seconds of local copying.
+const SYNC_LOCK_STALE_MS = 90 * 1000;
+// Longer than the stale threshold, so a lock whose dead holder's pid has been
+// reused by an unrelated live process is still taken over inside one wait.
+const SYNC_LOCK_WAIT_MS = envMilliseconds("DAVINCI_RESOLVE_MCP_SYNC_LOCK_WAIT_MS", 120 * 1000);
+// Set to 1 to replace items by clearing and copying in place instead of
+// renaming a staged copy in. Slower and not swap-like; for filesystems where
+// directory renames misbehave. The rename path also falls back to this by
+// itself when a rename is refused.
+const SYNC_COPY_ONLY = process.env.DAVINCI_RESOLVE_MCP_SYNC_COPY_ONLY === "1";
+const LOCK_TOKEN = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 // The only hard Python floor is the MCP SDK: mcp[cli] requires 3.10+.
 // We do NOT cap the upper bound. Resolve's scripting bridge (fusionscript)
@@ -49,6 +62,11 @@ const SYNC_ITEMS = [
   "package.json",
 ];
 
+function envMilliseconds(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
 function readPackageVersion() {
   const packageJsonPath = path.join(PACKAGE_ROOT, "package.json");
   const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
@@ -64,7 +82,7 @@ Usage:
   davinci-resolve-mcp server [server.py options]
   davinci-resolve-mcp control-panel [control panel options]
   davinci-resolve-mcp batch <plan|run|status|list|resume|cancel> [options]
-  davinci-resolve-mcp sync [--no-deps]
+  davinci-resolve-mcp sync [--no-deps] [--if-needed] [--force]
   davinci-resolve-mcp --version
   davinci-resolve-mcp --help
 
@@ -74,13 +92,16 @@ Examples:
   npx davinci-resolve-mcp doctor
   npx davinci-resolve-mcp batch run /path/to/footage --depth standard
   npx davinci-resolve-mcp batch run /path/to/footage --json > progress.log
-  npx davinci-resolve-mcp sync            # refresh the managed install only
+  npx davinci-resolve-mcp sync            # re-copy the managed install (repair)
+  npx davinci-resolve-mcp sync --force    # also replace a NEWER install with this version
 
 Environment:
   DAVINCI_RESOLVE_MCP_INSTALL_ROOT   Override the managed install directory.
   DAVINCI_RESOLVE_MCP_PYTHON         Python executable to use (3.10+). Set this to
                                      pin a specific interpreter, e.g. python3.12.
   PYTHON                             Fallback Python executable to use.
+  DAVINCI_RESOLVE_MCP_SYNC_COPY_ONLY Set to 1 to update the managed install by copying
+                                     in place instead of renaming a staged copy in.
 `;
 }
 
@@ -130,7 +151,12 @@ function validateManagedRoot(root) {
     return;
   }
 
-  const entries = fs.readdirSync(root).filter((entry) => entry !== ".DS_Store");
+  // The lock is created before the marker, so on a first launch a second
+  // launcher (or the next one after a crash) finds a root holding only the
+  // sync's own scratch entries. That is ours, not somebody else's directory.
+  const entries = fs.readdirSync(root).filter((entry) =>
+    entry !== ".DS_Store" && entry !== SYNC_LOCK && !entry.startsWith(SYNC_LOCK) &&
+    !entry.startsWith(".sync-staging-") && !entry.startsWith(".sync-retired-"));
   if (entries.length === 0) {
     return;
   }
@@ -154,37 +180,6 @@ const SYNC_PRESERVE = {
   "resolve-advanced": ["node_modules"],
 };
 
-function clearDestination(destination, preserve) {
-  if (!preserve.length || !fs.existsSync(destination)) {
-    fs.rmSync(destination, { recursive: true, force: true });
-    return;
-  }
-  const keep = new Set(preserve);
-  for (const entry of fs.readdirSync(destination)) {
-    if (keep.has(entry)) {
-      continue;
-    }
-    fs.rmSync(path.join(destination, entry), { recursive: true, force: true });
-  }
-}
-
-function copyItem(name, destinationRoot) {
-  const source = path.join(PACKAGE_ROOT, name);
-  if (!fs.existsSync(source)) {
-    return;
-  }
-
-  const destination = path.join(destinationRoot, name);
-  clearDestination(destination, SYNC_PRESERVE[name] || []);
-  fs.cpSync(source, destination, {
-    recursive: true,
-    errorOnExist: false,
-    force: true,
-    preserveTimestamps: true,
-    filter: (sourcePath) => shouldSyncPath(sourcePath),
-  });
-}
-
 function shouldSyncPath(sourcePath) {
   const basename = path.basename(sourcePath);
   if (basename === "__pycache__" || basename === ".DS_Store") {
@@ -203,22 +198,470 @@ function shouldSyncPath(sourcePath) {
   return true;
 }
 
-function syncManagedInstall(root) {
+// ─── Managed-install sync ───────────────────────────────────────────────────
+//
+// Every command used to delete and re-copy the whole managed install before it
+// ran. Three things went wrong with that:
+//
+//   - Two clients starting together each removed `src/` while the other was
+//     importing from it.
+//   - `doctor`, which only diagnoses, replaced the tree under a running server,
+//     whose later lazy imports then loaded another version's files.
+//   - A launcher pinned to an older release (a plugin pins its version) wrote
+//     its older files over a newer install every time it started.
+//
+// So the sync is now decided, locked, and swapped in:
+//
+//   - decided: the marker records the installed version. Same version and a
+//     finished sync means there is nothing to do. A newer install is kept and
+//     run; only `sync --force` replaces it with an older one.
+//   - locked: one launcher copies at a time. The others wait, then find the
+//     work already done.
+//   - swapped in: each item is copied beside its destination and renamed into
+//     place, so no reader meets a half-copied file. It is not one atomic step
+//     for the whole install: a path is absent for the instant between its two
+//     renames, items change one after another, and resolve-advanced changes
+//     child by child around its node_modules.
+
+function readMarker(root) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(root, MANAGED_MARKER), "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeMarker(root, complete) {
+  fs.writeFileSync(
+    path.join(root, MANAGED_MARKER),
+    `${JSON.stringify({ name: APP_NAME, version: VERSION, managed: true, complete, updatedAt: new Date().toISOString() }, null, 2)}\n`,
+    "utf8"
+  );
+}
+
+function parseVersion(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(value || ""));
+  if (!match) {
+    return null;
+  }
+  return {
+    core: [Number(match[1]), Number(match[2]), Number(match[3])],
+    pre: match[4] ? match[4].split(".") : null,
+  };
+}
+
+/**
+ * -1, 0 or 1 in semver order; null when either side is not an x.y.z version.
+ *
+ * Prereleases are ordered, and below their final: treating 5.8.0-rc.1 and
+ * 5.8.0 as equal-but-different would make a launcher of each replace the
+ * other's install on every start.
+ */
+function compareVersions(left, right) {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  if (!a || !b) {
+    return null;
+  }
+  for (let i = 0; i < 3; i += 1) {
+    if (a.core[i] !== b.core[i]) {
+      return a.core[i] < b.core[i] ? -1 : 1;
+    }
+  }
+  if (!a.pre || !b.pre) {
+    return a.pre ? -1 : b.pre ? 1 : 0;
+  }
+  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i += 1) {
+    const x = a.pre[i];
+    const y = b.pre[i];
+    if (x === undefined || y === undefined) {
+      return x === undefined ? -1 : 1;
+    }
+    if (x === y) {
+      continue;
+    }
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn) {
+      return Number(x) < Number(y) ? -1 : 1;
+    }
+    if (xn !== yn) {
+      return xn ? -1 : 1;
+    }
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+// A git checkout is being edited: its files change without its version
+// changing, so "same version" says nothing about whether the copy is current.
+function packageIsCheckout() {
+  return fs.existsSync(path.join(PACKAGE_ROOT, ".git"));
+}
+
+/**
+ * What a launcher should do about the managed install at `root`.
+ *
+ * mode "auto"   — what `server`, `setup`, `control-panel` and `batch` use.
+ * mode "repair" — `sync`: re-copy even when the version matches.
+ * mode "force"  — `sync --force`: re-copy even over a newer install.
+ */
+function syncDecision(root, mode = "auto") {
+  if (mode === "force") {
+    return { action: "sync", reason: "forced" };
+  }
+  const marker = readMarker(root);
+  const installed = fs.existsSync(path.join(root, "install.py")) &&
+    fs.existsSync(path.join(root, "src", "server.py"));
+  if (!marker || !marker.version || !installed) {
+    return { action: "sync", reason: "no managed install yet" };
+  }
+  // Before the version comparison: a newer install whose sync died part-way is
+  // not something to keep and run. The caller takes the lock before acting on
+  // this, so a newer launcher that is merely still copying is waited for, and
+  // the decision is then made again against its finished marker.
+  if (marker.complete !== true) {
+    return { action: "sync", reason: "the previous sync did not finish" };
+  }
+  // Also before the comparison: a checkout is what its developer is working
+  // on, whatever version its package.json says. An old branch or a bisect is
+  // behind the installed version and must still be the code that runs.
+  if (packageIsCheckout()) {
+    return { action: "sync", reason: "running from a development checkout" };
+  }
+  const order = compareVersions(marker.version, VERSION);
+  if (order !== null && order > 0) {
+    return { action: "keep-newer", installedVersion: marker.version };
+  }
+  if (order === null || order < 0) {
+    return { action: "sync", reason: `upgrading ${marker.version} to ${VERSION}` };
+  }
+  if (marker.version !== VERSION) {
+    // Equal in semver order but not the same string (build metadata, say):
+    // not provably what this launcher ships, so take ours.
+    return { action: "sync", reason: `replacing ${marker.version} with ${VERSION}` };
+  }
+  if (mode === "repair") {
+    return { action: "sync", reason: "repair" };
+  }
+  // The version matches, but is everything this version ships actually there?
+  // An install written by a launcher from before an item was added to the
+  // sync list, or one a user partly deleted, is healed here rather than left
+  // for someone to think of running `sync`.
+  const absent = SYNC_ITEMS.find((item) =>
+    fs.existsSync(path.join(PACKAGE_ROOT, item)) && !fs.existsSync(path.join(root, item)));
+  if (absent) {
+    return { action: "sync", reason: `${absent} is missing from the managed install` };
+  }
+  return { action: "current" };
+}
+
+function sleepMs(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: it exists but belongs to someone else.
+    return error.code === "EPERM";
+  }
+}
+
+function readLock(lockPath) {
+  try {
+    return JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Remove a lock judged abandoned, without ever removing a live one.
+ *
+ * Two waiters can reach the same verdict about the same lock. If each simply
+ * unlinked it and created its own, the second would unlink the first's fresh
+ * lock and both would hold it. So removal happens under a second, short-lived
+ * exclusive file: only one waiter at a time may remove, and it looks again
+ * before it does. By then a lock that another waiter has since taken carries a
+ * different token, and is left alone.
+ */
+function removeAbandonedLock(lockPath, judgedToken) {
+  const guard = `${lockPath}.takeover`;
+  let descriptor;
+  try {
+    descriptor = fs.openSync(guard, "wx");
+  } catch {
+    // Someone else is removing it. A guard left by a process that died here
+    // would block takeover for ever, so an old one is cleared for next time.
+    try {
+      if (Date.now() - fs.statSync(guard).mtimeMs > 10000) {
+        fs.rmSync(guard, { force: true });
+      }
+    } catch {
+      // already gone
+    }
+    return;
+  }
+  try {
+    const current = readLock(lockPath);
+    if ((current ? current.token : null) === judgedToken) {
+      fs.rmSync(lockPath, { force: true });
+    }
+  } finally {
+    fs.closeSync(descriptor);
+    fs.rmSync(guard, { force: true });
+  }
+}
+
+function acquireSyncLock(root) {
+  const lockPath = path.join(root, SYNC_LOCK);
+  const deadline = Date.now() + SYNC_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const descriptor = fs.openSync(lockPath, "wx");
+      fs.writeSync(descriptor, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: LOCK_TOKEN }));
+      fs.closeSync(descriptor);
+      return lockPath;
+    } catch (error) {
+      // EEXIST: held. EPERM/EACCES: Windows reports these for a file that is
+      // still being deleted, which is the same "try again shortly".
+      if (!["EEXIST", "EPERM", "EACCES"].includes(error.code)) {
+        throw error;
+      }
+      // With no lock file there, a permission error is the directory itself
+      // being unwritable. Waiting will not change that; say so now.
+      if (error.code !== "EEXIST" && (!fs.existsSync(lockPath) || Date.now() >= deadline)) {
+        throw error;
+      }
+    }
+
+    const holder = readLock(lockPath);
+    let age = 0;
+    if (holder) {
+      age = Date.now() - Number(holder.startedAt || 0);
+    } else {
+      // Created but not yet written, or unreadable: judge it by its file time.
+      try {
+        age = Date.now() - fs.statSync(lockPath).mtimeMs;
+      } catch {
+        sleepMs(20); // released between the open and the read
+        continue;
+      }
+    }
+    // A clock set backwards makes the age negative, which would otherwise keep
+    // a dead lock alive for ever; treat it as old.
+    const abandoned = holder
+      ? !pidAlive(Number(holder.pid)) || age > SYNC_LOCK_STALE_MS || age < -SYNC_LOCK_STALE_MS
+      : age > 5000;
+    if (abandoned) {
+      removeAbandonedLock(lockPath, holder ? holder.token : null);
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Another ${APP_NAME} process${holder ? ` (pid ${holder.pid})` : ""} is still updating ` +
+        `the managed install at ${root}. If no such process is running, delete ${lockPath} and try again.`
+      );
+    }
+    sleepMs(100);
+  }
+}
+
+function ownsLock(lockPath) {
+  const holder = readLock(lockPath);
+  return Boolean(holder && holder.token === LOCK_TOKEN);
+}
+
+/**
+ * Confirm the lock is still ours and push its timestamp forward.
+ *
+ * A holder is presumed dead once its lock is older than SYNC_LOCK_STALE_MS, so
+ * a slow copy has to keep saying it is alive. And if the lock was taken anyway
+ * (a laptop that slept mid-copy), this launcher must stop: the new holder has
+ * cleared its scratch directories and is installing the same paths.
+ */
+function keepLock(lockPath, root) {
+  if (!ownsLock(lockPath)) {
+    throw new Error(
+      `${APP_NAME}: lost the update lock on ${root} to another launcher part-way through; ` +
+      `stopping so the two do not write over each other. Start again.`
+    );
+  }
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: LOCK_TOKEN }));
+}
+
+function releaseSyncLock(lockPath) {
+  // Only our own: if it was taken over, it is the new holder's to release.
+  if (!ownsLock(lockPath)) {
+    return;
+  }
+  try {
+    fs.rmSync(lockPath, { force: true });
+  } catch {
+    // A lock we cannot remove goes stale by its pid; nothing else to do here.
+  }
+}
+
+function removeLeftovers(root) {
+  for (const entry of fs.readdirSync(root)) {
+    if (entry.startsWith(".sync-staging-") || entry.startsWith(".sync-retired-")) {
+      fs.rmSync(path.join(root, entry), { recursive: true, force: true });
+    }
+  }
+}
+
+function stageItem(name, staging) {
+  const source = path.join(PACKAGE_ROOT, name);
+  if (!fs.existsSync(source)) {
+    return false;
+  }
+  const staged = path.join(staging, name);
+  fs.mkdirSync(path.dirname(staged), { recursive: true });
+  fs.cpSync(source, staged, {
+    recursive: true,
+    errorOnExist: false,
+    force: true,
+    preserveTimestamps: true,
+    filter: (sourcePath) => shouldSyncPath(sourcePath),
+  });
+  return true;
+}
+
+/** Put `from` where `to` is, moving what was there to `old`. */
+function swapPath(from, to, old) {
+  if (!SYNC_COPY_ONLY) {
+    let retiredOld = false;
+    try {
+      if (fs.existsSync(to)) {
+        fs.mkdirSync(path.dirname(old), { recursive: true });
+        fs.renameSync(to, old);
+        retiredOld = true;
+      }
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.renameSync(from, to);
+      return;
+    } catch {
+      // A rename can be refused where a copy is not: Windows will not move a
+      // directory that has a file open in it. Put the old one back if it was
+      // moved, then replace it in place the way every sync used to.
+      if (retiredOld && !fs.existsSync(to)) {
+        try {
+          fs.renameSync(old, to);
+        } catch {
+          // The copy below recreates it.
+        }
+      }
+    }
+  }
+  // Never remove what is installed before confirming there is something to
+  // put in its place: if the staged copy is gone, the old tree is all there is.
+  if (!fs.existsSync(from)) {
+    throw new Error(`${APP_NAME}: the staged copy ${from} disappeared during the update`);
+  }
+  fs.rmSync(to, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  fs.cpSync(from, to, { recursive: true, force: true, preserveTimestamps: true });
+}
+
+function swapItem(name, root, staging, retired) {
+  const staged = path.join(staging, name);
+  const destination = path.join(root, name);
+  const old = path.join(retired, name);
+  const preserve = SYNC_PRESERVE[name] || [];
+
+  const destinationIsDirectory = fs.existsSync(destination) && fs.statSync(destination).isDirectory();
+  if (!preserve.length || !destinationIsDirectory || !fs.statSync(staged).isDirectory()) {
+    swapPath(staged, destination, old);
+    return;
+  }
+
+  // This item holds something the sync must not lose (provisioned
+  // node_modules). It is never moved, not even "temporarily": anything that
+  // travels through the staging directory is deleted with it if a later step
+  // throws or the process is killed, and nothing on the server path would
+  // install it again. So the directory itself stays, and its other children
+  // are swapped one at a time around what is preserved.
+  const keep = new Set(preserve);
+  const incoming = new Set(fs.readdirSync(staged));
+  for (const child of incoming) {
+    if (!keep.has(child)) {
+      swapPath(path.join(staged, child), path.join(destination, child), path.join(old, child));
+    }
+  }
+  for (const child of fs.readdirSync(destination)) {
+    if (!keep.has(child) && !incoming.has(child)) {
+      fs.rmSync(path.join(destination, child), { recursive: true, force: true });
+    }
+  }
+}
+
+function performSync(root, lockPath) {
+  removeLeftovers(root);
+  // Not complete until the last item is in place: a sync that dies part-way is
+  // redone by the next launcher instead of being taken for a finished one.
+  writeMarker(root, false);
+  const staging = path.join(root, `.sync-staging-${process.pid}`);
+  const retired = path.join(root, `.sync-retired-${process.pid}`);
+  fs.mkdirSync(staging, { recursive: true });
+  fs.mkdirSync(retired, { recursive: true });
+  try {
+    const staged = [];
+    for (const item of SYNC_ITEMS) {
+      if (stageItem(item, staging)) {
+        staged.push(item);
+      }
+      keepLock(lockPath, root);
+    }
+    for (const item of staged) {
+      keepLock(lockPath, root);
+      swapItem(item, root, staging, retired);
+    }
+    keepLock(lockPath, root);
+  } finally {
+    // Only our own scratch: these names carry this pid.
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.rmSync(retired, { recursive: true, force: true });
+  }
+  writeMarker(root, true);
+}
+
+/**
+ * Bring the managed install to a state this launcher can run, and return its root.
+ * Nothing here may write to stdout: on the server path that is the JSON-RPC channel.
+ */
+function syncManagedInstall(root, mode = "auto") {
   validateManagedRoot(root);
   if (samePath(PACKAGE_ROOT, root)) {
     return root;
   }
 
-  for (const item of SYNC_ITEMS) {
-    copyItem(item, root);
+  let decision = syncDecision(root, mode);
+  if (decision.action === "sync") {
+    const lock = acquireSyncLock(root);
+    try {
+      // Another launcher may have done this exact sync while we waited.
+      decision = syncDecision(root, mode);
+      if (decision.action === "sync") {
+        performSync(root, lock);
+      }
+    } finally {
+      releaseSyncLock(lock);
+    }
   }
-
-  const markerPath = path.join(root, MANAGED_MARKER);
-  fs.writeFileSync(
-    markerPath,
-    `${JSON.stringify({ name: APP_NAME, version: VERSION, managed: true, updatedAt: new Date().toISOString() }, null, 2)}\n`,
-    "utf8"
-  );
+  if (decision.action === "keep-newer") {
+    console.error(
+      `${APP_NAME}: the managed install at ${root} is v${decision.installedVersion}, newer than this ` +
+      `launcher (v${VERSION}). Running the installed version. To replace it with v${VERSION}, run ` +
+      `'npx ${APP_NAME}@${VERSION} sync --force'.`
+    );
+  }
   return root;
 }
 
@@ -541,7 +984,27 @@ function commandSetup(args) {
 }
 
 function commandDoctor(args) {
-  const root = syncManagedInstall(installRoot());
+  // Diagnose only: doctor must not rewrite an install a server may be running
+  // from. It copies files only when there is no install to diagnose at all.
+  // A development checkout is the exception: there the point of running
+  // doctor is to check the code being worked on.
+  const root = installRoot();
+  const marker = readMarker(root);
+  if (!marker || !fs.existsSync(path.join(root, "install.py")) || packageIsCheckout()) {
+    syncManagedInstall(root);
+  } else if (!samePath(PACKAGE_ROOT, root)) {
+    if (marker.complete !== true) {
+      console.log(
+        "Managed install: its last update did not finish. Run 'npx davinci-resolve-mcp sync' to repair it."
+      );
+    }
+    if (marker.version && marker.version !== VERSION) {
+      console.log(
+        `Managed install is v${marker.version}; this launcher is v${VERSION}. ` +
+        `Doctor reports on the install as it is and does not update it.`
+      );
+    }
+  }
   const python = findSupportedPython();
   const doctorArgs = [...args];
   if (!hasOption(doctorArgs, "--dry-run")) {
@@ -590,7 +1053,11 @@ function commandBatch(args) {
 
 function commandSync(args) {
   const provision = !args.includes("--no-deps");
-  const root = syncManagedInstall(installRoot());
+  // `sync` is the repair command, so it re-copies even when the version
+  // matches. --if-needed applies the same rule a server launch does, and
+  // --force is the one way to put an older version over a newer install.
+  const mode = args.includes("--force") ? "force" : args.includes("--if-needed") ? "auto" : "repair";
+  const root = syncManagedInstall(installRoot(), mode);
   console.log(`DaVinci Resolve MCP managed install: ${root}`);
   const outcome = reportAdvancedRuntime(root, { provision });
   if (provision && !outcome.bootable) {
