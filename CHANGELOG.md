@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.19 — The npm package ships the workflow skills and Python requirements
+
+### Fixed
+
+- **An npm install serves the workflow skills.** `.agents/skills` was in neither `package.json` `files` nor the launcher's sync list. `knowledge` builds its index from whatever is on disk and skipped the missing directory, so an install from npm served 27 of the 41 topics a checkout serves, with every workflow skill (`resolve-color`, `resolve-edit`, `resolve-rough-cut`, …) absent and no error. The 12 `resolve-*` skills now ship and sync. `house-style` and `release-check` stay out of the package, as they do in the plugin.
+- **An npm install gets offline AAF preview.** `requirements.txt` was also missing from both lists. `install.py` installs `pyaaf2` from it and skips the step when the file is absent, so `editorial.parse_interchange` on an `.aaf` refused on npm installs. The file now ships and syncs. Re-run `npx davinci-resolve-mcp setup` to install it into an existing venv.
+- **`knowledge` says when part of its corpus is missing.** `topics` adds `missing_corpus` (category, path and what to do) only when a corpus directory is absent, so a short list can be told from a complete one. An alias whose target was not shipped (`get("grading")` with no skills) returns `UNKNOWN_TOPIC` with that explanation; it used to raise a `KeyError` nothing caught.
+
+### Validation
+
+- New tests ask npm for the real packed file list and fail when an indexed skill, `requirements.txt`, or any sync item is not in it. They fail against the previous lists. Full Python suite passes (4,610 tests).
+- No Resolve behavior changed (packaging and the offline `knowledge` tool only); live test not required.
+
 ## What's New in v5.7.18 — Plugin MCP servers pin their release
 
 For #412.
