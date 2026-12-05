@@ -70,6 +70,25 @@ class ReleaseSurfaces(unittest.TestCase):
                       "(port the GitHub Release notes; see docs/process/release-process.md)")
 
 
+    def test_plugin_mcp_servers_pin_the_current_version(self):
+        # The plugin directory refuses an unpinned `npx davinci-resolve-mcp`
+        # ("can't confirm which code runs": the code could change after
+        # review), so every npx entry names the exact release it ships with.
+        version = package_version()
+        config = json.loads(
+            (REPO / "plugins" / "davinci-resolve-mcp" / ".mcp.json").read_text(encoding="utf-8")
+        )
+        servers = config["mcpServers"]
+        self.assertTrue(servers, "plugin .mcp.json lists no servers")
+        for name, server in servers.items():
+            specs = [a for a in server.get("args", [])
+                     if a == "davinci-resolve-mcp" or a.startswith("davinci-resolve-mcp@")]
+            with self.subTest(server=name):
+                self.assertEqual(specs, [f"davinci-resolve-mcp@{version}"],
+                                 f"plugin .mcp.json server {name!r} must run davinci-resolve-mcp@{version} "
+                                 "— update the pin with the release bump (docs/process/release-process.md)")
+
+
 class PackagingSurfaces(unittest.TestCase):
     """The published tarball must carry what the server reads from the repo.
 

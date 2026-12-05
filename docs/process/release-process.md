@@ -47,6 +47,10 @@ Every release bump must update all version surfaces:
   `本翻譯對應 vX.Y.Z 版 README` line, carry over substantive English changes, or
   delete the file and its entry in the language switchers if it cannot be kept current.
 - `CHANGELOG.md` latest release entry
+- `plugins/davinci-resolve-mcp/.mcp.json` — both `npx` entries pin
+  `davinci-resolve-mcp@X.Y.Z`. The plugin directory refuses an unpinned package
+  (the code could change after review). `test_release_surface_drift` fails the
+  suite if the pin lags `package.json`.
 - `docs/reference/api-limitations.md` when any `submit`-tagged entry in
   `src/utils/api_truth.py` was added or changed (a newly documented Resolve API
   gap/bug, a closed won't-fix issue, etc.). Regenerate it — do not hand-edit:
