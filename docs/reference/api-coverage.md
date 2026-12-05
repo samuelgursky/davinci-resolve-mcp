@@ -10,7 +10,7 @@ additions are tracked separately in the section below.
 
 | Metric | Value |
 |--------|-------|
-| MCP Tools | **36** compound (default) / **365** granular |
+| MCP Tools | **37** compound (default) / **390** granular |
 | Kernel Actions | **136** guarded MCP workflow actions across 9 compound tools |
 | API Methods Covered | **361/361** (100%) |
 | Methods Live Tested | **349/361** (96.7%) |

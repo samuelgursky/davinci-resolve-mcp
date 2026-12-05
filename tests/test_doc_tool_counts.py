@@ -133,5 +133,97 @@ class DocToolCountsDriftTest(unittest.TestCase):
         )
 
 
+class StaleCountsTest(unittest.TestCase):
+    """A count that is right in one place and wrong in another.
+
+    `test_doc_counts_match_reality` asserts that each expected string is
+    present. It cannot see a second, stale figure sitting beside it: the
+    coverage page said 36 compound / 365 granular in its stats table while the
+    next section said 37 and 390, `server.py` logged "377-tool granular server"
+    on a server with 390, and the README badge said 93.6% live-tested above a
+    table that said 96.7%. Each passed, because the right string was also there.
+    So these look for any figure of the same kind and require every one to agree.
+    """
+
+    def _text(self, rel):
+        path = ROOT / rel
+        return path.read_text(encoding="utf-8") if path.is_file() else None
+
+    def test_no_other_granular_tool_count_is_quoted(self):
+        gran = _count_decorators("src/granular/*.py")
+        patterns = (
+            r"(\d+)-tool granular",
+            r"full (\d+)-tool server",
+            r"\*\*(\d+)\*\* granular",
+            r"\*\*(\d+)\*\* (?:细粒度|細粒度)",
+            r"entrypoint — (\d+) tools",
+            r"`src/resolve_mcp_server\.py` \| (\d+) \|",
+            r"`src/server\.py --full` \| (\d+) tools",
+            r"`src/server\.py --full` 或 `src/resolve_mcp_server\.py` \| (\d+) \|",
+            r"MCP%20Tools-\d+%20\((\d+)%20full\)",
+        )
+        # Every file is expected to quote the figure at least once in a form
+        # above. A file that matches nothing has been reworded past the
+        # patterns, and would otherwise pass by not being looked at.
+        for rel in ("src/server.py", "docs/contributing.md", "docs/reference/api-coverage.md",
+                    "README.md", "README.zh-CN.md", "README.zh-TW.md", "docs/install.md", "docs/SKILL.md"):
+            text = self._text(rel)
+            if text is None:
+                continue  # a translation may be removed
+            quoted = [(pattern, found) for pattern in patterns for found in re.findall(pattern, text)]
+            with self.subTest(file=rel):
+                self.assertTrue(quoted, f"{rel} quotes the granular tool count in no form this test knows")
+            for pattern, found in quoted:
+                with self.subTest(file=rel, pattern=pattern):
+                    self.assertEqual(int(found), gran,
+                                     f"{rel} quotes {found} granular tools; there are {gran}")
+
+    def test_no_other_compound_tool_count_is_quoted(self):
+        comp = _count_decorators("src/server.py")
+        for rel in ("docs/reference/api-coverage.md", "README.md", "README.zh-CN.md", "README.zh-TW.md"):
+            text = self._text(rel)
+            if text is None:
+                continue
+            quoted = re.findall(r"\*\*(\d+)\*\* (?:compound|复合|複合)", text)
+            with self.subTest(file=rel):
+                self.assertTrue(quoted, f"{rel} quotes the compound tool count in no form this test knows")
+            for found in quoted:
+                with self.subTest(file=rel, found=found):
+                    self.assertEqual(int(found), comp,
+                                     f"{rel} quotes {found} compound tools; there are {comp}")
+
+    def test_the_live_tested_badge_agrees_with_the_table_beside_it(self):
+        # The table carries the counts; the percentage must follow from them and
+        # the badge must repeat it.
+        for rel in ("README.md", "README.zh-CN.md", "README.zh-TW.md"):
+            text = self._text(rel)
+            if text is None:
+                continue  # a translation may be removed
+            with self.subTest(file=rel):
+                badge = re.search(r"Live%20Tested-([0-9.]+)%25", text)
+                # "covered" is 361/361 and "pass rate" is 349/349; the live-tested
+                # row is the one where the two numbers differ.
+                rows = [m for m in re.finditer(r"\*\*(\d+)/(\d+)\*\*\s*[（(]([0-9.]+)%[）)]", text)
+                        if m.group(1) != m.group(2)]
+                self.assertIsNotNone(badge, f"{rel} has no Live Tested badge")
+                self.assertTrue(rows, f"{rel} has no tested/covered row to check the badge against")
+                row = rows[0]
+                tested, covered, quoted = int(row.group(1)), int(row.group(2)), row.group(3)
+                self.assertEqual(quoted, f"{100 * tested / covered:.1f}",
+                                 f"{rel}: {tested}/{covered} is not {quoted}%")
+                self.assertEqual(badge.group(1), quoted,
+                                 f"{rel}: the badge says {badge.group(1)}%, the table says {quoted}%")
+
+    def test_the_coverage_page_the_badge_links_to_says_the_same(self):
+        readme = re.search(r"Live%20Tested-([0-9.]+)%25", self._text("README.md")).group(1)
+        page = self._text("docs/reference/api-coverage.md")
+        rows = [m for m in re.finditer(r"\*\*(\d+)/(\d+)\*\*\s*\(([0-9.]+)%\)", page)
+                if m.group(1) != m.group(2)]
+        self.assertTrue(rows, "api-coverage.md has no tested/covered row")
+        for row in rows:
+            self.assertEqual(row.group(3), readme,
+                             f"api-coverage.md says {row.group(3)}% live-tested; the README badge says {readme}%")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,22 @@ public API impact.
 
 ## Files To Update
 
+The version itself is written by a script:
+
+```bash
+venv/bin/python scripts/bump_version.py X.Y.Z   # every surface below, and the lockfile
+venv/bin/python scripts/bump_version.py --check # do they all agree with package.json?
+```
+
+It writes `package.json`, the three `VERSION` constants, the README badges, the
+two translation lines and the plugin pins, regenerates `package-lock.json`, and
+then says whether `CHANGELOG.md` has an entry for the new version. It finds each
+surface by its own pattern and stops before writing anything if one is missing,
+so a renamed constant fails loudly instead of being skipped. It does not write
+the changelog entry, README prose, the translations' prose, or generated docs:
+those are still yours, and are listed below with the mechanical surfaces so the
+list stays the whole picture.
+
 Every release bump must update all version surfaces:
 
 - `src/server.py`
@@ -77,6 +93,7 @@ latest when appropriate.
 Always run static checks before release:
 
 ```bash
+venv/bin/python scripts/bump_version.py --check        # every version surface agrees with package.json
 venv/bin/python tests/test_import.py
 npm install --package-lock-only --no-audit --no-fund   # re-stage package-lock.json if it moved
 venv/bin/python scripts/audit_api_parity.py
@@ -129,6 +146,11 @@ api_truth ledger, and **tool counts across the docs vs reality** —
 `test_doc_tool_counts`) also run in the `Publish npm package` workflow on every
 `v*` tag, so a stale doc or drifted action list fails the publish — fix the drift
 rather than bypassing the gate.
+
+`test_doc_tool_counts` also requires every quoted figure of a kind to agree
+(`StaleCountsTest`): finding the right count somewhere in a file is not enough
+when a stale one sits beside it, which is how the coverage page came to say 36
+compound and 365 granular in one table and 37 and 390 in the next.
 
 `test_doc_tool_counts` statically counts the compound (`src/server.py`), granular
 (`src/granular/`), and Node advanced (`resolve-advanced/server/index.mjs`) tools and
@@ -231,7 +253,9 @@ should say that no behavior changed.
 1. Start from a clean tracked worktree. Leave unrelated untracked user files
    alone.
 2. Merge or land the feature/fix commit.
-3. Update all version surfaces, README current stats, and `CHANGELOG.md`.
+3. Run `venv/bin/python scripts/bump_version.py X.Y.Z` for the version
+   surfaces, then update README current stats and write the `CHANGELOG.md`
+   entry by hand.
 4. Run required static checks, focused unit tests, and live Resolve validation
    when behavior changed.
 5. Commit the release bump with a conventional commit, for example:
