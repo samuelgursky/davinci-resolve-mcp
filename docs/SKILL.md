@@ -816,7 +816,9 @@ Key actions:
 - `topics(category?)` — the index: topic id, one-line summary, size, sections, and
   related topics. Categories: `workflow` (task playbooks: tighten a recording, build a
   rough cut, match a grade), `guide`, `kernel` (per-surface tool maps), `reference`
-  (exhaustive ledgers including this document), `repo` (contributing here)
+  (exhaustive ledgers including this document), `repo` (contributing here). The
+  response carries `missing_corpus` only when the install was packaged without part
+  of the corpus, so a short list can be told apart from a complete one
 - `get(topic, section?, inline?)` — the resolved prose. Natural aliases work
   (`"tighten"`, `"dead air"`, `"grading"`, `"conform"`). Referenced guides and kernels
   arrive inlined, so a client with no checkout of this repository still gets the

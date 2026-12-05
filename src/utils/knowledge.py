@@ -316,6 +316,33 @@ def _related_topics(record: Dict[str, Any], index: Dict[str, Dict[str, Any]]) ->
     return related
 
 
+def missing_corpus() -> List[Dict[str, str]]:
+    """Corpus directories this install does not contain.
+
+    The index is built from whatever is on disk, so an install that was packaged
+    without a directory serves fewer topics and looks complete. This names the
+    gap so a caller can tell "no such topic" from "that part was never shipped".
+    """
+    expected = (
+        ("workflow", SKILLS_DIR, "workflow skills"),
+        ("guide", GUIDES_DIR, "guides"),
+        ("kernel", KERNELS_DIR, "kernels"),
+    )
+    missing: List[Dict[str, str]] = []
+    for category, directory, label in expected:
+        if not directory.is_dir():
+            missing.append({
+                "category": category,
+                "path": str(directory.relative_to(REPO_ROOT)),
+                "message": (
+                    f"This install has no {label} ({directory.relative_to(REPO_ROOT)} is absent), "
+                    "so those topics cannot be served. Reinstall or run "
+                    "'npx davinci-resolve-mcp sync' to restore them."
+                ),
+            })
+    return missing
+
+
 _INDEX_CACHE: Optional[Dict[str, Dict[str, Any]]] = None
 
 
@@ -449,6 +476,15 @@ def get(topic: str, *, section: Optional[str] = None, inline: bool = True) -> Di
         hint = f"Did you mean: {', '.join(near)}? " if near else ""
         raise KnowledgeError(
             f"unknown topic '{topic}'. {hint}Call topics() for the full index."
+        )
+    if resolved not in index():
+        # An alias names its target outright, so it can point at a topic this
+        # install was packaged without. Say that, rather than "unknown topic":
+        # the name is right and guessing another will not help.
+        gaps = " ".join(entry["message"] for entry in missing_corpus())
+        raise KnowledgeError(
+            f"topic '{resolved}' (from '{topic}') is not in this install. "
+            + (gaps or "Call topics() for what is available.")
         )
     record = index()[resolved]
 

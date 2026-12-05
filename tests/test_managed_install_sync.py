@@ -103,6 +103,29 @@ class ManagedSyncTest(unittest.TestCase):
         with open(manifest, "r", encoding="utf-8") as fh:
             self.assertTrue(json.load(fh).get("dependencies"))
 
+    def test_managed_root_receives_the_knowledge_corpus(self):
+        # src/utils/knowledge.py builds its index from whatever directories are
+        # on disk and skips an absent one without complaint, so a root synced
+        # without the skills served guides and kernels only and looked whole.
+        sys.path.insert(0, str(PROJECT_ROOT))
+        from src.utils import knowledge
+
+        for directory in (knowledge.SKILLS_DIR, knowledge.GUIDES_DIR, knowledge.KERNELS_DIR):
+            relative = directory.relative_to(knowledge.REPO_ROOT)
+            with self.subTest(directory=str(relative)):
+                self.assertTrue(
+                    (self.root / relative).is_dir(),
+                    f"{relative} is indexed by the knowledge tool but was not synced")
+        for skill in sorted(knowledge.SKILLS_DIR.glob("*/SKILL.md")):
+            relative = skill.relative_to(knowledge.REPO_ROOT)
+            with self.subTest(skill=str(relative)):
+                self.assertTrue((self.root / relative).is_file())
+
+    def test_managed_root_receives_the_python_requirements(self):
+        # install.py installs pyaaf2 from this file and skips the step silently
+        # when it is absent, which turned off offline AAF preview with no error.
+        self.assertTrue((self.root / "requirements.txt").is_file())
+
     def test_sync_does_not_copy_a_dev_checkout_node_modules(self):
         # A developer's resolve-advanced/node_modules holds optional native
         # deps built for their platform+ABI. Copying those into a managed
@@ -129,6 +152,62 @@ class ManagedSyncTest(unittest.TestCase):
             # ...and the tree itself is still refreshed around it.
             self.assertTrue(
                 (root / "resolve-advanced" / "server" / "index.mjs").is_file())
+
+
+class PackedFileListTest(unittest.TestCase):
+    """The npm tarball must carry what the managed install then copies out of it.
+
+    SYNC_ITEMS copies from the package root, so a path that `files` in
+    package.json leaves out is absent for an npm user even though the sync of a
+    checkout (above) finds it. These tests ask npm for the real file list.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        npm = shutil.which("npm")
+        if npm is None:
+            raise unittest.SkipTest("needs npm")
+        proc = subprocess.run(
+            [npm, "pack", "--dry-run", "--json", "--ignore-scripts"],
+            cwd=str(PROJECT_ROOT), capture_output=True, text=True, timeout=300, check=False)
+        # A failing pack is a broken manifest, which is the thing under test:
+        # skipping here would turn it quiet instead of red.
+        if proc.returncode != 0:
+            raise AssertionError(f"npm pack --dry-run failed: {proc.stderr[-600:]}")
+        cls.packed = {entry["path"] for entry in json.loads(proc.stdout)[0]["files"]}
+
+    def test_every_indexed_skill_is_packed(self):
+        sys.path.insert(0, str(PROJECT_ROOT))
+        from src.utils import knowledge
+
+        skills = sorted(knowledge.SKILLS_DIR.glob("*/SKILL.md"))
+        self.assertTrue(skills, "no skills found in the checkout; the test would pass vacuously")
+        for skill in skills:
+            relative = skill.relative_to(knowledge.REPO_ROOT).as_posix()
+            with self.subTest(skill=relative):
+                if skill.parent.name in knowledge._REPO_SKILLS:
+                    # About working on this repository, not operating Resolve:
+                    # left out of the package on purpose, as the plugin does.
+                    self.assertNotIn(relative, self.packed)
+                else:
+                    self.assertIn(relative, self.packed)
+
+    def test_python_requirements_are_packed(self):
+        self.assertIn("requirements.txt", self.packed)
+
+    def test_every_sync_item_is_packed(self):
+        # A SYNC_ITEMS entry with nothing behind it in the tarball is copied
+        # from a checkout and silently skipped from an npm install.
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        block = source.split("const SYNC_ITEMS = [", 1)[1].split("];", 1)[0]
+        items = [line.strip().strip(",").strip('"') for line in block.splitlines()
+                 if line.strip().startswith('"')]
+        self.assertIn("src", items, "SYNC_ITEMS was not parsed")
+        for item in items:
+            with self.subTest(item=item):
+                self.assertTrue(
+                    any(path == item or path.startswith(item + "/") for path in self.packed),
+                    f"SYNC_ITEMS copies {item!r} but the npm package does not contain it")
 
 
 @requires_node

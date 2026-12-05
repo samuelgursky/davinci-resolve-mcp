@@ -83,6 +83,54 @@ class TestCorpusDrift(unittest.TestCase):
                                      f"alias '{alias}' points at a topic that does not exist")
 
 
+class TestMissingCorpus(unittest.TestCase):
+    """An install packaged without part of the corpus must say so, not look complete."""
+
+    def test_a_complete_checkout_reports_nothing_missing(self):
+        self.assertEqual(knowledge.missing_corpus(), [])
+
+    def test_an_absent_skills_directory_is_named(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            absent = pathlib.Path(tmp) / ".agents" / "skills"
+            with mock.patch.object(knowledge, "SKILLS_DIR", absent), \
+                    mock.patch.object(knowledge, "REPO_ROOT", pathlib.Path(tmp)):
+                missing = knowledge.missing_corpus()
+        self.assertEqual([entry["category"] for entry in missing if entry["category"] == "workflow"],
+                         ["workflow"])
+        self.assertIn(".agents/skills", missing[0]["path"].replace("\\", "/"))
+
+    def test_an_alias_to_an_unshipped_topic_explains_itself(self):
+        # "grading" resolves to resolve-color by name. With the skills absent the
+        # lookup used to raise a bare KeyError, which no caller catches.
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(knowledge, "SKILLS_DIR", pathlib.Path(tmp) / "nope"), \
+                    mock.patch.object(knowledge, "REPO_ROOT", pathlib.Path(tmp)), \
+                    mock.patch.object(knowledge, "_INDEX_CACHE", {}):
+                alias = next(a for a, target in knowledge._ALIASES.items())
+                with self.assertRaises(knowledge.KnowledgeError) as raised:
+                    knowledge.get(alias)
+        self.assertIn("not in this install", str(raised.exception))
+
+    def test_the_topics_action_carries_the_gap(self):
+        import tempfile
+        from unittest import mock
+        import src.server as server
+
+        complete = server.knowledge("topics")
+        self.assertNotIn("missing_corpus", complete)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(knowledge, "SKILLS_DIR", pathlib.Path(tmp) / "nope"), \
+                    mock.patch.object(knowledge, "REPO_ROOT", pathlib.Path(tmp)):
+                gapped = server.knowledge("topics")
+        self.assertEqual(gapped["missing_corpus"][0]["category"], "workflow")
+
+
 class TestResolution(unittest.TestCase):
     def test_referenced_guide_is_inlined_as_prose(self):
         """`resolve-color` points at the colour decision guide; the guide must arrive."""

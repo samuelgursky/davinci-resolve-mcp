@@ -30,9 +30,16 @@ const SYNC_ITEMS = [
   // pointed at a module the managed install could never contain (issue #179).
   "resolve-advanced",
   "docs",
+  // The knowledge tool indexes these as its workflow topics. Without them a
+  // managed install served guides and kernels but none of the workflow skills,
+  // and said nothing about the gap.
+  ".agents/skills",
   "examples",
   "scripts",
   "install.py",
+  // install.py reads this to install pyaaf2 (offline AAF preview) and skips it
+  // silently when the file is absent.
+  "requirements.txt",
   "README.md",
   "CHANGELOG.md",
   "LICENSE",

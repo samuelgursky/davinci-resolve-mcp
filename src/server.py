@@ -36653,6 +36653,7 @@ def knowledge(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str,
       topics(category?) -> {topics}  — the index: id, summary, size, sections, related.
         Categories: workflow (task playbooks), guide, kernel (per-surface tool maps),
         reference (exhaustive ledgers), repo (contributing to this project).
+        Adds `missing_corpus` only when this install lacks part of the corpus.
       get(topic, section?, inline?) -> {content}  — resolved prose. Accepts natural
         aliases ("tighten", "dead air", "grading"). `section` returns one heading's
         subtree; `inline=false` skips the referenced documents.
@@ -36668,8 +36669,12 @@ def knowledge(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str,
         if action == "topics":
             category = p.get("category")
             listing = _knowledge_mod.topics(category=str(category) if category else None)
-            return _ok(topics=listing, count=len(listing),
-                       categories=list(_knowledge_mod.CATEGORIES))
+            result = _ok(topics=listing, count=len(listing),
+                         categories=list(_knowledge_mod.CATEGORIES))
+            missing_corpus = _knowledge_mod.missing_corpus()
+            if missing_corpus:
+                result["missing_corpus"] = missing_corpus
+            return result
         if action == "get":
             err, _clean = _validate_params(p, {
                 "topic": {"type": str, "required": True, "non_empty": True},
@@ -36695,8 +36700,12 @@ def knowledge(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str,
     except _knowledge_mod.KnowledgeError as exc:
         # The message already names the real topics or sections, so an agent that
         # guessed wrong can correct itself without a second round-trip.
-        return _err(str(exc), code="UNKNOWN_TOPIC", category="invalid_params",
-                    retryable=False)
+        failure = _err(str(exc), code="UNKNOWN_TOPIC", category="invalid_params",
+                       retryable=False)
+        missing_corpus = _knowledge_mod.missing_corpus()
+        if missing_corpus:
+            failure["missing_corpus"] = missing_corpus
+        return failure
 
     return _unknown(action, _KNOWLEDGE_ACTIONS)
 
