@@ -2,6 +2,25 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.9.3 — CI runs on macOS, and the Node suite on Windows
+
+### Added
+
+- **A macOS CI job.** macOS is where this server is developed and where most users run Resolve, and nothing ran there: the Python suite, the launcher's managed-install sync, and the install-from-tarball check now do.
+- **The advanced server's suite on Windows and macOS.** It had only ever run on Linux.
+- **Python 3.13 on Linux**, alongside 3.10 and 3.11.
+- **The install-from-tarball check on Windows**, which is the one path that makes the launcher spawn `npm.cmd`.
+
+### Changed
+
+- **The new cells report without blocking, for now.** The publish workflow requires the CI workflow to pass, and these platforms have never run these suites, so each new cell is marked `continue-on-error` until its first runs have been read. A cell forgiven this way still shows a green tick with the failure as an annotation, so "passing" has to be read from its log. Every job now has a timeout, because a forgiven job that hangs would still hold a publish open.
+
+### Validation
+
+- `tests/test_ci_matrix.py` pins each cell and the timeouts; all of its checks on the new cells fail against the previous workflow. Both workflows pass `actionlint` apart from two existing shellcheck warnings. Full Python suite passes.
+- The workflow itself cannot be run locally. This release's own CI run is the first time the new cells execute; what they report is not yet known.
+- No Resolve behavior changed (CI workflows only); live test not required.
+
 ## What's New in v5.9.2 — The advanced server installs the dependency versions it was tested with
 
 ### Fixed
