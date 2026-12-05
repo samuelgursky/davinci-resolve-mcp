@@ -303,11 +303,14 @@ should say that no behavior changed.
 
    The `Publish npm package` workflow publishes the npm package from `v*` tags.
    It first runs the whole `CI` workflow against the tagged ref (the Python
-   suite on every supported version and on Windows, the Node suite, the drift
-   guards and the install checks) and publishes only if every job passed. So a
-   publish takes about as long as a CI run plus a minute or two, and a tag on a
-   commit that fails the suite anywhere does not reach npm: fix `main`, bump,
-   and tag again. Re-dispatching the workflow (`gh workflow run "Publish npm
+   suite on Linux, Windows and macOS, the Node suite on all three, the drift
+   guards and the install checks) and publishes only if every required job
+   passed. So a publish takes about as long as a CI run plus a minute or two,
+   and a tag on a commit that fails a required job does not reach npm: fix
+   `main`, bump, and tag again. A cell marked `continue-on-error` in `ci.yml`
+   is new and not yet required: it reports a failure as an annotation without
+   blocking, and still shows a green tick, so read its log before making it
+   required. Re-dispatching the workflow (`gh workflow run "Publish npm
    package" -f ref=vX.Y.Z`) runs CI again before publishing; there is no
    switch to skip it. If only the `ci` job failed, for a reason that is not the
    code (a package mirror, a runner), "re-run failed jobs" is enough: the

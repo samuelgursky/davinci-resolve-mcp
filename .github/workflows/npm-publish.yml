@@ -49,8 +49,10 @@ jobs:
 
   ci:
     # Everything a pull request has to pass, run against the commit being
-    # published. `publish` needs it, so a tag on a commit that fails the suite
-    # on any platform never reaches npm. The steps below this job are the
+    # published. `publish` needs it, so a tag on a commit that fails a required
+    # job there never reaches npm. (ci.yml marks its newest cells
+    # `continue-on-error` until they have been seen to pass; those report
+    # without blocking.) The steps below this job are the
     # publish-specific checks; they are not a substitute for it.
     #
     # This is a job in THIS workflow calling a reusable one, on purpose: npm

@@ -9,8 +9,9 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-  # The publish workflow calls this file and will not publish until every job
-  # here has passed for the ref being published. Before that, a `v*` tag ran a
+  # The publish workflow calls this file and will not publish until every
+  # required job here has passed for the ref being published. (Jobs and steps
+  # marked `continue-on-error` are new cells that report without blocking.) Before that, a `v*` tag ran a
   # handful of static guards and went to npm whatever state main was in: the
   # full suite, the Node suite, the Windows job and the install checks only ever
   # ran on the branch push, and nothing made the publish wait for them.
@@ -41,9 +42,16 @@ jobs:
       matrix:
         # 3.10 is the declared floor and the only place some breakage shows:
         # FastMCP inferred a broken output schema from `-> Any` on 3.10 alone
-        # (issue #314), and a 3.11-only CI shipped it.
-        python-version: ["3.10", "3.11"]
+        # (issue #314), and a 3.11-only CI shipped it. 3.13 is the newest line
+        # the launcher flags as an ABI risk for older Resolve builds, and the
+        # docs say 3.10 and up with no cap, so the suite has to import there.
+        python-version: ["3.10", "3.11", "3.13"]
     name: test (Python ${{ matrix.python-version }})
+    # `continue-on-error` forgives a failure, not a hang, and a publish waits
+    # for every job in this file. The suite takes a few minutes; 30 is the cap.
+    timeout-minutes: 30
+    # 3.13 is a new cell and not yet required; see the note on `test-macos`.
+    continue-on-error: ${{ matrix.python-version == '3.13' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -159,6 +167,7 @@ jobs:
     # Same install and suite as `test`, on one Python, without the Linux-shaped
     # drift/smoke steps that already run above.
     runs-on: windows-latest
+    timeout-minutes: 40
     name: test (Windows, Python 3.11)
     steps:
       - name: Check out repository
@@ -206,18 +215,89 @@ jobs:
       - name: Run the offline test suite
         run: python -m pytest tests -q
 
+      - name: Check an install from the packed tarball
+        # The launcher's dependency install spawns npm.cmd here, which is the
+        # one path no other job runs. New, and not yet required: a failure is
+        # reported on the step without failing the job.
+        continue-on-error: true
+        run: python scripts/packed_install_smoke.py
+
+  test-macos:
+    # macOS is where this server is developed and where most users run Resolve,
+    # and it had no CI cell: path handling, the install root under
+    # ~/Library/Application Support, and the launcher's rename-based sync were
+    # only ever exercised on a developer machine. One Python, the whole suite,
+    # and the install-from-tarball check.
+    #
+    # Not yet required: `continue-on-error` reports this job without failing
+    # the workflow, so a first run that finds macOS-only failures does not
+    # block a publish (the publish workflow needs this whole file to pass).
+    # A job forgiven this way still shows a green tick, with the failure only
+    # as an annotation, so "seen green" means its log was read. Remove that
+    # line once it has been.
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 40
+    name: test (macOS, Python 3.12)
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          # Empty except when the publish workflow is dispatched for a named
+          # ref; checkout reads empty as "the triggering ref".
+          ref: ${{ inputs.ref || '' }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Install ffmpeg
+        run: brew install ffmpeg
+
+      - name: Install advanced-server Node dependencies
+        run: npm install --omit=dev --omit=optional --no-audit --no-fund
+        working-directory: resolve-advanced
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pyflakes numpy pillow requests
+
+      - name: Run the offline test suite
+        run: python -m pytest tests -q
+
+      - name: Check an install from the packed tarball
+        run: python scripts/packed_install_smoke.py
+
   advanced-node:
     # The advanced server's own suite. The job above only installs
     # resolve-advanced's production deps for the Python fallback tier; it never
     # ran `npm test`, so code needing Node 22.15+ zlib zstd passed a green
     # check while failing on the declared >=20.9 floor (PR #312).
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    # The Windows and macOS cells are new and not yet required, for the reason
+    # given on `test-macos`: this suite had only ever run on Linux.
+    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         # 20 = the engines.node floor, 22 = current LTS.
         node-version: ["20", "22"]
-    name: advanced suite (Node ${{ matrix.node-version }})
+        include:
+          - os: windows-latest
+            node-version: "22"
+          - os: macos-latest
+            node-version: "22"
+    name: advanced suite (${{ matrix.os == 'ubuntu-latest' && format('Node {0}', matrix.node-version) || format('{0}, Node {1}', matrix.os, matrix.node-version) }})
     defaults:
       run:
         working-directory: resolve-advanced
@@ -234,11 +314,32 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Install ffmpeg
+      - name: Install ffmpeg (Linux)
         # Audio and conform frame tests shell out to ffmpeg/ffprobe and skip
         # without them.
+        if: runner.os == 'Linux'
         working-directory: .
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        working-directory: .
+        run: brew install ffmpeg
+
+      - name: Install ffmpeg (Windows)
+        # Same retry as the Python Windows job: the Chocolatey feed times out
+        # now and then and exits 0 when it does, so check for the binary.
+        if: runner.os == 'Windows'
+        working-directory: .
+        shell: pwsh
+        run: |
+          foreach ($attempt in 1..3) {
+            choco install ffmpeg -y --no-progress
+            if (Get-Command ffmpeg -ErrorAction SilentlyContinue) { exit 0 }
+            Write-Host "ffmpeg is not installed (attempt $attempt of 3)"
+            if ($attempt -lt 3) { Start-Sleep -Seconds 20 }
+          }
+          exit 1
 
       - name: Install dependencies
         # A clean `npm ci` per Node version, with no dependency cache:
