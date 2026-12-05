@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.9.0 — The offline runner's apply plan names real actions
+
+### Fixed
+
+- **The advanced server's pipeline plans no longer tell an agent to make calls that fail or do the wrong thing.** For each Resolve stage the runner emits an `apply` contract: the live-server calls that carry the stage out. It claimed a 1:1 mapping and carried a note to verify it against the live server, which was never done. Of its eleven mappings three named an action that exists, and all three passed arguments the handler ignores. `media_pool.import_timeline` was sent `xml` and `pathMaps`; it reads `path` and `options`. `render.add_job` was sent the deliverables and their QC specs; it takes no settings and queued whatever render settings were current. The other eight (`media_storage.copy_verify`, `color_group.create`, `color_group.assign`, `timeline.auto_sync_audio`, `fairlight.route`, `fairlight.loudness`, `offline_ref.attach`, and a `noop`) do not exist under those names.
+
+### Changed
+
+- **Each action in the contract now says which server owns it and whether it can be called as written.** New fields: `server` (`live`, `advanced` or null), `executable`, `reason` (when not executable), `context` (what the plan knows that is not an argument) and `intent` (for a step with no real action, where `action` is null). `args` holds only keys the handler reads when the action is executable, and is empty otherwise. The stage carries `executable` (true only when every action is) and `version: 2`.
+- **What is executable today:** conform, when the plan names a timeline file on disk (`media_pool.import_timeline` with `path` and `options.importSourceClips`), and creating color groups (`project_settings.add_color_group`, one per name). The rest name the real action (`timeline_item_color.assign_color_group`, `timeline_item_color.safe_apply_drx`, `media_pool.auto_sync_audio`, `render.prepare_delivery_job`, and on the advanced server `offline_ref.set`, `media.ingest_verify`, `deliverable.loudness_qc`) and say what is missing: clip ids or timeline items only the open project has, a DRX an earlier stage has not produced yet, a named delivery target. Copying camera cards and routing Fairlight buses have no action on either server and say so.
+- **Deliver emits one step per deliverable**, with the QC spec that will check the rendered file in that step's `context.qc`, and gathers them on the stage as `qc`. `unmapped` is always a list of strings; an unknown stage sets `unknownStage` instead.
+- **Shape change for code that imports the library.** `APPLY_CONTRACT[stage]` is now a function of the stage config returning the actions, where it was an array of `{action, argsFrom}`. `CONTRACT_ACTIONS` and `CONTRACT_VERSION` are new exports. A plan stored in a pipeline database before this release has no `version`; its action names and arguments were never checked and it should be re-planned, not executed.
+
+### Validation
+
+- `tests/test_runner_apply_contract.py` is the verification the old note asked for. It loads the contract's declared actions, finds each in the server that owns it, and checks every argument an executable action sends is read in that action's own branch of the handler. It also asserts the old mismatches are ones it rejects. The Node tests check that everything the contract emits is declared, and that nothing declared is never emitted. Full Python suite passes.
+- Checked by reading the handlers, not by running a pipeline against Resolve: no stage was applied live. The two executable mappings pass arguments their handlers read; whether a given timeline file imports cleanly is a separate question.
+
 ## What's New in v5.8.3 — One connect-or-launch decision for both servers
 
 ### Fixed
