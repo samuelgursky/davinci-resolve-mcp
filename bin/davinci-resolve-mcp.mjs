@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -729,20 +730,67 @@ function npmCommand() {
  * stdio is inherited on stderr only — this must never write to stdout, which
  * on the server path is a JSON-RPC channel.
  */
+// The package ships resolve-advanced/package-lock.json, so `npm install` there
+// installs the versions the release was tested with. But node_modules survives
+// an update of the tree around it (SYNC_PRESERVE), and "every dependency
+// directory exists" says nothing about which versions are in them: an upgraded
+// install would keep the previous release's dependencies for ever. So the
+// lockfile the dependencies were installed from is recorded beside them, and a
+// different lockfile means install again.
+const PROVISION_STAMP = ".davinci-resolve-mcp-lock";
+
+function advancedLockDigest(root) {
+  try {
+    const lock = fs.readFileSync(path.join(advancedRoot(root), "package-lock.json"));
+    return crypto.createHash("sha256").update(lock).digest("hex");
+  } catch {
+    return null; // no lockfile shipped: nothing to compare against
+  }
+}
+
+function provisionedLockDigest(root) {
+  try {
+    return fs.readFileSync(path.join(advancedRoot(root), "node_modules", PROVISION_STAMP), "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+
 function provisionAdvancedDeps(root, { force = false } = {}) {
   const before = advancedRuntimeStatus(root);
   if (!before.entryPresent) {
     return { ...before, ran: false, reason: "advanced server tree is not present" };
   }
-  if (before.depsPresent && !force) {
+  const wanted = advancedLockDigest(root);
+  const stale = wanted !== null && provisionedLockDigest(root) !== wanted;
+  if (before.depsPresent && !force && !stale) {
     return { ...before, ran: false, reason: "already provisioned" };
   }
 
   const result = spawnSync(
     npmCommand(),
     ["install", "--omit=dev", "--omit=optional", "--no-audit", "--no-fund"],
-    { cwd: advancedRoot(root), stdio: ["ignore", "inherit", "inherit"], encoding: "utf8" }
+    {
+      cwd: advancedRoot(root),
+      stdio: ["ignore", "inherit", "inherit"],
+      encoding: "utf8",
+      // npm is npm.cmd on Windows, and Node refuses to spawn a .cmd without a
+      // shell (EINVAL since the 2024 child_process hardening). The arguments
+      // are fixed strings, so going through the shell quotes nothing unsafe.
+      shell: process.platform === "win32",
+    }
   );
+
+  // Recorded only for an install that succeeded: a failed one is retried by the
+  // next setup or sync. A stale-but-present node_modules still boots, so a
+  // failure here (offline, say) leaves a working install, not a broken one.
+  if (result.status === 0 && wanted !== null) {
+    try {
+      fs.writeFileSync(path.join(advancedRoot(root), "node_modules", PROVISION_STAMP), `${wanted}\n`, "utf8");
+    } catch {
+      // Not fatal: the next setup simply installs again.
+    }
+  }
 
   const after = advancedRuntimeStatus(root);
   return {

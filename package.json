@@ -18,9 +18,9 @@
     "davinci-resolve-advanced-mcp": "./bin/davinci-resolve-advanced-mcp.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "adm-zip": "^0.6.0",
-    "fast-xml-parser": "^5.11.2",
+    "fast-xml-parser": "^5.12.1",
     "fzstd": "^0.1.1",
     "jszip": "^3.10.2",
     "zod": "^4.6.7",
@@ -41,6 +41,7 @@
     "resolve-advanced/assets/**",
     "!resolve-advanced/vendor/conform-qc/__fixtures__/**",
     "resolve-advanced/package.json",
+    "resolve-advanced/package-lock.json",
     "resolve-advanced/README.md",
     ".agents/skills/**/SKILL.md",
     "!.agents/skills/house-style/**",

@@ -187,6 +187,39 @@ def check_handshake(node: str, advanced: Path, env: dict, managed: Path) -> List
     return []
 
 
+def check_locked_install(package: Path, managed: Path) -> List[str]:
+    """After provisioning: what npm installed is what the shipped lockfile says.
+
+    The file arriving is not the claim. The claim is that `npm install` beside
+    it installs those versions and leaves it alone, so compare npm's own record
+    of what it installed with the lock, and the lock with the one in the package.
+    """
+    shipped = package / "resolve-advanced" / "package-lock.json"
+    synced = managed / "resolve-advanced" / "package-lock.json"
+    record = managed / "resolve-advanced" / "node_modules" / ".package-lock.json"
+    if not shipped.is_file() or not synced.is_file():
+        return []  # already reported by the presence check
+    problems: List[str] = []
+    if synced.read_bytes() != shipped.read_bytes():
+        problems.append("provisioning rewrote resolve-advanced/package-lock.json in the managed install")
+    if not record.is_file():
+        return problems + ["npm left no node_modules/.package-lock.json to compare with the lockfile"]
+    locked = json.loads(shipped.read_text(encoding="utf-8"))["packages"]
+    installed = json.loads(record.read_text(encoding="utf-8"))["packages"]
+    different = sorted(
+        f"{name} {entry.get('version')} (locked {locked[name].get('version')})"
+        for name, entry in installed.items()
+        if name in locked and entry.get("version") != locked[name].get("version"))
+    unlocked = sorted(name for name in installed if name not in locked)
+    if different:
+        problems.append("installed versions differ from the lockfile: " + ", ".join(different[:8]))
+    if unlocked:
+        problems.append("packages were installed that the lockfile does not list: " + ", ".join(unlocked[:8]))
+    if not problems:
+        print(f"  advanced dependencies: {len(installed)} packages, all at their locked versions")
+    return problems
+
+
 def run_checks(package: Path, managed: Path, node: str, *, provision: bool,
                expected_topics: Optional[int]) -> List[str]:
     """Sync `package` into `managed` and return the list of failures (empty = pass)."""
@@ -247,7 +280,17 @@ def run_checks(package: Path, managed: Path, node: str, *, provision: bool,
     else:
         print("  requirements.txt: present")
 
+    # With the lockfile beside the manifest, the `npm install` that provisions
+    # the advanced server installs the versions that were tested, instead of
+    # whatever each range resolves to on the day.
+    if not (managed / "resolve-advanced" / "package-lock.json").is_file():
+        failures.append("resolve-advanced/package-lock.json did not reach the managed install, "
+                        "so its Node dependencies are resolved fresh on every machine")
+    else:
+        print("  advanced lockfile: present")
+
     if provision:
+        failures.extend(check_locked_install(package, managed))
         advanced = managed / "bin" / "davinci-resolve-advanced-mcp.mjs"
         failures.extend(check_handshake(node, advanced, env, managed))
     else:

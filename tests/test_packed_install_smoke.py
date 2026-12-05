@@ -82,6 +82,14 @@ class PackedInstallSmokeTest(unittest.TestCase):
             failures = self._run(self._gutted(tmp, "requirements.txt"))
         self.assertTrue(any("requirements.txt" in failure for failure in failures), failures)
 
+    def test_a_package_without_the_advanced_lockfile_fails(self):
+        # Without it the managed install resolves the advanced server's
+        # dependency ranges fresh on each machine.
+        with tempfile.TemporaryDirectory() as tmp:
+            failures = self._run(self._gutted(tmp, "resolve-advanced/package-lock.json"))
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("package-lock.json did not reach the managed install", failures[0])
+
     def test_the_command_line_exits_non_zero_on_a_gutted_package(self):
         with tempfile.TemporaryDirectory() as tmp:
             gutted = self._gutted(tmp, ".agents")

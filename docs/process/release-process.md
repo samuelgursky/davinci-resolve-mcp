@@ -50,6 +50,14 @@ Every release bump must update all version surfaces:
   `npm install` and `npm publish` stay green and hide it. The
   `tests.test_import` guard `test_package_lock_in_sync` fails the suite on
   either drift.
+- `resolve-advanced/package.json` and `resolve-advanced/package-lock.json` when
+  a Node dependency changed. The advanced server's runtime dependencies are
+  declared in the root `package.json` **and** in `resolve-advanced/package.json`;
+  change both to the same ranges, then regenerate both lockfiles (`npm install
+  --package-lock-only` in the root and in `resolve-advanced/`). The advanced
+  lockfile is published, and a managed install provisions from it, so it is
+  what pins the versions users get. `tests.test_node_dependency_manifests`
+  fails the suite when the manifests disagree or that lockfile is stale.
 - README version badge
 - README current stats or latest-release summary when they changed
 - `README.zh-CN.md` — the Simplified Chinese translation. Update its version

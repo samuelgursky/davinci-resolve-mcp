@@ -203,7 +203,10 @@ need user-installed tools (ffmpeg for `audio`, `sharp`/`better-sqlite3` for some
 
 Unlike the Python server, this one has Node dependencies. `npx davinci-resolve-mcp setup` installs them
 into the managed install (`npm install --omit=dev --omit=optional` under `resolve-advanced/`) and only
-then registers the bin. If that install could not run — offline, or npm unavailable — setup registers
+then registers the bin. The package ships that directory's lockfile, so this installs the dependency
+versions the release was tested with, and installs again when a later release changes them. Two paths
+are not pinned this way and resolve their dependency ranges on the day: a plain `npm install
+davinci-resolve-mcp`, and the `npx` fallback below. If that install could not run — offline, or npm unavailable — setup registers
 an `npx` command for the advanced server instead, so the entry it writes always boots. To repair an
 existing install without re-running setup: `npx davinci-resolve-mcp sync`.
 

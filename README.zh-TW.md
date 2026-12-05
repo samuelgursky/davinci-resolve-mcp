@@ -180,6 +180,8 @@ DRX 調色寫入已**針對 Resolve Studio 實機校準**：調色參數預設�
 
 與 Python 伺服器不同，這一個有 Node 相依套件。`npx davinci-resolve-mcp setup` 會把它們安裝到受管理的安裝目錄
 （在 `resolve-advanced/` 底下執行 `npm install --omit=dev --omit=optional`），裝好之後才註冊執行檔。
+發行套件內含該目錄的 lockfile，所以安裝的就是這個版本測試時所用的相依套件版本；之後的版本若更動相依套件，會重新安裝。
+有兩種方式不受這個 lockfile 約束，相依套件版本會依安裝當天的範圍解析：直接 `npm install davinci-resolve-mcp`，以及下面提到的 `npx` 備援方式。
 如果無法安裝——離線，或沒有 npm——setup 會改為 Advanced 伺服器註冊一個 `npx` 指令，所以它寫入的項目一定能啟動。
 若要修復既有安裝而不重跑 setup：`npx davinci-resolve-mcp sync`。
 

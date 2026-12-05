@@ -617,6 +617,110 @@ class CheckoutAlwaysSyncsTest(unittest.TestCase):
                 json.loads(marker_path.read_text(encoding="utf-8"))["version"], "999.0.0")
 
 
+_FAKE_NPM = """#!/bin/sh
+# Stands in for npm: records that it ran and creates what `npm install` would.
+echo "$@" >> "$FAKE_NPM_LOG"
+mkdir -p node_modules/dep-a node_modules/dep-b
+exit ${FAKE_NPM_EXIT:-0}
+"""
+
+
+@requires_node
+@unittest.skipIf(os.name == "nt", "the stand-in npm is a POSIX shell script")
+class ProvisionFollowsTheLockfileTest(unittest.TestCase):
+    """Dependencies are installed again when the lockfile they came from changes.
+
+    `node_modules` is kept across an update of the tree around it, and "every
+    dependency directory exists" was the whole test for "already provisioned".
+    So shipping a lockfile changed nothing for an install that upgraded: it kept
+    the previous release's dependencies indefinitely.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self.tmp / "managed"
+        fake_bin = self.tmp / "fakebin"
+        fake_bin.mkdir()
+        npm = fake_bin / "npm"
+        npm.write_text(_FAKE_NPM, encoding="utf-8")
+        npm.chmod(0o755)
+        self.log = self.tmp / "npm.log"
+        self.env = {
+            "DAVINCI_RESOLVE_MCP_INSTALL_ROOT": str(self.root),
+            "FAKE_NPM_LOG": str(self.log),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        }
+
+    def package(self, version, lock_marker):
+        package = _make_package(self.tmp, version)
+        advanced = package / "resolve-advanced"
+        (advanced / "server").mkdir(parents=True)
+        (advanced / "server" / "index.mjs").write_text("// stub\n", encoding="utf-8")
+        (advanced / "package.json").write_text(
+            json.dumps({"dependencies": {"dep-a": "^1.0.0", "dep-b": "^1.0.0"}}), encoding="utf-8")
+        (advanced / "package-lock.json").write_text(json.dumps({"marker": lock_marker}), encoding="utf-8")
+        return package
+
+    def sync(self, package, **extra):
+        env = dict(os.environ)
+        env.update(self.env)
+        env.update(extra)
+        return subprocess.run([NODE, str(package / "bin" / BOOTSTRAP.name), "sync"],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env=env, timeout=120, check=False)
+
+    def installs(self):
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.is_file() else []
+
+    def test_the_first_sync_installs_and_the_next_does_not(self):
+        package = self.package("1.0.0", "lock-one")
+        first = self.sync(package)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(len(self.installs()), 1)
+        self.assertIn("--omit=optional", self.installs()[0])
+        self.sync(package)
+        self.assertEqual(len(self.installs()), 1, "an unchanged lockfile was installed from twice")
+
+    def test_a_new_lockfile_is_installed_from(self):
+        self.sync(self.package("1.0.0", "lock-one"))
+        self.sync(self.package("1.1.0", "lock-two"))
+        self.assertEqual(len(self.installs()), 2,
+                         "the upgrade kept the previous release's dependencies")
+        # ...and once it has been, the same lockfile is not installed from again.
+        self.sync(self.package("1.2.0", "lock-two"))
+        self.assertEqual(len(self.installs()), 2)
+
+    def test_dependencies_from_before_the_record_existed_are_installed_once(self):
+        package = self.package("1.0.0", "lock-one")
+        self.sync(package)
+        (self.root / "resolve-advanced" / "node_modules" / ".davinci-resolve-mcp-lock").unlink()
+        self.sync(package)
+        self.sync(package)
+        self.assertEqual(len(self.installs()), 2)
+
+    def test_a_failed_reinstall_is_tried_again_and_does_not_break_what_is_there(self):
+        self.sync(self.package("1.0.0", "lock-one"))
+        newer = self.package("1.1.0", "lock-two")
+        failed = self.sync(newer, FAKE_NPM_EXIT="1")
+        # The dependencies already there still boot the server, so this is a
+        # working install, and the launcher says so.
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        self.assertIn("Advanced server (Node): ready", failed.stdout)
+        self.sync(newer)
+        self.assertEqual(len(self.installs()), 3, "a failed install was recorded as done")
+        self.sync(newer)
+        self.assertEqual(len(self.installs()), 3)
+
+    def test_a_package_with_no_lockfile_installs_once_as_before(self):
+        package = self.package("1.0.0", "unused")
+        (package / "resolve-advanced" / "package-lock.json").unlink()
+        self.sync(package)
+        self.sync(package)
+        self.assertEqual(len(self.installs()), 1)
+
+
 class PackedFileListTest(unittest.TestCase):
     """The npm tarball must carry what the managed install then copies out of it.
 
