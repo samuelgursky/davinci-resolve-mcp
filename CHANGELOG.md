@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.16 — DRX parse no longer crashes the server on large grades
+
+From #417. Thanks to @tgrushka.
+
+### Fixed
+
+- **`drx` `parse` no longer crashes the server on large grades.** The reply included the parser's `_raw` debug tree, which on large grades made the reply too big to serialize, and the advanced server ran out of memory. The reply now leaves `_raw` out; nothing read it from the reply. The rest of the output is unchanged.
+
+### Validation
+
+- New advanced-suite test asserts `parse` leaves out `_raw`; it fails on the previous release. The contributor ran `parse` on 11 real grades on macOS: 3 crashed the server before, all 11 work now. Full Python and advanced Node suites pass; GitHub CI green on the PR, including Windows.
+- No Resolve behavior changed (offline `.drx` parsing); live test not required.
+
 ## What's New in v5.7.15 — CDL import keeps every look when ids sanitize alike
 
 From #416. Thanks to @Dev-next-gen.
