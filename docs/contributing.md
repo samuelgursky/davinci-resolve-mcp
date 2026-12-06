@@ -35,6 +35,29 @@ We welcome contributions! The following areas especially need help:
 - **Bug reports** — If a tool returns unexpected results on your setup, file an issue
 - **Documentation** — Improve examples, add tutorials, translate docs
 
+### Adding or changing an action
+
+A compound tool takes `(action, params)`. An action is named in several places,
+and guards in `tests/` fail when they disagree:
+
+- **Most tools** dispatch with an `if action == "x"` chain. A new action needs
+  its branch, its name in the list the tool passes to `_unknown(...)`, and its
+  line in the tool's docstring.
+- **`project_manager_folders` and `gallery`** are table-driven
+  (`src/utils/action_registry.py`): one `Action(...)` entry gives the handler, the
+  parameters and what it returns, and the dispatch, the valid-action list and the
+  description are built from it. The table must be a literal, because the safety
+  guards read it from source.
+- **Either way**, run `python scripts/gen_tool_action_index.py` afterwards. It
+  regenerates `src/utils/tool_action_index.py`, which is what the server
+  advertises in each tool's schema.
+- **A write** also needs `@_destructive_op` on its tool, an entry in the
+  destructive-action registry, and a risk rule; `tests/test_write_enforcement_ratchet.py`
+  explains why and fails without them.
+
+`python scripts/measure_tool_surface.py` shows what the result costs a client:
+the size of each tool's entry in `tools/list`.
+
 ## Platform Support
 
 | Platform | Status | Resolve Paths Auto-Detected | Notes |

@@ -106,6 +106,7 @@ jobs:
         run: |
           python scripts/audit_api_parity.py
           python scripts/gen_api_limitations.py --check
+          python scripts/gen_tool_action_index.py --check
           python scripts/audit_readwrite_symmetry.py --check
           node scripts/agent-rules/generate.mjs --check
           python -m unittest tests.test_static_undefined_names tests.test_duplicate_definitions tests.test_action_list_drift tests.test_panel_docs_drift tests.test_doc_tool_counts tests.test_agent_rules_drift tests.test_import

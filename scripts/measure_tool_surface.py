@@ -149,13 +149,21 @@ def action_edit_sites() -> Dict[str, Dict[str, Any]]:
     also named in a registry elsewhere in the file, and those are not counted
     here, because a file-wide count cannot tell one tool's `list` from another's.
     """
+    from src.utils.action_registry import tables_in_source
+
     source = (REPO / "src" / "server.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
+    tables = tables_in_source(tree)
     out: Dict[str, Dict[str, Any]] = {}
     for node in tree.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if not any("mcp.tool" in ast.unparse(d) for d in node.decorator_list):
+            continue
+        if node.name in tables:
+            # A table-driven tool: each action is named once, in its table entry.
+            names = tables[node.name]["actions"]
+            out[node.name] = {"actions": len(names), "median_sites": 1, "max_sites": 1, "table": True}
             continue
         actions = _action_names(node)
         if not actions:

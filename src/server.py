@@ -885,6 +885,7 @@ resolve = None
 dvr_script = None
 _resolve_lock = threading.RLock()
 from src.utils import resolve_acquire as _resolve_acquire  # noqa: E402
+from src.utils.action_registry import Action, ActionTable  # noqa: E402
 # Serializes synchronous tool bodies once they run off the event loop (see
 # _install_threaded_tool_dispatch): the Resolve scripting bridge executes one
 # call at a time, so two sync tool bodies must never enter it concurrently. No
@@ -22505,45 +22506,65 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
 # TOOL 5: project_manager_folders
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@mcp.tool()
+# This tool's actions are a table (src/utils/action_registry.py): one entry per
+# action gives its handler, its parameters and what it returns, and the dispatch,
+# the valid-action list and the description below all come from it. The handlers
+# take (params, project_manager).
+
+def _pm_folders_list(p, pm):
+    folders = pm.GetFolderListInCurrentFolder() or []
+    return {"folders": [_project_folder_summary(f) for f in folders]}
+
+
+def _pm_folders_get_current(p, pm):
+    folder = pm.GetCurrentFolder()
+    if not folder:
+        return _err("No current folder")
+    return {"folder": _project_folder_summary(folder)}
+
+
+def _pm_folders_create(p, pm):
+    return {"success": bool(pm.CreateFolder(p["name"]))}
+
+
+def _pm_folders_delete(p, pm):
+    return {"success": bool(pm.DeleteFolder(p["name"]))}
+
+
+def _pm_folders_open(p, pm):
+    return {"success": bool(pm.OpenFolder(p["name"]))}
+
+
+def _pm_folders_goto_root(p, pm):
+    return {"success": bool(pm.GotoRootFolder())}
+
+
+def _pm_folders_goto_parent(p, pm):
+    return {"success": bool(pm.GotoParentFolder())}
+
+
+_PROJECT_MANAGER_FOLDERS_ACTIONS = ActionTable("project_manager_folders", (
+    Action("list", _pm_folders_list, returns="{folders}"),
+    Action("get_current", _pm_folders_get_current, returns="{folder}"),
+    Action("create", _pm_folders_create, params=("name",), returns="{success}"),
+    Action("delete", _pm_folders_delete, params=("name",), returns="{success}"),
+    Action("open", _pm_folders_open, params=("name",), returns="{success}"),
+    Action("goto_root", _pm_folders_goto_root, returns="{success}"),
+    Action("goto_parent", _pm_folders_goto_parent, returns="{success}"),
+))
+
+
+@mcp.tool(description=_PROJECT_MANAGER_FOLDERS_ACTIONS.describe(
+    "Navigate and manage project folders in the Project Manager."))
 @_guard_missing_params
 def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Navigate and manage project folders in the Project Manager.
-
-    Actions:
-      list() -> {folders}
-      get_current() -> {folder}
-      create(name) -> {success}
-      delete(name) -> {success}
-      open(name) -> {success}
-      goto_root() -> {success}
-      goto_parent() -> {success}
-    """
+    """Dispatches to _PROJECT_MANAGER_FOLDERS_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
     r = get_resolve()
     if r is None:
         return _not_connected_error()
     pm = r.GetProjectManager()
-
-    if action == "list":
-        folders = pm.GetFolderListInCurrentFolder() or []
-        return {"folders": [_project_folder_summary(f) for f in folders]}
-    elif action == "get_current":
-        folder = pm.GetCurrentFolder()
-        if not folder:
-            return _err("No current folder")
-        return {"folder": _project_folder_summary(folder)}
-    elif action == "create":
-        return {"success": bool(pm.CreateFolder(p["name"]))}
-    elif action == "delete":
-        return {"success": bool(pm.DeleteFolder(p["name"]))}
-    elif action == "open":
-        return {"success": bool(pm.OpenFolder(p["name"]))}
-    elif action == "goto_root":
-        return {"success": bool(pm.GotoRootFolder())}
-    elif action == "goto_parent":
-        return {"success": bool(pm.GotoParentFolder())}
-    return _unknown(action, ["list","get_current","create","delete","open","goto_root","goto_parent"])
+    return _PROJECT_MANAGER_FOLDERS_ACTIONS.run(action, p, pm, unknown=_unknown)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -32865,23 +32886,74 @@ def _invalid_indices(indices, length):
 # TOOL 23: gallery
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@mcp.tool()
+# An action table, like project_manager_folders. The handlers take (params, gallery).
+
+def _gallery_still_album_at(p, gal):
+    """(album, None) for params' album_index into the still albums, or (None, error)."""
+    albums = gal.GetGalleryStillAlbums() or []
+    idx = p.get("album_index", 0)
+    if _index_in_range(idx, len(albums)):
+        return albums[idx], None
+    return None, _err("Album index out of range")
+
+
+def _gallery_get_album_name(p, gal):
+    album, err = _gallery_still_album_at(p, gal)
+    return err if err else {"name": gal.GetAlbumName(album)}
+
+
+def _gallery_set_album_name(p, gal):
+    album, err = _gallery_still_album_at(p, gal)
+    return err if err else {"success": bool(gal.SetAlbumName(album, p["name"]))}
+
+
+def _gallery_get_current_album(p, gal):
+    return {"available": gal.GetCurrentStillAlbum() is not None}
+
+
+def _gallery_set_current_album(p, gal):
+    album, err = _gallery_still_album_at(p, gal)
+    return err if err else {"success": bool(gal.SetCurrentStillAlbum(album))}
+
+
+def _gallery_get_still_albums(p, gal):
+    albums = gal.GetGalleryStillAlbums() or []
+    return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
+
+
+def _gallery_get_power_grade_albums(p, gal):
+    albums = gal.GetGalleryPowerGradeAlbums() or []
+    return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
+
+
+def _gallery_create_still_album(p, gal):
+    return _ok() if gal.CreateGalleryStillAlbum() else _err("Failed to create still album")
+
+
+def _gallery_create_power_grade_album(p, gal):
+    return _ok() if gal.CreateGalleryPowerGradeAlbum() else _err("Failed to create power grade album")
+
+
+_GALLERY_ACTIONS = ActionTable("gallery", (
+    Action("get_album_name", _gallery_get_album_name, optional=("album_index",), returns="{name}"),
+    Action("set_album_name", _gallery_set_album_name, params=("name",), optional=("album_index",),
+           returns="{success}"),
+    Action("get_current_album", _gallery_get_current_album, returns="{available}"),
+    # album_index was documented as required here and has always defaulted to 0
+    # in the code, like the two above. The table says what the code does.
+    Action("set_current_album", _gallery_set_current_album, optional=("album_index",), returns="{success}"),
+    Action("get_still_albums", _gallery_get_still_albums, returns="{albums}"),
+    Action("get_power_grade_albums", _gallery_get_power_grade_albums, returns="{albums}"),
+    Action("create_still_album", _gallery_create_still_album, returns="{success}"),
+    Action("create_power_grade_album", _gallery_create_power_grade_album, returns="{success}"),
+))
+
+
+@mcp.tool(description=_GALLERY_ACTIONS.describe(
+    "Gallery album management.", footer="album_index is 0-based into the still albums list."))
 @_guard_missing_params
 def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Gallery album management.
-
-    Actions:
-      get_album_name(album_index?) -> {name}
-      set_album_name(name, album_index?) -> {success}
-      get_current_album() -> {available}
-      set_current_album(album_index) -> {success}
-      get_still_albums() -> {albums}
-      get_power_grade_albums() -> {albums}
-      create_still_album() -> {success}
-      create_power_grade_album() -> {success}
-
-    album_index is 0-based into the still albums list.
-    """
+    """Dispatches to _GALLERY_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
     _, proj, err = _check()
     if err:
@@ -32890,41 +32962,7 @@ def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, A
     gal = proj.GetGallery()
     if not gal:
         return _err("Gallery not available")
-
-    if action == "get_album_name":
-        albums = gal.GetGalleryStillAlbums() or []
-        idx = p.get("album_index", 0)
-        if _index_in_range(idx, len(albums)):
-            return {"name": gal.GetAlbumName(albums[idx])}
-        return _err("Album index out of range")
-    elif action == "set_album_name":
-        albums = gal.GetGalleryStillAlbums() or []
-        idx = p.get("album_index", 0)
-        if _index_in_range(idx, len(albums)):
-            return {"success": bool(gal.SetAlbumName(albums[idx], p["name"]))}
-        return _err("Album index out of range")
-    elif action == "get_current_album":
-        album = gal.GetCurrentStillAlbum()
-        return {"available": album is not None}
-    elif action == "set_current_album":
-        albums = gal.GetGalleryStillAlbums() or []
-        idx = p.get("album_index", 0)
-        if _index_in_range(idx, len(albums)):
-            return {"success": bool(gal.SetCurrentStillAlbum(albums[idx]))}
-        return _err("Album index out of range")
-    elif action == "get_still_albums":
-        albums = gal.GetGalleryStillAlbums() or []
-        return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
-    elif action == "get_power_grade_albums":
-        albums = gal.GetGalleryPowerGradeAlbums() or []
-        return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
-    elif action == "create_still_album":
-        album = gal.CreateGalleryStillAlbum()
-        return _ok() if album else _err("Failed to create still album")
-    elif action == "create_power_grade_album":
-        album = gal.CreateGalleryPowerGradeAlbum()
-        return _ok() if album else _err("Failed to create power grade album")
-    return _unknown(action, ["get_album_name","set_album_name","get_current_album","set_current_album","get_still_albums","get_power_grade_albums","create_still_album","create_power_grade_album"])
+    return _GALLERY_ACTIONS.run(action, p, gal, unknown=_unknown)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -37017,6 +37055,59 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             f"{_mcp_sdk_version()}: {', '.join(left_inline)}")
     logger.info(f"Threaded tool dispatch installed for {wrapped} tools")
     return wrapped
+
+
+def _advertise_tool_actions(fastmcp) -> int:
+    """Put each tool's valid actions into the schema a client is sent.
+
+    Every compound tool takes a free-text `action`, and until now the only list
+    of valid ones was prose in the description. The schema's `action` becomes
+    "one of these names, or any string": the list is what a client or model
+    reads, and any string is still accepted on purpose. With a bare enum a
+    client that validates before sending (or the SDK itself) rejects a wrong
+    name, and the caller gets a generic validation error in place of this
+    server's reply, which lists the valid actions.
+
+    The lists come from src/utils/tool_action_index.py, generated from this file
+    (see scripts/gen_tool_action_index.py). A tool with no entry keeps its plain
+    string. Nothing here changes what a tool accepts: FastMCP validates calls
+    against the function signature, not against this schema.
+
+    Like the threaded dispatch below, this reaches into the SDK's tool objects
+    (`ToolManager._tools`, `Tool.parameters`), so a shape it does not recognise
+    is reported, and tests/test_tool_action_index.py runs it against the real SDK.
+    """
+    from src.utils.tool_action_index import TOOL_ACTIONS
+
+    if type(fastmcp).__module__.endswith("mcp_import_stubs"):
+        return 0  # the stand-in used to import this module without the SDK: it has no schemas
+    manager = getattr(fastmcp, "_tool_manager", None)
+    tools = getattr(manager, "_tools", None)
+    if not isinstance(tools, dict):
+        logger.warning(
+            "Tool actions NOT advertised: this MCP SDK (%s) does not expose its tools the way "
+            "this server expects. Tools still work; their schemas list no actions.", _mcp_sdk_version())
+        return 0
+    advertised = 0
+    for name, tool in tools.items():
+        actions = TOOL_ACTIONS.get(name)
+        parameters = getattr(tool, "parameters", None)
+        properties = parameters.get("properties") if isinstance(parameters, dict) else None
+        current = properties.get("action") if isinstance(properties, dict) else None
+        if not actions or not isinstance(current, dict):
+            continue
+        described = {"anyOf": [{"type": "string", "enum": list(actions)}, {"type": "string"}]}
+        for key in ("title", "description"):
+            if key in current:
+                described[key] = current[key]
+        properties["action"] = described
+        advertised += 1
+    return advertised
+
+
+# At import, not only under __main__: the networked transports and the tests
+# import this module and list its tools without going through the block below.
+_advertise_tool_actions(mcp)
 
 
 if __name__ == "__main__":

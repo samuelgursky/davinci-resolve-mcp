@@ -6,6 +6,11 @@ from the real elif chain, implemented actions become invisible (clip_where
 and action_help were missing from three tools' lists before this guard) or
 phantom actions get advertised.
 
+A table-driven tool (src/utils/action_registry.py) has no such list and no
+elif chain, so it is not checked here: its dispatch, its valid-action list and
+its description all come from one table, and tests/test_action_registry.py
+holds that table to its own rules.
+
 Checked both directions per tool:
   - every action compared against `action` in the function body must appear
     in the _unknown list (unless it is a documented alias in ALIASES)

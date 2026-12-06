@@ -17,6 +17,8 @@ from src.utils.destructive_hook import DESTRUCTIVE_ACTIONS_BY_TOOL
 
 import src.server as s
 
+from src.utils.action_registry import tables_in_source
+
 SERVER = pathlib.Path(__file__).resolve().parent.parent / "src" / "server.py"
 
 
@@ -48,6 +50,7 @@ def _implemented_actions(fn):
 def _destructive_op_tools():
     """Map @_destructive_op("tool") -> set of implemented action strings."""
     tree = ast.parse(SERVER.read_text(encoding="utf-8"))
+    tables = tables_in_source(tree)
     out = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef):
@@ -60,7 +63,10 @@ def _destructive_op_tools():
                 and dec.args
                 and isinstance(dec.args[0], ast.Constant)
             ):
-                out[dec.args[0].value] = _implemented_actions(node)
+                # A table-driven tool (src/utils/action_registry.py) has neither
+                # branches nor an _unknown list: its actions are its table's.
+                out[dec.args[0].value] = (
+                    _implemented_actions(node) | set(tables.get(node.name, {}).get("actions", ())))
     return out
 
 

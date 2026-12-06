@@ -49,11 +49,12 @@ class MeasureToolSurfaceTest(unittest.TestCase):
         sites = surface.action_edit_sites()
         self.assertIn("timeline", sites)
         self.assertGreaterEqual(sites["timeline"]["actions"], 50)
-        # project_manager_folders is small enough to count by hand: each of its
-        # seven actions is named in its dispatch, its unknown-action list and
-        # its docstring, and nowhere else in the function.
+        # color_group is small enough to count by hand: each of its actions is
+        # named in its dispatch, its unknown-action list and its docstring.
+        self.assertEqual(sites["color_group"]["median_sites"], 3)
+        # A table-driven tool names each action once, in its table.
         self.assertEqual(sites["project_manager_folders"],
-                         {"actions": 7, "median_sites": 3, "max_sites": 3})
+                         {"actions": 7, "median_sites": 1, "max_sites": 1, "table": True})
 
     def test_membership_dispatch_is_counted(self):
         import ast

@@ -97,9 +97,18 @@ def _scan_native_dry_run_actions() -> set:
             for d in node.decorator_list:
                 if isinstance(d, ast.Call) and getattr(d.func, "id", "") == "_destructive_op":
                     handlers[d.args[0].value] = node
+    # A table-driven tool has no branches to read: each action's code is the
+    # handler function its table entry names. Without this, a destructive
+    # action on a converted tool would read as "has no dry run" whatever it did.
+    from src.utils.action_registry import tables_in_source
+
+    tables = tables_in_source(tree)
     found = set()
     for tool, actions in destructive_hook.DESTRUCTIVE_ACTIONS_BY_TOOL.items():
         branches = action_branches(handlers[tool]) if tool in handlers else {}
+        for action, handler_name in tables.get(tool, {}).get("handlers", {}).items():
+            if handler_name in funcs:
+                branches.setdefault(action, []).append(funcs[handler_name])
         for action in actions:
             if reaches(branches.get(action, [])):
                 found.add((tool, action))

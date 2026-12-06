@@ -58,6 +58,7 @@ from pathlib import Path
 
 from src.granular.common import _annotations_for_tool_name
 from src.utils import destructive_hook
+from src.utils.action_registry import tables_in_source
 from src.utils.api_truth import API_TRUTH
 from src.utils.execution_lifecycle import RiskClassificationHook, RiskLevel, classify_operation_risk
 
@@ -220,6 +221,7 @@ UNRATED_WRITE_BACKLOG = frozenset({
 def _tools():
     """{tool: (decorated, dispatched_actions)} for every @mcp.tool in server.py."""
     tree = ast.parse(SERVER.read_text(encoding="utf-8"))
+    tables = tables_in_source(tree)
     out = {}
     for fn in tree.body:
         if not isinstance(fn, ast.FunctionDef):
@@ -236,6 +238,11 @@ def _tools():
                     elif isinstance(comp, (ast.Set, ast.List, ast.Tuple)):
                         actions |= {e.value for e in comp.elts
                                     if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+        # A table-driven tool has no comparisons to read: its actions are the
+        # literal names in its ActionTable. Without this the ratchet goes blind
+        # for exactly the tools that were converted, and a rated write on one of
+        # them would read as "a rule that matches nothing".
+        actions |= set(tables.get(fn.name, {}).get("actions", ()))
         out[fn.name] = (any("_destructive_op" in d for d in decorators), actions)
     return out
 

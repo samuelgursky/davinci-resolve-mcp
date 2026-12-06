@@ -7,7 +7,7 @@ asymmetries. The goal is to find write-without-read gaps before users have to â€
 the repeatable feature-discovery method behind R5.
 
 Reads the `_unknown(action, [...])` lists in src/server.py, which enumerate every
-action a tool accepts. Writes docs/reference/readwrite-symmetry.md.
+action a tool accepts, and the action tables of table-driven tools. Writes docs/reference/readwrite-symmetry.md.
 
 `--check` verifies the committed report matches the current server surface; it is
 what tests/test_readwrite_audit.py and the release checklist gate on. `--stdout`
@@ -109,6 +109,15 @@ def _action_lists(src: str):
         actions = _resolve_actions(node.args[1], constants)
         if actions is not None:
             yield actions
+    # A table-driven tool (src/utils/action_registry.py) has no `_unknown` list
+    # of its own: its actions are the entries of its table. Left out, converting
+    # a tool to a table would silently drop its writes from this audit.
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from src.utils.action_registry import tables_in_source
+
+    for table in tables_in_source(tree).values():
+        yield list(table["actions"])
 
 
 def _has_read(stem: str, aset: set) -> bool:

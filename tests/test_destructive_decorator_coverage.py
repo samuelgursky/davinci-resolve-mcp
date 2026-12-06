@@ -51,13 +51,19 @@ class DestructiveDecoratorCoverage(unittest.TestCase):
         )
 
     def test_decorator_pairs_with_mcp_tool(self) -> None:
-        """Every `@_destructive_op(X)` should sit between `@mcp.tool()` and `def X`."""
-        # Find every destructive_op decoration and its function name.
+        """Every `@_destructive_op(X)` decorates `def X`, whatever `@mcp.tool(...)` above it says."""
+        # Matched from the decorator down to the def, not from `@mcp.tool()`
+        # down: a table-driven tool is registered as `@mcp.tool(description=...)`,
+        # and a pattern that wanted the empty parentheses skipped such a tool
+        # without checking it.
         pattern = re.compile(
-            r"@mcp\.tool\(\)\s*\n@_destructive_op\(\"(?P<tool>[a-z_]+)\"\)\s*\ndef\s+(?P<fn>[a-z_]+)",
+            r"@_destructive_op\(\"(?P<tool>[a-z_]+)\"\)\s*\n(?:@[^\n]*\n)*def\s+(?P<fn>[a-z_]+)",
             re.MULTILINE,
         )
-        for match in pattern.finditer(self.source):
+        matches = list(pattern.finditer(self.source))
+        self.assertEqual(len(matches), len(re.findall(r"^@_destructive_op\(", self.source, re.MULTILINE)),
+                         "a @_destructive_op was not matched to its function, so it was not checked")
+        for match in matches:
             self.assertEqual(
                 match.group("tool"), match.group("fn"),
                 msg=(

@@ -2125,7 +2125,7 @@ Key actions: `add(clip_id, start_frame?, end_frame?)`, `get_count`,
 
 **`gallery`** — Gallery album management.
 
-Key actions: `get_still_albums`, `get_current_album`, `set_current_album(album_index)`,
+Key actions: `get_still_albums`, `get_current_album`, `set_current_album(album_index?)`,
 `create_still_album`, `create_power_grade_album`
 
 **`gallery_stills`** — Manage stills within an album. Requires Color page.
