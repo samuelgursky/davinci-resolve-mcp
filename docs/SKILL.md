@@ -2804,18 +2804,14 @@ timeline(action="get_items", params={"track_type": "video", "index": 1})
 
 ## API Coverage
 
-All 336 non-deprecated methods of the DaVinci Resolve Scripting API are covered.
-331 methods have been live-tested across Resolve 19.1.3 Studio and Resolve
-20.3.2 Studio. Five methods require infrastructure not available in typical
-setups:
-
-| Method | Requires |
-|---|---|
-| `ProjectManager.CreateCloudProject` | Resolve cloud infrastructure |
-| `ProjectManager.LoadCloudProject` | Resolve cloud infrastructure |
-| `ProjectManager.ImportCloudProject` | Resolve cloud infrastructure |
-| `ProjectManager.RestoreCloudProject` | Resolve cloud infrastructure |
-| `Timeline.AnalyzeDolbyVision` | HDR / Dolby Vision content |
+All 361 non-deprecated methods of the DaVinci Resolve Scripting API are covered,
+and 349 of them have been live-tested. The other 12 need something a typical
+setup does not have (Resolve cloud infrastructure, HDR / Dolby Vision content,
+an AI Extra) or were deliberately not run because they change session-wide
+state. The method-by-method ledger, the builds each was tested on, and the list
+of those 12 with the reason for each are in
+[API coverage](reference/api-coverage.md); the figures here are checked against
+it by `tests/test_doc_tool_counts.py`.
 
 The full API reference is in `docs/reference/resolve_scripting_api.txt`.
 

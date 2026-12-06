@@ -214,6 +214,41 @@ class StaleCountsTest(unittest.TestCase):
                 self.assertEqual(badge.group(1), quoted,
                                  f"{rel}: the badge says {badge.group(1)}%, the table says {quoted}%")
 
+    def _ledger(self):
+        """(covered, tested) counted from the coverage page's own method rows."""
+        page = self._text("docs/reference/api-coverage.md")
+        marks = re.findall(r"(?m)^\|\s*\d+\s*\|\s*`[^`]+`\s*\|\s*(\S+)", page)
+        tested = sum(1 for mark in marks if mark.startswith(("✅", "⚠")))
+        return len(marks), tested
+
+    def test_the_coverage_totals_are_what_the_ledger_adds_up_to(self):
+        # The page states totals above a table of every method. Count the table.
+        covered, tested = self._ledger()
+        self.assertGreater(covered, 300, "the method rows were not found; the table format changed")
+        page = self._text("docs/reference/api-coverage.md")
+        self.assertIn(f"**{covered}/{covered}** (100%)", page)
+        self.assertIn(f"**{tested}/{covered}**", page)
+        self.assertIn(f"### Untested Methods ({covered - tested} of {covered})", page)
+
+    def test_every_statement_of_the_method_count_matches_the_ledger(self):
+        # docs/SKILL.md and the server's own docstring said 336 covered and 331
+        # tested for months while the ledger held 361 and 349: nothing compared
+        # them, and each was right about a baseline that had moved on.
+        covered, tested = self._ledger()
+        claims = (
+            ("docs/SKILL.md", r"All (\d+) non-deprecated methods", covered),
+            ("docs/SKILL.md", r"and (\d+) of them have been live-tested", tested),
+            ("src/server.py", r"Scripting API \((\d+) methods\)", covered),
+            ("README.md", r"API Methods Covered \| \*\*(\d+)/", covered),
+            ("README.md", r"Methods Live Tested \| \*\*(\d+)/", tested),
+        )
+        for rel, pattern, expected in claims:
+            with self.subTest(file=rel, pattern=pattern):
+                found = re.findall(pattern, self._text(rel))
+                self.assertTrue(found, f"{rel} no longer states this figure in the form this test knows")
+                for value in found:
+                    self.assertEqual(int(value), expected, f"{rel} says {value}; the ledger adds up to {expected}")
+
     def test_the_coverage_page_the_badge_links_to_says_the_same(self):
         readme = re.search(r"Live%20Tested-([0-9.]+)%25", self._text("README.md")).group(1)
         page = self._text("docs/reference/api-coverage.md")
