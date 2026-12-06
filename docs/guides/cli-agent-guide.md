@@ -111,6 +111,10 @@ davinci-resolve-cli api methods timeline_item --pattern Smart --json
 
 # Invoke a native method with has_method() capability check + destructive gate
 davinci-resolve-cli api call timeline_item PerformMulticamSmartSwitch --args '[0]' --dry-run --json
+
+# Monitor Resolve 21.2+ async AI / Quick Export jobs (version-safe)
+davinci-resolve-cli ai-status --job all --json
+davinci-resolve-cli ai-status --job reframe --watch --interval 1 --timeout 120 --json
 ```
 
 If a method is unavailable on an older Resolve build, `api call` fails cleanly with `UNSUPPORTED_RESOLVE_VERSION` and exit code `2`.

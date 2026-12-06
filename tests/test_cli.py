@@ -372,3 +372,69 @@ def test_api_call_version_guard_destructive_gate_and_methods():
         code_ok, p_ok = _run_cli("api", "call", "timeline_item", "SmartReframe", "--json")
         assert code_ok == cli.EXIT_OK
         assert p_ok["data"]["result"] is True
+
+
+def test_capabilities_live_probing_uses_has_method():
+    class _FakeProject:
+        def GetSmartReframeStatus(self):
+            return {"InProgress": False}
+
+    def _fake_invoke(spec, action, params, timeout=None):
+        if spec.name == "resolve_control" and action == "api_surface":
+            return {"methods": 410, "stub_source": "shipped"}
+        if spec.name == "resolve_control" and action == "get_version":
+            return {"success": True, "version": [21, 2, 1, 7, ""]}
+        if spec.name == "resolve_control" and action == "is_studio":
+            return {"success": True, "is_studio": True}
+        return {"success": True}
+
+    with (
+        mock.patch("src.cli._invoke_tool", side_effect=_fake_invoke),
+        mock.patch("src.cli._collect_live_handles", return_value={"project": _FakeProject()}),
+    ):
+        code, payload = _run_cli("capabilities", "--json")
+    assert code == cli.EXIT_OK
+    feats = payload["data"]["features"]
+    assert feats["GetSmartReframeStatus"]["status"] == "available"
+    assert feats["GetSmartReframeStatus"]["probe"] == "live"
+    assert feats["UpdateRenderPreset"]["status"] == "unavailable"
+    assert feats["UpdateRenderPreset"]["probe"] == "live"
+
+
+def test_ai_status_live_watch_and_legacy_version_guard():
+    class _LegacyProject:
+        pass
+
+    with mock.patch("src.cli._resolve_live_api_object", return_value=(_LegacyProject(), None)):
+        code_leg, p_leg = _run_cli("ai-status", "--json")
+    assert code_leg == cli.EXIT_USAGE
+    assert p_leg["error"]["code"] == "UNSUPPORTED_RESOLVE_VERSION"
+
+    calls = {"n": 0}
+
+    class _ModernProject:
+        def GetSmartReframeStatus(self):
+            calls["n"] += 1
+            return {"InProgress": calls["n"] < 2, "Progress": 50 if calls["n"] < 2 else 100}
+
+        def GetTranscribeAudioStatus(self):
+            return {"InProgress": False}
+
+    with mock.patch("src.cli._resolve_live_api_object", return_value=(_ModernProject(), None)):
+        code_watch, p_watch = _run_cli(
+            "ai-status", "--job", "reframe", "--watch", "--interval", "0.1", "--timeout", "2", "--json"
+        )
+        assert code_watch == cli.EXIT_OK
+        assert p_watch["data"]["in_progress"] is False
+        assert p_watch["data"]["statuses"]["reframe"]["Progress"] == 100
+
+    class _StuckProject:
+        def GetSmartReframeStatus(self):
+            return {"InProgress": True}
+
+    with mock.patch("src.cli._resolve_live_api_object", return_value=(_StuckProject(), None)):
+        code_to, p_to = _run_cli(
+            "ai-status", "--job", "reframe", "--watch", "--interval", "0.1", "--timeout", "0.15", "--json"
+        )
+    assert code_to == cli.EXIT_TIMEOUT
+    assert p_to["error"]["code"] == "TIMEOUT"

@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -670,6 +671,7 @@ def _root_help() -> str:
         "  davinci-resolve-cli <tool> <action> [--flag value ...] [--params JSON|-] [--fields a,b] [--limit N] [--offset N] [--pick path] [--if-not-exists] [--dry-run] [--yes] [--json]\n"
         "  davinci-resolve-cli batch [--file PATH | --stdin] [--snapshot] [--continue-on-error] [--dry-run] [--yes]\n"
         "  davinci-resolve-cli for-each <tool> <action> [--track-type video|audio|subtitle] [--track-index N] [--from-item N] [--to-item N] [--snapshot] [--continue-on-error] [--dry-run] [--yes]\n"
+        "  davinci-resolve-cli ai-status [--job reframe|transcribe|subtitles|scene_cuts|slate|quick_export|all] [--watch] [--interval SEC] [--timeout SEC] [--json]\n"
         "  davinci-resolve-cli api <call|methods> <object> [method] [--args JSON] [--dry-run] [--yes]\n"
         "  davinci-resolve-cli openapi [--out FILE]\n\n"
         "Shortcuts:\n"
@@ -1185,15 +1187,42 @@ _CAPABILITY_PROBES: Tuple[Tuple[str, str], ...] = (
     ("TimelineItem", "GetVoiceIsolationState"),
     ("MediaPoolItem", "TranscribeAudio"),
     ("MediaPoolItem", "SetAudioMapping"),
+    ("MediaPool", "CreateEmptyPhotoAlbum"),
     ("MediaStorage", "StartCloneMedia"),
     ("Project", "UpdateRenderPreset"),
+    ("Project", "GetSmartReframeStatus"),
+    ("Project", "GetTranscribeAudioStatus"),
+    ("Project", "GetCreateSubtitlesFromAudioStatus"),
+    ("Project", "GetDetectSceneCutsStatus"),
+    ("Project", "GetRenderWithQuickExportStatus"),
     ("Resolve", "GetFairlightPresets"),
     ("Resolve", "GetLayoutPresetList"),
+    ("Resolve", "GetEffectsList"),
+    ("Resolve", "GetExtrasPackages"),
 )
+
+_CLASS_TO_HANDLE_KEY: Dict[str, str] = {
+    "Resolve": "resolve",
+    "Project": "project",
+    "MediaPool": "media_pool",
+    "MediaStorage": "media_storage",
+    "TimelineItem": "timeline_item",
+}
+
+
+def _collect_live_handles() -> Dict[str, Any]:
+    """Gather live Resolve object handles when Resolve is connected."""
+    handles: Dict[str, Any] = {}
+    for handle_key in ("resolve", "project", "media_pool", "media_storage", "timeline_item"):
+        obj, _ = _resolve_live_api_object(handle_key)
+        if obj is not None:
+            handles[handle_key] = obj
+    return handles
 
 
 def _cmd_capabilities(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
-    """Report Resolve version, typed API surface, and version-gated feature support."""
+    """Report Resolve version, typed API surface, and live/version-gated feature support."""
+    from src.utils.resolve_probe import has_method
     from src.utils.resolve_versions import availability, gate_for
 
     surface = _invoke_tool(registry["resolve_control"], "api_surface", {})
@@ -1202,16 +1231,26 @@ def _cmd_capabilities(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
 
     connected = _classify_exit_code(ver_res) == EXIT_OK
     resolve_version = ver_res.get("version") if isinstance(ver_res, dict) and connected else None
+    live_handles = _collect_live_handles() if connected else {}
+
     features: Dict[str, Any] = {}
     for cls_name, method_name in _CAPABILITY_PROBES:
         symbol = f"{cls_name}.{method_name}"
-        avail = availability(symbol, resolve_version) if connected else None
         gate = gate_for(symbol) or gate_for(method_name)
         entry: Dict[str, Any] = {"object": cls_name}
-        if isinstance(avail, dict):
-            entry["status"] = avail.get("status", "unknown")
+
+        handle_key = _CLASS_TO_HANDLE_KEY.get(cls_name)
+        live_obj = live_handles.get(handle_key) if handle_key else None
+        if live_obj is not None:
+            entry["status"] = "available" if has_method(live_obj, method_name) else "unavailable"
+            entry["probe"] = "live"
+        elif connected:
+            avail = availability(symbol, resolve_version)
+            entry["status"] = avail.get("status", "unknown") if isinstance(avail, dict) else "unknown"
+            entry["probe"] = "version_gate"
         else:
             entry["status"] = "offline"
+
         if isinstance(gate, dict) and gate.get("introduced_in"):
             entry["min_version"] = gate["introduced_in"]
         features[method_name] = entry
@@ -1227,6 +1266,150 @@ def _cmd_capabilities(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
         "features": features,
     }
     return _emit(_envelope(ok=True, tool="capabilities", data=payload), json_mode=json_mode, exit_code=EXIT_OK)
+
+
+_AI_STATUS_METHODS: Dict[str, str] = {
+    "reframe": "GetSmartReframeStatus",
+    "transcribe": "GetTranscribeAudioStatus",
+    "subtitles": "GetCreateSubtitlesFromAudioStatus",
+    "scene_cuts": "GetDetectSceneCutsStatus",
+    "slate": "GetAnalyzeForSlateStatus",
+    "quick_export": "GetRenderWithQuickExportStatus",
+}
+
+
+def _is_job_in_progress(status_val: Any) -> bool:
+    """Return True if a Resolve async AI/QuickExport status object reports active progress."""
+    if isinstance(status_val, dict):
+        if status_val.get("InProgress") is True or status_val.get("isInProgress") is True:
+            return True
+        state = str(status_val.get("JobStatus") or status_val.get("Status") or "").lower()
+        return state in ("inprogress", "in_progress", "running", "queued", "pending")
+    if isinstance(status_val, str):
+        return status_val.lower() in ("inprogress", "in_progress", "running", "queued", "pending")
+    return False
+
+
+def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
+    """Query Resolve 21.2+ asynchronous AI/QuickExport job status methods (version-safe)."""
+    if args and args[0] in ("-h", "--help"):
+        help_text = (
+            "Usage: davinci-resolve-cli ai-status "
+            "[--job reframe|transcribe|subtitles|scene_cuts|slate|quick_export|all] "
+            "[--watch] [--interval SEC] [--timeout SEC] [--json]\n"
+        )
+        if json_mode:
+            return _emit(_envelope(ok=True, tool="ai-status", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
+        sys.stdout.write(help_text)
+        return EXIT_OK
+
+    job = "all"
+    watch = False
+    interval = 1.0
+    timeout = 120.0
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--job" or tok.startswith("--job="):
+            job = tok.split("=", 1)[1] if "=" in tok else _next_val(args, i, "--job")
+            if "=" not in tok:
+                i += 1
+        elif tok == "--watch":
+            watch = True
+        elif tok == "--interval" or tok.startswith("--interval="):
+            raw_i = tok.split("=", 1)[1] if "=" in tok else _next_val(args, i, "--interval")
+            if "=" not in tok:
+                i += 1
+            interval = max(0.1, float(raw_i))
+        elif tok == "--timeout" or tok.startswith("--timeout="):
+            raw_t = tok.split("=", 1)[1] if "=" in tok else _next_val(args, i, "--timeout")
+            if "=" not in tok:
+                i += 1
+            timeout = max(0.1, float(raw_t))
+        elif tok in ("--json", "--human"):
+            pass
+        else:
+            return _emit(_envelope(ok=False, tool="ai-status", error=f"Unknown flag {tok!r}"), json_mode=json_mode, exit_code=EXIT_USAGE)
+        i += 1
+
+    if job != "all" and job not in _AI_STATUS_METHODS:
+        return _emit(
+            _envelope(
+                ok=False,
+                tool="ai-status",
+                error=f"Unknown --job {job!r}. Valid: all, {', '.join(_AI_STATUS_METHODS)}",
+            ),
+            json_mode=json_mode,
+            exit_code=EXIT_USAGE,
+        )
+
+    project_obj, err = _resolve_live_api_object("project")
+    if project_obj is None:
+        code = EXIT_NOT_CONNECTED if err == "DaVinci Resolve is not connected" else EXIT_NOT_FOUND
+        return _emit(
+            _envelope(
+                ok=False,
+                tool="ai-status",
+                error=err,
+                next_actions=["davinci-resolve-cli status --json"] if code == EXIT_NOT_CONNECTED else [],
+            ),
+            json_mode=json_mode,
+            exit_code=code,
+        )
+
+    from src.utils.resolve_probe import has_method
+
+    targets = _AI_STATUS_METHODS if job == "all" else {job: _AI_STATUS_METHODS[job]}
+    available = {k: m for k, m in targets.items() if has_method(project_obj, m)}
+    if not available:
+        return _emit(
+            _envelope(
+                ok=False,
+                tool="ai-status",
+                error={
+                    "code": "UNSUPPORTED_RESOLVE_VERSION",
+                    "message": "AI/QuickExport status methods require DaVinci Resolve 21.2+.",
+                    "min_version": "21.2",
+                    "checked_methods": list(targets.values()),
+                },
+            ),
+            json_mode=json_mode,
+            exit_code=EXIT_USAGE,
+        )
+
+    deadline = time.monotonic() + timeout
+    while True:
+        statuses: Dict[str, Any] = {}
+        any_running = False
+        for key, method_name in available.items():
+            val = getattr(project_obj, method_name)()
+            statuses[key] = val
+            if _is_job_in_progress(val):
+                any_running = True
+
+        if not watch or not any_running:
+            return _emit(
+                _envelope(
+                    ok=True,
+                    tool="ai-status",
+                    data={"job": job, "in_progress": any_running, "statuses": statuses},
+                ),
+                json_mode=json_mode,
+                exit_code=EXIT_OK,
+            )
+
+        if time.monotonic() >= deadline:
+            return _emit(
+                _envelope(
+                    ok=False,
+                    tool="ai-status",
+                    error={"code": "TIMEOUT", "message": f"Timed out waiting for {job} after {timeout:g}s", "statuses": statuses},
+                ),
+                json_mode=json_mode,
+                exit_code=EXIT_TIMEOUT,
+            )
+        time.sleep(min(interval, max(0.05, deadline - time.monotonic())))
 
 
 def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) -> int:
@@ -1887,6 +2070,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args[0] == "for-each":
         return _cmd_for_each(registry, args[1:], json_mode)
+
+    if args[0] == "ai-status":
+        return _cmd_ai_status(args[1:], json_mode)
 
     if args[0] == "api":
         return _cmd_api(args[1:], json_mode)
