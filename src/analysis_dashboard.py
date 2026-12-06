@@ -16350,14 +16350,39 @@ def _loopback_host(value: str) -> str:
     return value
 
 
-class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+class _PanelHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer without the reverse-DNS lookup at bind.
+
+    The standard library's `HTTPServer.server_bind` binds the socket and then
+    calls `socket.getfqdn(host)` to fill in `server_name`, and only after that
+    does the server start listening. For a loopback address that lookup is a
+    reverse DNS query, and on a machine whose resolver does not answer it
+    promptly (macOS is the usual case: several seconds waiting on mDNS) the
+    panel sits bound but not listening for that long. The launcher gives a
+    panel four seconds to accept a connection, so it reported "did not start
+    accepting connections" for a panel that was merely waiting on DNS.
+
+    Nothing here reads `server_name`. It is set to the bind address, which is
+    what it would have been on a machine where the lookup fails quickly.
+    """
+
+    def server_bind(self) -> None:
+        import socketserver
+
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+class _IPv6ThreadingHTTPServer(_PanelHTTPServer):
     address_family = socket.AF_INET6
 
 
 def make_panel_server(host: str, port: int, handler: type) -> ThreadingHTTPServer:
     """Bind the panel. ThreadingHTTPServer is AF_INET, so `::1` needs the v6 class."""
     bind = host.strip("[]")
-    server_cls = _IPv6ThreadingHTTPServer if ":" in bind else ThreadingHTTPServer
+    server_cls = _IPv6ThreadingHTTPServer if ":" in bind else _PanelHTTPServer
     return server_cls((bind, port), handler)
 
 

@@ -42,6 +42,29 @@ test('candidateNodeBinaries: explicit override first, nvm newest-first, then sys
   assert.deepEqual(out, ['/custom/node', '/h/.nvm/versions/node/v22.22.3/bin/node', '/h/.nvm/versions/node/v20.20.2/bin/node', '/opt/homebrew/bin/node']);
 });
 
+test('candidateNodeBinaries: a Windows layout is described in Windows paths, whatever host runs this', () => {
+  const home = 'C:\\Users\\ed';
+  const fsMap = new Set([
+    'C:\\Users\\ed\\.nvm\\versions\\node',
+    'C:\\Users\\ed\\.nvm\\versions\\node\\v22.22.3\\node.exe',
+    'C:\\Users\\ed\\.nvm\\versions\\node\\v20.20.2\\node.exe',
+    'C:\\Program Files\\nodejs\\node.exe',
+  ]);
+  const out = candidateNodeBinaries({
+    env: { USERPROFILE: home, ProgramFiles: 'C:\\Program Files', LOCALAPPDATA: 'C:\\Users\\ed\\AppData\\Local' },
+    home,
+    platform: 'win32',
+    execPath: 'C:\\old\\node.exe',
+    exists: (p) => fsMap.has(p),
+    readdir: () => ['v20.20.2', 'v22.22.3'],
+  });
+  assert.deepEqual(out, [
+    'C:\\Users\\ed\\.nvm\\versions\\node\\v22.22.3\\node.exe',
+    'C:\\Users\\ed\\.nvm\\versions\\node\\v20.20.2\\node.exe',
+    'C:\\Program Files\\nodejs\\node.exe',
+  ]);
+});
+
 test('findReplacementNode: first candidate that probes >= floor wins; failures recorded', () => {
   const versions = { '/a': '18.20.8', '/b': null, '/c': '20.19.0', '/d': '23.10.0' };
   const probed = [];

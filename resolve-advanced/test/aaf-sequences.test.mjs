@@ -47,6 +47,12 @@ const OK_SEQS = {
   ],
 };
 
+// The stand-ins for Python below are `#!/bin/sh` scripts, which Windows cannot spawn
+// (EFTYPE). The product spawns one executable with no shell, so there is no stand-in that
+// works on both; the tests that go through one are skipped there, with this reason.
+const SH_STUB = process.platform !== 'win32';
+const NEEDS_SH = { skip: !SH_STUB && 'the Python stand-in is a /bin/sh script' };
+
 const STUB_OK = writeStub('py_ok.sh', `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(OK_SEQS)}\nJSON\n`);
 const STUB_NO_PYAAF2 = writeStub('py_nopyaaf2.sh', '#!/bin/sh\necho "AAF_PROBE_NO_PYAAF2: not installed" 1>&2\nexit 3\n');
 
@@ -54,7 +60,7 @@ const STUB_NO_PYAAF2 = writeStub('py_nopyaaf2.sh', '#!/bin/sh\necho "AAF_PROBE_N
 const FAKE_AAF = path.join(TMP, 'turnover.aaf');
 fs.writeFileSync(FAKE_AAF, 'AAF\0binary');
 
-test('parse_interchange aaf → real events via the pyaaf2 bridge (stubbed)', async () => {
+test('parse_interchange aaf → real events via the pyaaf2 bridge (stubbed)', NEEDS_SH, async () => {
   process.env.AAF_PROBE_PYTHON = STUB_OK;
   const r = await editorialTool.handler({ action: 'parse_interchange', args: { format: 'aaf', content: FAKE_AAF } });
   assert.equal(r.format, 'aaf');
@@ -63,7 +69,7 @@ test('parse_interchange aaf → real events via the pyaaf2 bridge (stubbed)', as
   assert.equal(r.events[1].recIn, 48);
 });
 
-test('list_sequences aaf → per-sequence [{id,name,eventCount}] for the picker', async () => {
+test('list_sequences aaf → per-sequence [{id,name,eventCount}] for the picker', NEEDS_SH, async () => {
   process.env.AAF_PROBE_PYTHON = STUB_OK;
   const r = await editorialTool.handler({ action: 'list_sequences', args: { path: FAKE_AAF } });
   assert.equal(r.count, 2);
@@ -76,7 +82,7 @@ test('list_sequences aaf → per-sequence [{id,name,eventCount}] for the picker'
   );
 });
 
-test('the sequence START TIMECODE survives the bridge on both entry points', async () => {
+test('the sequence START TIMECODE survives the bridge on both entry points', NEEDS_SH, async () => {
   // A conform that places events without it builds the timeline at Resolve's default
   // 01:00:00:00 while the AAF starts at 00:59:50:00 — every clip ten seconds out, and
   // only visible against a linked picture reference.
@@ -106,7 +112,7 @@ test('the sequence START TIMECODE survives the bridge on both entry points', asy
   }
 });
 
-test('AAF honest-refuses when pyaaf2 is unavailable (no fake parse)', async () => {
+test('AAF honest-refuses when pyaaf2 is unavailable (no fake parse)', NEEDS_SH, async () => {
   process.env.AAF_PROBE_PYTHON = STUB_NO_PYAAF2;
   await assert.rejects(() => editorialTool.handler({ action: 'parse_interchange', args: { format: 'aaf', content: FAKE_AAF } }), /pyaaf2/);
   delete process.env.AAF_PROBE_PYTHON;
@@ -968,7 +974,7 @@ print(json.dumps(state))
   assert.equal(out.events[1].speed, 200);
 });
 
-test('the bridge passes multi-layer tracks + the unhandled report through unchanged', async () => {
+test('the bridge passes multi-layer tracks + the unhandled report through unchanged', NEEDS_SH, async () => {
   const MULTI = {
     ok: true,
     sequences: [
@@ -1331,7 +1337,7 @@ print(json.dumps(state))
 // Regression: assemble_from_interchange format 'aaf' used to fall through to
 // the sync parseInterchange, which THROWS for aaf — the tool-layer AAF route
 // never worked before v2.126.0 (every earlier proof called parseAAF directly).
-test('assemble_from_interchange aaf routes through the async parser (stubbed)', async () => {
+test('assemble_from_interchange aaf routes through the async parser (stubbed)', NEEDS_SH, async () => {
   // Single-source events (the multi-source path needs captured templates,
   // which is not what this regression is about).
   const ONE_SEQ = {
@@ -1356,7 +1362,7 @@ test('assemble_from_interchange aaf routes through the async parser (stubbed)', 
   fs.rmSync(out, { force: true });
 });
 
-test('assemble_from_interchange picks a sequence by name from a multi-seq AAF', async () => {
+test('assemble_from_interchange picks a sequence by name from a multi-seq AAF', NEEDS_SH, async () => {
   process.env.AAF_PROBE_PYTHON = STUB_OK; // EP012 CONFORM (2 events) + EP012 BONUS (0)
   const { drtTool } = await import('../server/lib.mjs');
   const out = path.join(TMP, 'aaf-pick.drt');

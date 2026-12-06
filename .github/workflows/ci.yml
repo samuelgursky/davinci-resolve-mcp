@@ -231,13 +231,14 @@ jobs:
     # shows a green tick, with the failure only as an annotation, so its state
     # has to be read from its log.
     #
-    # As of v5.9.3 (two runs): 4,772 pass and the same 3 fail, all with
-    # "Control panel did not start accepting connections within 4s":
-    # test_control_panel_ipv6_loopback (2) and
-    # test_offline_guard_child_process::ControlPanelChildTests (1). The
-    # install-from-tarball step is skipped as a result. Not yet investigated;
-    # they pass on a developer Mac. Remove `continue-on-error` when they pass
-    # here.
+    # Through v5.10.0: 4,772 pass and the same 3 fail, all with "Control panel
+    # did not start accepting connections within 4s"
+    # (test_control_panel_ipv6_loopback x2 and
+    # test_offline_guard_child_process::ControlPanelChildTests), which also
+    # skips the install-from-tarball step. v5.10.1 removes the reverse-DNS
+    # lookup the panel made between binding and listening, which is the likely
+    # cause but was not measured on this runner. Remove `continue-on-error`
+    # once this job has passed here.
     runs-on: macos-latest
     continue-on-error: true
     timeout-minutes: 40
@@ -287,10 +288,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     # The macOS cell passed its first two runs (v5.9.3) and is required. The
     # Windows cell is not yet: it reports without blocking, for the reason given
-    # on `test-macos`. As of v5.9.3, 1,231 pass and 15 fail there, in the AAF
-    # bridge tests (aaf-sequences, assemble), relink_manifest path prefixes,
-    # the nested-media symlink index, the nvm node-binary candidates, DRT/DRP
-    # container naming, and two conform-qc ingest tests. Not yet investigated.
+    # on `test-macos`. Through v5.10.0, 15 tests failed there. v5.10.1 addresses
+    # all 15: twelve were the tests themselves (fixture paths taken from a
+    # URL's pathname, and /bin/sh stand-ins for Python, now skipped on Windows),
+    # three led to fixes (relink separators, node-binary paths, one fixture
+    # split). None of that has run on Windows yet. Remove `continue-on-error`
+    # once this cell has passed.
     continue-on-error: ${{ matrix.os == 'windows-latest' }}
     timeout-minutes: 30
     strategy:

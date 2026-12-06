@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { createRequire } from 'node:module';
 import { openStore, ingestXml, ingestLiveTimeline, listSnapshots, getSnapshot, diffSnapshots, rollbackPlan } from '../server/lineage-db.mjs';
@@ -257,7 +258,7 @@ test('a pre-E107 sidecar without cuts.speed migrates in place (E107)', () => {
 test('ingest of a verbatim Resolve export: junctions paired in record order, oracle from <in> when ticks are absent (E107)', () => {
   const db = tmpDb();
   const fx = new URL('./fixtures/E107_resolve_fades.xml', import.meta.url);
-  const r = ingestXml(db, fx.pathname, { reel: 'E107', label: 'resolve', now: 't', mediaFrames: { 'cut_src.mp4': 192, 'white_src.mp4': 192 } });
+  const r = ingestXml(db, fileURLToPath(fx), { reel: 'E107', label: 'resolve', now: 't', mediaFrames: { 'cut_src.mp4': 192, 'white_src.mp4': 192 } });
   assert.equal(r.resolvedEdges, 2);
   assert.equal(r.ticksAbsent, 2);
   const cuts = getSnapshot(db, r.snapshotId).cuts;
@@ -273,7 +274,7 @@ test('ingest of a verbatim Resolve export: junctions paired in record order, ora
 test('ingest tags a flattened XML compound clipitem and old sidecars migrate the column (E122)', () => {
   const db = tmpDb();
   const fx = new URL('./fixtures/E120_resolve_nested_export.xml', import.meta.url);
-  const r = ingestXml(db, fx.pathname, { reel: 'E122', now: 't', mediaFrames: { 'cut_src.mp4': 192 } });
+  const r = ingestXml(db, fileURLToPath(fx), { reel: 'E122', now: 't', mediaFrames: { 'cut_src.mp4': 192 } });
   const cuts = getSnapshot(db, r.snapshotId).cuts;
   assert.deepEqual(cuts.map((c) => [c.source_basename, c.is_compound]), [['cut_src.mp4', 0], ['E57_OUT', 1]]);
   // Null control: a plain XML carries no compound.

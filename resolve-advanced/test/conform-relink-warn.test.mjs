@@ -149,23 +149,32 @@ test('rejects empty, missing, non-directory, and non-string roots', async (t) =>
   await assert.rejects(call({ footageDirs: [null] }), /string/);
 });
 
+// A file name with a newline in it and unprivileged symlinks are both things Windows
+// does not allow, so those parts of the fixture are left out there.
+const POSIX_FS = process.platform !== 'win32';
+
 test('indexes nested media literally, deduplicates roots, and avoids directory symlink cycles', async (t) => {
   const { root, call } = indexingFixture(t);
   const nested = path.join(root, 'Camera A');
   fs.mkdirSync(nested);
-  const names = ['A001.MOV', 'A002.Mp4', 'A003\nsecond-line.mov', '-exec.mov'];
+  // The rest of the fixture (root dedupe, `._` and PROXY exclusion, a name that looks like a
+  // flag) is worth running on Windows too; only these two things cannot exist there.
+  const names = ['A001.MOV', 'A002.Mp4', ...(POSIX_FS ? ['A003\nsecond-line.mov'] : []), '-exec.mov'];
   for (const name of names) fs.writeFileSync(path.join(nested, name), '');
   fs.writeFileSync(path.join(nested, '._A001.mov'), '');
   fs.writeFileSync(path.join(nested, 'camera-report.txt'), '');
   fs.mkdirSync(path.join(nested, 'directory.mov'));
-  fs.symlinkSync(root, path.join(nested, 'cycle'));
-  fs.symlinkSync(path.join(nested, names[0]), path.join(nested, 'linked.mov'));
+  if (POSIX_FS) {
+    fs.symlinkSync(root, path.join(nested, 'cycle'));
+    fs.symlinkSync(path.join(nested, names[0]), path.join(nested, 'linked.mov'));
+  }
   fs.mkdirSync(path.join(root, 'PROXY'));
   fs.writeFileSync(path.join(root, 'PROXY', 'A004.mov'), '');
   fs.mkdirSync(path.join(root, '._camera'));
   fs.writeFileSync(path.join(root, '._camera', 'A005.mov'), '');
   const r = await call({ footageDirs: [root, root, nested] });
-  assert.equal(r.mediaIndexed, names.length + 1);
+  // The media files, plus the symlinked one where symlinks exist.
+  assert.equal(r.mediaIndexed, names.length + (POSIX_FS ? 1 : 0));
 });
 
 test('accepts relative roots and custom exclusions', async (t) => {

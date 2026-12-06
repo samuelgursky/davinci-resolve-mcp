@@ -97,7 +97,14 @@ export function relinkManifest(offlinePaths, pathMap = [], opts = {}) {
   const ambiguous = [];
   const unmapped = [];
   for (const src of offlinePaths) {
-    const matches = maps.filter((m) => src.startsWith(m.from));
+    // A prefix is a folder, so it has to end where a path segment ends:
+    // `/Volumes/RAID` must not claim `/Volumes/RAID2/...` and rewrite it to a
+    // path under the wrong volume.
+    const matches = maps.filter((m) => {
+      if (!m.from || !src.startsWith(m.from)) return false;
+      const next = src[m.from.length];
+      return next === undefined || next === '/' || next === '\\' || /[\\/]$/.test(m.from);
+    });
     if (!matches.length) {
       unmapped.push(src);
       continue;
@@ -107,7 +114,18 @@ export function relinkManifest(offlinePaths, pathMap = [], opts = {}) {
       continue;
     }
     const m = matches[0];
-    const target = src.replace(m.from, () => m.to);
+    // The mapped root and the rest of the path can come from different
+    // systems: a project authored on macOS relinked to a Windows volume, or
+    // the reverse. Swapping only the prefix left a path with both separators
+    // in it (`D:\\media\\new/A001C001.mov`). The rest follows the style of the
+    // root it is being moved under.
+    let rest = src.slice(m.from.length);
+    const toWindows = m.to.includes('\\') && !m.to.includes('/');
+    // A drive letter or UNC prefix says Windows even when someone has mixed the separators.
+    const fromWindows = /^[A-Za-z]:[\\/]/.test(src) || src.startsWith('\\\\') || (src.includes('\\') && !src.includes('/'));
+    if (toWindows) rest = rest.replace(/\//g, '\\');
+    else if (fromWindows && m.to.includes('/')) rest = rest.replace(/\\/g, '/');
+    const target = m.to + rest;
     if (opts.checkExists === false || fs.existsSync(target)) relinkable.push({ from: src, to: target, verified: opts.checkExists !== false });
     else stillOffline.push({ from: src, to: target, reason: 'target does not exist' });
   }

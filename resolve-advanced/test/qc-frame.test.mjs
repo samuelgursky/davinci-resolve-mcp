@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { ingestXml } from '../server/lineage-db.mjs';
 import { classifyCut, markerCategory, qcSnapshot, propagateVerdicts, markerPlan, referenceIsBlank } from '../server/qc-frame.mjs';
@@ -236,7 +237,7 @@ test('qcSnapshot: a fade-in cut is judged clear of its window — MATCH, not REF
 
 test('qcSnapshot: a flattened compound cut is review with a reason, never a false WRONG (E122)', async () => {
   const db = tmpDb();
-  const snap = ingestXml(db, new URL('./fixtures/E120_resolve_nested_export.xml', import.meta.url).pathname, { reel: 'E122', now: 't', mediaFrames: { 'cut_src.mp4': 192 } });
+  const snap = ingestXml(db, fileURLToPath(new URL('./fixtures/E120_resolve_nested_export.xml', import.meta.url)), { reel: 'E122', now: 't', mediaFrames: { 'cut_src.mp4': 192 } });
   let sampled = 0;
   const r = await qcSnapshot(db, snap.snapshotId, {
     referenceRef: 'ref.mov', width: W, height: H, now: 't',

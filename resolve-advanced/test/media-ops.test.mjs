@@ -58,6 +58,34 @@ test('dupes are found by HASH, not name', () => {
   assert.deepEqual(r.dupes[0].names.sort(), ['A001C001.mov', 'copy_of_A001C001.mov']);
 });
 
+test('relink_manifest: a path moved between systems takes the target root\'s separators', () => {
+  const opts = { checkExists: false };
+  const toWin = relinkManifest(['/Volumes/RAID/day1/A001C001.mov'], [{ from: '/Volumes/RAID', to: 'D:\\media' }], opts);
+  assert.equal(toWin.relinkable[0].to, 'D:\\media\\day1\\A001C001.mov');
+  const toPosix = relinkManifest(['D:\\media\\day1\\A001C001.mov'], [{ from: 'D:\\media', to: '/Volumes/RAID' }], opts);
+  assert.equal(toPosix.relinkable[0].to, '/Volumes/RAID/day1/A001C001.mov');
+  const mixed = relinkManifest(['D:\\media/day1\\A001C001.mov'], [{ from: 'D:\\media', to: '/Volumes/RAID' }], opts);
+  assert.equal(mixed.relinkable[0].to, '/Volumes/RAID/day1/A001C001.mov');
+  // Same system on both sides: untouched, including a backslash that is part of a POSIX name.
+  const same = relinkManifest(['/old/vol/odd\\name.mov'], [{ from: '/old/vol', to: '/new/vol' }], opts);
+  assert.equal(same.relinkable[0].to, '/new/vol/odd\\name.mov');
+});
+
+test('relink_manifest: a prefix only matches at a path-segment boundary', () => {
+  const opts = { checkExists: false };
+  const r = relinkManifest(
+    ['/Volumes/RAID/a.mov', '/Volumes/RAID2/b.mov', '/Volumes/RAID'],
+    [{ from: '/Volumes/RAID', to: '/mnt/new' }],
+    opts,
+  );
+  assert.deepEqual(r.relinkable.map((x) => x.to), ['/mnt/new/a.mov', '/mnt/new']);
+  // The sibling volume is not this mapping's to move.
+  assert.deepEqual(r.unmapped, ['/Volumes/RAID2/b.mov']);
+  // A mapping written with its trailing separator means the same thing.
+  const slash = relinkManifest(['/Volumes/RAID/a.mov'], [{ from: '/Volumes/RAID/', to: '/mnt/new/' }], opts);
+  assert.equal(slash.relinkable[0].to, '/mnt/new/a.mov');
+});
+
 test('relink_manifest: longest-prefix wins, missing target stays offline', () => {
   const dir = tmp();
   const present = path.join(dir, 'new', 'A001C001.mov');

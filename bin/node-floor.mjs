@@ -54,6 +54,11 @@ export function candidateNodeBinaries({
   exists = fs.existsSync,
   readdir = (d) => fs.readdirSync(d),
 } = {}) {
+  // Paths are built for the platform asked about, not the one this runs on.
+  // They are the same thing in production; they differ when a test describes
+  // one platform from another, which is how this ran green on Linux and failed
+  // the first time the suite ran on Windows.
+  const P = platform === 'win32' ? path.win32 : path.posix;
   const out = [];
   const push = (p) => {
     if (p && p !== execPath && !out.includes(p)) out.push(p);
@@ -62,8 +67,8 @@ export function candidateNodeBinaries({
   // binary that started us (a faked-version test, or an operator re-pointing
   // the registration and forgetting to restart).
   if (env.DAVINCI_RESOLVE_NODE) out.push(env.DAVINCI_RESOLVE_NODE);
-  const nvmDir = env.NVM_DIR || (home ? path.join(home, '.nvm') : '');
-  const versionsDir = nvmDir ? path.join(nvmDir, 'versions', 'node') : '';
+  const nvmDir = env.NVM_DIR || (home ? P.join(home, '.nvm') : '');
+  const versionsDir = nvmDir ? P.join(nvmDir, 'versions', 'node') : '';
   if (versionsDir && exists(versionsDir)) {
     let entries = [];
     try {
@@ -72,13 +77,13 @@ export function candidateNodeBinaries({
       entries = [];
     }
     for (const v of [...entries].sort(byVersionDesc)) {
-      push(platform === 'win32' ? path.join(versionsDir, v, 'node.exe') : path.join(versionsDir, v, 'bin', 'node'));
+      push(platform === 'win32' ? P.join(versionsDir, v, 'node.exe') : P.join(versionsDir, v, 'bin', 'node'));
     }
   }
   if (platform === 'win32') {
     for (const p of [
-      env.ProgramFiles ? path.join(env.ProgramFiles, 'nodejs', 'node.exe') : '',
-      env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Programs', 'nodejs', 'node.exe') : '',
+      env.ProgramFiles ? P.join(env.ProgramFiles, 'nodejs', 'node.exe') : '',
+      env.LOCALAPPDATA ? P.join(env.LOCALAPPDATA, 'Programs', 'nodejs', 'node.exe') : '',
     ])
       push(p);
   } else {

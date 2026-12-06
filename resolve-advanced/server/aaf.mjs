@@ -22,9 +22,16 @@ function pythonCmd() {
   if (process.env.PYTHON) return process.env.PYTHON;
   // The repo venv carries pyaaf2; a bare python3 usually does not. Prefer it
   // when present so the tool path works without env plumbing.
-  const venvPy = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'venv', 'bin', 'python');
-  if (existsSync(venvPy)) return venvPy;
-  return 'python3';
+  // A venv keeps its interpreter in Scripts\\python.exe on Windows and bin/python elsewhere, and
+  // Windows installs Python as `python`, not `python3`.
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  for (const name of ['venv', '.venv']) {
+    const venvPy = process.platform === 'win32'
+      ? path.join(root, name, 'Scripts', 'python.exe')
+      : path.join(root, name, 'bin', 'python');
+    if (existsSync(venvPy)) return venvPy;
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
 }
 
 const REMEDIATION =

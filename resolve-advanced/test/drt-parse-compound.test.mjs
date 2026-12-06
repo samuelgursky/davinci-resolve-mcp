@@ -11,6 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import { summarizeDrtTimelines } from '../server/sequences.mjs';
@@ -19,7 +20,7 @@ import { drtTool } from '../server/tools/drt.mjs';
 const require = createRequire(import.meta.url);
 const { parseDRT } = require('../vendor/drt-format/drt-parser.js');
 const { createEmptyProject } = require('../vendor/drp-format/author-project.js');
-const FIXTURE = new URL('./fixtures/E127_resolve_nested_export.drt', import.meta.url).pathname;
+const FIXTURE = fileURLToPath(new URL('./fixtures/E127_resolve_nested_export.drt', import.meta.url));
 
 test('parseDRT names containers from the pool and kinds them timeline/compound (E127)', async () => {
   const parsed = await parseDRT(FIXTURE);
@@ -52,7 +53,7 @@ test('a tool-authored project without compounds keeps its names and carries no k
 // is now the first container the pool kinds as a timeline; timelineName picks
 // by pool name; an explicit timelineIndex still means exactly that container.
 test('extract_from_drp defaults to the pool\'s timeline, not the first-sorted compound (E128)', async () => {
-  const fx = new URL('./fixtures/E127_resolve_nested_export.drt', import.meta.url).pathname;
+  const fx = fileURLToPath(new URL('./fixtures/E127_resolve_nested_export.drt', import.meta.url));
   const tmp = (n) => path.join(os.tmpdir(), `e128-${process.pid}-${n}.drt`);
   const names = async (file) => (await parseDRT(file)).timelines.map((t) => t.name).sort();
   const byDefault = await drtTool.handler({ action: 'extract_from_drp', args: { drpPath: fx, outputPath: tmp('default') } });
