@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import os
+from unittest import mock
 import shutil
 import signal
 import sqlite3
@@ -415,15 +416,45 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertIn("shot_end", reasons)
 
     def test_output_root_uses_davinci_resolve_mcp_name(self):
-        out = resolve_output_root(
-            project_name="Example Project",
-            project_id="project-123",
-            source_paths=["/Volumes/ExampleMedia/Camera/A001/clip.mov"],
-        )
+        # The default, so without the override the suite itself runs under.
+        # Nothing is created: `create` is left off.
+        from src.utils import media_analysis as _media_analysis
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop(_media_analysis.ENV_ANALYSIS_ROOT, None)
+            out = resolve_output_root(
+                project_name="Example Project",
+                project_id="project-123",
+                source_paths=["/Volumes/ExampleMedia/Camera/A001/clip.mov"],
+            )
 
         self.assertTrue(out["success"])
         self.assertIn("davinci-resolve-mcp-analysis", out["project_root"])
         self.assertIn("example-project", out["project_root"])
+        self.assertIn(os.path.join(os.path.expanduser("~"), "Documents"), out["project_root"])
+
+    def test_the_analysis_root_can_be_redirected(self):
+        from src.utils import media_analysis as _media_analysis
+
+        with self._analysis_tmp() as tmp, mock.patch.dict(os.environ, {_media_analysis.ENV_ANALYSIS_ROOT: tmp}):
+            out = resolve_output_root(project_name="Example Project", project_id="project-123")
+            self.assertTrue(out["project_root"].startswith(os.path.realpath(tmp))
+                            or out["project_root"].startswith(tmp), out["project_root"])
+            # An explicit root still wins over the environment.
+            explicit = os.path.join(tmp, "elsewhere")
+            named = resolve_output_root(project_name="Example Project", project_id="project-123",
+                                        analysis_root=explicit)
+            self.assertIn("elsewhere", named["project_root"])
+
+    def test_the_suite_does_not_write_into_the_real_documents_folder(self):
+        # The offline guard points the analysis root at the run's temp directory.
+        # Before it did, each run left mock-named project folders in ~/Documents.
+        from src.utils import media_analysis as _media_analysis
+        from tests import offline_guard
+
+        self.assertEqual(offline_guard.ANALYSIS_ROOT_ENV, _media_analysis.ENV_ANALYSIS_ROOT)
+        root = str(_media_analysis.default_analysis_root())
+        self.assertNotIn(os.path.join(os.path.expanduser("~"), "Documents"), root)
 
     def test_dashboard_context_switch_scopes_active_project_root_and_related_versions(self):
         with self._analysis_tmp() as tmp:

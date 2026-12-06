@@ -1484,6 +1484,23 @@ def registry_entry_superseded_info(project_root: Any, report_path: Any) -> Optio
     return None
 
 
+#: Set to a directory to use it as the analysis root when a call names none.
+#: The default is a folder in the user's Documents, which is right for someone
+#: running the server and wrong for anything automated: the offline test suite
+#: left hundreds of mock-named project folders there before this existed,
+#: because every mutating call records under the current project's folder and a
+#: test's "project" is a Mock. The suite and the live-run ledger both set this.
+ENV_ANALYSIS_ROOT = "DAVINCI_RESOLVE_MCP_ANALYSIS_ROOT"
+
+
+def default_analysis_root() -> Path:
+    """Where analysis is kept when the caller does not say."""
+    override = os.environ.get(ENV_ANALYSIS_ROOT, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / "Documents" / ANALYSIS_DIR_NAME
+
+
 def resolve_output_root(
     *,
     project_name: Any,
@@ -1497,7 +1514,7 @@ def resolve_output_root(
     if analysis_root:
         base_root = normalize_path(analysis_root)
     else:
-        base_root = normalize_path(Path.home() / "Documents" / ANALYSIS_DIR_NAME)
+        base_root = normalize_path(default_analysis_root())
 
     # V2 P13: Don't double-append project_dir when the caller passed an
     # analysis_root that already terminates in the project slug (e.g. when

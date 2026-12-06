@@ -251,16 +251,25 @@ env RESOLVE_SCRIPT_API="/Library/Application Support/Blackmagic Design/DaVinci R
 ```
 
 **Record live runs with the ledger.** `scripts/live_ledger.py run` executes the
-live scripts that are safe to batch and appends one line per script to
-`docs/reference/evidence/live-runs.jsonl`: commit, server version, Resolve
-product and build, OS, script, outcome. `report` shows the latest result per
-script, which is how to answer "was this ever run on that build". What it will
-run is decided by `tests/live_manifest.json`: by default only scripts that read
-Resolve or work inside their own disposable project, and only ones somebody has
-read and classified. Name any other with `--only` after reading it. The runner
-does not protect an open project: save and switch to a disposable one first.
-Output is kept out of the ledger (it carries paths and project names) and goes
-to `logs/live-runs/`, which is not tracked.
+live scripts that are safe to batch and appends one line per script, as each
+finishes, to `docs/reference/evidence/live-runs.jsonl`: commit, server version,
+Resolve product and build, OS, script, outcome. `report` shows the latest result
+per script on each Resolve build, which is how to answer "was this ever run on
+that build". A script that prints `SKIP` is recorded as skipped, not passed.
+
+What it will run is decided by `tests/live_manifest.json`: by default only
+scripts that read Resolve or work inside their own disposable project, and only
+ones somebody has read and classified. Name any other with `--only` after
+reading it. A script that works in its own project still switches Resolve away
+from the one that is open, and Resolve discards an unsaved project when that
+happens: **save first, and do not run this with work open that matters.** A
+script that times out is killed and the batch stops there; check Resolve for a
+leftover disposable project before running again.
+
+Each script runs with the server's analysis folder and its audit, operation and
+trace logs pointed at that run's directory under `logs/live-runs/`, which is not
+tracked. Script output goes there too and stays out of the ledger, because it
+carries paths and project names.
 
 One-off live harnesses are acceptable during review, but reusable coverage
 should live under `tests/`. Do not commit generated media or disposable project

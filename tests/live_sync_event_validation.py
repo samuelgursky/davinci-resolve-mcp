@@ -148,16 +148,23 @@ async def main_async() -> int:
             _ok("confirmed marker write added markers", applied.get("added", 0) >= 1, applied),
             _ok("media pool clip has markers", bool(markers), markers),
         ])
-        return 0 if all(checks) else 1
+        result = 0 if all(checks) else 1
     except Exception as exc:
         print(f"FATAL: {exc}")
-        return 2
+        result = 2
     finally:
+        cleaned = True
         if created_project:
             cleanup = _cleanup_project(server, project_name)
             print(f"Cleanup project: {cleanup!r}")
+            cleaned = bool(cleanup.get("success"))
         shutil.rmtree(work_dir, ignore_errors=True)
         print(f"Removed synthetic media directory: {work_dir}")
+    if not cleaned:
+        # A project left behind is a failed run, whatever the checks said.
+        print(f"FAIL: the disposable project {project_name!r} was not deleted")
+        return result or 1
+    return result
 
 
 if __name__ == "__main__":

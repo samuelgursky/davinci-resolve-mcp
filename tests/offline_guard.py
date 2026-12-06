@@ -144,6 +144,10 @@ RUN_STATE_ENVS = {
     "DAVINCI_RESOLVE_MCP_UPDATE_STATE": "update-check.json",
 }
 
+#: `src.utils.media_analysis.ENV_ANALYSIS_ROOT`, repeated because this module
+#: must not import `src` before the guard is installed. A test keeps them equal.
+ANALYSIS_ROOT_ENV = "DAVINCI_RESOLVE_MCP_ANALYSIS_ROOT"
+
 #: The originals, kept for `uninstall`.
 _originals: dict = {}
 
@@ -723,6 +727,14 @@ def _redirect_run_state() -> None:
             continue  # An outer harness already chose a path; don't fight it.
         os.environ[name] = os.path.join(directory, filename)
         redirected.append(name)
+    # The analysis root too. Every mutating call records under the current
+    # project's folder there, and in a test the "project" is usually a Mock, so
+    # each run left folders named "mock-name-mock.getprojectmanager-..." in the
+    # developer's real ~/Documents: 433 of them on one machine by the time
+    # anyone looked. Same rule as above: an outer harness's choice stands.
+    if not os.environ.get(ANALYSIS_ROOT_ENV):
+        os.environ[ANALYSIS_ROOT_ENV] = os.path.join(directory, "analysis")
+        redirected.append(ANALYSIS_ROOT_ENV)
     _originals["_run_state_dir"] = directory
     _originals["_run_state_envs"] = redirected
 

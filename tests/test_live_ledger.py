@@ -8,6 +8,7 @@ test. What is under test is the runner's judgement and its record keeping.
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -214,6 +215,155 @@ class RunAndRecordTest(unittest.TestCase):
         code, records, _, _, _ = self._run(["run", "--only", "outside"], self.INFO)
         self.assertEqual([(r["script"], r["outcome"]) for r in records], [("outside", "failed")])
         self.assertEqual(code, 1)
+
+    def test_a_script_that_says_skip_is_not_counted_as_a_pass(self):
+        self._script("nothing_to_see", "print('SKIP: the open project has no timeline')\n")
+        result = ledger.run_script("nothing_to_see", self.tests_dir, self.tmp / "logs", 60)
+        self.assertEqual((result["outcome"], result["exit_code"]), ("skipped", 0))
+        record = {"script": "nothing_to_see", "at": "t", "resolve": {"product": "R", "version": "1"}, **result}
+        self.assertEqual(ledger.latest_per_script([record]), {}, "a skip is not a result")
+
+    def test_a_script_is_given_its_own_place_for_the_servers_bookkeeping(self):
+        names = ("DAVINCI_RESOLVE_MCP_ANALYSIS_ROOT", "RESOLVE_MCP_AUDIT_LOG_FILE",
+                 "RESOLVE_MCP_OPERATION_LOG_FILE", "RESOLVE_MCP_TRACE_FILE",
+                 "RESOLVE_MCP_TRACE_REPORT_DIR", "RESOLVE_MCP_LOG_FILE")
+        self._script("env", "import os\n" + "".join(f"print(os.environ[{name!r}])\n" for name in names))
+        logs = self.tmp / "logs"
+        with mock.patch.dict(os.environ, {name: "/the/operators/own" for name in names}):
+            ledger.run_script("env", self.tests_dir, logs, 60)
+        seen = (logs / "env.log").read_text(encoding="utf-8").split()
+        self.assertEqual(len(seen), len(names))
+        for path in seen:
+            self.assertTrue(Path(path).is_relative_to(logs), path)
+
+    def test_the_names_the_runner_redirects_are_the_ones_the_server_reads(self):
+        # A renamed variable would silently send a live run's records back to
+        # the operator's real folders.
+        sources = "".join(path.read_text(encoding="utf-8")
+                          for path in (PROJECT_ROOT / "src").rglob("*.py"))
+        for name in ledger.contained_state(self.tmp):
+            self.assertIn(f'"{name}"', sources, f"{name} is not read anywhere under src/")
+
+    def test_each_record_is_written_as_its_script_finishes(self):
+        seen = []
+        real_run = ledger.run_script
+
+        def watching(name, *args, **kwargs):
+            seen.append(len(ledger.read_ledger(self.tmp / "evidence" / "live-runs.jsonl")))
+            return real_run(name, *args, **kwargs)
+
+        with mock.patch.object(ledger, "run_script", side_effect=watching):
+            self._run(["run"], self.INFO)
+        self.assertEqual(seen, [0, 1])
+
+    def test_a_timeout_stops_the_batch(self):
+        def timing_out(name, *args, **kwargs):
+            return {"outcome": "timeout", "exit_code": None, "seconds": 1.0}
+
+        with mock.patch.object(ledger, "run_script", side_effect=timing_out):
+            code, records, _, err, _ = self._run(["run"], self.INFO)
+        self.assertEqual(code, 1)
+        self.assertEqual([r["script"] for r in records], ["own"], "the script after the timeout must not run")
+        self.assertIn("STOPPED", err)
+        self.assertIn("1 script(s) not run", err)
+
+    def test_a_dry_run_never_launches_whatever_else_is_passed(self):
+        _, records, _, _, asked = self._run(["run", "--dry-run", "--launch"], self.INFO)
+        asked.assert_not_called()
+        self.assertEqual(records, [])
+
+    def test_an_empty_only_is_refused_and_does_not_become_the_default_run(self):
+        for value in ("", " , "):
+            code, records, _, err, asked = self._run(["run", "--only", value], self.INFO)
+            self.assertEqual(code, 2)
+            self.assertEqual(records, [])
+            asked.assert_not_called()
+            self.assertIn("--only", err)
+
+
+class ReadingTheLedgerTest(unittest.TestCase):
+
+    def _record(self, script, at, outcome, version="19.1.3.7"):
+        return {"script": script, "at": at, "outcome": outcome, "commit": "c",
+                "resolve": {"product": "DaVinci Resolve Studio", "version": version}}
+
+    def test_latest_is_by_time_and_not_by_line(self):
+        # Lines from two branches, merged, are not in time order.
+        records = [self._record("a", "2026-12-06T02:00:00Z", "passed"),
+                   self._record("a", "2026-12-06T01:00:00Z", "failed")]
+        self.assertEqual(ledger.latest_per_script(records)["a"]["outcome"], "passed")
+
+    def test_a_result_on_one_build_does_not_hide_another(self):
+        records = [self._record("a", "t1", "failed", "19.1.3.7"), self._record("a", "t2", "passed", "21.0.4.5"),
+                   self._record("a", "t3", "skipped", "21.0.4.5")]
+        latest = ledger.latest_per_script_and_build(records)
+        self.assertEqual({build: record["outcome"] for (_, build), record in latest.items()},
+                         {"DaVinci Resolve Studio 19.1.3.7": "failed", "DaVinci Resolve Studio 21.0.4.5": "passed"})
+
+    def test_a_version_with_a_suffix_still_compares(self):
+        self.assertEqual(ledger.parse_version("20.0b3"), (20, 0))
+        self.assertEqual(ledger.parse_version("21.1.0 (Beta)"), (21, 1, 0))
+        self.assertTrue(ledger.meets("20.0", "20.0b3"))
+        self.assertFalse(ledger.meets("21.1", "20.0b3"))
+
+    def test_a_missing_manifest_says_where_to_run_from(self):
+        with self.assertRaises(SystemExit) as raised:
+            ledger.load_manifest(Path(tempfile.gettempdir()) / "no-such-manifest.json")
+        self.assertIn("checkout", str(raised.exception))
+
+
+class RepositoryStateTest(unittest.TestCase):
+
+    def _dirty(self, porcelain):
+        calls = []
+
+        def fake(command, **kwargs):
+            calls.append(command)
+            out = porcelain if command[1] == "status" else "abc123"
+            return mock.Mock(stdout=out)
+
+        with mock.patch.object(ledger.subprocess, "run", side_effect=fake):
+            state = ledger.repository_state()
+        return state, next(call for call in calls if call[1] == "status")
+
+    def test_only_tracked_changes_other_than_the_ledger_count(self):
+        state, status = self._dirty("")
+        self.assertEqual(state["dirty"], "no")
+        self.assertIn("--untracked-files=no", status)
+        self.assertIn(":(exclude)docs/reference/evidence/live-runs.jsonl", status)
+        state, _ = self._dirty(" M src/server.py")
+        self.assertEqual(state["dirty"], "yes")
+
+
+class ResolveInfoTest(unittest.TestCase):
+
+    class _Handle:
+        def GetProductName(self):
+            return "DaVinci Resolve Studio"
+
+        def GetVersionString(self):
+            return "19.1.3.7"
+
+    def _info(self, launch, connected=True):
+        import src.server as server
+        handle = self._Handle() if connected else None
+        with mock.patch.object(server, "get_resolve", return_value=handle) as launching, \
+                mock.patch.object(server, "_try_connect", return_value=handle) as connecting:
+            return ledger.resolve_info(launch), launching, connecting
+
+    def test_without_launch_it_only_connects(self):
+        info, launching, connecting = self._info(False)
+        launching.assert_not_called()
+        connecting.assert_called_once()
+        self.assertEqual(info, {"product": "DaVinci Resolve Studio", "version": "19.1.3.7", "transport": "direct"})
+
+    def test_with_launch_it_uses_the_connect_or_launch_path(self):
+        _, launching, connecting = self._info(True)
+        launching.assert_called_once()
+        connecting.assert_not_called()
+
+    def test_no_resolve_is_none(self):
+        self.assertIsNone(self._info(False, connected=False)[0])
 
 
 if __name__ == "__main__":
