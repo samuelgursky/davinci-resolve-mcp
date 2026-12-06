@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.10.4 — AAF preview is tested on Windows
+
+### Changed
+
+- **The offline AAF preview tests run on every platform.** They stood in for Python with `/bin/sh` scripts, which Windows cannot spawn, so seven tests were skipped there and the path that spawns the probe and reads its output had no Windows coverage. The stand-ins are now Node scripts run with the test process's own binary. The probe gained an in-process override for tests to make that possible; there is no environment variable for it, since choosing the probe script from the environment would be a way to run arbitrary code as the probe. One test still uses a shell stand-in, on POSIX only, to cover `AAF_PROBE_PYTHON` itself.
+
+### Validation
+
+- Node suite passes locally with none of the AAF tests skipped. Whether they pass on Windows is what this release's CI run shows; that cell is required, so a failure there blocks the publish.
+- The real probe (`aaf_probe.py` under a real Python with `pyaaf2`) is still not run in CI on any platform; these tests cover everything around it.
+- No Resolve behavior changed; live test not required.
+
 ## What's New in v5.10.3 — The method counts agree with the coverage ledger
 
 ### Fixed
