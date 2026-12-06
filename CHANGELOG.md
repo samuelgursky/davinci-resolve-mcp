@@ -2,6 +2,27 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.10.1 — Fixes found by running CI on macOS and Windows
+
+### Fixed
+
+- **The control panel starts listening without waiting on a DNS lookup.** Python's standard HTTP server looks its bind address up by name between binding the port and listening on it, and the panel inherited that. On a machine where that reverse lookup is slow, the panel sat bound but refusing connections, and the launcher, which waits four seconds, reported "Control panel did not start accepting connections". The panel no longer makes the lookup.
+- **`media.relink_manifest` keeps one separator style.** Moving a path between systems swapped only the mapped prefix, so a macOS project relinked to a Windows volume produced `D:\media\new/A001C001.mov`. The rest of the path now takes the separators of the root it is moved under, in both directions.
+- **`media.relink_manifest` matches a prefix only at a folder boundary.** A mapping from `/Volumes/RAID` also claimed `/Volumes/RAID2/...` and rewrote it to a path under the wrong volume.
+- **Offline AAF preview finds Python on Windows.** The probe looked for `venv/bin/python` and then `python3`. On Windows it now looks for `venv\Scripts\python.exe` and then `python`, and on every platform it checks `.venv` as well as `venv`.
+
+### Changed
+
+- **Tests that could not run on Windows.** Six built fixture paths from a URL's `pathname`, which gives `D:\D:\...` there. Seven stand in for Python with `/bin/sh` scripts and are skipped on Windows with that reason. One fixture leaves out a newline file name and symlinks on Windows and keeps the rest.
+
+### Validation
+
+- These came from the two CI cells added in v5.9.3 that report without blocking: the macOS Python job (the same 3 failures on every run) and the advanced server's suite on Windows (15 failures on its first runs).
+- The DNS lookup is the likely cause of the macOS failures, not a measured one: on a developer Mac the lookup takes 0.04 s and the panel listens 0.24 s after it is spawned. A new test makes the lookup take 8 seconds and checks the panel listens at once. This release's CI run is the first evidence either way.
+- Nothing here has run on Windows. The AAF probe change has no test on any platform.
+- Both cells stay non-blocking until they have passed. Full Python suite and the Node suite pass locally.
+- No Resolve behavior changed; live test not required.
+
 ## What's New in v5.10.0 — The advanced server writes only inside its output root
 
 ### Security
