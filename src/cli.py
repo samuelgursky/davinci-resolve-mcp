@@ -498,9 +498,10 @@ def _classify_exit_code(result: Any) -> int:
         return EXIT_OK
     if result.get("success", True) and not result.get("error"):
         return EXIT_OK
-    category = str(result.get("category") or "").lower()
-    code = str(result.get("code") or "").lower()
-    err_text = str(result.get("error") or "").lower()
+    err_obj = result.get("error") if isinstance(result.get("error"), dict) else result
+    category = str(err_obj.get("category") or result.get("category") or "").lower()
+    code = str(err_obj.get("code") or result.get("code") or "").lower()
+    err_text = str(err_obj.get("message") or result.get("error") or "").lower()
     if category == "not_connected" or "not_connected" in code or "bridge_unavailable" in code:
         return EXIT_NOT_CONNECTED
     if category == "not_found" or "not found" in err_text:

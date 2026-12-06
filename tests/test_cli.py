@@ -120,6 +120,7 @@ def test_semantic_exit_code_classification():
     assert cli._classify_exit_code({"success": False, "category": "not_found"}) == cli.EXIT_NOT_FOUND
     assert cli._classify_exit_code({"success": False, "confirm_token": "abc"}) == cli.EXIT_BLOCKED
     assert cli._classify_exit_code({"success": False, "category": "validation"}) == cli.EXIT_USAGE
+    assert cli._classify_exit_code({"error": {"category": "not_connected", "code": "SCRIPTING_UNAVAILABLE"}}) == cli.EXIT_NOT_CONNECTED
     assert cli._classify_exit_code({"success": False, "error": "boom"}) == cli.EXIT_ERROR
 
 

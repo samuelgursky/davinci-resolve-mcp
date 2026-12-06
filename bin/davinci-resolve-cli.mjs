@@ -30,12 +30,30 @@ const pythonBin = resolvePython();
 const existingPyPath = process.env.PYTHONPATH || "";
 const pythonPath = existingPyPath ? `${PACKAGE_ROOT}${path.delimiter}${existingPyPath}` : PACKAGE_ROOT;
 
+const env = {
+  ...process.env,
+  PYTHONPATH: pythonPath,
+};
+
+if (process.platform === "darwin") {
+  if (!env.RESOLVE_SCRIPT_API) {
+    const legacyApi = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting";
+    const supportApi = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Support/Developer/Scripting";
+    if (!fs.existsSync(legacyApi) && fs.existsSync(supportApi)) {
+      env.RESOLVE_SCRIPT_API = supportApi;
+    }
+  }
+  if (!env.RESOLVE_SCRIPT_LIB) {
+    const defaultLib = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so";
+    if (fs.existsSync(defaultLib)) {
+      env.RESOLVE_SCRIPT_LIB = defaultLib;
+    }
+  }
+}
+
 const res = spawnSync(pythonBin, ["-m", "src.cli", ...process.argv.slice(2)], {
   stdio: "inherit",
-  env: {
-    ...process.env,
-    PYTHONPATH: pythonPath,
-  },
+  env,
 });
 
 if (res.error) {
