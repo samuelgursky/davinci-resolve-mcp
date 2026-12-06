@@ -30,6 +30,12 @@ Use **MCP** when you need persistent multi-client governance or remote host prom
 # Check environment, binaries, schema cache, and Resolve scripting preference
 davinci-resolve-cli doctor --json
 
+# Inspect active project, timeline, page, and track counts in one lightweight call
+davinci-resolve-cli inspect --json
+
+# Check connected Resolve version, Studio status, and version-gated API capabilities
+davinci-resolve-cli capabilities --json
+
 # Search across all 500+ actions and local guides/skills
 davinci-resolve-cli search reframe --limit 10 --json
 
@@ -85,6 +91,29 @@ EOF
 ```
 
 Supports both JSON arrays and NDJSON (one JSON object per line), plus `--continue-on-error` for resilient partial-success reports.
+
+---
+
+## Generic Track Fan-Out (`for-each`) & Version-Safe API Bridge (`api`)
+
+Apply **any** timeline-item action across all (or a range of) items on a track with `--snapshot` and `--dry-run`:
+
+```bash
+davinci-resolve-cli for-each timeline_item_color smart_reframe \
+  --track-type video --track-index 1 --from-item 0 --to-item 4 --snapshot --dry-run --json
+```
+
+Access newer Resolve API methods (e.g. 21.1 / 21.2.x additions such as `PerformMulticamSmartSwitch`, `SetProperties`, `SetAudioMapping`, `StartCloneMedia`) safely without breaking legacy Resolve 19.x/20.x users:
+
+```bash
+# Discover live callable methods on an object
+davinci-resolve-cli api methods timeline_item --pattern Smart --json
+
+# Invoke a native method with has_method() capability check + destructive gate
+davinci-resolve-cli api call timeline_item PerformMulticamSmartSwitch --args '[0]' --dry-run --json
+```
+
+If a method is unavailable on an older Resolve build, `api call` fails cleanly with `UNSUPPORTED_RESOLVE_VERSION` and exit code `2`.
 
 ---
 

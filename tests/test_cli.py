@@ -281,3 +281,93 @@ def test_schema_cache_matches_live_registry(tmp_path: Path):
     assert set(cached.keys()) == set(live.keys())
     for t_name in live:
         assert set(cached[t_name].actions.keys()) == set(live[t_name].actions.keys())
+
+
+def test_capabilities_reports_offline_and_api_surface():
+    code, payload = _run_cli("capabilities", "--json")
+    assert code == cli.EXIT_OK
+    data = payload["data"]
+    assert "api_surface" in data
+    assert data["api_surface"]["methods"] >= 410
+    assert "SmartReframe" in data["features"]
+
+
+def test_inspect_with_mocked_resolve_session():
+    def _fake_invoke(spec, action, params, timeout=None):
+        if spec.name == "project_manager" and action == "get_current":
+            return {"success": True, "name": "DemoProj"}
+        if spec.name == "resolve_control" and action == "get_page":
+            return {"success": True, "page": "edit"}
+        if spec.name == "timeline" and action == "get_current":
+            return {"success": True, "name": "Main_Cut"}
+        if spec.name == "timeline" and action == "get_track_count":
+            return {"success": True, "count": 2}
+        return {"success": True}
+
+    with mock.patch("src.cli._invoke_tool", side_effect=_fake_invoke):
+        code, payload = _run_cli("inspect", "--json")
+    assert code == cli.EXIT_OK
+    assert payload["data"]["page"] == "edit"
+    assert payload["data"]["project"]["name"] == "DemoProj"
+    assert payload["data"]["tracks"] == {"video": 2, "audio": 2, "subtitle": 2}
+
+
+def test_for_each_dry_run_and_snapshot_execution():
+    def _fake_invoke(spec, action, params, timeout=None):
+        if spec.name == "timeline" and action == "get_items_in_track":
+            return {"success": True, "items": [{"name": "c1"}, {"name": "c2"}, {"name": "c3"}]}
+        if spec.name == "timeline_versioning" and action == "archive_current":
+            return {"success": True, "version": "snap1"}
+        if spec.name == "timeline_item_color" and action == "smart_reframe":
+            return {"success": True, "item_index": params["item_index"]}
+        return {"success": True}
+
+    with mock.patch("src.cli._invoke_tool", side_effect=_fake_invoke):
+        code_dry, p_dry = _run_cli(
+            "for-each", "reframe", "--track-type", "video", "--track-index", "1",
+            "--from-item", "1", "--to-item", "2", "--snapshot", "--dry-run", "--json",
+        )
+    assert code_dry == cli.EXIT_OK
+    assert p_dry["data"]["matched_count"] == 2
+    assert [s["params"]["item_index"] for s in p_dry["data"]["steps"]] == [1, 2]
+
+    with mock.patch("src.cli._invoke_tool", side_effect=_fake_invoke):
+        code_live, p_live = _run_cli(
+            "for-each", "timeline_item_color", "smart_reframe",
+            "--track-type", "video", "--track-index", "1", "--snapshot", "--json",
+        )
+    assert code_live == cli.EXIT_OK
+    assert p_live["data"]["success_count"] == 3
+    assert p_live["data"]["snapshot"] == {"success": True, "version": "snap1"}
+
+
+def test_api_call_version_guard_destructive_gate_and_methods():
+    class _FakeTimelineItem:
+        def SmartReframe(self):
+            return True
+
+        def DeleteTakes(self):
+            return True
+
+    fake = _FakeTimelineItem()
+
+    code_block, p_block = _run_cli("api", "call", "timeline_item", "DeleteTakes", "--json")
+    assert code_block == cli.EXIT_BLOCKED
+    assert "requires --yes" in p_block["error"]
+
+    with mock.patch("src.cli._resolve_live_api_object", return_value=(fake, None)):
+        code_methods, p_methods = _run_cli("api", "methods", "timeline_item", "--pattern", "Smart", "--json")
+        assert code_methods == cli.EXIT_OK
+        assert p_methods["data"]["methods"] == ["SmartReframe"]
+
+        code_unsup, p_unsup = _run_cli("api", "call", "timeline_item", "PerformMulticamSmartSwitch", "--json")
+        assert code_unsup == cli.EXIT_USAGE
+        assert p_unsup["error"]["code"] == "UNSUPPORTED_RESOLVE_VERSION"
+
+        code_dry, p_dry = _run_cli("api", "call", "timeline_item", "SmartReframe", "--dry-run", "--json")
+        assert code_dry == cli.EXIT_OK
+        assert p_dry["data"]["validated"] is True
+
+        code_ok, p_ok = _run_cli("api", "call", "timeline_item", "SmartReframe", "--json")
+        assert code_ok == cli.EXIT_OK
+        assert p_ok["data"]["result"] is True

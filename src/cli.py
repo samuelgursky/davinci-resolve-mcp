@@ -661,11 +661,15 @@ def _root_help() -> str:
         "  davinci-resolve-cli tools [--json]\n"
         "  davinci-resolve-cli search <query> [--limit N] [--json]\n"
         "  davinci-resolve-cli doctor [--json]\n"
+        "  davinci-resolve-cli inspect [--json]\n"
+        "  davinci-resolve-cli capabilities [--json]\n"
         "  davinci-resolve-cli refresh-schema [--json]\n"
         "  davinci-resolve-cli <tool> --help\n"
         "  davinci-resolve-cli <tool> <action> --describe\n"
         "  davinci-resolve-cli <tool> <action> [--flag value ...] [--params JSON|-] [--fields a,b] [--limit N] [--offset N] [--pick path] [--if-not-exists] [--dry-run] [--yes] [--json]\n"
         "  davinci-resolve-cli batch [--file PATH | --stdin] [--snapshot] [--continue-on-error] [--dry-run] [--yes]\n"
+        "  davinci-resolve-cli for-each <tool> <action> [--track-type video|audio|subtitle] [--track-index N] [--from-item N] [--to-item N] [--snapshot] [--continue-on-error] [--dry-run] [--yes]\n"
+        "  davinci-resolve-cli api <call|methods> <object> [method] [--args JSON] [--dry-run] [--yes]\n"
         "  davinci-resolve-cli openapi [--out FILE]\n\n"
         "Shortcuts:\n"
         f"{alias_lines}\n\n"
@@ -1136,6 +1140,553 @@ def _cmd_doctor(json_mode: bool) -> int:
     return EXIT_OK
 
 
+def _cmd_inspect(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
+    """Return a compact snapshot of the active DaVinci Resolve project and timeline."""
+    proj_res = _invoke_tool(registry["project_manager"], "get_current", {})
+    proj_exit = _classify_exit_code(proj_res)
+    if proj_exit != EXIT_OK:
+        return _emit(
+            _envelope(
+                ok=False,
+                tool="inspect",
+                error=proj_res,
+                next_actions=_suggest_next_actions("inspect", "inspect", proj_exit, proj_res),
+            ),
+            json_mode=json_mode,
+            exit_code=proj_exit,
+        )
+
+    page_res = _invoke_tool(registry["resolve_control"], "get_page", {})
+    tl_res = _invoke_tool(registry["timeline"], "get_current", {})
+    tracks: Dict[str, Any] = {}
+    if isinstance(tl_res, dict) and tl_res.get("success", True) and not tl_res.get("error"):
+        for ttype in ("video", "audio", "subtitle"):
+            t_count = _invoke_tool(registry["timeline"], "get_track_count", {"track_type": ttype})
+            if isinstance(t_count, dict) and t_count.get("success", True):
+                tracks[ttype] = t_count.get("count", t_count.get("track_count"))
+
+    snapshot = {
+        "page": page_res.get("page") if isinstance(page_res, dict) else None,
+        "project": {
+            "name": proj_res.get("name") or (proj_res.get("project") or {}).get("name") if isinstance(proj_res, dict) else None,
+            "raw": proj_res,
+        },
+        "timeline": tl_res if isinstance(tl_res, dict) else None,
+        "tracks": tracks,
+    }
+    return _emit(_envelope(ok=True, tool="inspect", data=snapshot), json_mode=json_mode, exit_code=EXIT_OK)
+
+
+_CAPABILITY_PROBES: Tuple[Tuple[str, str], ...] = (
+    ("TimelineItem", "SmartReframe"),
+    ("TimelineItem", "PerformMulticamSmartSwitch"),
+    ("TimelineItem", "SetProperties"),
+    ("TimelineItem", "GetVoiceIsolationState"),
+    ("MediaPoolItem", "TranscribeAudio"),
+    ("MediaPoolItem", "SetAudioMapping"),
+    ("MediaStorage", "StartCloneMedia"),
+    ("Project", "UpdateRenderPreset"),
+    ("Resolve", "GetFairlightPresets"),
+    ("Resolve", "GetLayoutPresetList"),
+)
+
+
+def _cmd_capabilities(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
+    """Report Resolve version, typed API surface, and version-gated feature support."""
+    from src.utils.resolve_versions import availability, gate_for
+
+    surface = _invoke_tool(registry["resolve_control"], "api_surface", {})
+    ver_res = _invoke_tool(registry["resolve_control"], "get_version", {})
+    studio_res = _invoke_tool(registry["resolve_control"], "is_studio", {})
+
+    connected = _classify_exit_code(ver_res) == EXIT_OK
+    resolve_version = ver_res.get("version") if isinstance(ver_res, dict) and connected else None
+    features: Dict[str, Any] = {}
+    for cls_name, method_name in _CAPABILITY_PROBES:
+        symbol = f"{cls_name}.{method_name}"
+        avail = availability(symbol, resolve_version) if connected else None
+        gate = gate_for(symbol) or gate_for(method_name)
+        entry: Dict[str, Any] = {"object": cls_name}
+        if isinstance(avail, dict):
+            entry["status"] = avail.get("status", "unknown")
+        else:
+            entry["status"] = "offline"
+        if isinstance(gate, dict) and gate.get("introduced_in"):
+            entry["min_version"] = gate["introduced_in"]
+        features[method_name] = entry
+
+    payload = {
+        "connected": connected,
+        "resolve_version": resolve_version,
+        "is_studio": studio_res.get("is_studio") if isinstance(studio_res, dict) and connected else None,
+        "api_surface": {
+            "methods": surface.get("methods") if isinstance(surface, dict) else None,
+            "stub_source": surface.get("stub_source") if isinstance(surface, dict) else None,
+        },
+        "features": features,
+    }
+    return _emit(_envelope(ok=True, tool="capabilities", data=payload), json_mode=json_mode, exit_code=EXIT_OK)
+
+
+def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) -> int:
+    """Apply any timeline-item action across items on a track with optional range and snapshot."""
+    if not args or args[0] in ("-h", "--help"):
+        help_text = (
+            "Usage: davinci-resolve-cli for-each <tool> <action> "
+            "[--track-type video|audio|subtitle] [--track-index N] [--from-item N] [--to-item N] "
+            "[--snapshot] [--continue-on-error] [--dry-run] [--yes] [--timeout SEC] [--flag val ...]\n"
+        )
+        if json_mode:
+            return _emit(_envelope(ok=True, tool="for-each", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
+        sys.stdout.write(help_text)
+        return EXIT_OK
+
+    if args[0] in ALIASES:
+        a_tool, a_action, _ = ALIASES[args[0]]
+        rest = args[1:]
+    else:
+        if len(args) < 2:
+            return _emit(_envelope(ok=False, tool="for-each", error="Provide <tool> <action>"), json_mode=json_mode, exit_code=EXIT_USAGE)
+        a_tool, a_action = args[0], args[1]
+        rest = args[2:]
+
+    if a_tool not in registry or a_action not in registry[a_tool].actions:
+        return _emit(
+            _envelope(ok=False, tool="for-each", error=f"Unknown tool/action: {a_tool}.{a_action}"),
+            json_mode=json_mode,
+            exit_code=EXIT_USAGE,
+        )
+
+    track_type = "video"
+    track_index = 1
+    from_item = 0
+    to_item: Optional[int] = None
+    snapshot = False
+    continue_on_error = False
+    passthrough: List[str] = []
+
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--track-type" or tok.startswith("--track-type="):
+            track_type = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--track-type")
+            if "=" not in tok:
+                i += 1
+        elif tok == "--track-index" or tok.startswith("--track-index="):
+            raw_ti = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--track-index")
+            if "=" not in tok:
+                i += 1
+            track_index = int(raw_ti)
+        elif tok == "--from-item" or tok.startswith("--from-item="):
+            raw_fi = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--from-item")
+            if "=" not in tok:
+                i += 1
+            from_item = max(0, int(raw_fi))
+        elif tok == "--to-item" or tok.startswith("--to-item="):
+            raw_ti2 = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--to-item")
+            if "=" not in tok:
+                i += 1
+            to_item = int(raw_ti2)
+        elif tok == "--snapshot":
+            snapshot = True
+        elif tok == "--continue-on-error":
+            continue_on_error = True
+        else:
+            passthrough.append(tok)
+        i += 1
+
+    try:
+        meta, base_params = _parse_action_flags(passthrough)
+    except Exception as exc:
+        return _emit(_envelope(ok=False, tool="for-each", error=str(exc)), json_mode=json_mode, exit_code=EXIT_USAGE)
+
+    items_res = _invoke_tool(
+        registry["timeline"],
+        "get_items_in_track",
+        {"track_type": track_type, "track_index": track_index},
+        timeout=meta["timeout"],
+    )
+    items_exit = _classify_exit_code(items_res)
+    if items_exit != EXIT_OK:
+        return _emit(
+            _envelope(
+                ok=False,
+                tool="for-each",
+                error=items_res,
+                next_actions=_suggest_next_actions("for-each", a_action, items_exit, items_res),
+            ),
+            json_mode=json_mode,
+            exit_code=items_exit,
+        )
+
+    raw_items = items_res.get("items") if isinstance(items_res, dict) else []
+    total_items = len(raw_items or [])
+    upper = total_items - 1 if to_item is None else min(to_item, total_items - 1)
+    indices = [idx for idx in range(from_item, upper + 1)] if total_items > 0 and upper >= from_item else []
+
+    steps = [
+        {
+            "tool": a_tool,
+            "action": a_action,
+            "params": {
+                **base_params,
+                "track_type": track_type,
+                "track_index": track_index,
+                "item_index": idx,
+            },
+        }
+        for idx in indices
+    ]
+
+    if meta["dry_run"]:
+        return _emit(
+            _envelope(
+                ok=True,
+                tool="for-each",
+                action=f"{a_tool}.{a_action}",
+                dry_run=True,
+                data={
+                    "validated": True,
+                    "track_type": track_type,
+                    "track_index": track_index,
+                    "matched_count": len(steps),
+                    "snapshot_planned": snapshot,
+                    "steps": steps,
+                },
+            ),
+            json_mode=json_mode,
+            exit_code=EXIT_OK,
+        )
+
+    if not steps:
+        return _emit(
+            _envelope(
+                ok=True,
+                tool="for-each",
+                action=f"{a_tool}.{a_action}",
+                data={"matched_count": 0, "executed": 0, "results": []},
+            ),
+            json_mode=json_mode,
+            exit_code=EXIT_OK,
+        )
+
+    plan = _validate_batch_steps(registry, steps, force_yes=meta["yes"])
+    snapshot_info: Optional[Any] = None
+    if snapshot and "timeline_versioning" in registry:
+        snapshot_info = _invoke_tool(
+            registry["timeline_versioning"],
+            "archive_current",
+            {"reason": f"davinci-resolve-cli for-each {a_tool}.{a_action} --snapshot"},
+            timeout=meta["timeout"],
+        )
+
+    results: List[Dict[str, Any]] = []
+    success_count = 0
+    failure_count = 0
+    final_exit = EXIT_OK
+    for idx, (t_name, act_name, p) in enumerate(plan):
+        try:
+            res = _invoke_tool(registry[t_name], act_name, p, timeout=meta["timeout"])
+            step_exit = _classify_exit_code(res)
+        except TimeoutError as exc:
+            res = {"error": str(exc)}
+            step_exit = EXIT_TIMEOUT
+        except Exception as exc:
+            res = {"error": str(exc)}
+            step_exit = EXIT_ERROR
+        step_ok = step_exit == EXIT_OK
+        if step_ok:
+            success_count += 1
+        else:
+            failure_count += 1
+            if final_exit == EXIT_OK:
+                final_exit = step_exit
+        results.append({
+            "item_index": p["item_index"],
+            "status": "ok" if step_ok else "error",
+            "exit_code": step_exit,
+            "data": res if step_ok else None,
+            "error": None if step_ok else res,
+        })
+        if not step_ok and not continue_on_error:
+            break
+
+    payload = {
+        "target": f"{a_tool}.{a_action}",
+        "track_type": track_type,
+        "track_index": track_index,
+        "matched_count": len(plan),
+        "executed": len(results),
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "snapshot": snapshot_info,
+        "results": results,
+    }
+    return _emit(
+        _envelope(
+            ok=failure_count == 0,
+            tool="for-each",
+            action=f"{a_tool}.{a_action}",
+            data=payload if failure_count == 0 else None,
+            error=None if failure_count == 0 else payload,
+        ),
+        json_mode=json_mode,
+        exit_code=final_exit,
+    )
+
+
+_DESTRUCTIVE_API_PREFIXES = ("Delete", "Remove", "Reset", "Quit", "Close", "Stop")
+_SUPPORTED_API_OBJECTS = (
+    "resolve",
+    "project_manager",
+    "project",
+    "media_pool",
+    "media_storage",
+    "current_folder",
+    "timeline",
+    "gallery",
+    "timeline_item",
+)
+
+
+def _resolve_live_api_object(
+    obj_name: str,
+    *,
+    track_type: str = "video",
+    track_index: int = 1,
+    item_index: int = 0,
+) -> Tuple[Optional[Any], Optional[str]]:
+    """Resolve a live DaVinci Resolve Scripting API handle by name."""
+    with contextlib.redirect_stdout(sys.stderr):
+        import src.server as server_module
+
+    resolve = server_module.get_resolve()
+    if resolve is None:
+        return None, "DaVinci Resolve is not connected"
+    if obj_name == "resolve":
+        return resolve, None
+    if obj_name == "media_storage":
+        return resolve.GetMediaStorage(), None
+    pm = resolve.GetProjectManager()
+    if obj_name == "project_manager":
+        return pm, None
+    project = pm.GetCurrentProject() if pm else None
+    if obj_name == "project":
+        return project, None if project else "No current project"
+    if project is None:
+        return None, "No current project"
+    if obj_name == "media_pool":
+        return project.GetMediaPool(), None
+    if obj_name == "current_folder":
+        mp = project.GetMediaPool()
+        return (mp.GetCurrentFolder() if mp else None), None
+    if obj_name == "gallery":
+        return project.GetGallery(), None
+    timeline = project.GetCurrentTimeline()
+    if obj_name == "timeline":
+        return timeline, None if timeline else "No current timeline"
+    if obj_name == "timeline_item":
+        if timeline is None:
+            return None, "No current timeline"
+        items = timeline.GetItemListInTrack(track_type, track_index) or []
+        if item_index < 0 or item_index >= len(items):
+            return None, f"Timeline item index {item_index} out of range for {track_type} track {track_index}"
+        return items[item_index], None
+    return None, f"Unsupported object {obj_name!r}. Valid: {', '.join(_SUPPORTED_API_OBJECTS)}"
+
+
+def _cmd_api(args: List[str], json_mode: bool) -> int:
+    """Version-safe direct bridge to Resolve scripting API methods (including 21.1/21.2.1 additions)."""
+    if not args or args[0] in ("-h", "--help"):
+        help_text = (
+            "Usage:\n"
+            "  davinci-resolve-cli api methods <object> [--pattern REGEX] [--json]\n"
+            "  davinci-resolve-cli api call <object> <method> [--args JSON_ARRAY] "
+            "[--track-type video] [--track-index 1] [--item-index 0] [--dry-run] [--yes] [--json]\n"
+            f"Objects: {', '.join(_SUPPORTED_API_OBJECTS)}\n"
+        )
+        if json_mode:
+            return _emit(_envelope(ok=True, tool="api", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
+        sys.stdout.write(help_text)
+        return EXIT_OK
+
+    subcmd = args[0]
+    if subcmd not in ("methods", "call"):
+        return _emit(
+            _envelope(ok=False, tool="api", error=f"Unknown api subcommand {subcmd!r}. Use 'methods' or 'call'."),
+            json_mode=json_mode,
+            exit_code=EXIT_USAGE,
+        )
+
+    if len(args) < 2 or (subcmd == "call" and len(args) < 3):
+        return _emit(
+            _envelope(ok=False, tool="api", error="Missing <object> or <method>. Run 'davinci-resolve-cli api --help'."),
+            json_mode=json_mode,
+            exit_code=EXIT_USAGE,
+        )
+
+    obj_name = args[1]
+    if obj_name not in _SUPPORTED_API_OBJECTS:
+        return _emit(
+            _envelope(
+                ok=False,
+                tool="api",
+                error=f"Unknown object {obj_name!r}. Valid: {', '.join(_SUPPORTED_API_OBJECTS)}",
+            ),
+            json_mode=json_mode,
+            exit_code=EXIT_USAGE,
+        )
+
+    method_name = args[2] if subcmd == "call" else None
+    tail = args[3:] if subcmd == "call" else args[2:]
+
+    pattern: Optional[str] = None
+    call_args: List[Any] = []
+    track_type = "video"
+    track_index = 1
+    item_index = 0
+    dry_run = False
+    yes = False
+
+    i = 0
+    while i < len(tail):
+        tok = tail[i]
+        if tok == "--pattern" or tok.startswith("--pattern="):
+            pattern = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--pattern")
+            if "=" not in tok:
+                i += 1
+        elif tok == "--args" or tok.startswith("--args="):
+            raw_a = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--args")
+            if "=" not in tok:
+                i += 1
+            decoded = json.loads(raw_a)
+            if not isinstance(decoded, list):
+                return _emit(_envelope(ok=False, tool="api", error="--args must be a JSON array"), json_mode=json_mode, exit_code=EXIT_USAGE)
+            call_args = decoded
+        elif tok == "--track-type" or tok.startswith("--track-type="):
+            track_type = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--track-type")
+            if "=" not in tok:
+                i += 1
+        elif tok == "--track-index" or tok.startswith("--track-index="):
+            raw_ti = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--track-index")
+            if "=" not in tok:
+                i += 1
+            track_index = int(raw_ti)
+        elif tok == "--item-index" or tok.startswith("--item-index="):
+            raw_ii = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--item-index")
+            if "=" not in tok:
+                i += 1
+            item_index = int(raw_ii)
+        elif tok == "--dry-run":
+            dry_run = True
+        elif tok in ("--yes", "--force", "-y"):
+            yes = True
+        elif tok in ("--json", "--human"):
+            pass
+        else:
+            return _emit(_envelope(ok=False, tool="api", error=f"Unknown flag {tok!r}"), json_mode=json_mode, exit_code=EXIT_USAGE)
+        i += 1
+
+    if subcmd == "call" and method_name and method_name.startswith(_DESTRUCTIVE_API_PREFIXES) and not yes and not dry_run:
+        return _emit(
+            _envelope(
+                ok=False,
+                tool="api",
+                action=f"{obj_name}.{method_name}",
+                error=f"Destructive API call {obj_name}.{method_name} requires --yes (or preview with --dry-run).",
+                next_actions=[f"davinci-resolve-cli api call {obj_name} {method_name} --yes --json"],
+            ),
+            json_mode=json_mode,
+            exit_code=EXIT_BLOCKED,
+        )
+
+    target_obj, err = _resolve_live_api_object(
+        obj_name,
+        track_type=track_type,
+        track_index=track_index,
+        item_index=item_index,
+    )
+    if target_obj is None:
+        code = EXIT_NOT_CONNECTED if err == "DaVinci Resolve is not connected" else EXIT_NOT_FOUND
+        return _emit(
+            _envelope(
+                ok=False,
+                tool="api",
+                action=f"{obj_name}.{method_name}" if method_name else f"{obj_name}.methods",
+                error=err,
+                next_actions=["davinci-resolve-cli status --json"] if code == EXIT_NOT_CONNECTED else [],
+            ),
+            json_mode=json_mode,
+            exit_code=code,
+        )
+
+    from src.utils.resolve_probe import has_method
+    from src.utils.resolve_versions import gate_for
+
+    if subcmd == "methods":
+        methods = sorted(
+            name for name in dir(target_obj)
+            if not name.startswith("_") and has_method(target_obj, name)
+        )
+        if pattern:
+            rx = re.compile(pattern, re.IGNORECASE)
+            methods = [m for m in methods if rx.search(m)]
+        return _emit(
+            _envelope(ok=True, tool="api", action=f"{obj_name}.methods", data={"object": obj_name, "count": len(methods), "methods": methods}),
+            json_mode=json_mode,
+            exit_code=EXIT_OK,
+        )
+
+    assert method_name is not None
+    if not has_method(target_obj, method_name):
+        gate = gate_for(method_name)
+        min_ver = gate.get("introduced_in") if isinstance(gate, dict) else None
+        return _emit(
+            _envelope(
+                ok=False,
+                tool="api",
+                action=f"{obj_name}.{method_name}",
+                error={
+                    "code": "UNSUPPORTED_RESOLVE_VERSION",
+                    "message": f"Method {obj_name}.{method_name} is unavailable on the connected Resolve build.",
+                    "min_version": min_ver,
+                },
+                next_actions=[f"davinci-resolve-cli api methods {obj_name} --json"],
+            ),
+            json_mode=json_mode,
+            exit_code=EXIT_USAGE,
+        )
+
+    if dry_run:
+        return _emit(
+            _envelope(
+                ok=True,
+                tool="api",
+                action=f"{obj_name}.{method_name}",
+                dry_run=True,
+                data={"validated": True, "object": obj_name, "method": method_name, "args": call_args},
+            ),
+            json_mode=json_mode,
+            exit_code=EXIT_OK,
+        )
+
+    try:
+        fn = getattr(target_obj, method_name)
+        result = fn(*call_args)
+    except Exception as exc:
+        return _emit(
+            _envelope(ok=False, tool="api", action=f"{obj_name}.{method_name}", error=str(exc)),
+            json_mode=json_mode,
+            exit_code=EXIT_ERROR,
+        )
+
+    return _emit(
+        _envelope(ok=True, tool="api", action=f"{obj_name}.{method_name}", data={"result": result}),
+        json_mode=json_mode,
+        exit_code=EXIT_OK,
+    )
+
+
 def _execute_action(
     registry: Dict[str, ToolSpec],
     tool_name: str,
@@ -1318,6 +1869,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args[0] == "tools":
         return _cmd_tools(registry, json_mode)
 
+    if args[0] == "inspect":
+        return _cmd_inspect(registry, json_mode)
+
+    if args[0] == "capabilities":
+        return _cmd_capabilities(registry, json_mode)
+
     if args[0] == "search":
         return _cmd_search(registry, args[1:], json_mode)
 
@@ -1326,6 +1883,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args[0] == "batch":
         return _cmd_batch(registry, args[1:], json_mode)
+
+    if args[0] == "for-each":
+        return _cmd_for_each(registry, args[1:], json_mode)
+
+    if args[0] == "api":
+        return _cmd_api(args[1:], json_mode)
 
     if args[0] in ALIASES:
         alias_tool, alias_action, _ = ALIASES[args[0]]
