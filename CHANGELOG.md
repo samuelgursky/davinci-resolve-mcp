@@ -2,6 +2,30 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.10.0 — The advanced server writes only inside its output root
+
+### Security
+
+- **The advanced server's output paths are confined (GHSA-8vh3-54gx-85jp).** Its file-authoring tools passed a caller-chosen `outputPath`, `outPath`, `output`, `outDir` or `emitDir` straight to the filesystem, with no check of where it pointed and no refusal to replace an existing file. An agent steered by content it read (an EDL, an XML turnover, clip metadata) could overwrite any file the user can write. Every such argument in `drp`, `drt`, `drx`, `editorial`, `fusion`, `conform`, `offline_ref`, `color_trace` and `audio` now has to resolve inside an output root: the system temp directory by default, or the directories listed in `RESOLVE_ADVANCED_OUTPUT_DIR`. Both sides are compared after resolving symlinks, an existing symlink at the destination is refused, and on macOS and Linux a directory between the root and the destination must belong to the current user. Reported by Kyosuke Yanagisawa (ZetaX Inc.).
+
+### Changed
+
+- **Existing files are not replaced unless the call passes `overwrite: true`.** New files are created exclusively. Batch emitters (`outDir`, `emitDir`) still name and replace their own files inside their confined directory.
+- **`offline_ref` `set`/`clear` need an `outputPath`.** They used to rewrite the source in place when it was left out. In-place now means passing the source's own path with `overwrite: true`, and the backup goes to the first free `<file>.bak`, `.bak.1`, ... instead of replacing an older one. No backup is written when the source is left untouched.
+- **If you write outputs outside the temp directory, set `RESOLVE_ADVANCED_OUTPUT_DIR`** in the server's environment (absolute paths, separated by `:`, or `;` on Windows). The refusal message names the roots in force.
+- Library callers (`import ... from 'davinci-resolve-advanced-mcp'`) are unaffected: the confinement sits at the MCP tool boundary. The colour matchers now write their `.drx` files themselves instead of through the `drx` tool.
+
+### Fixed
+
+- **`audio` `split` passed an object where ffmpeg's output directory belonged**, so it could not have worked. It now takes `output` as the segment directory (required, confined), and an `opts.prefix` that is not a plain file name is refused.
+
+### Validation
+
+- `resolve-advanced/test/output-root.test.mjs` covers the resolver (roots, traversal, symlinks, existing files, exclusive writes), the advisory's proof of concept through the tool and the MCP dispatch path, outDir/outPath confinement for library-written outputs, `offline_ref`, and two guards: no tool handler writes a file directly, and only reviewed library modules write at all. Putting the old unconfined write back fails the proof-of-concept test, the in-root test and the guard.
+- Tests that wrote fixed file names into the shared temp directory now use their own temp directories.
+- Advanced server suite: 1,257 pass, 0 fail, 64 skipped. Full Python suite: 4,712 tests pass (8 skipped).
+- No Resolve behavior changed (offline file authoring only); live test not required.
+
 ## What's New in v5.9.4 — The new CI cells that pass are required
 
 ### Changed
