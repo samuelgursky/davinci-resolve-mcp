@@ -1,0 +1,261 @@
+{
+  "about": "What each tests/live_*.py script touches, for scripts/live_ledger.py. 'touches' decides whether a plain run includes a script: only 'nothing' and 'own-project' are run by default. A script is 'unreviewed' until someone has read it to answer exactly that, and an unreviewed script is never run by default. Change an entry only after reading the script.",
+  "scripts": {
+    "api_gap_verification": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "audio_fairlight_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "auto_sync_settings_check": {
+      "touches": "nothing",
+      "why": "Reads AUDIO_SYNC_* constants and normalises settings; never calls AutoSyncAudio."
+    },
+    "clip_ids_check": {
+      "touches": "open-project-read",
+      "why": "Tripwired Media Pool: every mutating method is intercepted. Needs clips in the open project."
+    },
+    "color_grade_validation": {
+      "touches": "own-project",
+      "why": "Creates a disposable project and synthetic colour media; exports LUTs and stills to a temp directory only; deletes the project."
+    },
+    "delete_governance_check": {
+      "touches": "open-project-read",
+      "why": "Asks for a delete without a confirm token, which is refused by design. Needs a clip in the open project."
+    },
+    "drp_roundtrip_verification": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "drx_apply_readback_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "duplicate_clips_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "edit_engine_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "enum_settings_check": {
+      "touches": "nothing",
+      "why": "Reads enum constants off the running Resolve; calls no mutating API."
+    },
+    "extension_authoring_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "film_cues_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "film_handoff_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "film_stem_return_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "frame_capture_page_restore_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "fuse_diagnose": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "fuse_smoke": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "fusion_composition_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "fusion_delete_keyframe_validation": {
+      "touches": "own-project-kept",
+      "why": "Creates a scratch project with an empty Fusion clip and does not delete it."
+    },
+    "fusion_keyframe_validation": {
+      "touches": "interactive",
+      "why": "Calls input(): waits for a person."
+    },
+    "fusion_lock_mechanism_probe": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "fusion_mask_title_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "fusion_value_write_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "granular_item_types": {
+      "touches": "open-project-read",
+      "why": "Reads one timeline item's properties. Needs an open timeline with a video clip."
+    },
+    "keyed_param_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "lut_apply": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "lut_file_controls": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "marker_validation": {
+      "touches": "own-project",
+      "why": "Creates _mcp_marker_live_<time>, adds and reads markers, deletes the project. Media goes to a temp directory."
+    },
+    "media_pool_ingest_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "metadata_field_inventory_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "metadata_publish_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "multicam_setup_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "nested_folder_ids_check": {
+      "touches": "open-project-read",
+      "why": "Tripwired Media Pool: only reads. Needs folders in the open project to say anything."
+    },
+    "path_probe": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "playhead_timecode_validation": {
+      "touches": "own-project",
+      "why": "Creates _mcp_playhead_tc_live_<time> with one timeline, moves the playhead, deletes the project."
+    },
+    "preset_fixture_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "project_lifecycle_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "render_deliver_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "resolve2104_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.0.4"
+    },
+    "resolve211_alignment": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve211_blanking": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve211_dctl": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve211_encryption": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve211_multicam": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve211_normalization": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve211_read_completion": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve211_read_controls": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve211_speed_fades": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve211_transitions": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.1"
+    },
+    "resolve21_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here.",
+      "min_resolve": "21.0"
+    },
+    "review_annotation_validation": {
+      "touches": "own-project",
+      "why": "Creates a disposable project and synthetic media in a temp directory; removes both."
+    },
+    "ripple_insert_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "script_smoke": {
+      "touches": "interactive",
+      "why": "Calls input(): waits for a person."
+    },
+    "source_timecode_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "subtitle_preset_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "sync_event_validation": {
+      "touches": "own-project",
+      "why": "Creates _mcp_sync_event_validation_<time>, imports synthetic audio from a temp directory, deletes both."
+    },
+    "timeline_conform_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "title_library_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "v233_validation": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    },
+    "workaround_verification": {
+      "touches": "unreviewed",
+      "why": "Not yet read with this question in mind. Read it, then classify it here."
+    }
+  }
+}

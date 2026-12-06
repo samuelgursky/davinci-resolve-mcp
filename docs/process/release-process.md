@@ -250,6 +250,18 @@ env RESOLVE_SCRIPT_API="/Library/Application Support/Blackmagic Design/DaVinci R
   venv/bin/python tests/live_fusion_mask_title_validation.py
 ```
 
+**Record live runs with the ledger.** `scripts/live_ledger.py run` executes the
+live scripts that are safe to batch and appends one line per script to
+`docs/reference/evidence/live-runs.jsonl`: commit, server version, Resolve
+product and build, OS, script, outcome. `report` shows the latest result per
+script, which is how to answer "was this ever run on that build". What it will
+run is decided by `tests/live_manifest.json`: by default only scripts that read
+Resolve or work inside their own disposable project, and only ones somebody has
+read and classified. Name any other with `--only` after reading it. The runner
+does not protect an open project: save and switch to a disposable one first.
+Output is kept out of the ledger (it carries paths and project names) and goes
+to `logs/live-runs/`, which is not tracked.
+
 One-off live harnesses are acceptable during review, but reusable coverage
 should live under `tests/`. Do not commit generated media or disposable project
 artifacts.
