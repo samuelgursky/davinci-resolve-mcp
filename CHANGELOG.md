@@ -2,6 +2,17 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.10.3 — The method counts agree with the coverage ledger
+
+### Fixed
+
+- **`docs/SKILL.md` and the server's docstring said 336 methods covered and 331 live-tested.** The coverage page's method table has 361 rows, 349 of them tested, which is what the README and the page's own totals say. `SKILL.md` is what the `knowledge` tool serves as the tool reference, so an agent asking was told the older figures. It also listed five untested methods where there are twelve; it now gives the figures and points to the ledger for the list and the reasons.
+
+### Validation
+
+- The count guard now counts the rows of the method table and checks the page's own totals, `docs/SKILL.md`, the server docstring and the README against that count. It fails on the previous text. Full Python suite passes.
+- No Resolve behavior changed (documentation only); live test not required.
+
 ## What's New in v5.10.2 — Every CI cell is required
 
 ### Changed
