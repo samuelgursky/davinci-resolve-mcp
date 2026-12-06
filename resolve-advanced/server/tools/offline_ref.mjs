@@ -96,6 +96,12 @@ const unlinkDbSchema = z.object({
 
 export const offlineRefTool = {
   name: 'offline_ref',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'get', 'set', 'clear', 'list_in_project', 'link_in_project', 'unlink_in_project',
+  ],
   description:
     'Timeline Offline Reference Clip link — the source-viewer wipe/diff reference for conform QC (no scripting API exists). FILE path (plain XML in .drp/.drt): get, set, clear — but .drt-import remaps DbIds so the link may not connect. LIVE DB path (Sm2Timeline.OfflineClip; DbIds stable so it CONNECTS, project must be CLOSED): list_in_project, link_in_project, unlink_in_project — works on a SQLite disk database (projectDb/projectName) OR a PostgreSQL studio database (pass a `postgres` connection object). On Postgres the reference is PROJECT-SCOPED: pass an MCP-verified referenceDbId, or referenceName + referenceFolderRoot (any folder uuid in the target project) — a bare referenceName is refused because a shared DB collides clip names across projects.',
   async handler({ action, args }) {

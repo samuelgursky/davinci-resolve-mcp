@@ -66,6 +66,13 @@ const turnoverSchema = z.object({
 
 export const mediaTool = {
   name: 'media',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'ingest_verify', 'media_inventory', 'sync', 'relink_manifest', 'rename_plan', 'reel_normalize',
+    'project_hygiene', 'turnover_package',
+  ],
   description:
     'Media front-end / AE ops (Cluster M) — dry-run PLANS + VERIFY reports (AE approves the apply; never rewrites camera originals; path-maps scoped per episode). Actions: ingest_verify (seal a hash manifest / verify copy-completeness / dupes-by-HASH), media_inventory (ffprobe cards → manifest + consistency: mixed fps, wrong-space metadata, card-sequence gaps), sync (TC picture↔sound pairing: per-take offset, long-take drift, MOS), relink_manifest (offline-media + path-map preflight, dry-run), rename_plan (dry-run rename; refuses camera originals), reel_normalize (normalize reel names), project_hygiene (dupes/orphan-offline/mixed-fps/empty-bins/unlabeled-versions), turnover_package (assemble + checksum a dated color/sound/VFX folder manifest). Needs ffprobe for media_inventory.',
   async handler({ action, args }) {

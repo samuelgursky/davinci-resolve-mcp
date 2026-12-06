@@ -41,6 +41,13 @@ const episodeSchema = z.object({ data: z.object({}).passthrough() });
 
 export const provenanceTool = {
   name: 'provenance',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'gallery_lineage', 'grade_provenance', 'cdl_export', 'cdl_diff', 'revision_tracking',
+    'episode_report',
+  ],
   description:
     'Provenance / bookkeeping / audit (Cluster P) — the trust/defense layer. Report-only (gate: review). Actions: gallery_lineage (stills label convention SC##_approved_v## + albums + TIFF-for-VFX export plan), grade_provenance ("why is this clip graded this way" — parses the AUTO provenance labels off a grade), cdl_export (export ASC CDL from a DRX with a round-trip assert against the silent-identity lie), cdl_diff (diff two CDLs), revision_tracking (v001→v004: what changed / who approved), episode_report (one-page readback: stages/gates/who-when/drift/deliverables/tool+spec version → markdown). PURE/offline.',
   async handler({ action, args }) {

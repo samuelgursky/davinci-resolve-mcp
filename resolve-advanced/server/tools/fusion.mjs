@@ -29,6 +29,12 @@ function asText(out) {
 
 export const fusionTool = {
   name: 'fusion',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'generate', 'generate_from_template', 'list_templates', 'to_api_calls',
+  ],
   description:
     'Declarative Fusion composition (.comp) authoring — offline, no Resolve required. Actions: generate, generate_from_template, list_templates, to_api_calls.',
   async handler({ action, args }) {

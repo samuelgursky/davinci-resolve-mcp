@@ -37,6 +37,13 @@ function makeExecutor(toolArgs) {
 
 export const pipelineTool = {
   name: 'pipeline',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'catalog', 'compile', 'list_entities', 'get_entity', 'ancestry', 'plan', 'execute_stage',
+    'approve_gate', 'mark_applied', 'readback', 'drift', 'get_run', 'list_runs', 'provenance',
+  ],
   description:
     "DB-as-truth pipeline foundation (canonical SQLite project DB). Actions: compile (YAML dir or inline specs → resolved entity tree w/ type→series→episode→deliverable inheritance + validation), list_entities, get_entity, ancestry, catalog (agent-routable tool descriptors + when_to_use/not_for), plan (build a run from an episode's resolved pipeline:), execute_stage (deterministic stages dispatch to the drx tool with agent-supplied inputs; Resolve-apply stages return a plan — Node can't drive Resolve), approve_gate, mark_applied, readback (record decoded actual + detect intent↔actual drift), get_run, list_runs, provenance, drift. Pass `now` (ISO) — this runtime has no clock.",
   async handler({ action, args = {} }) {

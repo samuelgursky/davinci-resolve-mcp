@@ -43,6 +43,12 @@ const convertSchema = z.object({ input: z.string(), output: z.string(), overwrit
 
 export const audioTool = {
   name: 'audio',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'split', 'trim', 'convert',
+  ],
   description:
     'Offline audio ops via system ffmpeg/ffprobe (must be on PATH — not bundled, FFmpeg is GPL; `brew install ffmpeg`). Actions: split (on silence/TC/intervals), trim (tail-trim), convert (format). align/loudness/QC not yet vendored.',
   async handler({ action, args }) {

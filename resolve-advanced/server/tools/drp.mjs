@@ -170,6 +170,16 @@ async function writeOp(fnName, drpPath, opts, outputPath, args) {
 
 export const drpTool = {
   name: 'drp',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'create_empty_project', 'assemble_timeline', 'add_media_clip', 'place_fusion_title',
+    'place_generator', 'place_transition', 'move_clip', 'delete_clip', 'trim_clip', 'trim_clip_head',
+    'split_clip', 'ripple_timeline', 'relink_media', 'repoint_media', 'inject_grades', 'diff',
+    'extract_lut_refs', 'extract_node_graphs', 'list_nested', 'read_nested', 'read_nested_titles',
+    'set_nested_title_text', 'relayout_node_graphs', 'extract_group_grades',
+  ],
   description:
     'DaVinci Resolve project (.drp) authoring + editing — offline, no Resolve required. Actions: create_empty_project, assemble_timeline, add_media_clip, place_fusion_title, place_generator, place_transition, move_clip, delete_clip, trim_clip, trim_clip_head, split_clip, ripple_timeline, relink_media, repoint_media, inject_grades, extract_node_graphs, relayout_node_graphs (whole-project "Cleanup Node Graph" on an exported .drp — every node graph the project carries: every LOCAL version of every clip, remote versions, group pre/post, timeline-level; scoped by timeline/track/clip id/name/media/frame range/clip position/color group/version/node count/node label; grade content byte-preserved, HasCorrection untouched, dry-run report + read-back verify; round trip: project_manager.export_project → relayout_node_graphs → project_manager.import_project as a sibling project), extract_group_grades, diff, extract_lut_refs, list_nested, read_nested, read_nested_titles, set_nested_title_text.',
   async handler({ action, args }) {

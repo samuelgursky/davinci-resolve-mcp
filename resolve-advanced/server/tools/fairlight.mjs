@@ -40,6 +40,13 @@ const expandSchema = z.object({
 
 export const fairlightTool = {
   name: 'fairlight',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'read_buses_from_blob', 'read_buses_from_db', 'expand_buses', 'export_template',
+    'import_template', 'backup', 'restore',
+  ],
   description:
     'Fairlight audio bus routing — patches the FLStudioModelBA blob (no scripting API exists for buses). Actions: read_buses_from_blob (offline codec); read_buses_from_db, expand_buses, export_template, import_template, backup, restore (DB path; needs optional better-sqlite3). The .drp-zip offline path is in progress.',
   async handler({ action, args }) {

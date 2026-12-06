@@ -29,6 +29,12 @@ const loudnessSchema = z.object({
 
 export const audioPlanTool = {
   name: 'audio_plan',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'list_templates', 'select_template', 'track_plan', 'analyze_coverage', 'check_loudness',
+  ],
   description:
     'Fairlight audio track planning + coverage/loudness analysis — offline, pure Node. Actions: list_templates, select_template, track_plan, analyze_coverage, check_loudness.',
   async handler({ action, args }) {

@@ -150,6 +150,12 @@ export function dedupeVersionRows(rows) {
 
 export const projectReadTool = {
   name: 'project_read',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'introspect', 'timeline_clips', 'tables', 'report', 'audit', 'query', 'diff',
+  ],
   description:
     "Read a Resolve Project.db as a database (READ-ONLY, zero-risk, no Resolve needed) — full offline introspection the scripting API can't give. Actions: introspect, timeline_clips (any timeline's clips, even cross/closed-project), report (analytics), audit (QC checks), tables, query (guarded SELECT), diff. Needs optional better-sqlite3.",
   async handler({ action, args }) {

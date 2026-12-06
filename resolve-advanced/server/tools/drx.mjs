@@ -696,6 +696,16 @@ function confineLibraryOutputs(action, args) {
 
 export const drxTool = {
   name: 'drx',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'parse', 'generate', 'generate_from_request', 'export_cdl', 'merge', 'level_clips', 'skin_match',
+    'shot_match', 'cdl_io', 'white_balance_match', 'grade_transfer', 'relayout',
+    'contrast_normalize', 'lut_apply', 'author_look', 'carry_look', 'tone_curve_transfer',
+    'match_to_reference', 'saturation_match', 'black_balance', 'scope_read', 'verify_grade',
+    'extract_frames', 'intent_tags', 'gamut_legal',
+  ],
   description:
     "DaVinci Resolve per-clip grade (.drx) codec — offline, no Resolve required. Actions: parse (decode node graph + qualifiers/curves/windows/OFX), generate (params → .drx), generate_from_request, export_cdl (→ ASC CDL/CCC), merge, level_clips, skin_match, shot_match, cdl_io (import ASC CDL→ .drx; export_cdl is the reverse), white_balance_match (neutral-patch WB), grade_transfer (lossless Body copy → apply-ready .drx), relayout (tidy node-graph LAYOUT only — rewrites node x/y to Resolve's clean row, grade content byte-preserved; live recipe: grab still → relayout → reset_all_grades → ApplyGradeFromDRX. The reset is REQUIRED: same-structure applies keep the existing layout, positions in the .drx are ignored), contrast_normalize (black/white-point match), gamut_legal (broadcast-legal/clip QC), scope_read (frame stats + colorist readouts: parade delta, vectorscope skin-line, black-balance, %clip/%crush + deterministic intent signals). parse/export_cdl include a `valueFidelity` marker — decoded values are exact only for the calibrated native control set (OFX/uncalibrated params are raw; keyframed grades flagged), so don't treat decoded values as ground truth. Structural WRITE paths live-verified 2026-07: power windows (incl. polygon/curve vertex shapes), HSL/RGB/luma qualifiers, HDR zones + zone DEFINITIONS (custom Max Range/falloff), ColorSlice, sat/lum-axis + hue-axis HSL curves (single- and multi-band canonical cage), blur/key/motionEffects palettes, LUT attach (lut_apply; .cube must be Resolve-resolvable, e.g. the LUT dir), and OFX plugin params (any pluginId; params are self-describing name/value pairs, enum strings are PER-PLUGIN vocabularies — use the ResolveFX registry/observed values). Still experimental to write: Color Warper on Resolve 19 (R21 wire format). See CALIBRATION-STATUS.md.",
   async handler({ action, args }) {

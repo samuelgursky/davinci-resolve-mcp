@@ -105,6 +105,15 @@ function selectOne(db, table, col, value) {
 
 export const projectDbTool = {
   name: 'project_db',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'list_folders', 'rename_folder', 'set_folder_color', 'list_clips', 'set_clip_marks',
+    'relayout_node_graphs', 'list_subtitle_styles', 'set_subtitle_style',
+    ...Object.keys(subtitleSchemas),
+    ...Object.keys(retimeSchemas),
+  ],
   description:
     'Beyond-the-API Project.db patches: list_folders, rename_folder, set_folder_color, list_clips, set_clip_marks, relayout_node_graphs, list_subtitle_styles, set_subtitle_style (basic track font/position, NOT animation presets). ' +
     'Subtitle actions: list_subtitle_presets(projectName|projectDb, timeline?) reads linked Fusion animation presets; ' +
