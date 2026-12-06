@@ -2,6 +2,21 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.11.0 — The advanced server's tools list their actions
+
+### Added
+
+- **Each advanced tool advertises its actions in its schema.** Every tool took a free-text `action`, and the only list of valid ones was prose in the tool's description. The schema now carries the list as an enum, beside a plain string, so a client or model can read what the tool does. Any string is still accepted on purpose: with a bare enum the SDK rejects a wrong name before the server sees it, and the caller gets a generic validation error.
+- **An unknown action is answered with the right ones.** `Unknown fairlight action 'expand_bus'. Did you mean: expand_buses? Valid actions: ...` replaces `Unknown fairlight action: expand_bus`. The refusal happens before the tool runs. `capabilities` takes any action and is unchanged.
+- **`scripts/measure_tool_surface.py`** reports what both servers put in `tools/list`, per tool, and how many places in a compound tool's own function name each action.
+
+### Validation
+
+- Measured with the script. The compound server's `tools/list` is 146,013 bytes, of which 122,898 are tool descriptions (`timeline` alone is 21,548). The advanced server's went from 33,376 to 36,589 bytes with the action lists, about 10% more for 163 action names. Bytes, not tokens: divide by four for a rough token count.
+- A test holds each tool's list equal to the action names in that tool's own dispatch, for all 17 tools that have one. Another starts the server over stdio and checks a real `tools/list` and a real refusal. Node and Python suites pass.
+- Not checked: how clients other than the MCP SDK's own treat an `anyOf` on a property. The compound server already advertises `anyOf` properties, so this is not a new shape for clients of this project.
+- No Resolve behavior changed; live test not required.
+
 ## What's New in v5.10.4 — AAF preview is tested on Windows
 
 ### Changed
