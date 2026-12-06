@@ -10,9 +10,9 @@ on:
     branches: [main]
   workflow_dispatch:
   # The publish workflow calls this file and will not publish until every
-  # required job here has passed for the ref being published. (Jobs marked
-  # `continue-on-error` are new cells that report without blocking.) Before
-  # that link existed, a `v*` tag ran a handful of static guards and went to npm whatever state main was in: the
+  # job here has passed for the ref being published. (A new cell can be
+  # marked `continue-on-error` to report without blocking until it has been
+  # seen to pass; none is at present.) Before that link existed, a `v*` tag ran a handful of static guards and went to npm whatever state main was in: the
   # full suite, the Node suite, the Windows job and the install checks only ever
   # ran on the branch push, and nothing made the publish wait for them.
   workflow_call:
@@ -225,22 +225,12 @@ jobs:
     # only ever exercised on a developer machine. One Python, the whole suite,
     # and the install-from-tarball check.
     #
-    # Not yet required: `continue-on-error` reports this job without failing
-    # the workflow, so macOS-only failures do not block a publish (the publish
-    # workflow needs this whole file to pass). A job forgiven this way still
-    # shows a green tick, with the failure only as an annotation, so its state
-    # has to be read from its log.
-    #
-    # Through v5.10.0: 4,772 pass and the same 3 fail, all with "Control panel
-    # did not start accepting connections within 4s"
-    # (test_control_panel_ipv6_loopback x2 and
-    # test_offline_guard_child_process::ControlPanelChildTests), which also
-    # skips the install-from-tarball step. v5.10.1 removes the reverse-DNS
-    # lookup the panel made between binding and listening, which is the likely
-    # cause but was not measured on this runner. Remove `continue-on-error`
-    # once this job has passed here.
+    # Required since v5.10.2. It ran non-blocking from v5.9.3, and through
+    # v5.10.0 failed the same 3 control-panel tests on every run ("did not
+    # start accepting connections within 4s"). v5.10.1 removed the reverse-DNS
+    # lookup the panel made between binding and listening, and the job has
+    # passed in full since, which is what identifies that lookup as the cause.
     runs-on: macos-latest
-    continue-on-error: true
     timeout-minutes: 40
     name: test (macOS, Python 3.12)
     steps:
@@ -286,15 +276,10 @@ jobs:
     # ran `npm test`, so code needing Node 22.15+ zlib zstd passed a green
     # check while failing on the declared >=20.9 floor (PR #312).
     runs-on: ${{ matrix.os }}
-    # The macOS cell passed its first two runs (v5.9.3) and is required. The
-    # Windows cell is not yet: it reports without blocking, for the reason given
-    # on `test-macos`. Through v5.10.0, 15 tests failed there. v5.10.1 addresses
-    # all 15: twelve were the tests themselves (fixture paths taken from a
-    # URL's pathname, and /bin/sh stand-ins for Python, now skipped on Windows),
-    # three led to fixes (relink separators, node-binary paths, one fixture
-    # split). None of that has run on Windows yet. Remove `continue-on-error`
-    # once this cell has passed.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    # Every cell is required. The Windows one ran non-blocking from v5.9.3 and
+    # failed 15 tests through v5.10.0; v5.10.1 fixed three product paths and
+    # the tests' own Windows problems, and it has passed since. Seven AAF tests
+    # are skipped there because they stand in for Python with /bin/sh scripts.
     timeout-minutes: 30
     strategy:
       fail-fast: false
