@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.10.2 — Every CI cell is required
+
+### Changed
+
+- **The macOS Python job and the advanced server's suite on Windows now block a publish when they fail.** They were added in v5.9.3 as non-blocking cells, because neither platform had ever run those suites, and both failed on every run through v5.10.0. With v5.10.1's fixes both passed in full on two runs, so the `continue-on-error` marks are removed. No cell in the CI workflow is forgiven any more.
+
+### Validation
+
+- macOS, both runs of v5.10.1: 4,779 passed, 0 failed, and the install-from-tarball check ran there for the first time (116 packages at their locked versions). Before v5.10.1 the job failed on each of the four runs checked, on the same 3 control-panel tests in the two whose logs were read. The only change to that code path was removing the reverse-DNS lookup between bind and listen, which is what identifies the lookup as the cause.
+- Windows, both runs of v5.10.1: 1,256 passed, 0 failed, 68 skipped, against 15 failures before. Seven of the skips are the AAF tests that stand in for Python with a `/bin/sh` script, so offline AAF preview is still not exercised on Windows.
+- `tests/test_ci_matrix.py` now fails if any `continue-on-error` is added to the workflow without being listed. Full Python suite passes.
+- No Resolve behavior changed (CI workflow only); live test not required.
+
 ## What's New in v5.10.1 — Fixes found by running CI on macOS and Windows
 
 ### Fixed
