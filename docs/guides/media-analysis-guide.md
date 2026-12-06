@@ -575,6 +575,10 @@ Standalone local dashboard:
 venv/bin/python -m src.analysis_dashboard --analysis-root ~/Documents/davinci-resolve-mcp-analysis --open
 ```
 
+`~/Documents/davinci-resolve-mcp-analysis` is the default root whenever no
+`analysis_root` is given. Set `DAVINCI_RESOLVE_MCP_ANALYSIS_ROOT` to move that
+default; an explicit `analysis_root` still wins.
+
 The dashboard can create file/folder jobs without Resolve open, run one clip
 slice at a time or auto-run slices, inspect recent events, build the local
 index, and query completed analysis. Chat-context visual analysis still requires
