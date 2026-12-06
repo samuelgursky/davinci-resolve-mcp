@@ -25,6 +25,15 @@ def main() -> int:
         return 1
     print(f"Connected: {resolve.GetProductName()} {resolve.GetVersionString()}")
 
+    # Resolve registers the AUDIO_SYNC_* constants on the handle only once a
+    # media pool has been fetched; until then they read None (measured on Studio
+    # 19.1.3.7 straight after launch). The tool always holds a media pool before
+    # it normalises settings, so fetch one here as it would.
+    project = resolve.GetProjectManager().GetCurrentProject()
+    if project is None or project.GetMediaPool() is None:
+        print("SKIP: no project is open, so the AUDIO_SYNC_* constants cannot be read")
+        return 0
+
     failures = []
 
     # 1. The live handle must expose the constants the fix resolves against.

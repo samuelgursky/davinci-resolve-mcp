@@ -21,6 +21,15 @@ def main() -> int:
         print("FAIL: could not connect to a running DaVinci Resolve")
         return 1
     print(f"Connected: {resolve.GetProductName()} {resolve.GetVersionString()}")
+
+    # Resolve registers the SUBTITLE_*, AUTO_CAPTION_* and EXPORT_* constants on
+    # the handle only once a timeline has been fetched; until then they read
+    # None (measured on Studio 19.1.3.7 straight after launch). The tools that
+    # use them always hold a timeline first, so this check needs one too.
+    project = resolve.GetProjectManager().GetCurrentProject()
+    if project is None or project.GetCurrentTimeline() is None:
+        print("SKIP: the open project has no timeline, so the timeline constants cannot be read")
+        return 0
     failures = []
 
     # --- Subtitles -----------------------------------------------------------
