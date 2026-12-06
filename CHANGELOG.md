@@ -2,6 +2,16 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.13.1 — The launcher waits out a lock that is being deleted on Windows
+
+### Fixed
+
+- **Several launchers starting together on Windows could fail with `EPERM ... .davinci-resolve-mcp-sync.lock`.** When one launcher removes an abandoned update lock, Windows keeps the file in a half-deleted state until its last handle closes: opening it is refused, and it reads as absent. The launcher took "refused, and no lock file" to mean the install directory was not writable and stopped at once. It now stops only when that state lasts 1.5 seconds; a lock that is merely on its way out is retried. An install directory that really is not writable still fails, 1.5 seconds later than before.
+
+### Validation
+
+- Found by the Windows CI cell: `test_many_launchers_meeting_a_dead_lock_leave_a_whole_install` failed once on the v5.13.0 commit, with one of 32 launchers reporting the error above, and passed on the same commit in the publish run. It is a timing race and was not reproduced on demand, so the fix is argued from the code and the error, not from a before-and-after run. The Windows cell passing on this release is consistent with the fix but does not prove it.
+
 ## What's New in v5.13.0 — A ledger of live Resolve runs
 
 ### Added
