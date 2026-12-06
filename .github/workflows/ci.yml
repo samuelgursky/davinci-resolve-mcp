@@ -278,8 +278,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Every cell is required. The Windows one ran non-blocking from v5.9.3 and
     # failed 15 tests through v5.10.0; v5.10.1 fixed three product paths and
-    # the tests' own Windows problems, and it has passed since. Seven AAF tests
-    # are skipped there because they stand in for Python with /bin/sh scripts.
+    # the tests' own Windows problems, and it has passed since.
     timeout-minutes: 30
     strategy:
       fail-fast: false

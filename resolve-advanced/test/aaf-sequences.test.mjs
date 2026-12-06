@@ -5,6 +5,7 @@
  * pyaaf2. All offline, no Resolve.
  */
 import { test } from 'node:test';
+import { setAafProbeCommandForTests } from '../server/aaf.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -47,21 +48,38 @@ const OK_SEQS = {
   ],
 };
 
-// The stand-ins for Python below are `#!/bin/sh` scripts, which Windows cannot spawn
-// (EFTYPE). The product spawns one executable with no shell, so there is no stand-in that
-// works on both; the tests that go through one are skipped there, with this reason.
+// The stand-ins for Python are Node scripts run with this process's own binary, through the
+// in-process override the probe exposes for tests. They used to be `#!/bin/sh` scripts handed to
+// AAF_PROBE_PYTHON, which Windows cannot spawn, so none of this ran there. One test below still
+// goes through AAF_PROBE_PYTHON with a shell script, to keep the environment variable covered.
 const SH_STUB = process.platform !== 'win32';
-const NEEDS_SH = { skip: !SH_STUB && 'the Python stand-in is a /bin/sh script' };
+const NEEDS_SH = { skip: !SH_STUB && 'this one checks AAF_PROBE_PYTHON with a /bin/sh stand-in' };
+const jsonStub = (name, value) => writeStub(name, `process.stdout.write(${JSON.stringify(JSON.stringify(value))});\n`);
+const useStub = (script) => setAafProbeCommandForTests(process.execPath, [script]);
+const clearStub = () => setAafProbeCommandForTests(null);
 
-const STUB_OK = writeStub('py_ok.sh', `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(OK_SEQS)}\nJSON\n`);
-const STUB_NO_PYAAF2 = writeStub('py_nopyaaf2.sh', '#!/bin/sh\necho "AAF_PROBE_NO_PYAAF2: not installed" 1>&2\nexit 3\n');
+const STUB_OK = jsonStub('py_ok.mjs', OK_SEQS);
+const STUB_NO_PYAAF2 = writeStub('py_nopyaaf2.mjs', 'process.stderr.write("AAF_PROBE_NO_PYAAF2: not installed\\n");\nprocess.exit(3);\n');
 
 // A fake .aaf so the existence check passes (the stub ignores the bytes).
 const FAKE_AAF = path.join(TMP, 'turnover.aaf');
 fs.writeFileSync(FAKE_AAF, 'AAF\0binary');
 
-test('parse_interchange aaf → real events via the pyaaf2 bridge (stubbed)', NEEDS_SH, async () => {
-  process.env.AAF_PROBE_PYTHON = STUB_OK;
+test('AAF_PROBE_PYTHON names the interpreter the probe is run with', NEEDS_SH, async () => {
+  const shell = writeStub('py_env.sh', `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(OK_SEQS)}\nJSON\n`);
+  clearStub();
+  process.env.AAF_PROBE_PYTHON = shell;
+  try {
+    const { listSequences } = await import('../server/sequences.mjs');
+    const r = await listSequences(FAKE_AAF);
+    assert.ok(JSON.stringify(r).includes('EP012 CONFORM'));
+  } finally {
+    delete process.env.AAF_PROBE_PYTHON;
+  }
+});
+
+test('parse_interchange aaf → real events via the pyaaf2 bridge (stubbed)', async () => {
+  useStub(STUB_OK);
   const r = await editorialTool.handler({ action: 'parse_interchange', args: { format: 'aaf', content: FAKE_AAF } });
   assert.equal(r.format, 'aaf');
   assert.equal(r.count, 2); // flattened across sequences
@@ -69,8 +87,8 @@ test('parse_interchange aaf → real events via the pyaaf2 bridge (stubbed)', NE
   assert.equal(r.events[1].recIn, 48);
 });
 
-test('list_sequences aaf → per-sequence [{id,name,eventCount}] for the picker', NEEDS_SH, async () => {
-  process.env.AAF_PROBE_PYTHON = STUB_OK;
+test('list_sequences aaf → per-sequence [{id,name,eventCount}] for the picker', async () => {
+  useStub(STUB_OK);
   const r = await editorialTool.handler({ action: 'list_sequences', args: { path: FAKE_AAF } });
   assert.equal(r.count, 2);
   assert.deepEqual(
@@ -82,11 +100,11 @@ test('list_sequences aaf → per-sequence [{id,name,eventCount}] for the picker'
   );
 });
 
-test('the sequence START TIMECODE survives the bridge on both entry points', NEEDS_SH, async () => {
+test('the sequence START TIMECODE survives the bridge on both entry points', async () => {
   // A conform that places events without it builds the timeline at Resolve's default
   // 01:00:00:00 while the AAF starts at 00:59:50:00 — every clip ten seconds out, and
   // only visible against a linked picture reference.
-  process.env.AAF_PROBE_PYTHON = STUB_OK;
+  useStub(STUB_OK);
   try {
     const list = await editorialTool.handler({ action: 'list_sequences', args: { path: FAKE_AAF } });
     assert.deepEqual(
@@ -108,14 +126,14 @@ test('the sequence START TIMECODE survives the bridge on both entry points', NEE
       ],
     );
   } finally {
-    delete process.env.AAF_PROBE_PYTHON;
+    clearStub();
   }
 });
 
-test('AAF honest-refuses when pyaaf2 is unavailable (no fake parse)', NEEDS_SH, async () => {
-  process.env.AAF_PROBE_PYTHON = STUB_NO_PYAAF2;
+test('AAF honest-refuses when pyaaf2 is unavailable (no fake parse)', async () => {
+  useStub(STUB_NO_PYAAF2);
   await assert.rejects(() => editorialTool.handler({ action: 'parse_interchange', args: { format: 'aaf', content: FAKE_AAF } }), /pyaaf2/);
-  delete process.env.AAF_PROBE_PYTHON;
+  clearStub();
 });
 
 test('AAF with an empty/whitespace path is an honest error', async () => {
@@ -974,7 +992,7 @@ print(json.dumps(state))
   assert.equal(out.events[1].speed, 200);
 });
 
-test('the bridge passes multi-layer tracks + the unhandled report through unchanged', NEEDS_SH, async () => {
+test('the bridge passes multi-layer tracks + the unhandled report through unchanged', async () => {
   const MULTI = {
     ok: true,
     sequences: [
@@ -991,8 +1009,8 @@ test('the bridge passes multi-layer tracks + the unhandled report through unchan
       },
     ],
   };
-  const stub = writeStub('py_multi.sh', `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(MULTI)}\nJSON\n`);
-  process.env.AAF_PROBE_PYTHON = stub;
+  const stub = jsonStub('py_multi.mjs', MULTI);
+  useStub(stub);
   try {
     const r = await editorialTool.handler({ action: 'parse_interchange', args: { format: 'aaf', content: FAKE_AAF } });
     assert.equal(r.count, 3);
@@ -1010,7 +1028,7 @@ test('the bridge passes multi-layer tracks + the unhandled report through unchan
     const list = await editorialTool.handler({ action: 'list_sequences', args: { path: FAKE_AAF } });
     assert.equal(list.sequences[0].eventCount, 3);
   } finally {
-    delete process.env.AAF_PROBE_PYTHON;
+    clearStub();
   }
 });
 
@@ -1337,7 +1355,7 @@ print(json.dumps(state))
 // Regression: assemble_from_interchange format 'aaf' used to fall through to
 // the sync parseInterchange, which THROWS for aaf — the tool-layer AAF route
 // never worked before v2.126.0 (every earlier proof called parseAAF directly).
-test('assemble_from_interchange aaf routes through the async parser (stubbed)', NEEDS_SH, async () => {
+test('assemble_from_interchange aaf routes through the async parser (stubbed)', async () => {
   // Single-source events (the multi-source path needs captured templates,
   // which is not what this regression is about).
   const ONE_SEQ = {
@@ -1346,8 +1364,8 @@ test('assemble_from_interchange aaf routes through the async parser (stubbed)', 
       { index: 2, track: 'V', source: 'A001', srcIn: 96, srcOut: 120, recIn: 48, recOut: 72, speed: 100, reverse: false, transition: null, fps: 24 },
     ] }],
   };
-  const stubOne = writeStub('py_one.sh', `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(ONE_SEQ)}\nJSON\n`);
-  process.env.AAF_PROBE_PYTHON = stubOne;
+  const stubOne = jsonStub('py_one.mjs', ONE_SEQ);
+  useStub(stubOne);
   const { drtTool } = await import('../server/lib.mjs');
   const out = path.join(TMP, 'aaf-route.drt');
   const r = await drtTool.handler({ action: 'assemble_from_interchange', args: {
@@ -1362,8 +1380,8 @@ test('assemble_from_interchange aaf routes through the async parser (stubbed)', 
   fs.rmSync(out, { force: true });
 });
 
-test('assemble_from_interchange picks a sequence by name from a multi-seq AAF', NEEDS_SH, async () => {
-  process.env.AAF_PROBE_PYTHON = STUB_OK; // EP012 CONFORM (2 events) + EP012 BONUS (0)
+test('assemble_from_interchange picks a sequence by name from a multi-seq AAF', async () => {
+  useStub(STUB_OK); // EP012 CONFORM (2 events) + EP012 BONUS (0)
   const { drtTool } = await import('../server/lib.mjs');
   const out = path.join(TMP, 'aaf-pick.drt');
   const mkArgs = (extra) => ({ action: 'assemble_from_interchange', args: {

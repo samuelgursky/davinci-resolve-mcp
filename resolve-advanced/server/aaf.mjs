@@ -34,6 +34,21 @@ function pythonCmd() {
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 
+// In-process only, and for tests: run this command in place of `python aaf_probe.py`. There is
+// deliberately no environment variable for it. AAF_PROBE_PYTHON already lets an operator choose
+// the interpreter; choosing the script as well would be a way to run arbitrary code as the probe.
+// Tests need it because the alternative, a shell script standing in for Python, cannot be spawned
+// on Windows, which left this whole path unexercised there.
+let probeCommandOverride = null;
+export function setAafProbeCommandForTests(command, args = []) {
+  probeCommandOverride = command ? { command, args } : null;
+}
+
+function probeCommand(aafPath) {
+  if (probeCommandOverride) return [probeCommandOverride.command, [...probeCommandOverride.args, aafPath]];
+  return [pythonCmd(), [PROBE, aafPath]];
+}
+
 const REMEDIATION =
   'Install the offline AAF reader (`pip install pyaaf2`) to preview AAF without Resolve, ' +
   'OR convert to OTIO/EDL/FCP7-XML upstream, OR import it live via timeline.import_timeline_checked ' +
@@ -42,8 +57,9 @@ const REMEDIATION =
 function runProbe(aafPath) {
   return new Promise((resolve, reject) => {
     let child;
+    const [command, commandArgs] = probeCommand(aafPath);
     try {
-      child = spawn(pythonCmd(), [PROBE, aafPath]);
+      child = spawn(command, commandArgs);
     } catch (e) {
       reject(new Error(`AAF offline preview needs Python + pyaaf2, but Python could not start (${e.message}). ${REMEDIATION}`));
       return;
@@ -54,7 +70,7 @@ function runProbe(aafPath) {
     child.stderr.on('data', (d) => (err += d));
     child.on('error', (e) => {
       // ENOENT etc. — python not found.
-      reject(new Error(`AAF offline preview needs Python + pyaaf2, but '${pythonCmd()}' could not start (${e.message}). ${REMEDIATION}`));
+      reject(new Error(`AAF offline preview needs Python + pyaaf2, but '${command}' could not start (${e.message}). ${REMEDIATION}`));
     });
     child.on('close', (code) => {
       if (code === 0) {
