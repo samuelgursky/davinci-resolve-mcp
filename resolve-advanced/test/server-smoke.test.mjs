@@ -10,12 +10,14 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { mkdtempSync } from 'node:fs';
 
 import { drpTool } from '../server/tools/drp.mjs';
 import { drtTool } from '../server/tools/drt.mjs';
 import { drxTool } from '../server/tools/drx.mjs';
 
-const tmp = (n) => path.join(os.tmpdir(), `adv-test-${n}`);
+const TMPDIR = mkdtempSync(path.join(os.tmpdir(), 'adv-test-'));
+const tmp = (n) => path.join(TMPDIR, n);
 
 test('drp.create_empty_project → valid .drp on disk', async () => {
   const out = await drpTool.handler({ action: 'create_empty_project', args: { outputPath: tmp('empty .drp'), timelineName: 'TestTL' } });

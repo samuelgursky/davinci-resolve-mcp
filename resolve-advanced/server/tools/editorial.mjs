@@ -12,6 +12,7 @@
  *   marker_roundtrip      — marker/note round-trip with provenance tags
  */
 import fs from 'node:fs/promises';
+import { writeToolOutput } from '../output-root.mjs';
 import { z } from 'zod';
 import { parseInterchange, parseDrtEvents, diffChangelist, timingGuards, conformManifest, markerRoundtrip } from '../editorial.mjs';
 import { parseAAF, parseAafDocument } from '../aaf.mjs';
@@ -136,7 +137,7 @@ export const editorialTool = {
       const authored = await authorInterchange(events, p.target, { name: p.name, fps: p.fps });
       let written = null;
       if (p.outputPath) {
-        await fs.writeFile(p.outputPath, authored.buffer || authored.content);
+        p.outputPath = await writeToolOutput(p.outputPath, authored.buffer || authored.content, { field: 'outputPath', args });
         written = { outputPath: p.outputPath, bytes: (authored.buffer || Buffer.from(authored.content)).length };
       }
       return {

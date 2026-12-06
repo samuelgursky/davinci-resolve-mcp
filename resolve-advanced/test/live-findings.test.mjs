@@ -10,7 +10,7 @@ import { drpTool } from '../server/tools/drp.mjs';
 
 // F3 — drx.generate primary lift/gamma/gain must round-trip (array form normalized to objects).
 test('F3: drx.generate primary params survive to CDL', async () => {
-  const out = path.join(os.tmpdir(), 'f3-test.drx');
+  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'f3-')), 'f3-test.drx');
   await drxTool.handler({ action: 'generate', args: { gradeParams: { space: 'drx', lift: [-0.05, -0.02, 0.03, 0], gain: [1.2, 1, 0.85, 1] }, outputPath: out } });
   const { cdl } = await drxTool.handler({ action: 'export_cdl', args: { drxPath: out } });
   assert.ok(Math.abs(cdl.slope.r - 1.2) < 1e-3, 'gain → slope.r ~1.2');

@@ -12,6 +12,8 @@
 import { z } from 'zod';
 import { createRequire } from 'node:module';
 import { requireFfmpeg } from '../capabilities.mjs';
+import { resolveOutputPath } from '../output-root.mjs';
+import { isSafeFileComponent } from '../safe-path.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -26,15 +28,18 @@ function load(mod) {
 // silently stripped — a stripped window turned `trim` into a whole-file copy
 // reported as success (measured through the MCP layer, E59 sweep). Extra
 // ffmpeg knobs belong in `opts`, which stays passthrough.
-const splitSchema = z.object({ input: z.string(), output: z.string().optional(), mode: z.string().optional(), opts: z.object({}).passthrough().optional() }).strict();
+// output is a DIRECTORY for split (segments are named inside it) and a FILE
+// for trim/convert. Both are confined to the output root (GHSA-8vh3-54gx-85jp);
+// ffmpeg is run with -y, so an existing file is refused here unless overwrite.
+const splitSchema = z.object({ input: z.string(), output: z.string().describe('Directory for the segments'), mode: z.string().optional(), opts: z.object({}).passthrough().optional() }).strict();
 // durationFrames is REQUIRED: trim without a window is a no-op copy wearing
 // a trim's name. Use `convert` for windowless transcodes. fps converts it to
 // the vendored module's seconds vocabulary (default 24) — the module knows
 // {startTime, endTime, duration} in SECONDS only, so an untranslated
 // durationFrames was silently discarded and trim NEVER trimmed (measured
 // through the MCP layer, E59: durationFrames 24 returned the whole file).
-const trimSchema = z.object({ input: z.string(), output: z.string(), durationFrames: z.number().positive(), fps: z.number().positive().optional(), opts: z.object({}).passthrough().optional() }).strict();
-const convertSchema = z.object({ input: z.string(), output: z.string(), opts: z.object({}).passthrough().optional() }).strict();
+const trimSchema = z.object({ input: z.string(), output: z.string(), overwrite: z.boolean().optional(), durationFrames: z.number().positive(), fps: z.number().positive().optional(), opts: z.object({}).passthrough().optional() }).strict();
+const convertSchema = z.object({ input: z.string(), output: z.string(), overwrite: z.boolean().optional(), opts: z.object({}).passthrough().optional() }).strict();
 
 export const audioTool = {
   name: 'audio',
@@ -45,19 +50,26 @@ export const audioTool = {
       const p = splitSchema.parse(args);
       const m = load('split');
       const fn = m.splitAudio || m.split || m.default;
-      return fn(p.input, { output: p.output, mode: p.mode, ...(p.opts || {}) });
+      const outDir = resolveOutputPath(p.output, { field: 'output', kind: 'dir' });
+      // The prefix names the segment files: it must not climb out of outDir.
+      if (p.opts && p.opts.prefix !== undefined && !isSafeFileComponent(p.opts.prefix)) {
+        throw new Error(`opts.prefix ${JSON.stringify(String(p.opts.prefix))} is not a safe file name: use letters, digits, spaces, ".", "_" or "-"`);
+      }
+      return fn(p.input, outDir, { ...(p.opts || {}), ...(p.mode !== undefined ? { mode: p.mode } : {}) });
     }
     if (action === 'trim') {
       const p = trimSchema.parse(args);
       const m = load('trim');
       const fn = m.trimAudio || m.trim || m.default;
-      return fn(p.input, p.output, { duration: p.durationFrames / (p.fps ?? 24), ...(p.opts || {}) });
+      const output = resolveOutputPath(p.output, { field: 'output', overwrite: p.overwrite === true });
+      return fn(p.input, output, { duration: p.durationFrames / (p.fps ?? 24), ...(p.opts || {}) });
     }
     if (action === 'convert') {
       const p = convertSchema.parse(args);
       const m = load('format-converter');
       const fn = m.convert || m.convertAudio || m.default;
-      return fn(p.input, p.output, p.opts || {});
+      const output = resolveOutputPath(p.output, { field: 'output', overwrite: p.overwrite === true });
+      return fn(p.input, output, p.opts || {});
     }
     throw new Error(`Unknown audio action: ${action}`);
   },

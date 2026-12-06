@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { drxTool } from './tools/drx.mjs';
+import { writeGeneratedDrx } from './drx-write.mjs';
 import { provenanceLabel } from './node-provenance.mjs';
 import { shouldExcludeFromNeutralize } from './shot-intent.mjs';
 import { outputFileIn } from './safe-path.mjs';
@@ -103,7 +104,7 @@ export function computeToneCurve(srcCdf, refCdf, opts = {}) {
 
 /** Generate a luma (y) tone-curve DRX and THROW if the interior points don't round-trip. */
 export async function generateAssertedYCurveDRX(points, label, outPath, tol = 0.01) {
-  await drxTool.handler({ action: 'generate', args: { gradeParams: { customCurves: { y: points } }, metadata: { label }, outputPath: outPath } });
+  await writeGeneratedDrx({ gradeParams: { customCurves: { y: points } }, metadata: { label } }, outPath);
   const back = await drxTool.handler({ action: 'parse', args: { content: fs.readFileSync(outPath, 'utf8') } });
   const decoded = (back.nodes || []).map((n) => n.customCurves && n.customCurves.y).find((y) => Array.isArray(y) && y.length) || [];
   const interior = points.filter((p) => p.x > 0.0001 && p.x < 0.9999);

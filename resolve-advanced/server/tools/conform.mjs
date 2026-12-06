@@ -20,6 +20,7 @@
  */
 
 import fs from 'node:fs/promises';
+import { writeToolOutput } from '../output-root.mjs';
 import path from 'node:path';
 import { z } from 'zod';
 import { createRequire } from 'node:module';
@@ -213,7 +214,7 @@ export const conformTool = {
       }
       const index = new MediaIndex(media);
       const res = surgicalRelink(xml, index, { sequenceWidth: p.sequenceWidth, sequenceHeight: p.sequenceHeight, minScore: p.minScore });
-      if (p.outPath) await fs.writeFile(p.outPath, res.xml);
+      if (p.outPath) p.outPath = await writeToolOutput(p.outPath, res.xml, { field: 'outPath', args });
       // Warn on any source still on a proxy/test path — the 0913 footprint: a clip
       // left unresolved (not in the index) stays stuck on its proxy pathurl.
       const pathurls = [...new Set([...res.xml.matchAll(/<pathurl>([^<]*)<\/pathurl>/g)].map((m) => decodeURIComponent(m[1])))];

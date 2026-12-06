@@ -16,6 +16,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { drxTool } from './tools/drx.mjs';
+import { writeGeneratedDrx } from './drx-write.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { outputFileIn } from './safe-path.mjs';
 
@@ -55,7 +56,7 @@ export async function generateAssertedGainDRX(gain, label, outPath) {
   // absolute — Resolve's own renormalization then yields exactly the intended per-channel
   // multipliers (master × ch/luma(ch) == ch).
   const master = 0.2126 * gain.r + 0.7152 * gain.g + 0.0722 * gain.b;
-  await drxTool.handler({ action: 'generate', args: { gradeParams: { space: 'drx', gain: [gain.r, gain.g, gain.b, master] }, metadata: { label }, outputPath: outPath } });
+  await writeGeneratedDrx({ gradeParams: { space: 'drx', gain: [gain.r, gain.g, gain.b, master] }, metadata: { label } }, outPath);
   const back = await drxTool.handler({ action: 'parse', args: { content: fs.readFileSync(outPath, 'utf8') } });
   const got = (back.nodes || []).flatMap((n) => (n.correctors || []).flatMap((c) => c.parameters || [])).filter((p) => /gain\.(r|g|b)/i.test(p.name)).length;
   const nonUnity = [gain.r, gain.g, gain.b].some((v) => Math.abs(v - 1) > 0.002);

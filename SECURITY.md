@@ -73,6 +73,12 @@ report it (see below).
   server's `logs/` directory or the system temp directory, and the server will
   not follow a symlink there. To log elsewhere, the operator sets
   `RESOLVE_MCP_AUDIT_LOG_FILE` or `RESOLVE_MCP_OPERATION_LOG_FILE`.
+- The advanced server (`resolve-advanced`) writes only inside its output root:
+  the system temp directory, or the directories the operator lists in
+  `RESOLVE_ADVANCED_OUTPUT_DIR`. A destination outside it, a symlink, or an
+  existing file without `overwrite: true` is refused. Like the log paths above,
+  the root is widened only through the server's environment, never by a tool
+  argument.
 - Source media is immutable by default. This server must not modify, transcode,
   proxy, relink, replace, or create derivatives of source media unless the user
   explicitly asks for that exact operation.

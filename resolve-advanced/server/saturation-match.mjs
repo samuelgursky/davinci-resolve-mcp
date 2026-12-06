@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { drxTool } from './tools/drx.mjs';
+import { writeGeneratedDrx } from './drx-write.mjs';
 import { provenanceLabel } from './node-provenance.mjs';
 import { isSkin } from './skin-match.mjs';
 import { outputFileIn } from './safe-path.mjs';
@@ -64,7 +65,7 @@ export async function generateAssertedSatDRX(satScale, label, outPath) {
   // satScale (neutral 1.0) -> panel units (neutral 50) -> pin space:'ui' so the
   // conversion stays correct regardless of the space default.
   const value = clamp(50 * satScale, 0, 100);
-  await drxTool.handler({ action: 'generate', args: { gradeParams: { space: 'ui', saturation: value }, metadata: { label }, outputPath: outPath } });
+  await writeGeneratedDrx({ gradeParams: { space: 'ui', saturation: value }, metadata: { label } }, outPath);
   const back = await drxTool.handler({ action: 'parse', args: { content: fs.readFileSync(outPath, 'utf8') } });
   const got = (back.nodes || []).flatMap((n) => (n.correctors || []).flatMap((c) => c.parameters || [])).filter((p) => /sat/i.test(p.name)).length;
   if (Math.abs(satScale - 1) > 0.01 && got === 0) throw new Error(`round-trip assert FAILED: ${label} sat scale ${satScale} decoded EMPTY`);

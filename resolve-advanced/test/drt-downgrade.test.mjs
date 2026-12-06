@@ -9,11 +9,13 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { mkdtempSync } from 'node:fs';
 import JSZip from 'jszip';
 
 import { drtTool } from '../server/tools/drt.mjs';
 
-const tmp = (n) => path.join(os.tmpdir(), `drt-dg-${n}`);
+const TMPDIR = mkdtempSync(path.join(os.tmpdir(), 'drt-dg-'));
+const tmp = (n) => path.join(TMPDIR, n);
 
 async function makeV17Drt(p) {
   const z = new JSZip();

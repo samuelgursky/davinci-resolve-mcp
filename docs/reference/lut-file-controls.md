@@ -16,7 +16,9 @@ closes that gap.
 so stock, vendor and hand-installed LUTs are all discoverable. `install`,
 `remove` and `attenuate` write only inside the namespaced `MCP/` subfolder —
 the same confinement Blackmagic's MCP applies to its own write tools. Stock and
-vendor LUTs are never modified or removed here.
+vendor LUTs are never modified or removed here. This confinement covers `lut` only. The
+advanced server's file-authoring tools (`.drp`/`.drt`/`.drx`/EDL output) are confined
+separately, to the output root described in `resolve-advanced/README.md`.
 
 **Master root, not the user LUT dir.** `Graph.SetLUT()` resolves relative names,
 and even absolute paths, only against the master root — never the per-user dir

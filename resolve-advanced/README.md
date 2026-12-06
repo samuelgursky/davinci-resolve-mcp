@@ -68,6 +68,32 @@ await call('readback', {
 });
 ```
 
+## Where tool calls may write
+
+Every tool argument that names an output (`outputPath`, `outPath`, `output`, and the
+`outDir`/`emitDir` of the batch emitters) must resolve inside an **output root**. By default
+that is the system temp directory. To allow other directories, set
+`RESOLVE_ADVANCED_OUTPUT_DIR` in the server's environment to one or more absolute paths,
+separated by `:` (`;` on Windows):
+
+```bash
+RESOLVE_ADVANCED_OUTPUT_DIR="$HOME/Projects/conform:$TMPDIR"
+```
+
+Inside the root:
+
+- An existing file is not replaced unless the call passes `overwrite: true`. Batch emitters
+  (`outDir`, `emitDir`) name their own files and replace them on a re-run.
+- A symlink at the destination is refused, and so is a symlinked directory that leads out of
+  the root. On macOS and Linux, a directory between the root and the destination must belong to
+  the user running the server.
+- `offline_ref` `set`/`clear` take a required `outputPath`. To rewrite the source in place,
+  pass its own path with `overwrite: true`; the source is first copied to a new
+  `<file>.bak` (or `.bak.1`, `.bak.2`, ...), never over an older backup.
+
+The rule applies to calls arriving through MCP, where the arguments may have been steered by
+content the agent read. Code that imports the library functions chooses its own paths.
+
 ## Tools (18)
 
 `drp` · `drt` · `drx` · `offline_ref` · `conform` · `color_trace` · `fusion` · `audio` ·

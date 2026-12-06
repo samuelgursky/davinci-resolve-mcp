@@ -8,6 +8,7 @@
  */
 
 import fs from 'node:fs/promises';
+import { writeToolOutput } from '../output-root.mjs';
 import { z } from 'zod';
 import { fusion } from '../libs.mjs';
 
@@ -37,7 +38,7 @@ export const fusionTool = {
       const out = fx.generateComp(p.spec);
       const text = asText(out);
       if (p.outputPath) {
-        await fs.writeFile(p.outputPath, text);
+        p.outputPath = await writeToolOutput(p.outputPath, text, { field: 'outputPath', args });
         return { outputPath: p.outputPath, bytes: Buffer.byteLength(text) };
       }
       return { comp: text };
@@ -47,7 +48,7 @@ export const fusionTool = {
       const out = fx.generateFromTemplate(p.templateName, p.params || {});
       const text = asText(out);
       if (p.outputPath) {
-        await fs.writeFile(p.outputPath, text);
+        p.outputPath = await writeToolOutput(p.outputPath, text, { field: 'outputPath', args });
         return { outputPath: p.outputPath, bytes: Buffer.byteLength(text) };
       }
       return { comp: text };

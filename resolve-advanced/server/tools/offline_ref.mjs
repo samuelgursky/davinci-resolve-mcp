@@ -9,6 +9,7 @@
  */
 
 import { z } from 'zod';
+import { resolveOutputPath, wantsOverwrite } from '../output-root.mjs';
 import { getOfflineReferences, setOfflineReference, clearOfflineReference } from '../offline-ref.mjs';
 import { listInProject, linkInProject, unlinkInProject } from '../offline-ref-db.mjs';
 
@@ -16,7 +17,8 @@ const getSchema = z.object({ filePath: z.string().describe('Absolute path to a .
 
 const setSchema = z.object({
   filePath: z.string().describe('Absolute path to the source.drp/.drt'),
-  outputPath: z.string().optional().describe('Where to write (default: in place)'),
+  outputPath: z.string().describe('Where to write the patched file, inside the output root. To rewrite the source itself, pass its path with overwrite: true.'),
+  overwrite: z.boolean().optional().describe('Allow replacing an existing file at outputPath (default false)'),
   links: z
     .array(
       z.object({
@@ -27,12 +29,13 @@ const setSchema = z.object({
       }),
     )
     .describe('One or more link specs'),
-  backup: z.boolean().optional().describe('Write a.bak of the source first (default true)'),
+  backup: z.boolean().optional().describe('When rewriting the source in place, first copy it to a new <file>.bak[.N] (default true)'),
 });
 
 const clearSchema = z.object({
   filePath: z.string().describe('Absolute path to the source.drp/.drt'),
-  outputPath: z.string().optional(),
+  outputPath: z.string().describe('Where to write the patched file, inside the output root. To rewrite the source itself, pass its path with overwrite: true.'),
+  overwrite: z.boolean().optional(),
   timelineDbIds: z.array(z.string()).optional().describe('Timelines to unlink (by DbId)'),
   all: z.boolean().optional().describe('Unlink every timeline'),
   backup: z.boolean().optional(),
@@ -102,11 +105,13 @@ export const offlineRefTool = {
     }
     if (action === 'set') {
       const p = setSchema.parse(args);
-      return setOfflineReference(p.filePath, { links: p.links, outputPath: p.outputPath, backup: p.backup });
+      const outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(p) });
+      return setOfflineReference(p.filePath, { links: p.links, outputPath, backup: p.backup });
     }
     if (action === 'clear') {
       const p = clearSchema.parse(args);
-      return clearOfflineReference(p.filePath, { timelineDbIds: p.timelineDbIds, all: p.all, outputPath: p.outputPath, backup: p.backup });
+      const outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(p) });
+      return clearOfflineReference(p.filePath, { timelineDbIds: p.timelineDbIds, all: p.all, outputPath, backup: p.backup });
     }
     if (action === 'list_in_project') {
       return await listInProject(listDbSchema.parse(args));

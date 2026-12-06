@@ -1345,7 +1345,7 @@ test('assemble_from_interchange aaf routes through the async parser (stubbed)', 
   const { drtTool } = await import('../server/lib.mjs');
   const out = path.join(TMP, 'aaf-route.drt');
   const r = await drtTool.handler({ action: 'assemble_from_interchange', args: {
-    format: 'aaf', path: FAKE_AAF, outputPath: out, targetAppVersion: '19.1.3',
+    format: 'aaf', path: FAKE_AAF, outputPath: out, overwrite: true, targetAppVersion: '19.1.3',
     sourceMap: {
       A001: { mediaFilePath: '/m/a.mp4', spec: { width: 640, height: 360, frameCount: 480, fps: 24 } },
     },
@@ -1361,7 +1361,7 @@ test('assemble_from_interchange picks a sequence by name from a multi-seq AAF', 
   const { drtTool } = await import('../server/lib.mjs');
   const out = path.join(TMP, 'aaf-pick.drt');
   const mkArgs = (extra) => ({ action: 'assemble_from_interchange', args: {
-    format: 'aaf', path: FAKE_AAF, outputPath: out, targetAppVersion: '19.1.3',
+    format: 'aaf', path: FAKE_AAF, outputPath: out, overwrite: true, targetAppVersion: '19.1.3',
     sourceMap: {
       A001: { mediaFilePath: '/m/a.mp4', spec: { width: 640, height: 360, frameCount: 480, fps: 24 } },
       B002: { mediaFilePath: '/m/a.mp4', spec: { width: 640, height: 360, frameCount: 480, fps: 24 } },

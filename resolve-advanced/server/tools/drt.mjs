@@ -17,6 +17,7 @@
  */
 
 import fs from 'node:fs/promises';
+import { writeToolOutput } from '../output-root.mjs';
 import { z } from 'zod';
 import JSZip from 'jszip';
 import { drt, drp } from '../libs.mjs';
@@ -237,7 +238,7 @@ export const drtTool = {
     if (action === 'author') {
       const p = authorSchema.parse(args);
       const buf = await drt().buildDRT(p.spec);
-      await fs.writeFile(p.outputPath, buf);
+      p.outputPath = await writeToolOutput(p.outputPath, buf, { field: 'outputPath', args });
       return { outputPath: p.outputPath, bytes: buf.length };
     }
     if (action === 'validate') {
@@ -274,7 +275,7 @@ export const drtTool = {
       });
       await Promise.all(jobs);
       const outBuf = await drpZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return { outputPath: p.outputPath, bytes: outBuf.length, seqContainersInjected: injected, projectFolder };
     }
     if (action === 'assemble_from_interchange') {
@@ -348,7 +349,7 @@ export const drtTool = {
         outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
         stamped = { targetProjectVersion: targetPV };
       }
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath,
         bytes: outBuf.length,
@@ -585,7 +586,7 @@ export const drtTool = {
         outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
         stamped = { targetProjectVersion: targetPV, elementPatches, stampPatches };
       }
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath, bytes: outBuf.length, timelines: names, stamped,
         note: 'Import as a PROJECT (project_manager.safe_project_import); timeline.import_timeline_checked takes one timeline per file — use drt.extract_from_drp to pull singles.',
@@ -617,7 +618,7 @@ export const drtTool = {
         outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
         stamped = { targetProjectVersion: targetPV, elementPatches, stampPatches };
       }
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath,
         bytes: outBuf.length,
@@ -772,7 +773,7 @@ export const drtTool = {
         ),
       );
       const outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath,
         bytes: outBuf.length,
@@ -818,7 +819,7 @@ export const drtTool = {
       await Promise.all(jobs);
       // STORE-friendly DEFLATE; JSZip emits no explicit dir entries for.file() adds.
       const buf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-      await fs.writeFile(p.outputPath, buf);
+      p.outputPath = await writeToolOutput(p.outputPath, buf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath,
         bytes: buf.length,

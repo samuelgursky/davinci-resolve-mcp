@@ -20,6 +20,7 @@
  */
 
 import fs from 'node:fs/promises';
+import { writeToolOutput, resolveOutputPath, wantsOverwrite } from '../output-root.mjs';
 import { z } from 'zod';
 import { drxParser, drxGenerator, drxCdl, drxMerger, drxCodec, nodeLayout } from '../libs.mjs';
 import { computeLevels } from '../exposure-level.mjs';
@@ -680,11 +681,25 @@ function computeValueFidelity(nodes) {
 // Exported for unit tests (keyframe-detection signature + fidelity shape).
 export { computeValueFidelity, countKeyframedNodes, normalizeGradeParams, normalizeNewNode, UI_TO_DRX };
 
+// Actions whose library function writes the file itself. Their destination is
+// confined here, before the library sees it (GHSA-8vh3-54gx-85jp); outDir is
+// the batch emitters' directory, inside which they name their own files.
+const LIB_OUTPATH_ACTIONS = new Set(['grade_transfer', 'lut_apply', 'author_look']);
+function confineLibraryOutputs(action, args) {
+  const a = { ...(args || {}) };
+  if (a.outDir !== undefined) a.outDir = resolveOutputPath(a.outDir, { field: 'outDir', kind: 'dir' });
+  if (LIB_OUTPATH_ACTIONS.has(action) && a.outPath !== undefined) {
+    a.outPath = resolveOutputPath(a.outPath, { field: 'outPath', overwrite: wantsOverwrite(a) });
+  }
+  return a;
+}
+
 export const drxTool = {
   name: 'drx',
   description:
     "DaVinci Resolve per-clip grade (.drx) codec — offline, no Resolve required. Actions: parse (decode node graph + qualifiers/curves/windows/OFX), generate (params → .drx), generate_from_request, export_cdl (→ ASC CDL/CCC), merge, level_clips, skin_match, shot_match, cdl_io (import ASC CDL→ .drx; export_cdl is the reverse), white_balance_match (neutral-patch WB), grade_transfer (lossless Body copy → apply-ready .drx), relayout (tidy node-graph LAYOUT only — rewrites node x/y to Resolve's clean row, grade content byte-preserved; live recipe: grab still → relayout → reset_all_grades → ApplyGradeFromDRX. The reset is REQUIRED: same-structure applies keep the existing layout, positions in the .drx are ignored), contrast_normalize (black/white-point match), gamut_legal (broadcast-legal/clip QC), scope_read (frame stats + colorist readouts: parade delta, vectorscope skin-line, black-balance, %clip/%crush + deterministic intent signals). parse/export_cdl include a `valueFidelity` marker — decoded values are exact only for the calibrated native control set (OFX/uncalibrated params are raw; keyframed grades flagged), so don't treat decoded values as ground truth. Structural WRITE paths live-verified 2026-07: power windows (incl. polygon/curve vertex shapes), HSL/RGB/luma qualifiers, HDR zones + zone DEFINITIONS (custom Max Range/falloff), ColorSlice, sat/lum-axis + hue-axis HSL curves (single- and multi-band canonical cage), blur/key/motionEffects palettes, LUT attach (lut_apply; .cube must be Resolve-resolvable, e.g. the LUT dir), and OFX plugin params (any pluginId; params are self-describing name/value pairs, enum strings are PER-PLUGIN vocabularies — use the ResolveFX registry/observed values). Still experimental to write: Color Warper on Resolve 19 (R21 wire format). See CALIBRATION-STATUS.md.",
   async handler({ action, args }) {
+    args = confineLibraryOutputs(action, args);
     if (action === 'parse') {
       const p = parseSchema.parse(args);
       const xml = await readContent(p.drxPath, p.content);
@@ -730,7 +745,7 @@ export const drxTool = {
       const content = typeof out === 'string' ? out : out?.content || out?.drxContent;
       const warn = warnings.length ? { warnings } : {};
       if (p.outputPath && content) {
-        await fs.writeFile(p.outputPath, content);
+        p.outputPath = await writeToolOutput(p.outputPath, content, { field: 'outputPath', args });
         return { outputPath: p.outputPath, bytes: Buffer.byteLength(content), ...warn };
       }
       return typeof out === 'string' ? { content: out, ...warn } : { ...out, ...warn };
@@ -741,7 +756,7 @@ export const drxTool = {
       const out = await drxCodec().generateFromRequest(p.request);
       const content = typeof out === 'string' ? out : out?.content || out?.drxContent;
       if (p.outputPath && content) {
-        await fs.writeFile(p.outputPath, content);
+        p.outputPath = await writeToolOutput(p.outputPath, content, { field: 'outputPath', args });
         return { outputPath: p.outputPath, bytes: Buffer.byteLength(content) };
       }
       return typeof out === 'string' ? { content: out } : out;
@@ -777,7 +792,7 @@ export const drxTool = {
       const content = typeof out === 'string' ? out : out?.content || out?.drxContent;
       const warn = warnings.length ? { warnings } : {};
       if (p.outputPath && content) {
-        await fs.writeFile(p.outputPath, content);
+        p.outputPath = await writeToolOutput(p.outputPath, content, { field: 'outputPath', args });
         return { outputPath: p.outputPath, bytes: Buffer.byteLength(content), ...warn };
       }
       return typeof out === 'string' ? { content: out, ...warn } : { ...out, ...warn };
@@ -871,7 +886,7 @@ export const drxTool = {
         throw new Error(`relayout self-check failed: ${r.nodeCount} nodes in, ${(reparsed.nodes || []).length} after rewrite`);
       }
       if (p.outPath) {
-        await fs.writeFile(p.outPath, out);
+        p.outPath = await writeToolOutput(p.outPath, out, { field: 'outPath', args });
         return { outPath: p.outPath, nodeCount: r.nodeCount, positionsBefore: before, positions: r.positions, layout: r.meta };
       }
       return { content: out, nodeCount: r.nodeCount, positionsBefore: before, positions: r.positions, layout: r.meta };

@@ -24,6 +24,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { drxTool } from './tools/drx.mjs';
+import { writeGeneratedDrx } from './drx-write.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { outputFileIn } from './safe-path.mjs';
 
@@ -93,20 +94,19 @@ export async function generateAssertedAffineDRX(gain, offset, label, outPath, wa
     if (w !== wire[k] && Array.isArray(warnings))
       warnings.push(`${label}: offset.${k} ${offset[k].toFixed(4)} (norm) exceeds the wire range ±1 (=±0.2 norm) — clamped; the black/white point will land short. Split the move across gain/lift or grade manually.`);
   }
-  await drxTool.handler({
-    action: 'generate',
+  await writeGeneratedDrx(
     // gain/offset here are computed in raw DRX-internal units → pin to space:'drx'
     // (the tool default is 'ui', which would rescale offset by ÷25).
-    args: {
+    {
       gradeParams: {
         space: 'drx',
         gain: [gain.r, gain.g, gain.b, master],
         offset: [wire.r, wire.g, wire.b, 0.0],
       },
       metadata: { label },
-      outputPath: outPath,
     },
-  });
+    outPath,
+  );
   const back = await drxTool.handler({ action: 'parse', args: { content: fs.readFileSync(outPath, 'utf8') } });
   const got = (back.nodes || [])
     .flatMap((n) => (n.correctors || []).flatMap((c) => c.parameters || []))

@@ -11,6 +11,8 @@
  */
 
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
 import JSZip from 'jszip';
 import { hostBasename } from './host-path.mjs';
 
@@ -106,6 +108,33 @@ function mpFolderEntries(zip) {
   return names;
 }
 
+// A backup is only taken when the source itself is rewritten. It never
+// replaces an earlier backup: the first free name of <file>.bak, <file>.bak.1,
+// ... is used, created exclusively (GHSA-8vh3-54gx-85jp).
+function isSameFile(a, b) {
+  const real = (p) => {
+    try {
+      return fsSync.realpathSync.native(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  return real(a) === real(b);
+}
+
+async function backupBeside(filePath) {
+  for (let i = 0; i < 1000; i++) {
+    const candidate = i === 0 ? `${filePath}.bak` : `${filePath}.bak.${i}`;
+    try {
+      await fs.copyFile(filePath, candidate, fsSync.constants.COPYFILE_EXCL);
+      return candidate;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+  }
+  throw new Error(`no free backup name beside ${filePath}`);
+}
+
 /** Read all offline-reference links across the archive. */
 export async function getOfflineReferences(filePath) {
   const zip = await loadZip(filePath);
@@ -151,12 +180,12 @@ export async function setOfflineReference(filePath, opts = {}) {
       throw new Error(`no target timeline matched for ${JSON.stringify(spec)} (need timelineDbId, allTimelines, or a single-timeline file)`);
   }
 
-  if (backup) await fs.copyFile(filePath, `${filePath}.bak`).catch(() => {});
   const out = outputPath || filePath;
+  const backupPath = backup && isSameFile(out, filePath) ? await backupBeside(filePath) : null;
   await fs.writeFile(out, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
   // round-trip verify
   const verify = await getOfflineReferences(out);
-  return { outputPath: out, changes: allChanges, linksAfter: verify.links, verified: true };
+  return { outputPath: out, backupPath, changes: allChanges, linksAfter: verify.links, verified: true };
 }
 
 /** Clear (unlink) offline reference from timelines (by DbId, or all). */
@@ -173,8 +202,8 @@ export async function clearOfflineReference(filePath, opts = {}) {
       allChanges.push(...changes);
     }
   }
-  if (backup) await fs.copyFile(filePath, `${filePath}.bak`).catch(() => {});
   const out = outputPath || filePath;
+  const backupPath = backup && isSameFile(out, filePath) ? await backupBeside(filePath) : null;
   await fs.writeFile(out, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
-  return { outputPath: out, cleared: allChanges };
+  return { outputPath: out, backupPath, cleared: allChanges };
 }

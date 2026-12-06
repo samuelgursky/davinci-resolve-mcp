@@ -162,7 +162,7 @@ test('scope matrix — each selector narrows the way the operator expects', asyn
 
 test('write: every matched graph relaid (both local versions, remote, group), everything else byte-identical, read-back verified, idempotent', async () => {
   const outputPath = path.join(dir, 'FIX_CLEANED.drp');
-  await assert.rejects(() => drp('relayout_node_graphs', { drpPath: fixture.drpPath, outputPath: fixture.drpPath }), /refusing to overwrite/);
+  await assert.rejects(() => drp('relayout_node_graphs', { drpPath: fixture.drpPath, outputPath: fixture.drpPath }), /refusing to overwrite|already exists/);
   await assert.rejects(() => drp('relayout_node_graphs', { drpPath: fixture.drpPath, dryRun: false }), /outputPath is required/);
 
   const w = await drp('relayout_node_graphs', { drpPath: fixture.drpPath, outputPath });
