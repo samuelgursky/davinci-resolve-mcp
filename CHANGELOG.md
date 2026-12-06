@@ -2,6 +2,31 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.13.0 — A ledger of live Resolve runs
+
+### Added
+
+- **`scripts/live_ledger.py`.** `run` executes the live scripts that are safe to batch against a running Resolve and appends one line per script to `docs/reference/evidence/live-runs.jsonl`: commit, server version, Resolve product and build, OS, script and outcome. `report` shows the latest result for each script on each Resolve build. `list` shows what would run and why. Until now a live result existed only in a release note or in someone's memory.
+- **`tests/live_manifest.json`** says what each of the 61 `tests/live_*.py` scripts touches. A plain run takes only scripts that read Resolve or work in their own disposable project. 47 scripts are `unreviewed` and never run unless named with `--only`; the suite fails when a live script has no entry.
+- **`DAVINCI_RESOLVE_MCP_ANALYSIS_ROOT`** moves the default analysis root, which is otherwise `~/Documents/davinci-resolve-mcp-analysis`. An explicit `analysis_root` still wins.
+
+### Changed
+
+- **A live run keeps its bookkeeping to itself.** Each script runs with the analysis folder and the audit, operation and trace logs pointed at that run's directory under `logs/live-runs/`. A script that times out is killed and the batch stops there. A script that prints `SKIP` is recorded as skipped, not passed. `--dry-run` never starts Resolve.
+- **`tests/live_sync_event_validation.py` fails when it cannot delete its project.** It used to print the failed cleanup and exit 0.
+- **`fusion_keyframe_validation` is classed as writing to the open project.** It adds a tool and keyframes to the current timeline's Fusion comp and leaves them.
+
+### Fixed
+
+- **The offline suite no longer writes into `~/Documents/davinci-resolve-mcp-analysis`.** Tests that exercise a mutating action recorded their bookkeeping under the real default root, one mock-named folder per stand-in project. On the machine this was found on, 433 of 704 folders there were the suite's. The suite now sets the override, and a test fails if a run adds anything to the real folder. Folders already left behind are not removed: delete the ones named after test fixtures by hand.
+- **Two live checks failed on a freshly launched Resolve and passed on a used one.** Resolve registers some enum constants on its handle lazily: `AUDIO_SYNC_*` read `None` until a media pool has been fetched, and `SUBTITLE_*`, `AUTO_CAPTION_*` and `EXPORT_*` until a timeline has. The tools always hold those objects before they read the constants; `live_auto_sync_settings_check` and `live_enum_settings_check` did not. They now fetch them first, and the second skips when the open project has no timeline.
+
+### Validation
+
+- Live, on DaVinci Resolve Studio 19.1.3.7 (macOS), from a fresh launch on an empty project: `auto_sync_settings_check`, `color_grade_validation`, `marker_validation`, `playhead_timecode_validation`, `review_annotation_validation` and `sync_event_validation` passed in a default run, and `enum_settings_check` passed against a disposable project with a timeline. The project count was the same before and after, and nothing was added to the real analysis folder.
+- The lazy-constant behaviour was measured by relaunching Resolve and reading the constants after each call. It was measured on 19.1.3.7 only, and only with a newly created timeline; a timeline loaded from an existing project was not tried.
+- 54 of the 61 live scripts have no recorded run. Nothing here was run on Resolve 20 or 21, on Windows or Linux, or over the free-edition bridge.
+
 ## What's New in v5.12.0 — Tools list their actions, and two tools become tables
 
 ### Added
