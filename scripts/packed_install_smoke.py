@@ -254,6 +254,51 @@ def check_cli(node: str, package: Path, env: dict, managed: Path) -> List[str]:
     return failures
 
 
+_OFFLINE_PROBE = r"""
+import json, os, sys, tempfile
+sys.path.insert(0, os.getcwd())
+from src.utils import offline_fallback
+caps = offline_fallback.capabilities()
+out = {"available": caps.get("available"), "missing": {k: caps.get(k) for k in ("node_path", "bridge_script", "authoring_module")},
+       "bridge": offline_fallback.BRIDGE_SCRIPT}
+if caps.get("available"):
+    target = os.path.join(tempfile.mkdtemp(prefix="packed_offline_"), "smoke.edl")
+    try:
+        result = offline_fallback.author(
+            [{"path": "/media/A001.mov", "start_frame": 0, "end_frame": 24,
+              "media_start_tc_frame": 86400}],
+            target, target="edl", name="Packed Smoke", fps=24)
+        out["bytes"] = result["bytes"] if os.path.isfile(result["output_path"]) else 0
+    except Exception as exc:
+        out["author_error"] = str(exc)
+print(json.dumps(out))
+"""
+
+
+def check_offline_authoring(node: str, env: dict, managed: Path) -> List[str]:
+    """The offline interchange tier works from the managed install.
+
+    It is the fallback when Resolve cannot be scripted (free 21.1), and it
+    needs `scripts/author_interchange.mjs`, which the package once left out:
+    every npx install then reported the tier unavailable.
+    """
+    probe_env = dict(env)
+    probe_env["PATH"] = os.pathsep.join([str(Path(node).parent), env.get("PATH", "")])
+    try:
+        proc = _run([sys.executable, "-c", _OFFLINE_PROBE], env=probe_env, timeout=180, cwd=str(managed))
+    except subprocess.TimeoutExpired:
+        return ["the offline authoring probe did not finish within 3 minutes"]
+    if proc.returncode != 0:
+        return [f"the offline authoring probe failed: {proc.stderr[-800:]}"]
+    seen = json.loads(proc.stdout.strip().splitlines()[-1])
+    if not seen.get("available"):
+        return [f"offline interchange authoring is unavailable in the managed install: {seen.get('missing')}"]
+    if not seen.get("bytes"):
+        return [f"offline authoring wrote no file from the managed install: {seen.get('author_error')}"]
+    print(f"  offline authoring: EDL written ({seen['bytes']} bytes)")
+    return []
+
+
 def run_checks(package: Path, managed: Path, node: str, *, provision: bool,
                expected_topics: Optional[int]) -> List[str]:
     """Sync `package` into `managed` and return the list of failures (empty = pass)."""
@@ -324,6 +369,7 @@ def run_checks(package: Path, managed: Path, node: str, *, provision: bool,
         print("  advanced lockfile: present")
 
     failures.extend(check_cli(node, package, env, managed))
+    failures.extend(check_offline_authoring(node, env, managed))
 
     if provision:
         failures.extend(check_locked_install(package, managed))
