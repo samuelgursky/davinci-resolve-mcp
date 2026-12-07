@@ -2,6 +2,38 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.15 — The pipeline tool no longer opens any SQLite file it is given (security)
+
+### Security
+
+- **`pipeline` `dbPath` is confined.** Every action of the advanced server's `pipeline` tool opened `dbPath` directly. It switched the file to WAL and added the pipeline's tables, with no check on where the file was or what it was. A prompt-injected agent could therefore change any SQLite file the user can write, a Resolve `Project.db` included, or create a database anywhere.
+- **The rules:**
+  - `dbPath` must be absolute and inside the advanced server's output root: the system temp directory, or `RESOLVE_ADVANCED_OUTPUT_DIR`. Symlinks and other users' directories are refused, as for every other advanced-server output.
+  - An existing file is opened only if it already holds the pipeline's tables (`entities`, `pipeline_runs`, `provenance_events`). Any other SQLite file, or a file that is not SQLite, is refused unchanged, before it is opened for writing.
+  - The schema check sits in `openProjectDb`, so it covers every caller.
+- **Behaviour change:**
+  - A `dbPath` outside the root, or one naming a file without the pipeline schema, is now refused with an error that says why.
+  - A new path inside the root, and a pipeline database this tool created, work as before.
+
+Affected: 2.58.0 through 5.14.14. An advisory will be published.
+
+### Documentation
+
+- `SECURITY.md` now states the Python server's output-root rule (v5.14.13 and v5.14.14) and the `pipeline` `dbPath` rule. `resolve-advanced/README.md` describes `dbPath`.
+
+### Validation
+
+- New `resolve-advanced/test/pipeline-dbpath-confinement.test.mjs`, 6 tests. They check that these are refused:
+  - a path outside the root, which is never created;
+  - a relative path;
+  - a symlink;
+  - a foreign SQLite file, whose hash, tables and missing WAL file are all unchanged;
+  - a text file.
+
+  The last test checks that a new database is created and then reopened. 5 of the 6 fail on v5.14.14.
+- The existing pipeline, provenance and type-defaults tests pass, run in a clean `npm ci` worktree.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.14 — Four more write locations are confined (security)
 
 ### Security
