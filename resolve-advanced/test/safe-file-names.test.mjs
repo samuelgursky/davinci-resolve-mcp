@@ -74,10 +74,8 @@ const REVIEWED = new Set([
   'reverse-clip-db.mjs: `${String(itemId).replace(/[^A-Za-z0-9._-]/g, \'_\').slice(0, 120) || \'item\'}.txt`', // sanitised, fresh mkdtemp dir
   'qc-sampler.mjs: `ref-${n}.png`', // counter
   'qc-sampler.mjs: `conf-${n++}.png`', // counter
-  'offline-ref-db.mjs: `${dbPath}.bak`', // the caller's own database path
   'offline-ref-db.mjs: `Sm2Timeline-${safeName}.sql`', // sanitised
-  'db-patch.mjs: `${dbPath}.subtitle-${Date.now()}-${randomUUID()}.bak`', // the caller's own database path
-  'db-patch.mjs: `${dbPath}.bak`',
+  'db-patch.mjs: `${dbPath}.${label}-${Date.now()}-${randomUUID()}.bak`', // beside the caller's own database; label is a checked server constant
   'offline-ref.mjs: `${filePath}.bak`', // the caller's own file
   'tools/drt.mjs: `${projectFolder}/SeqContainer${existingCount + injected + 1}.xml`', // zip entry, not a file
   'tools/drt.mjs: `SeqContainer/${cid}.xml`', // zip entry

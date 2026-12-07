@@ -9,7 +9,7 @@
  * timeline via Sm2TiTrack.Sequence → Sm2Sequence.Sm2Timeline_id → Sm2Timeline.Name. Body is a BLOB.
  */
 
-import { loadSqlite, resolveDbPath, openGuarded, backup as backupDb, requireClosed } from './db-patch.mjs';
+import { loadSqlite, resolveDbPath, openProjectDbForWrite, requireClosed } from './db-patch.mjs';
 import { patchGradeBody, readNodeMeta } from './grade-body-patch.mjs';
 
 const FIND_GRADE_SQL = `
@@ -32,15 +32,15 @@ const FIND_GRADE_SQL = `
  * @param {string|null} [opts.label] undefined=leave · null=clear · string=set
  * @param {string|null} [opts.color] undefined=leave · null=clear · string=set (e.g. "Blue")
  * @param {boolean} opts.iConfirmProjectClosed REQUIRED true — Resolve oversaves an open project
- * @param {boolean} [opts.backup=true]
+ * A unique, WAL-inclusive snapshot of the Project.db is always taken first; Resolve must be quit.
  */
 export async function setNodeLabelColorInProject(opts) {
-  const { timeline, nodeIndex = 0, label, color, backup = true } = opts;
+  const { timeline, nodeIndex = 0, label, color } = opts;
   requireClosed(opts);
   if (label === undefined && color === undefined) throw new Error('nothing to do: provide label and/or color');
   const dbPath = resolveDbPath(opts);
-  const bak = backup ? backupDb(dbPath) : null;
-  const db = openGuarded(dbPath, { writable: true, table: 'ListMgt::LmVersion', column: 'Body' });
+  const { db, backup: bak } = await openProjectDbForWrite(dbPath, opts,
+    { table: 'ListMgt::LmVersion', column: 'Body', label: 'node-meta' });
   try {
     const rows = db.prepare(FIND_GRADE_SQL).all(timeline);
     if (!rows.length) throw new Error(`no graded clip (HasCorrection=1) on timeline "${timeline}" — apply a grade first`);

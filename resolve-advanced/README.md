@@ -133,6 +133,11 @@ Each dispatches on an `action`. Highlights:
   confirm_token for the batch, timeline archived first, full per-clip report to a file).
   Live-validated 2026-09-08: 878-clip conform, 254 grades carried, 0 failures.
 - **`project_read` / `project_db`** — read/patch the Resolve project DB (SQLite or Postgres).
+  Every SQLite write (`project_db`, `offline_ref` on a disk database, and the `fairlight`
+  writes) needs Resolve fully quit, which is checked in the process list, plus
+  `iConfirmProjectClosed: true`. A file without the expected Resolve table is refused
+  untouched. Each write first takes its own snapshot,
+  `Project.db.<action>-<time>-<uuid>.bak`, through SQLite's backup API, WAL included.
   For routine live subtitle preset changes use the Python server's
   `timeline_ai.set_subtitle_preset` instead: Resolve stays open and the original
   timeline is retained beside the selected revision. The full-quit requirement

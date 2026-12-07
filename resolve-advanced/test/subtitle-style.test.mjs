@@ -14,6 +14,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import childProcess from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -209,6 +210,9 @@ function makeDb(dbPath, tracks) {
 }
 
 test('project_db.list_subtitle_styles + set_subtitle_style: dry-run, gate, write, verify', async (t) => {
+  // The write path checks that Resolve is quit; stub the process probe so the test
+  // does not depend on whether Resolve happens to be running on this machine.
+  t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'subtitle-style-'));
   const dbPath = makeDb(path.join(dir, 'Project.db'), [
     ['tr-styled', 2, buildFieldsBlob(DESCRIPTOR, 0.5, 0.109)],

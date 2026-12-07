@@ -128,6 +128,7 @@ export class BuiltinSqlite {
   constructor(filename, { readonly = false } = {}) {
     const { DatabaseSync } = require('node:sqlite');
     this.db = new DatabaseSync(filename, { readOnly: readonly, enableForeignKeyConstraints: false });
+    this.name = filename; // better-sqlite3 exposes the path as .name; the Fairlight patcher reads it
   }
   exec(sql) { this.db.exec(sql); return this; }
   close() { this.db.close(); }
@@ -151,7 +152,7 @@ export class BuiltinSqlite {
 /** Verify the process is gone; a caller assertion alone is not sufficient. */
 export function requireResolveQuit(opts) {
   requireClosed(opts);
-  if (resolveRunning()) throw new Error('Fully QUIT Resolve before subtitle/retime database writes (Resolve is running).');
+  if (resolveRunning()) throw new Error('Fully QUIT Resolve before writing to its project database (Resolve is running).');
 }
 
 function resolveRunning() {
@@ -167,9 +168,13 @@ function resolveRunning() {
     : /(^|\/)resolve(?:\.exe)?$/i.test(line.trim()));
 }
 
-/** SQLite snapshot includes committed WAL pages; never overwrite an older backup. */
-export async function snapshotBackup(dbPath) {
-  const filename = `${dbPath}.subtitle-${Date.now()}-${randomUUID()}.bak`;
+/**
+ * SQLite snapshot includes committed WAL pages; never overwrite an older backup.
+ * `label` names the writer in the file name; it is a server constant, never caller input.
+ */
+export async function snapshotBackup(dbPath, label = 'subtitle') {
+  if (!/^[a-z][a-z0-9_-]*$/.test(label)) throw new Error(`invalid snapshot label: ${label}`);
+  const filename = `${dbPath}.${label}-${Date.now()}-${randomUUID()}.bak`;
   const db = openGuarded(dbPath);
   try { await db.backup(filename); } finally { db.close(); }
   return filename;
@@ -251,10 +256,43 @@ export function openGuarded(dbPath, { writable = false, table, column } = {}) {
   }
 }
 
-export function backup(dbPath) {
-  const bak = `${dbPath}.bak`;
-  fs.copyFileSync(dbPath, bak);
-  return bak;
+/**
+ * The one way to open a Resolve Project.db for writing.
+ *
+ * 1. The caller confirms the project is closed and the Resolve process is gone
+ *    (Resolve caches a loaded project and writes it back over a patch).
+ * 2. The file must exist and carry `guard.table`.`guard.column`, checked on a read-only
+ *    open, so a file that is not a Resolve Project.db is refused before anything is written.
+ * 3. A snapshot with a unique name is taken through SQLite's backup API, so it includes
+ *    committed WAL pages and never replaces an older snapshot.
+ * 4. The process check runs again, since the snapshot is asynchronous.
+ * 5. The database is opened writable with the same guard.
+ *
+ * Returns `{ db, backup }`; the caller closes `db`.
+ */
+export async function openProjectDbForWrite(dbPath, opts, guard) {
+  const { table, column, label } = guard || {};
+  if (!table || !column || !label) throw new Error('openProjectDbForWrite needs a guard { table, column, label }');
+  requireResolveQuit(opts || {});
+  openGuarded(dbPath, { table, column }).close();
+  const backup = await snapshotBackup(dbPath, label);
+  requireResolveQuit(opts || {});
+  const db = openGuarded(dbPath, { writable: true, table, column });
+  return { db, backup };
+}
+
+/**
+ * openProjectDbForWrite, then run `fn(db)` in one transaction (BEGIN IMMEDIATE) and close.
+ * `fn` must be synchronous. Its result is returned with `backup` added.
+ */
+export async function withProjectDbWrite(dbPath, opts, guard, fn) {
+  const { db, backup } = await openProjectDbForWrite(dbPath, opts, guard);
+  try {
+    const result = db.transaction(() => fn(db, backup))();
+    return { ...result, backup };
+  } finally {
+    db.close();
+  }
 }
 
 /** Gate every write: the project must be closed (Resolve oversaves an open project). */

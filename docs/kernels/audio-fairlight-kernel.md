@@ -121,7 +121,9 @@ patches audio **offline, no Resolve running**:
   patches the `FLStudioModelBA` blob directly. `read_buses_from_blob` (offline
   codec); `read_buses_from_db`, `expand_buses`, `export_template` /
   `import_template`, `backup`, `restore` (DB path — needs optional
-  `better-sqlite3`; project CLOSED + quit/relaunch, like other DB patches).
+  `better-sqlite3`). The writes need Resolve quit plus
+  `iConfirmProjectClosed:true` and take a Project.db snapshot first, like other
+  DB patches; relaunch afterwards.
 - **`audio`** — offline ffmpeg ops: `split` (silence/TC/intervals), `trim`,
   `convert` (needs ffmpeg on PATH — GPL, not bundled). Align/loudness-measure are
   not yet vendored.

@@ -170,9 +170,10 @@ Gotchas the live path shares:
   server to pick up the sanitize fix.
 - **`.drt` version.** For DaVinci Resolve 19.1.3, set `DbPrjVer` 17 → 16 when
   authoring a `.drt`.
-- **`project_db` patches** require the project **CLOSED** plus
-  `iConfirmProjectClosed:true`; writes auto-back-up and read-back verify. Resolve
-  caches open projects — **fully quit and relaunch** after patching.
+- **`project_db` patches** require Resolve **fully quit** (checked) plus
+  `iConfirmProjectClosed:true`; each write takes a unique Project.db snapshot
+  first and read-back verifies. Resolve caches open projects — **relaunch**
+  after patching.
 - **Deps.** `better-sqlite3` gates lineage/reverse/DB; `sharp`/ffmpeg gate frame
   compare — call the advanced `capabilities` tool.
 

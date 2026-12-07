@@ -457,10 +457,16 @@ Operating rules an agent must know:
   Layout is topology-aware (rank by RGB wiring, branches stacked into lanes at
   `spacingY`, key links untouched); the lane pitch is NOT measured against native
   Cleanup on a mixer graph yet — the x row is.
-- **project_db patches** require the project CLOSED in Resolve plus
-  `iConfirmProjectClosed:true`; every write auto-backs-up and read-back
-  verifies. Resolve caches open projects in memory: after patching, fully QUIT
-  and relaunch Resolve or the patch will not be visible.
+- **Project.db patches** (`project_db`, `offline_ref` on a disk database, and the
+  `fairlight` writes `expand_buses`, `import_template`, `restore`) need Resolve
+  fully QUIT, which the server checks in the process list, plus
+  `iConfirmProjectClosed:true`. A file without the expected Resolve table is
+  refused untouched. Each write first takes its own snapshot,
+  `Project.db.<action>-<time>-<uuid>.bak`, through SQLite's backup API (WAL
+  included, never over an older one), and read-back verifies. Fairlight
+  `restore` reads only a `.blob` that `backup` wrote. Resolve caches open
+  projects in memory: relaunch Resolve after patching or the patch will not be
+  visible.
 - **Live subtitle effects**: use `timeline_ai.set_subtitle_preset` with Resolve
   open. `timeline_ai.list_title_presets` discovers installed title/subtitle names
   and full IDs. `preset` accepts a bundled or installed subtitle preset; omit it

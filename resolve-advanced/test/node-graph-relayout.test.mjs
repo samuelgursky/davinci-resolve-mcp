@@ -18,6 +18,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import childProcess from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -140,6 +141,9 @@ function makeDb(dbPath, bodies) {
 }
 
 test('project_db.relayout_node_graphs: dry-run, write, verify, idempotence, skip-not-corrupt', async (t) => {
+  // The write path checks that Resolve is quit; stub the process probe so the test
+  // does not depend on whether Resolve happens to be running on this machine.
+  t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));
   const xml = await scatteredDrx();
   const scattered = (
     await call('relayout', { content: xml, positions: [[500, 300], [770, 40], [1040, 460]] })

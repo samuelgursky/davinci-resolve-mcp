@@ -34,6 +34,7 @@ const require = createRequire(import.meta.url);
 import { requireBetterSqlite3 } from './capabilities.mjs';
 import { binaryFromEnv } from './spawn-guard.mjs';
 import { hostBasename } from './host-path.mjs';
+import { requireClosed, withProjectDbWrite } from './db-patch.mjs';
 
 const DISK_DB_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Disk Database/Resolve Projects');
 // Modern Studio installs keep the local library under "Resolve Project
@@ -119,12 +120,6 @@ function resolveRefId(db, { referenceDbId, referenceName }) {
   return row.id;
 }
 
-function backup(dbPath) {
-  const bak = `${dbPath}.bak`;
-  fs.copyFileSync(dbPath, bak);
-  return bak;
-}
-
 function selectTimeline(db, { timelineId, timelineName }) {
   if (timelineId) {
     const r = db.prepare('SELECT Sm2Timeline_id AS id, Name, OfflineClip FROM Sm2Timeline WHERE Sm2Timeline_id = ?').get(timelineId);
@@ -140,15 +135,13 @@ function selectTimeline(db, { timelineId, timelineName }) {
   throw new Error('provide timelineId or timelineName');
 }
 
-/** Link an offline reference clip to a timeline — SQLite disk DB (project CLOSED). */
-function linkInProjectSqlite(opts = {}) {
-  if (!opts.iConfirmProjectClosed) {
-    throw new Error('Refusing to write: close the project in Resolve first (it oversaves on save), then pass iConfirmProjectClosed: true.');
-  }
+const OFFLINE_REF_GUARD = { table: 'Sm2Timeline', column: 'OfflineClip' };
+
+/** Link an offline reference clip to a timeline — SQLite disk DB (project CLOSED, Resolve quit). */
+async function linkInProjectSqlite(opts = {}) {
+  requireClosed(opts);
   const dbPath = resolveDbPath(opts);
-  const bak = backup(dbPath);
-  const db = openDb(dbPath, true);
-  try {
+  return withProjectDbWrite(dbPath, opts, { ...OFFLINE_REF_GUARD, label: 'offline-ref-link' }, (db) => {
     const tl = selectTimeline(db, opts);
     const refId = resolveRefId(db, opts);
     const frameOffset = Number.isInteger(opts.frameOffset) ? opts.frameOffset : 0;
@@ -157,33 +150,24 @@ function linkInProjectSqlite(opts = {}) {
     return {
       backend: 'sqlite',
       projectDb: dbPath,
-      backup: bak,
       timeline: { id: tl.id, name: tl.Name },
       linkedTo: refId,
       frameOffset,
       verified: after.OfflineClip === refId,
     };
-  } finally {
-    db.close();
-  }
+  });
 }
 
-/** Remove the offline-reference link from a timeline — SQLite disk DB (project CLOSED). */
-function unlinkInProjectSqlite(opts = {}) {
-  if (!opts.iConfirmProjectClosed) {
-    throw new Error('Refusing to write: close the project in Resolve first, then pass iConfirmProjectClosed: true.');
-  }
+/** Remove the offline-reference link from a timeline — SQLite disk DB (project CLOSED, Resolve quit). */
+async function unlinkInProjectSqlite(opts = {}) {
+  requireClosed(opts);
   const dbPath = resolveDbPath(opts);
-  const bak = backup(dbPath);
-  const db = openDb(dbPath, true);
-  try {
+  return withProjectDbWrite(dbPath, opts, { ...OFFLINE_REF_GUARD, label: 'offline-ref-unlink' }, (db) => {
     const tl = selectTimeline(db, opts);
     db.prepare('UPDATE Sm2Timeline SET OfflineClip = NULL WHERE Sm2Timeline_id = ?').run(tl.id);
     const after = db.prepare('SELECT OfflineClip FROM Sm2Timeline WHERE Sm2Timeline_id = ?').get(tl.id);
-    return { backend: 'sqlite', projectDb: dbPath, backup: bak, timeline: { id: tl.id, name: tl.Name }, verified: after.OfflineClip === null };
-  } finally {
-    db.close();
-  }
+    return { backend: 'sqlite', projectDb: dbPath, timeline: { id: tl.id, name: tl.Name }, verified: after.OfflineClip === null };
+  });
 }
 
 // ───────────────────────────── PostgreSQL backend ─────────────────────────────

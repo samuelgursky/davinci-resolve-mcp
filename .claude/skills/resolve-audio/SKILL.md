@@ -58,8 +58,9 @@ can use live UI; direct DB maintenance remains offline. See
 - **`fairlight`** — bus routing has **no scripting API**; it patches the
   `FLStudioModelBA` blob. `read_buses_from_blob` (offline); `read_buses_from_db`,
   `expand_buses`, `export_template`/`import_template`, `backup`, `restore` (DB
-  path — needs `better-sqlite3`; project CLOSED + quit/relaunch like other DB
-  patches).
+  path — needs `better-sqlite3`). Writes need Resolve quit plus
+  `iConfirmProjectClosed:true` and snapshot the Project.db first, like other DB
+  patches.
 - **`audio`** — offline ffmpeg: `split` (silence/TC/intervals), `trim`,
   `convert` (needs ffmpeg on PATH — GPL, not bundled). Align/loudness-measure not
   yet vendored.

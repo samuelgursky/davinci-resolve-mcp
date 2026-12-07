@@ -130,10 +130,10 @@ live server.
 
 - **`.drt` version.** For DaVinci Resolve 19.1.3, set `DbPrjVer` 17 → 16 when
   authoring a `.drt` or the import can fail.
-- **`project_db` patches** require the project **CLOSED** in Resolve plus
-  `iConfirmProjectClosed:true`; every write auto-backs-up and read-back verifies.
-  Resolve caches open projects in memory — after patching, **fully QUIT and
-  relaunch** Resolve or the change is invisible.
+- **`project_db` patches** require Resolve **fully QUIT** (the server checks)
+  plus `iConfirmProjectClosed:true`; every write takes a unique Project.db
+  snapshot first and read-back verifies. Resolve caches open projects in memory
+  — **relaunch** Resolve after patching or the change is invisible.
 - **AAF** is an honest refuse in `editorial.parse_interchange`, not a silent
   empty result.
 - Optional native deps gate some actions (`better-sqlite3` for lineage/reverse/DB,

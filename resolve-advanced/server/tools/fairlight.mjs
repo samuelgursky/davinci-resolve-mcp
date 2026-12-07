@@ -14,7 +14,10 @@
  */
 
 import { z } from 'zod';
+import path from 'node:path';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import { withProjectDbWrite } from '../db-patch.mjs';
 
 const require = createRequire(import.meta.url);
 const patcher = require('../../vendor/fairlight/index.js');
@@ -29,10 +32,35 @@ function openDb(dbPath, writable) {
   return new Database(dbPath, { readonly: !writable });
 }
 
+// Every write goes through withProjectDbWrite: the project closed, Resolve quit, a
+// Fairlight-bearing Project.db (Sm2Sequence.FieldsBlob), a unique snapshot first.
+const FAIRLIGHT_GUARD = { table: 'Sm2Sequence', column: 'FieldsBlob' };
+const confirmClosed = z
+  .boolean()
+  .optional()
+  .describe('REQUIRED true for writes: close the project in Resolve and quit Resolve first (it oversaves an open project)');
+
+/** A restore reads only a blob this tool wrote: <dbDir>/.fairlight-backup/<name>.blob. */
+function backupInsideDbFolder(dbPath, backupPath) {
+  const dir = fs.realpathSync(path.dirname(path.resolve(dbPath)));
+  const wanted = path.join(dir, '.fairlight-backup');
+  let real;
+  try {
+    real = fs.realpathSync(path.resolve(backupPath));
+  } catch {
+    throw new Error(`Backup file not found: ${backupPath}`);
+  }
+  if (path.dirname(real) !== wanted || !real.endsWith('.blob')) {
+    throw new Error(`backupPath refused: restore reads only a .blob file in ${wanted}, which the backup action writes`);
+  }
+  return real;
+}
+
 const readBlobSchema = z.object({ blobHex: z.string().describe('Hex of a FLStudioModelBA blob to decode + read buses from') });
 const dbReadSchema = z.object({ dbPath: z.string().describe('Path to the Resolve project SQLite DB') });
 const expandSchema = z.object({
   dbPath: z.string(),
+  iConfirmProjectClosed: confirmClosed,
   sourceTimeline: z.string(),
   targetTimeline: z.string(),
   targetBuses: z.array(z.object({}).passthrough()).describe('Bus specs: [{ name, format: "stereo"|"5.1"|"7.1"|... }]'),
@@ -48,7 +76,7 @@ export const fairlightTool = {
     'import_template', 'backup', 'restore',
   ],
   description:
-    'Fairlight audio bus routing — patches the FLStudioModelBA blob (no scripting API exists for buses). Actions: read_buses_from_blob (offline codec); read_buses_from_db, expand_buses, export_template, import_template, backup, restore (DB path; needs optional better-sqlite3). The .drp-zip offline path is in progress.',
+    'Fairlight audio bus routing — patches the FLStudioModelBA blob (no scripting API exists for buses). Actions: read_buses_from_blob (offline codec); read_buses_from_db, expand_buses, export_template, import_template, backup, restore (DB path; needs optional better-sqlite3). The writes (expand_buses, import_template, restore) need iConfirmProjectClosed: true with Resolve fully quit, and take a snapshot of the Project.db first; restore reads only a .blob that backup wrote. The .drp-zip offline path is in progress.',
   async handler({ action, args }) {
     if (action === 'read_buses_from_blob') {
       const p = readBlobSchema.parse(args);
@@ -78,12 +106,8 @@ export const fairlightTool = {
     }
     if (action === 'expand_buses') {
       const p = expandSchema.parse(args);
-      const db = openDb(p.dbPath, true);
-      try {
-        return patcher.applyBusExpansion(db, p.sourceTimeline, p.targetTimeline, p.targetBuses);
-      } finally {
-        db.close();
-      }
+      return withProjectDbWrite(p.dbPath, p, { ...FAIRLIGHT_GUARD, label: 'fairlight-expand' },
+        (db) => patcher.applyBusExpansion(db, p.sourceTimeline, p.targetTimeline, p.targetBuses));
     }
     if (action === 'export_template') {
       const p = dbReadSchema.parse(args);
@@ -95,13 +119,9 @@ export const fairlightTool = {
       }
     }
     if (action === 'import_template') {
-      const p = z.object({ dbPath: z.string(), template: z.object({}).passthrough() }).parse(args);
-      const db = openDb(p.dbPath, true);
-      try {
-        return patcher.importTemplate(db, p.template);
-      } finally {
-        db.close();
-      }
+      const p = z.object({ dbPath: z.string(), template: z.object({}).passthrough(), iConfirmProjectClosed: confirmClosed }).parse(args);
+      return withProjectDbWrite(p.dbPath, p, { ...FAIRLIGHT_GUARD, label: 'fairlight-import' },
+        (db) => patcher.importTemplate(db, p.template));
     }
     if (action === 'backup') {
       const p = z.object({ dbPath: z.string(), timeline: z.string() }).parse(args);
@@ -113,13 +133,10 @@ export const fairlightTool = {
       }
     }
     if (action === 'restore') {
-      const p = z.object({ dbPath: z.string(), backupPath: z.string(), timeline: z.string() }).parse(args);
-      const db = openDb(p.dbPath, true);
-      try {
-        return patcher.restoreFieldsBlob(db, p.backupPath, p.timeline);
-      } finally {
-        db.close();
-      }
+      const p = z.object({ dbPath: z.string(), backupPath: z.string(), timeline: z.string(), iConfirmProjectClosed: confirmClosed }).parse(args);
+      const blob = backupInsideDbFolder(p.dbPath, p.backupPath);
+      return withProjectDbWrite(p.dbPath, p, { ...FAIRLIGHT_GUARD, label: 'fairlight-restore' },
+        (db) => patcher.restoreFieldsBlob(db, blob, p.timeline));
     }
     throw new Error(`Unknown fairlight action: ${action}`);
   },

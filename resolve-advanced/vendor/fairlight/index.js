@@ -767,13 +767,9 @@ function applyBusExpansion(db, sourceTimelineName, targetTimelineName, targetBus
   `).get(sourceTimelineName);
   if (!sourceRow) throw new Error(`Source timeline not found: ${sourceTimelineName}`);
 
-  // Auto-backup target FieldsBlob before any write (Phase 3C)
-  let backupPath = null;
-  try {
-    backupPath = backupFieldsBlob(db, targetTimelineName);
-  } catch {
-    // Backup is best-effort — don't block the operation
-  }
+  // Back up the target FieldsBlob before any write (Phase 3C). A failed backup
+  // stops the expansion: the blob is the only copy of the timeline's bus routing.
+  const backupPath = backupFieldsBlob(db, targetTimelineName);
 
   // Read target row
   const targetRow = db.prepare(`

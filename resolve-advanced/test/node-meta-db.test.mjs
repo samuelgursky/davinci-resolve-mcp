@@ -6,6 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import childProcess from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,10 +38,13 @@ function buildDb(p) {
   db.close();
 }
 
-test('DB write: set label+color → read-back verifies', { skip: !Database && 'no better-sqlite3' }, async () => {
+test('DB write: set label+color → read-back verifies', { skip: !Database && 'no better-sqlite3' }, async (t) => {
+  // The write path checks that Resolve is quit; stub the process probe so the test
+  // does not depend on whether Resolve happens to be running on this machine.
+  t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));
   const p = path.join(os.tmpdir(), `nmdb-set-${Date.now()}.db`);
   buildDb(p);
-  const r = await setNodeLabelColorInProject({ projectDb: p, timeline: 'T', label: 'Balance', color: 'Blue', iConfirmProjectClosed: true, backup: false });
+  const r = await setNodeLabelColorInProject({ projectDb: p, timeline: 'T', label: 'Balance', color: 'Blue', iConfirmProjectClosed: true });
   assert.equal(r.verified, true);
   assert.equal(r.after.label, 'Balance');
   assert.equal(r.after.color, 'Blue');
@@ -48,11 +52,14 @@ test('DB write: set label+color → read-back verifies', { skip: !Database && 'n
   fs.rmSync(p, { force: true });
 });
 
-test('DB write: clear removes label+color', { skip: !Database && 'no better-sqlite3' }, async () => {
+test('DB write: clear removes label+color', { skip: !Database && 'no better-sqlite3' }, async (t) => {
+  // The write path checks that Resolve is quit; stub the process probe so the test
+  // does not depend on whether Resolve happens to be running on this machine.
+  t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));
   const p = path.join(os.tmpdir(), `nmdb-clr-${Date.now()}.db`);
   buildDb(p);
-  await setNodeLabelColorInProject({ projectDb: p, timeline: 'T', label: 'X', color: 'Blue', iConfirmProjectClosed: true, backup: false });
-  const r = await setNodeLabelColorInProject({ projectDb: p, timeline: 'T', label: null, color: null, iConfirmProjectClosed: true, backup: false });
+  await setNodeLabelColorInProject({ projectDb: p, timeline: 'T', label: 'X', color: 'Blue', iConfirmProjectClosed: true });
+  const r = await setNodeLabelColorInProject({ projectDb: p, timeline: 'T', label: null, color: null, iConfirmProjectClosed: true });
   assert.equal(r.verified, true);
   assert.equal(r.after.color, null);
   assert.ok(!r.after.label);
