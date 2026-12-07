@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.3 — A failed archive is reported as failed
+
+### Fixed
+
+- **The pre-edit archive no longer reports success when it failed.** Before a destructive timeline edit, the server duplicates the timeline into the Archive bin. When that duplication failed, the result still said `archived: true`, so strict actions such as `timeline.delete_track` and ripple deletes ran with no archive, and the response claimed a version that did not exist. `archived` now follows the archive's real outcome.
+  - **Strict actions** refuse when the archive fails, as they were meant to.
+  - **Other actions** still run, and say so: `_versioning.archive_error` carries the reason and the audit log records `archive_failed`.
+  - **Resolve left on the archive copy.** Duplicating a timeline makes the copy current; if switching back then fails or raises, the next edit would land on the archive. In that case every action refuses, names the copy and the working timeline, and asks for a switch back. The same refusal applies when the current timeline is itself an archive copy, so a retry cannot archive the copy and then edit it.
+  - An archive attempt that raises is now treated as a failure (annotated and audited) instead of being passed over silently.
+
+### Validation
+
+- New `tests/test_archive_failure_honesty.py` (12 tests) drives the real hook with a project whose duplication fails, whose switch back fails, whose duplication raises after switching, and whose current timeline is an archive copy. Nine of the twelve fail on v5.14.2; the other three are success-path controls.
+- Reviewed read-only by a second model before release; its three real findings (raised archive, strict message on a left-on-copy failure, retry on the copy) are fixed here.
+- Not run live: no Resolve session was used. The failure modes are injected; how often `DuplicateTimeline` or the switch back fails in the field is not measured.
+
 ## What's New in v5.14.2 — The scripting directory is found wherever the install keeps it
 
 v5.14.1 was tagged and never published: the release gate stopped it when a new test failed on the Windows CI cell. The cause was in how the candidate list was written out on a Windows host (macOS and Linux entries joined with backslashes), which affected the test and no install. This release is that work with the fix.
