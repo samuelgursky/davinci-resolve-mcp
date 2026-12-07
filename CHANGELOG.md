@@ -2,6 +2,26 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.1 — The scripting directory is found wherever the install keeps it
+
+### Fixed
+
+- **`Developer/Scripting` is searched for, not assumed.** The scripting library was already found wherever Resolve was installed; the scripting directory beside it was one fixed path per platform, plus the macOS app bundles. It is now an ordered search on every platform:
+  1. `RESOLVE_SCRIPT_API`, when it names a directory that exists. Unchanged.
+  2. The installer's system-wide location, in both spellings: `.../DaVinci Resolve/Developer/Scripting` and `.../DaVinci Resolve/Support/Developer/Scripting`. Windows has always used the second and macOS the first, and a macOS 21.2 install was reported with the second (#419, Murillo Alves). Both are tried on both, so a build that moves it either way is found without a new release. On Windows the base comes from `%PROGRAMDATA%`, then `%ALLUSERSPROFILE%`, then `%PROGRAMFILES%`.
+  3. The install the scripting library was found in. A Resolve on another drive or volume, or a Linux install outside `/opt/resolve`, brings its own directory with it.
+  4. On macOS, each app bundle. Unchanged.
+- **A directory that holds `Modules/DaVinciResolveScript.py` wins over one that only exists.** An uninstall can leave the system-wide directory behind empty, and it used to be chosen anyway.
+- **`setup` and `doctor` fall back to the same search** when the installer's own table of paths finds nothing.
+
+On a machine where the old path worked, the same path is chosen.
+
+### Validation
+
+- Tested with real folders for the macOS and Linux layouts and as path text for Windows; one test builds a Windows install from real folders and runs only on the Windows CI cell. Both new rules were removed in turn to confirm the tests fail without them.
+- On this machine (macOS, installer build, Studio 19.1.3.7) the path chosen is unchanged and the server connects.
+- Not confirmed: the `Support` spelling on macOS 21.2, which is as reported. No machine here has that layout. Nothing was run on a real Windows or Linux install.
+
 ## What's New in v5.14.0 — A command-line surface over the tools
 
 ### Added
