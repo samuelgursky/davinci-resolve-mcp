@@ -115,6 +115,45 @@ def shot_uuid_for(clip_uuid: str, start: Any, end: Any) -> str:
     return _ma().short_hash(f"shot:{clip_uuid}:{start_r}:{end_r}", 12)
 
 
+def _millis(value: Any) -> int:
+    try:
+        return int(round(float(value) * 1000))
+    except (TypeError, ValueError):
+        return -1
+
+
+def shot_uuids_for_entries(clip_uuid: str, entries: List[Any]) -> Tuple[List[Optional[str]], int]:
+    """One uuid per entry (None for non-dicts), plus the number of collisions.
+
+    `shot_uuid_for` rounds to whole seconds, so two distinct shots inside one
+    second share a uuid and the second write replaced the first. The first
+    entry keeps the rounded uuid (existing shots keep their ids); a later
+    entry with different bounds that rounds to a taken uuid gets one derived
+    from millisecond bounds instead. Entries with identical bounds still share
+    a uuid: they are the same shot.
+    """
+    uuids: List[Optional[str]] = []
+    taken: Dict[str, Tuple[int, int]] = {}
+    collisions = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            uuids.append(None)
+            continue
+        start, end = entry.get("time_seconds_start"), entry.get("time_seconds_end")
+        base = shot_uuid_for(clip_uuid, start, end)
+        bounds = (_millis(start), _millis(end))
+        owner = taken.get(base)
+        if owner is None or owner == bounds:
+            taken.setdefault(base, bounds)
+            uuids.append(base)
+            continue
+        collisions += 1
+        uuid_ = _ma().short_hash(f"shot-ms:{clip_uuid}:{bounds[0]}:{bounds[1]}", 12)
+        taken.setdefault(uuid_, bounds)
+        uuids.append(uuid_)
+    return uuids, collisions
+
+
 def _flatten_fields(value: Any, prefix: str, out: Dict[str, Any]) -> None:
     """Flatten nested dicts to dot-path leaves; lists/scalars are leaves."""
     if isinstance(value, dict):
@@ -483,12 +522,9 @@ def ingest_report(
             str(r["shot_uuid"]): r
             for r in conn.execute("SELECT * FROM shots WHERE clip_uuid = ?", (clip_uuid,)).fetchall()
         }
+        entry_uuids, shot_uuid_collisions = shot_uuids_for_entries(clip_uuid, shot_entries)
         shot_plan: List[Tuple[Dict[str, Any], str, int]] = [
-            (
-                entry,
-                shot_uuid_for(clip_uuid, entry.get("time_seconds_start"), entry.get("time_seconds_end")),
-                _shot_index(entry, position),
-            )
+            (entry, str(entry_uuids[position]), _shot_index(entry, position))
             for position, entry in enumerate(shot_entries)
             if isinstance(entry, dict)
         ]
@@ -634,12 +670,12 @@ def ingest_report(
         # with a time-containment fallback (some commit paths don't record
         # which frame indices fed which shot).
         shot_intervals: List[Tuple[float, float, str]] = []
-        for entry in shot_entries:
+        for entry, uuid_ in zip(shot_entries, entry_uuids):
             if not isinstance(entry, dict):
                 continue
             s, e = entry.get("time_seconds_start"), entry.get("time_seconds_end")
             if isinstance(s, (int, float)) and isinstance(e, (int, float)):
-                shot_intervals.append((float(s), float(e), shot_uuid_for(clip_uuid, s, e)))
+                shot_intervals.append((float(s), float(e), str(uuid_)))
 
         def _shot_for_time(t: Any) -> Optional[str]:
             if not isinstance(t, (int, float)):
@@ -736,6 +772,7 @@ def ingest_report(
         "shots_retired": len(set(prior_shots) - final_uuids),
         "relationships_lost": relationships_lost,
         "shots_untouched": shots_untouched,
+        "shot_uuid_collisions": shot_uuid_collisions,
         "subjective_fields_written": subj_written,
         "subjective_fields_preserved_human": subj_skipped_human,
         "transcript_words_written": words_written,
