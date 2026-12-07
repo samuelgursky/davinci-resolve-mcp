@@ -27592,6 +27592,56 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       item in place (lift + positioned append, same slot) on the plan's
       timeline. The timeline current at confirm time is archived first, so make
       the plan's timeline current before confirming.
+    - plan_dead_space_markers(timeline_name?, track_index?, threshold_db?,
+      tightness?, min_strip_frames?, pre_head_frames?, post_tail_frames?) —
+      finds dead space and proposes MARKERS for a human to review. Cuts nothing.
+    - conform_lint(timeline_name?, track_index?) — every conform check over a
+      timeline snapshot. Read-only.
+    - rule_of_six_audit(timeline_name?, track_index?) — audits the cut against
+      the Rule of Six. Read-only.
+    - split_edit_audit(timeline_name?, track_index?) — classifies every join as
+      L-cut, J-cut or straight. Read-only.
+    - setup_sheet(timeline_name?, track_index?) — one representative frame per
+      camera setup, ordered by first appearance.
+    - sound_density_audit(track_media, stream_limit?, duration_seconds?) — the
+      two-and-a-half rule over a set of audio stems. Read-only.
+    - first_impression(op, log_id?, timeline_name?, viewer?, time_seconds?,
+      text?, first_log_id?, later_log_id?) — first-viewing logs. Opening a log
+      fails rather than overwrite an existing one.
+    - journal(op, kind?, summary?, detail?, ref?, data?, session_kind?, ready?,
+      outstanding?, project?, to?, timeline_name?, technical?, included?) —
+      append-only session journal. Never rewrites or deletes a record.
+    - plan_prebalance(timeline_name?, track_index?, max_items?) — measures
+      levels per item and proposes a neutral pre-balance. Dry run.
+    - plan_reference_match(reference_media, timeline_name?,
+      reference_at_seconds?, max_items?, track_index?) — matches timeline clips
+      to a graded reference still. Dry run.
+    - plan_beat_cuts(timeline_fps, clip_ref | media_path, mode?, beats_per_bar?,
+      bars_per_phrase?, beat_offset?, min_shot_seconds?) — cut points from the
+      music's pulse, for footage with no speech. Dry run.
+    - plan_string_out(shots, order?) — a string-out for footage with no speech,
+      from shots and motion rather than silence. Dry run.
+    - propose_structure(topics) — no-script mode: proposes an order and requires
+      approval. Cuts nothing.
+    - plan_broll(beats, candidates, allow_reuse?) — places B-roll against A-roll
+      beats. Relevance comes from the caller. Dry run.
+    - plan_turnover(destinations, handle_frames?, contents?, version?) —
+      validates turnover manifests against their specs. Exports nothing.
+    - plan_transcript_tighten(clip_ref, remove_fillers?, remove_false_starts?,
+      collapse_pauses?, max_pause?, handle?, min_cut?) — word-level tightening
+      for one clip: fillers, false starts, long pauses. Dry run.
+    - rank_takes(clip_refs, script?) — ranks several clips as takes of the same
+      material by measurable fluency.
+    - generate_captions(clip_ref, format?, with_chapters?, max_chars_per_line?,
+      max_lines?, max_block_seconds?, min_block_seconds?, min_gap_seconds?,
+      pause_break_seconds?) — captions (srt by default) from the clip's
+      word-level transcript.
+    - search_spoken_content(query, mode?, context_seconds?, handle_seconds?,
+      max_hits?) — searches the spoken content of every transcribed clip and
+      builds selects.
+    - plan_report(plan_id, max_detail_rows?) — renders any stored plan as
+      Markdown: what changes, why, what was left alone, what could not be
+      checked.
     - list_plans(limit?) / get_plan(plan_id)
     """
     p = _params(params)
