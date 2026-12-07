@@ -25080,6 +25080,43 @@ def _keyed_get(getter, key):
     return getter(key), None
 
 
+# Clip actions that media_pool_item owns and media_pool_item_markers also
+# accepts, for callers written before they moved. One implementation serves
+# both tools, so they cannot drift, and the action registry rates them the same
+# on either tool. media_pool_item_markers no longer advertises them. Each
+# dispatch names them as a literal so the action-list drift test can read it.
+def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) -> Dict[str, Any]:
+    if action == "get_name":
+        return {"name": clip.GetName()}
+    if action == "set_name":
+        missing = _requires_method(clip, "SetName", "20.2")
+        if missing:
+            return missing
+        return {"success": bool(clip.SetName(p["name"]))}
+    if action == "link_full_resolution_media":
+        missing = _requires_method(clip, "LinkFullResolutionMedia", "20.0")
+        if missing:
+            return missing
+        full_res_path = p.get("path") or p.get("full_res_media_path") or p.get("fullResMediaPath")
+        if not full_res_path:
+            return _err("Provide path or full_res_media_path")
+        return {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}
+    if action == "monitor_growing_file":
+        missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
+        if missing:
+            return missing
+        return {"success": bool(clip.MonitorGrowingFile())}
+    if action == "replace_clip_preserve_sub_clip":
+        missing = _requires_method(clip, "ReplaceClipPreserveSubClip", "20.0")
+        if missing:
+            return missing
+        replacement_path = p.get("path") or p.get("file_path") or p.get("filePath")
+        if not replacement_path:
+            return _err("Provide path or file_path")
+        return {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}
+    return _err(f"not a shared clip action: {action}")
+
+
 @mcp.tool()
 @_guard_missing_params
 @_destructive_op("media_pool_item")
@@ -25338,32 +25375,9 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         return {"success": bool(clip.UnlinkProxyMedia())}
     elif action == "replace_clip":
         return {"success": bool(clip.ReplaceClip(p["path"]))}
-    elif action == "set_name":
-        missing = _requires_method(clip, "SetName", "20.2")
-        if missing:
-            return missing
-        return {"success": bool(clip.SetName(p["name"]))}
-    elif action == "link_full_resolution_media":
-        missing = _requires_method(clip, "LinkFullResolutionMedia", "20.0")
-        if missing:
-            return missing
-        full_res_path = p.get("path") or p.get("full_res_media_path") or p.get("fullResMediaPath")
-        if not full_res_path:
-            return _err("Provide path or full_res_media_path")
-        return {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}
-    elif action == "monitor_growing_file":
-        missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
-        if missing:
-            return missing
-        return {"success": bool(clip.MonitorGrowingFile())}
-    elif action == "replace_clip_preserve_sub_clip":
-        missing = _requires_method(clip, "ReplaceClipPreserveSubClip", "20.0")
-        if missing:
-            return missing
-        replacement_path = p.get("path") or p.get("file_path") or p.get("filePath")
-        if not replacement_path:
-            return _err("Provide path or file_path")
-        return {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}
+    elif action in ("get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
+                    "replace_clip_preserve_sub_clip"):
+        return _media_pool_item_shared_action(clip, action, p)
     elif action == "get_unique_id":
         return {"id": clip.GetUniqueId()}
     elif action == "transcribe_audio":
@@ -25563,10 +25577,9 @@ def media_pool_item_markers(action: str, params: Optional[Dict[str, Any]] = None
       add_flag(clip_id, color) -> {success}
       get_flags(clip_id) -> {flags}
       clear_flags(clip_id, color) -> {success}
-      set_name(clip_id, name) -> {success}
-      link_full_resolution_media(clip_id, path) -> {success}
-      monitor_growing_file(clip_id) -> {success}
-      replace_clip_preserve_sub_clip(clip_id, path) -> {success}
+
+    Clip name, full-resolution relink, growing-file and replace actions are on
+    media_pool_item.
     """
     p = _params(params)
     _, _, mp, err = _get_mp()
@@ -25612,35 +25625,10 @@ def media_pool_item_markers(action: str, params: Optional[Dict[str, Any]] = None
         return {"flags": clip.GetFlagList()}
     elif action == "clear_flags":
         return {"success": bool(clip.ClearFlags(p["color"]))}
-    elif action == "get_name":
-        return {"name": clip.GetName()}
-    elif action == "set_name":
-        missing = _requires_method(clip, "SetName", "20.2")
-        if missing:
-            return missing
-        return {"success": bool(clip.SetName(p["name"]))}
-    elif action == "link_full_resolution_media":
-        missing = _requires_method(clip, "LinkFullResolutionMedia", "20.0")
-        if missing:
-            return missing
-        full_res_path = p.get("path") or p.get("full_res_media_path") or p.get("fullResMediaPath")
-        if not full_res_path:
-            return _err("Provide path or full_res_media_path")
-        return {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}
-    elif action == "monitor_growing_file":
-        missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
-        if missing:
-            return missing
-        return {"success": bool(clip.MonitorGrowingFile())}
-    elif action == "replace_clip_preserve_sub_clip":
-        missing = _requires_method(clip, "ReplaceClipPreserveSubClip", "20.0")
-        if missing:
-            return missing
-        replacement_path = p.get("path") or p.get("file_path") or p.get("filePath")
-        if not replacement_path:
-            return _err("Provide path or file_path")
-        return {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}
-    return _unknown(action, ["add","get_all","get_by_custom_data","update_custom_data","get_custom_data","delete_by_color","delete_at_frame","delete_by_custom_data","add_flag","get_flags","clear_flags","get_name","set_name","link_full_resolution_media","monitor_growing_file","replace_clip_preserve_sub_clip"])
+    elif action in ("get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
+                    "replace_clip_preserve_sub_clip"):
+        return _media_pool_item_shared_action(clip, action, p)
+    return _unknown(action, ["add","get_all","get_by_custom_data","update_custom_data","get_custom_data","delete_by_color","delete_at_frame","delete_by_custom_data","add_flag","get_flags","clear_flags"])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

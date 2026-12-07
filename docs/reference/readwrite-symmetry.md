@@ -2,8 +2,8 @@
 
 # Read/Write Symmetry Audit
 
-- write-style action occurrences scanned: **127**
-- write-style action occurrences with a matching read: **76**
+- write-style action occurrences scanned: **126**
+- write-style action occurrences with a matching read: **75**
 - distinct high-signal `set_` actions without a direct/known readback: **5**
 
 ## High-signal gaps — `set_` with no direct/known readback

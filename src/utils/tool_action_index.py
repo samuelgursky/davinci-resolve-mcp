@@ -118,8 +118,7 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
     'media_pool_item_markers': [
         "add", "get_all", "get_by_custom_data", "update_custom_data", "get_custom_data",
         "delete_by_color", "delete_at_frame", "delete_by_custom_data", "add_flag", "get_flags",
-        "clear_flags", "get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
-        "replace_clip_preserve_sub_clip",
+        "clear_flags",
     ],
     'media_storage': [
         "get_volumes", "get_subfolders", "get_files", "reveal", "import_to_pool", "add_clip_mattes",

@@ -29,6 +29,9 @@ SERVER = pathlib.Path(__file__).resolve().parent.parent / "src" / "server.py"
 ALIASES = {
     "setup": {"capabilities", "options", "get", "status", "set", "configure", "clear", "reset"},
     "knowledge": {"schema"},
+    # Clip actions owned by media_pool_item; still accepted here, one handler.
+    "media_pool_item_markers": {"get_name", "set_name", "link_full_resolution_media",
+                                "monitor_growing_file", "replace_clip_preserve_sub_clip"},
 }
 
 
