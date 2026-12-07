@@ -2,6 +2,35 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.23 — every optional advanced feature names its install command
+
+### Changed
+
+- **A feature whose optional dependency is missing now gives the exact command that installs it.**
+  - **Background:** the managed install leaves out the advanced server's optional npm dependencies (`sharp`, `better-sqlite3`, `js-yaml`, `pg`) so that a native build failure cannot break it. That stays.
+  - **How it went wrong:** the features that needed one refused with `npm i sharp`, which installs into whatever directory the user happens to be in, not where the server loads from. `capabilities` listed only two of the four.
+  - **Now:** each refusal ends with `npm install --no-save --prefix "<package dir>" "<name>@<range>"`. The range comes from package.json.
+  - **`capabilities`** lists all four dependencies, each with what it enables, what works without it, and that command, plus `install_all_optional`. Project.db patching also notes its `node:sqlite` fallback on Node 22.16+.
+  - **On the Python side:** `setup(action='schema')` returns `advanced_optional_dependencies` (installed, enables, install command, missing), and the installer prints one line naming what is not installed and the command that adds it all.
+  - The better-sqlite3 rebuild hint names the package directory too.
+
+### Validation
+
+- New `resolve-advanced/test/optional-deps-install-hint.test.mjs`, 6 tests:
+  - the table matches package.json;
+  - each command targets the package directory at the declared range;
+  - `capabilities` lists all four;
+  - a refusal carries the command;
+  - no source file still says `npm i <dep>`.
+- New `tests/test_advanced_optional_deps.py`, 5 tests:
+  - the report and its commands;
+  - hoisted modules;
+  - a missing tree;
+  - parity with package.json;
+  - `setup` schema carries the report.
+- `docs/SKILL.md` and `resolve-advanced/README.md` describe the commands.
+- Not verified: a fresh managed install on macOS was not run.
+
 ## What's New in v5.14.22 — media_pool_item_markers advertises only marker actions
 
 ### Changed
