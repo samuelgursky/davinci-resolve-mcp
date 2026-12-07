@@ -13861,8 +13861,10 @@ def regenerate_clip_transcript(
     except Exception as exc:
         return {"success": False, "error": f"transcript written but analysis.json patch failed: {exc}"}
     word_segment_count = sum(1 for seg in (payload.get("segments") or []) if isinstance(seg, dict) and seg.get("words"))
+    db = _transcript_to_db(project_root, clip_id, clip_dir, payload.get("segments") or [], source="machine")
     return {
         "success": True,
+        "db": db,
         "clip_id": clip_id,
         "backend": payload.get("backend"),
         "language": payload.get("language"),
@@ -13989,6 +13991,22 @@ def get_analyzed_clip_transcript(project_root: str, clip_id: str) -> Dict[str, A
     }
 
 
+def _transcript_to_db(project_root: str, clip_id: str, clip_dir: str, segments: List[Dict[str, Any]],
+                      *, source: str) -> Dict[str, Any]:
+    """Put a transcript where the tighten planners read it (transcript_segments/words).
+
+    The JSON files stay as they are; the DB rows follow them. A DB failure is
+    returned for the response to carry, not raised: the files were written.
+    """
+    try:
+        from src.utils import analysis_store
+
+        return analysis_store.replace_transcript(
+            project_root, [clip_id, os.path.basename(clip_dir.rstrip("/\\"))], segments, source=source)
+    except Exception as exc:  # noqa: BLE001
+        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def save_clip_transcript_corrections(project_root: str, clip_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
     """Write the shadow segments array to <clip-dir>/transcript-corrections.json.
 
@@ -14011,7 +14029,11 @@ def save_clip_transcript_corrections(project_root: str, clip_id: str, body: Dict
                 os.remove(path)
         except Exception as exc:
             return {"success": False, "error": str(exc)}
-        return {"success": True, "cleared": True, "path": path}
+        # Back to the machine transcript in analysis.json.
+        report = _v2_load_analysis(clip_dir) or {}
+        machine = (report.get("transcription") or {}).get("segments") if isinstance(report.get("transcription"), dict) else []
+        db = _transcript_to_db(project_root, clip_id, clip_dir, machine or [], source="machine")
+        return {"success": True, "cleared": True, "path": path, "db": db}
     raw_segments = body.get("segments")
     if not isinstance(raw_segments, list):
         return {"success": False, "error": "body.segments must be a list"}
@@ -14032,9 +14054,11 @@ def save_clip_transcript_corrections(project_root: str, clip_id: str, body: Dict
         _atomic_write_json(path, payload)
     except Exception as exc:
         return {"success": False, "error": str(exc)}
+    db = _transcript_to_db(project_root, clip_id, clip_dir, normalized, source="human")
     return {
         "success": True,
         "path": path,
+        "db": db,
         "segment_count": len(normalized),
         "edited_count": payload["edited_count"],
         "deleted_count": len(payload["deleted_indices"]),

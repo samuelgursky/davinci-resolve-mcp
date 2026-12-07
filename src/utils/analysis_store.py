@@ -990,6 +990,47 @@ def effective_shot_fields(conn: sqlite3.Connection, shot_row: Dict[str, Any],
     return fields, human
 
 
+def _segment_time(seg: Dict[str, Any], key: str) -> Optional[float]:
+    value = seg.get(f"{key}_seconds") if seg.get(f"{key}_seconds") is not None else seg.get(key)
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def replace_transcript(project_root: str, clip_refs: List[Any], segments: List[Dict[str, Any]],
+                       *, source: str) -> Dict[str, Any]:
+    """Rewrite a clip's transcript_segments and transcript_words in one transaction.
+
+    The rows the tighten planners read. Segments may be report-shaped
+    (start/end) or panel-shaped (start_seconds/end_seconds); words likewise.
+    Existing words are replaced, so deleting a segment removes its words too.
+    `source` is recorded in the result ("human" for an editor's corrections).
+    """
+    with timeline_brain_db.transaction(project_root) as conn:
+        clip_uuid = next((u for u in (resolve_clip_uuid(conn, ref) for ref in clip_refs if ref) if u), None)
+        if not clip_uuid:
+            return {"success": False, "error": f"clip not found in DB: {clip_refs!r}"}
+        conn.execute("DELETE FROM transcript_segments WHERE clip_uuid = ?", (clip_uuid,))
+        conn.execute("DELETE FROM transcript_words WHERE clip_uuid = ?", (clip_uuid,))
+        report_segments: List[Dict[str, Any]] = []
+        for idx, seg in enumerate(s for s in segments if isinstance(s, dict)):
+            start, end = _segment_time(seg, "start"), _segment_time(seg, "end")
+            conn.execute(
+                "INSERT INTO transcript_segments (clip_uuid, segment_index, start_seconds, end_seconds, text, speaker_id)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (clip_uuid, idx, start, end, seg.get("text"), seg.get("speaker") or seg.get("speaker_id")),
+            )
+            words = [
+                {"word": w.get("word", w.get("text")), "start": _segment_time(w, "start"), "end": _segment_time(w, "end"),
+                 **({"probability": w["probability"]} if "probability" in w else {})}
+                for w in (seg.get("words") or []) if isinstance(w, dict)
+            ]
+            report_segments.append({"start": start, "end": end, "text": seg.get("text"), "words": words})
+        from src.utils import strata as _strata
+
+        words_written = _strata.ingest_transcript_words(conn, clip_uuid, {"segments": report_segments})
+    return {"success": True, "clip_uuid": clip_uuid, "source": source,
+            "segments_written": len(report_segments), "words_written": words_written}
+
+
 def store_divergence(project_root: str) -> List[Dict[str, Any]]:
     """Clips whose analysis.json is newer than their DB row (a DB write failed)."""
     out: List[Dict[str, Any]] = []
