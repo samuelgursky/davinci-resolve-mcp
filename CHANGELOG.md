@@ -2,6 +2,48 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.16 — Every Project.db write goes through one guarded path
+
+### Fixed
+
+- **One guarded write path for the advanced server's `Project.db` writers.** The writers that patch a Resolve project database had three levels of protection:
+  - **Strong:** subtitle and retime edits checked that Resolve had quit and took a unique snapshot through SQLite's backup API.
+  - **Weak:** the `project_db` patches (`rename_folder`, `set_folder_color`, `set_clip_marks`, `relayout_node_graphs`, `set_subtitle_style`), `offline_ref` link and unlink on a disk database, and node label and colour writes took the caller's word that the project was closed. They copied the file to a fixed `<db>.bak`, which the next patch overwrote and which missed pages still in the WAL.
+  - **None:** the `fairlight` writes (`expand_buses`, `import_template`, `restore`) opened the database writable with no gate. `expand_buses` carried on if its own blob backup failed.
+- **Now all of them go through `openProjectDbForWrite` / `withProjectDbWrite` in `db-patch.mjs`.** Each write runs these steps in order:
+  1. It checks for `iConfirmProjectClosed: true`, and that the Resolve process is gone.
+  2. A read-only open checks the expected Resolve table and column, so another SQLite file is refused before anything is written.
+  3. It takes a snapshot with a unique name, `Project.db.<action>-<time>-<uuid>.bak`, through the backup API.
+  4. It checks the process again.
+  5. It opens the database writable and runs the edit in one transaction where the edit is synchronous.
+
+  The old fixed-name `backup()` helpers are deleted.
+- **Fairlight:**
+  - The writes take `iConfirmProjectClosed`.
+  - `expand_buses` stops if its blob backup cannot be written.
+  - `restore` reads only a `.blob` in the database folder's `.fairlight-backup`, where `backup` writes them.
+- `set_clip_marks` now reports `verified` from the read-back instead of always `true`.
+
+### Behaviour change
+
+- The `project_db`, `offline_ref` disk-database and node-metadata writes now refuse while Resolve is running, even with `iConfirmProjectClosed: true`. Resolve caches a loaded project and can write it back over a patch, so the flag alone was never enough.
+- The `fairlight` writes now need `iConfirmProjectClosed: true` and Resolve quit.
+- `setNodeLabelColorInProject` always snapshots; its `backup: false` option is gone.
+
+### Validation
+
+- New `resolve-advanced/test/project-db-guarded-write.test.mjs`, 8 tests, all failing on v5.14.15:
+  - Fairlight `expand_buses` refuses while Resolve is running and leaves the database hash unchanged, with no blob or snapshot written.
+  - It refuses without the flag.
+  - With Resolve quit, it returns a snapshot holding the pre-write blob.
+  - `restore` refuses a blob outside `.fairlight-backup`.
+  - Two `rename_folder` calls leave two snapshots, the first holding the original names.
+  - `rename_folder` and `offline_ref` link refuse while Resolve is running.
+  - A non-Resolve SQLite file is refused by `project_db` and `fairlight` before any snapshot.
+- Write tests that previously depended on Resolve not running (relayout, subtitle style, node metadata) now stub the process probe.
+- The full advanced suite passes in a clean `npm ci` worktree: 1346 tests, 0 failures.
+- Not run live against a real `Project.db`.
+
 ## What's New in v5.14.15 — The pipeline tool no longer opens any SQLite file it is given (security)
 
 ### Security
