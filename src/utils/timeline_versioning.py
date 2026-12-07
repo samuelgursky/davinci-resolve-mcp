@@ -535,23 +535,42 @@ def ensure_versioned_before_mutation(
         return {"archived": False, "skipped_reason": "no_current_timeline"}
 
     working_name = tl.GetName()
+    # A current timeline that is itself an archive copy means an earlier
+    # archive left Resolve on the copy (a failed switch-back). Archiving and
+    # then editing it would put the edit on the archive while reporting a new
+    # version, so say so instead.
+    m = ARCHIVED_SUFFIX_PATTERN.match(working_name or "")
+    if m and m.group("v"):
+        return {
+            "archived": False,
+            "skipped_reason": "current_is_archive_copy",
+            "error": (
+                f"the current timeline '{working_name}' is an archive copy; switch to "
+                f"the working timeline '{m.group('base')}' before editing"
+            ),
+        }
     conn = timeline_brain_db.connect(project_root)
     if timeline_brain_db.run_archived_for_run(conn, working_name, analysis_run_id):
         return {"archived": False, "skipped_reason": "already_archived_for_run"}
 
-    return {
-        "archived": True,
-        **archive_current_timeline(
-            resolve=resolve,
-            project=project,
-            project_root=project_root,
-            reason=reason or f"version-on-mutate ({analysis_run_id})",
-            analysis_run_id=analysis_run_id,
-            timeline=tl,
-            initiator=initiator,
-            auto_save=auto_save,
-        ),
-    }
+    result = archive_current_timeline(
+        resolve=resolve,
+        project=project,
+        project_root=project_root,
+        reason=reason or f"version-on-mutate ({analysis_run_id})",
+        analysis_run_id=analysis_run_id,
+        timeline=tl,
+        initiator=initiator,
+        auto_save=auto_save,
+    )
+    # `archived` must follow the archive's own outcome. It used to be True
+    # whatever happened, so a failed DuplicateTimeline let strict actions run
+    # unarchived and reported a version that did not exist.
+    archived = bool(result.get("success"))
+    out = {**result, "archived": archived}
+    if not archived:
+        out["skipped_reason"] = "archive_failed"
+    return out
 
 
 def list_timeline_versions(
