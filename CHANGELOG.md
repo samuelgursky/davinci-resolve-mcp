@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.21 — edit_engine documents every action
+
+### Documentation
+
+- **The `edit_engine` docstring now describes all 30 actions.** Twenty were callable and advertised, but had no line saying what they do or what they take. A client reads parameters from the docstring, so it could call these but not call them correctly. The new lines cover:
+  - the audits: `conform_lint`, `rule_of_six_audit`, `split_edit_audit`, `sound_density_audit`, `setup_sheet`;
+  - the logs: `first_impression`, `journal`;
+  - the planners: `plan_dead_space_markers`, `plan_prebalance`, `plan_reference_match`, `plan_beat_cuts`, `plan_string_out`, `propose_structure`, `plan_broll`, `plan_turnover`, `plan_transcript_tighten`;
+  - and `rank_takes`, `generate_captions`, `search_spoken_content`, `plan_report`.
+
+### Validation
+
+- New `tests/test_edit_engine_docstring.py`: every action in the generated action index must have a docstring line. It fails on v5.14.20 with 20 missing, and will fail again for a new action shipped without one.
+
 ## What's New in v5.14.20 — transcript edits reach the tighten planners
 
 ### Fixed
