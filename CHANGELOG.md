@@ -2,6 +2,41 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.8 — Re-analysing a clip keeps its shot relationships
+
+### Fixed
+
+- **Shot relationships survive re-ingest.** `ingest_report` deleted all of a clip's shot rows and inserted them again. `shot_relationships` is deleted in cascade with `shots` on both ends, so every `commit_vision`, deep-vision pass or re-analysis of a clip wiped all of its relationships, including human-confirmed ones. `plan_swap` ranks those relationships first. Shots are now updated in place. Only shots missing from the new report are removed, and only their relationships go with them.
+- **A report with no shot list leaves shots alone.** When a clip is re-analysed with host-chat vision still pending (or vision failed), its report has no shot descriptions. That used to count as "every shot is gone". Stored shots and their relationships are now kept, and the clip's shot count stays as it was. The later `commit_vision` re-attaches to the same shots.
+- **Ingest reports what happened to shots:** `shots_kept`, `shots_added`, `shots_retired`, `relationships_lost` (live relationships only; superseded history is not counted) and `shots_untouched`.
+- If shot indices shift or swap, kept shots are re-indexed without tripping the per-clip index constraint, and they keep their ids. Negative indices no longer collide with this.
+- Entries without a readable `shot_index` take their position in the list (1-based). They used to collapse onto index 0, so all but the last were dropped.
+- Two entries in one report with the same `shot_index`: the later one wins, as before.
+- Other shot-keyed tables (`subjective_fields`, `embeddings`, `frames`, `entity_appearances`) reference the shot id without a cascade. They were not affected by the old delete and are not affected now.
+
+### Recovery
+
+Relationships already lost to earlier re-ingests are not recoverable from the brain DB unless you have a backup of `_soul/timeline_brain.sqlite` from before the loss.
+
+### Validation
+
+- `tests/test_shot_upsert_keeps_relationships.py`, nine tests:
+  - an identical re-ingest;
+  - a removed shot;
+  - shifted and swapped indices;
+  - a report with no shot list, followed by the commit;
+  - negative stored and incoming indices;
+  - entries without an index;
+  - `created_at` preserved and superseded rows not counted;
+  - a changed description.
+
+  Eight of them fail on v5.14.7.
+- Reviewed read-only by a second model before release. Its findings are fixed here: a pending-vision re-ingest still wiped relationships; negative indices could raise or delete a kept shot; unindexed entries collapsed; superseded rows were counted.
+- Measured on a copy of a real project brain DB (34 shots, 13 relationships), re-ingesting its stored report once:
+  - v5.14.7: 13 relationships became 0;
+  - this release: all 13 kept.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.7 — The agent instructions say what the safety layer actually does
 
 ### Fixed
