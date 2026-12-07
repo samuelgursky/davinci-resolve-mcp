@@ -2,7 +2,9 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
-## What's New in v5.14.1 — The scripting directory is found wherever the install keeps it
+## What's New in v5.14.2 — The scripting directory is found wherever the install keeps it
+
+v5.14.1 was tagged and never published: the release gate stopped it when a new test failed on the Windows CI cell. The cause was in how the candidate list was written out on a Windows host (macOS and Linux entries joined with backslashes), which affected the test and no install. This release is that work with the fix.
 
 ### Fixed
 
@@ -18,7 +20,7 @@ On a machine where the old path worked, the same path is chosen.
 
 ### Validation
 
-- Tested with real folders for the macOS and Linux layouts and as path text for Windows; one test builds a Windows install from real folders and runs only on the Windows CI cell. Both new rules were removed in turn to confirm the tests fail without them.
+- Tested with real folders for the macOS and Linux layouts and as path text for Windows; one test builds a Windows install from real folders and runs only on the Windows CI cell. After the v5.14.1 failure the candidate tests were also run locally with the module seeing Windows path rules. Both new rules were removed in turn to confirm the tests fail without them.
 - On this machine (macOS, installer build, Studio 19.1.3.7) the path chosen is unchanged and the server connects.
 - Not confirmed: the `Support` spelling on macOS 21.2, which is as reported. No machine here has that layout. Nothing was run on a real Windows or Linux install.
 
