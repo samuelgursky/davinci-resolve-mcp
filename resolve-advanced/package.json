@@ -33,7 +33,7 @@
     "better-sqlite3": "^11.10.0",
     "js-yaml": "^4.3.2",
     "pg": "^8.23.1",
-    "sharp": "^0.35.4"
+    "sharp": "^0.35.6"
   },
   "peerDependenciesMeta": {
     "_comment": "audio (split/trim/convert) + conform frame ops need system ffmpeg/ffprobe on PATH (NOT bundled \u2014 FFmpeg binaries are GPL; this package stays MIT). Install ffmpeg yourself: brew install ffmpeg."
@@ -47,6 +47,6 @@
     "node": ">=20.9"
   },
   "devDependencies": {
-    "prettier": "^3.10.1"
+    "prettier": "^3.10.2"
   }
 }
