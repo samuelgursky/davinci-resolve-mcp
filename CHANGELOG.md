@@ -2,6 +2,29 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.19 — plan_selects reads human corrections
+
+### Fixed
+
+- **`edit_engine` `plan_selects` uses the shot fields a person corrected.**
+  - **How it went wrong:** shot corrections saved from the dashboard or the correction actions were stored, but `plan_selects` read only the machine analysis. A shot someone marked as not a select was still planned, and one they upgraded was still left out.
+  - **Now:** a current human correction to `editorial.select_potential` or `description` replaces the machine value when the plan is built.
+  - The rationale says where each value came from: `(human correction)` or `(deep vision)`.
+  - A planned shot with corrections lists the corrected fields in `human_corrected`.
+  - A shot with no corrections plans exactly as before.
+
+### Validation
+
+- New `tests/test_planners_read_corrections.py`, 4 tests:
+  - no correction gives the same plan as before;
+  - a downgrade drops the shot;
+  - an upgrade adds it and says why;
+  - a corrected description reaches the plan.
+
+  3 fail on v5.14.18.
+- `docs/SKILL.md` describes the override.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.18 — commit_vision checks its token and replays safely
 
 ### Fixed
