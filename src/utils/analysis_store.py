@@ -833,21 +833,88 @@ def _overlay_human_fields(conn: sqlite3.Connection, clip_uuid: str, report: Dict
     return applied
 
 
+# Every key a writer stamps when it changes a report. The newest of them is the
+# report's revision: analysis sets analyzed_at, a vision commit sets
+# vision_committed_at, deep vision and the pending sweep set theirs.
+REVISION_KEYS = ("analyzed_at", "vision_committed_at", "deep_shots_committed_at", "vision_expired_at")
+
+
+def report_revision(report: Any) -> Optional[float]:
+    """The newest change timestamp a report carries, as epoch seconds (None if none)."""
+    if not isinstance(report, dict):
+        return None
+    stamps = [_ma()._timestamp_from_analyzed_at(report.get(key)) for key in REVISION_KEYS]
+    stamps = [s for s in stamps if s is not None]
+    return max(stamps) if stamps else None
+
+
+def _sidecar_path(project_root: str, clip_dir: Any) -> Optional[str]:
+    if not clip_dir:
+        return None
+    name = os.path.basename(str(clip_dir).rstrip("/\\"))
+    return os.path.join(project_root, "clips", name, "analysis.json") if name else None
+
+
+def _iso(epoch: Optional[float]) -> Optional[str]:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch)) if epoch is not None else None
+
+
+def _newer_sidecar(project_root: str, clip_dir: Any, db_report: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """The clip's analysis.json if it is strictly newer than the DB row, with a divergence note.
+
+    The DB is written first and the sidecar second, and a failed DB write is
+    reported but not fatal, so a sidecar newer than its row means the row is
+    stale. Equal or older sidecars (the normal case) leave the DB in charge.
+    """
+    path = _sidecar_path(project_root, clip_dir)
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            sidecar = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(sidecar, dict):
+        return None
+    db_rev, side_rev = report_revision(db_report), report_revision(sidecar)
+    if side_rev is None or (db_rev is not None and side_rev <= db_rev):
+        return None
+    return sidecar, {
+        "served": "sidecar",
+        "reason": "analysis.json is newer than the database row, so a database write after "
+                  "the last analysis or vision commit probably failed. Run "
+                  "media_analysis(action='db_ingest') to bring the database up to date.",
+        "database_revision": _iso(db_rev),
+        "sidecar_revision": _iso(side_rev),
+        "sidecar_path": path,
+    }
+
+
 def export_report(project_root: str, clip_ref: Any) -> Optional[Dict[str, Any]]:
-    """Return the canonical report (blob + human overlay) or None if absent."""
+    """Return the canonical report (blob + human overlay) or None if absent.
+
+    If the clip's analysis.json is newer than its DB row, the sidecar is served
+    instead (still with the human overlay) and `_store_divergence` says so.
+    """
     try:
         conn = timeline_brain_db.connect(project_root)
         clip_uuid = resolve_clip_uuid(conn, clip_ref)
         if not clip_uuid:
             return None
         row = conn.execute(
-            "SELECT report_json FROM analysis_reports WHERE clip_uuid = ?", (clip_uuid,)
+            "SELECT r.report_json, c.clip_dir FROM analysis_reports r "
+            "LEFT JOIN clips c ON c.clip_uuid = r.clip_uuid WHERE r.clip_uuid = ?",
+            (clip_uuid,),
         ).fetchone()
         if not row:
             return None
         report = json.loads(row["report_json"])
         if not isinstance(report, dict):
             return None
+        newer = _newer_sidecar(project_root, row["clip_dir"], report)
+        if newer is not None:
+            report, divergence = newer
+            report["_store_divergence"] = divergence
         _overlay_human_fields(conn, clip_uuid, report)
         return report
     except (sqlite3.Error, ValueError, OSError) as exc:
@@ -880,6 +947,30 @@ def export_report_file(project_root: str, clip_ref: Any, path: str) -> Optional[
         return None
     _ma()._write_json(path, report)
     return path
+
+
+def store_divergence(project_root: str) -> List[Dict[str, Any]]:
+    """Clips whose analysis.json is newer than their DB row (a DB write failed)."""
+    out: List[Dict[str, Any]] = []
+    try:
+        conn = timeline_brain_db.connect(project_root)
+        rows = conn.execute(
+            "SELECT r.clip_uuid, r.report_json, c.clip_dir, c.clip_name FROM analysis_reports r "
+            "LEFT JOIN clips c ON c.clip_uuid = r.clip_uuid"
+        ).fetchall()
+    except (sqlite3.Error, OSError) as exc:
+        logger.debug("store_divergence could not read the DB under %s: %s", project_root, exc)
+        return out
+    for row in rows:
+        try:
+            report = json.loads(row["report_json"])
+        except (TypeError, ValueError):
+            continue
+        newer = _newer_sidecar(project_root, row["clip_dir"], report if isinstance(report, dict) else {})
+        if newer is not None:
+            out.append({"clip_uuid": row["clip_uuid"], "clip_dir": row["clip_dir"],
+                        "clip_name": row["clip_name"], **newer[1]})
+    return out
 
 
 def list_clip_rows(project_root: str) -> List[Dict[str, Any]]:

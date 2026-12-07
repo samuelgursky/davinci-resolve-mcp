@@ -2695,16 +2695,29 @@ def _release_session_root(manifest: Dict[str, Any], project_root: str,
 def _ingest_report_into_db(project_root: str, report: Dict[str, Any], clip_dir: Optional[str]) -> Dict[str, Any]:
     """C1 — write a report into the DB-canonical store (rows in a transaction).
 
-    Best-effort by design: a DB failure must never break the analysis run,
-    because the JSON export still lands on disk and every reader falls back
-    to it. The failure is surfaced in the result for the caller to report.
+    A DB failure does not break the analysis run: the JSON export still lands
+    on disk, and readers serve it when it is newer than the DB row
+    (analysis_store.export_report). The failure is returned, never dropped:
+    every result carries `ok`, and callers put it in their response.
     """
     try:
         from src.utils import analysis_store
 
-        return analysis_store.ingest_report(project_root, report, clip_dir=clip_dir)
+        result = analysis_store.ingest_report(project_root, report, clip_dir=clip_dir)
     except Exception as exc:  # noqa: BLE001 — DB trouble must not kill analysis
-        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+        result = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+    result["ok"] = bool(result.get("success"))
+    return result
+
+
+def _db_ingest_summary(db_ingest: Dict[str, Any]) -> Dict[str, Any]:
+    """The part of an ingest result a response carries: ok, and the error if not."""
+    summary: Dict[str, Any] = {"ok": bool(db_ingest.get("ok", db_ingest.get("success")))}
+    if not summary["ok"]:
+        summary["error"] = db_ingest.get("error") or "database ingest failed"
+        summary["effect"] = ("analysis.json was written; readers serve it because it is newer than "
+                             "the database row. Run media_analysis(action='db_ingest') to repair the database.")
+    return summary
 
 
 def _fraction_to_float(value: Any) -> Optional[float]:
@@ -5867,6 +5880,7 @@ async def execute_plan_async(
                     reused_report,
                     os.path.dirname(artifacts["analysis_json"]),
                 )
+                clip_result["db_ingest"] = _db_ingest_summary(db_ingest)
                 if not db_ingest.get("success"):
                     clip_result["db_ingest_error"] = db_ingest.get("error")
                 if os.path.normpath(artifacts["analysis_json"]) != os.path.normpath(existing_report["path"]):
@@ -5988,6 +6002,7 @@ async def execute_plan_async(
             analysis,
             os.path.dirname(artifacts["analysis_json"]),
         )
+        clip_result["db_ingest"] = _db_ingest_summary(db_ingest)
         if not db_ingest.get("success"):
             clip_result["db_ingest_error"] = db_ingest.get("error")
         _write_json(artifacts["analysis_json"], analysis)
@@ -6021,6 +6036,15 @@ async def execute_plan_async(
         1 for row in manifest["clips"] if row.get("vision_status") == "pending_host_analysis"
     )
     manifest["vision_pending"] = bool(manifest["vision_pending_clip_count"])
+    db_failures = [row.get("clip_id") or row.get("clip_name") for row in manifest["clips"]
+                   if (row.get("db_ingest") or {}).get("ok") is False]
+    if db_failures:
+        # Not a clip failure: analysis.json landed and readers serve it. Said
+        # at the top level so a caller reading only `success` still sees it.
+        manifest["db_ingest_failed_clips"] = db_failures
+        manifest.setdefault("warnings", []).append(
+            f"The database ingest failed for {len(db_failures)} clip(s); their analysis.json files are "
+            "served instead. Run media_analysis(action='db_ingest') to repair the database.")
     manifest["success"] = manifest["failed_clip_count"] == 0
     # D3 — partial-success preservation. When some clips succeeded and others
     # failed, surface explicit completed/failed clip-id lists so callers can
@@ -6609,7 +6633,10 @@ def commit_visual_analysis(
         "index": index_status_info,
         "analysis_registry": registry_status,
         "corrections": corrections_metrics,
-        "db_ingest": db_ingest,
+        "db_ingest": {**db_ingest, **_db_ingest_summary(db_ingest)},
+        **({"warnings": [f"Database ingest failed: {db_ingest.get('error')}. The vision result is saved in "
+                         "analysis.json and readers serve it; run media_analysis(action='db_ingest') to "
+                         "repair the database."]} if not db_ingest.get("ok") else {}),
     })
 
 
@@ -7046,6 +7073,14 @@ def build_coverage_report(
             "recommended_action": recommended_action,
         })
 
+    divergent: List[Dict[str, Any]] = []
+    if plan.get("output_root"):
+        try:
+            from src.utils import analysis_store as _store
+
+            divergent = _store.store_divergence(plan["output_root"])
+        except Exception:  # noqa: BLE001 — a pure read must not fail on the DB
+            divergent = []
     total = len(coverage_clips)
     summary = {
         "clips_total": total,
@@ -7054,6 +7089,7 @@ def build_coverage_report(
         "clips_stale": summary_counts["stale"],
         "clips_reuse_blocked": summary_counts["reuse_blocked"],
         "clips_needs_higher_trust": summary_counts["needs_higher_trust"],
+        "clips_store_divergent": len(divergent),
         "coverage_percent": (summary_counts["analyzed"] / total * 100.0) if total else 0.0,
         "layer_coverage": layer_coverage,
         "source_trust_distribution": source_trust_dist,
@@ -7067,6 +7103,7 @@ def build_coverage_report(
         "evidence_base": _coverage_evidence_line(summary),
         "summary": summary,
         "clips": coverage_clips,
+        "store_divergence": divergent,
         "output_root": plan.get("output_root"),
         "reuse_project_roots": plan.get("reuse_project_roots"),
         "related_project_roots": plan.get("related_project_roots"),
