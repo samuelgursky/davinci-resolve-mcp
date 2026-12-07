@@ -2,6 +2,46 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.14 — Four more write locations are confined (security)
+
+### Security
+
+- **More caller-named write locations are confined.** v5.14.13 confined three actions. Four more wrote where the caller said, and a prompt-injected agent could use them to replace a file you can write:
+  - `media_pool_item(action="extract_frames")` `output_dir`. ffmpeg runs with `-y`, so a frame could replace any file named `frame_0000.jpg` in a chosen directory.
+  - `resolve_control(action="export_execution_report")` `path`.
+  - `fusion_comp(action="group_settings_splice_inputs")` `dest_path`.
+  - The correction actions' `clip_dir`: `update_shot_field`, `update_clip_field`, `revert_field`, `get_field_history` and `list_corrections` in `media_analysis`. An absolute `clip_dir` was used as is, so `corrections.json` was written, or read, anywhere.
+- **The rules:**
+  - `output_dir`, `path` and `dest_path` follow v5.14.13's output-root rule. The path must be absolute and inside an output root, symlinks and other users' directories are refused, and an existing file is replaced only with `overwrite=true`. `group_settings_splice_inputs` gains `overwrite`.
+  - `extract_frames` writes into a new subfolder of `output_dir`, so it never replaces a file that is already there.
+  - `clip_dir` must be a directory directly inside the project's `clips/` folder. It can be given as a path or by name; naming it was not possible before.
+- **How files are written:** the execution report, the corrections file and the spliced `.setting` file now go to an exclusively created temporary file and are moved into place. The corrections file and the splice used a predictable temporary name before, which a planted symlink could redirect.
+- **Behaviour change:**
+  - A refused location returns `OUTPUT_PATH_REFUSED`, and nothing is written.
+  - Leaving the location out keeps the previous default.
+  - `group_settings_splice_inputs` no longer replaces an existing `dest_path` without `overwrite=true`.
+
+Affected:
+
+| Location | Versions |
+|---|---|
+| `clip_dir` | 2.24.0 through 5.14.13 |
+| `dest_path` | 2.26.0 through 5.14.13 |
+| `extract_frames` | 2.35.1 through 5.14.13 |
+| `export_execution_report` | 2.207.0 through 5.14.13 |
+
+An advisory will be published.
+
+### Validation
+
+- New `tests/test_output_path_confinement_more.py`, 13 tests. For each location they check a refusal outside the root that writes nothing, a write inside the root, and `overwrite`. They also cover:
+  - `..`, symlink and absolute escapes from `clips/`, for reads as well as writes;
+  - `extract_frames` leaving an existing `frame_0000.jpg` alone.
+
+  11 of them fail on v5.14.13; the other 2 check that writing inside the root still works.
+- The existing option-like path refusal for `extract_frames` (#350) still comes first.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.13 — Three actions no longer write wherever the caller says (security)
 
 ### Security
