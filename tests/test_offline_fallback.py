@@ -352,7 +352,8 @@ class TestToolSurface(unittest.TestCase):
 
     def test_bad_plan_is_a_structured_error(self):
         result = self.server.timeline(
-            "author_offline", {"clips": [], "output_path": "/tmp/nope.drt"})
+            "author_offline", {"clips": [], "output_path": os.path.join(
+                tempfile.gettempdir(), "offline-fallback-nope.drt")})
         self.assertEqual(result["error"]["code"], "OFFLINE_AUTHORING_REFUSED")
         self.assertIn("EXCLUSIVE", result["error"]["remediation"])
 

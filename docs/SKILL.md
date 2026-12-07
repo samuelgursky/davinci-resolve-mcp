@@ -886,6 +886,17 @@ not-connected error carries an `offline_alternative` block naming it. Authoring 
 does not complete a failed live operation — the timeline is not in a project until it is
 imported. See `docs/kernels/timeline-conform-interchange-kernel.md`.
 
+**Where tools may write** — a caller-named output path on `timeline.author_offline`
+(`output_path`), `media_analysis.mix_plan` (`output_path`) and
+`media_analysis.grade_loop` (`output_dir`) must be absolute and resolve inside an output
+root. By default the roots are the system temp directory, `/tmp`, and the `outputs`
+folder in the analysis root (not the analysis root itself). `DAVINCI_RESOLVE_MCP_OUTPUT_DIR`
+(path-separator delimited) replaces them. Symlink escapes are refused. An existing file
+is replaced only with `overwrite=true`, and never if it has a second hard link. Files are
+written beside the destination and moved into place. `grade_loop` writes into a new
+subfolder of `output_dir`. Leaving the path out keeps the default location. A refusal is
+`OUTPUT_PATH_REFUSED`.
+
 **Offline audio and image QC on `media_analysis`** — no Resolve connection required:
 `measure_loudness`, `mix_plan` / `mix_plan_capabilities` (dialogue-anchored rough mix
 with dialogue-following ducking, rendered and re-measured), and `assess_grade` /

@@ -1499,6 +1499,19 @@ def _resolve_safe_dir(path):
         return os.path.join(os.path.expanduser("~"), "Documents", "resolve-stills")
     return path
 
+def _output_path_refused(exc: Exception) -> Dict[str, Any]:
+    """The error a tool returns when a caller-named output path is refused."""
+    from src.utils import output_paths as _output_paths
+
+    return _err(str(exc), code="OUTPUT_PATH_REFUSED", category="invalid_input", retryable=False,
+                remediation=(
+                    "Name a path inside an output root (the system temp directory or the "
+                    f"analysis root by default; set {_output_paths.OUTPUT_ROOT_ENV} to allow "
+                    "others), or omit it to use the default location. Pass overwrite=true "
+                    "to replace an existing file."
+                ))
+
+
 #: Prefix of the private per-call directory `gallery_stills(grab_and_export)`
 #: exports into. Named so that the only thing this server ever deletes is a
 #: directory it created itself, in this call, for this purpose. Deliberately not
@@ -25858,9 +25871,20 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             # and the plan names that budget before anyone commits to it.
             if _coerce_bool(p.get("dry_run"), True):
                 return _ok(**_grade_loop_mod.plan(source, lut, **kwargs))
+            from src.utils import output_paths as _output_paths
+
+            try:
+                grade_dir = _output_paths.confine_optional_output_path(
+                    p.get("output_dir") or p.get("outputDir"), field="output_dir", kind="dir")
+            except _output_paths.OutputPathRefused as exc:
+                return _output_path_refused(exc)
+            if grade_dir:
+                # A fresh folder inside the one named: the ladder never replaces a
+                # .cube already there, and nothing planted in it is followed.
+                grade_dir = _output_paths.fresh_output_dir(grade_dir, prefix="grade_loop_")
             return _ok(**_grade_loop_mod.run(
                 source, lut,
-                output_dir=(p.get("output_dir") or p.get("outputDir")) or None,
+                output_dir=grade_dir,
                 **kwargs,
             ))
         except (_grade_loop_mod.GradeLoopError, _grade_loop_mod.cube_lut.CubeLutError) as exc:
@@ -25910,12 +25934,26 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             )
             if _coerce_bool(p.get("dry_run"), True):
                 return _ok(**_mix_plan_mod.plan(dialogue, **kwargs))
-            return _ok(**_mix_plan_mod.render(
-                dialogue,
-                output_path=(p.get("output_path") or p.get("outputPath")) or None,
-                program_normalize=p.get("program_normalize"),
-                **kwargs,
-            ))
+            from src.utils import output_paths as _output_paths
+
+            try:
+                mix_target = _output_paths.confine_optional_output_path(
+                    p.get("output_path") or p.get("outputPath"), field="output_path",
+                    overwrite=_coerce_bool(p.get("overwrite"), False))
+            except _output_paths.OutputPathRefused as exc:
+                return _output_path_refused(exc)
+            if not mix_target:
+                return _ok(**_mix_plan_mod.render(
+                    dialogue, output_path=None,
+                    program_normalize=p.get("program_normalize"), **kwargs,
+                ))
+            with _output_paths.write_atomically(mix_target) as staging:
+                rendered = _mix_plan_mod.render(
+                    dialogue, output_path=staging,
+                    program_normalize=p.get("program_normalize"), **kwargs,
+                )
+            rendered["premix_path"] = mix_target
+            return _ok(**rendered)
         except _mix_plan_mod.MixPlanError as exc:
             return _err(str(exc), code="MIX_PLAN_REFUSED", category="invalid_input",
                         remediation=(
@@ -28922,16 +28960,30 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         })
         if err:
             return _err(err)
+        from src.utils import output_paths as _output_paths
+
         try:
-            return _ok(**_offline_mod.author(
-                p.get("clips") or [],
-                str(p["output_path"]),
-                target=str(p.get("target") or _offline_mod.DEFAULT_TARGET),
-                name=str(p.get("name") or "Offline Conform"),
-                fps=float(p.get("fps") or _offline_mod.DEFAULT_FPS),
-                start_timecode=str(p.get("start_timecode") or "01:00:00:00"),
-                resolution=str(p.get("resolution") or "1920x1080"),
-            ))
+            offline_target = _output_paths.confine_output_path(
+                str(p["output_path"]), field="output_path",
+                overwrite=_coerce_bool(p.get("overwrite"), False))
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
+        try:
+            # Author into a private file beside the destination, then move it into
+            # place: a symlink planted at the destination after the check is
+            # replaced, not written through.
+            with _output_paths.write_atomically(offline_target) as staging:
+                authored = _offline_mod.author(
+                    p.get("clips") or [],
+                    staging,
+                    target=str(p.get("target") or _offline_mod.DEFAULT_TARGET),
+                    name=str(p.get("name") or "Offline Conform"),
+                    fps=float(p.get("fps") or _offline_mod.DEFAULT_FPS),
+                    start_timecode=str(p.get("start_timecode") or "01:00:00:00"),
+                    resolution=str(p.get("resolution") or "1920x1080"),
+                )
+            authored["output_path"] = offline_target
+            return _ok(**authored)
         except _offline_mod.OfflineFallbackError as exc:
             return _err(str(exc), code="OFFLINE_AUTHORING_REFUSED",
                         category="invalid_input", retryable=False,
