@@ -1205,15 +1205,18 @@ def granular_destructive_op(
                 # so going silent precisely when something broke is the worst place
                 # to have a gap. Record it, then let the exception continue
                 # untouched — the hook is a witness, not a handler.
-                _audit_security_event(
-                    operation_id=operation_id,
-                    tool_name="granular",
-                    action=action,
-                    risk_level=level,
-                    status="failed",
-                    params=params,
-                    reason=type(exc).__name__,
-                )
+                try:
+                    _audit_security_event(
+                        operation_id=operation_id,
+                        tool_name="granular",
+                        action=action,
+                        risk_level=level,
+                        status="failed",
+                        params=params,
+                        reason=type(exc).__name__,
+                    )
+                except Exception as audit_exc:  # never mask the handler's error
+                    logger.warning("failure audit row not written: %s", audit_exc)
                 raise
 
             # A first call that mints a confirm token has not mutated anything, and
@@ -1291,25 +1294,30 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             risk_level = assessment.level.value
             risk_recognised = assessment.recognised
 
-            def _call_audited(**audit: Any) -> Any:
+            def _call_audited(context: Optional[str] = None, **audit: Any) -> Any:
                 # A handler that raises used to leave no audit row: the log went
                 # silent exactly when something broke. Record the failure, then
                 # let the exception continue untouched (the granular hook does
-                # the same).
+                # the same). `context` keeps what the success row would have
+                # said (archive_failed, confirm-token issuance) on the failure row.
                 try:
                     return fn(action, params, *args, **kwargs)
                 except BaseException as exc:
-                    _audit_security_event(
-                        operation_id=operation_id,
-                        tool_name=tool_name,
-                        action=action,
-                        risk_level=risk_level,
-                        status="failed",
-                        params=params,
-                        reason=type(exc).__name__,
-                        recognised=risk_recognised,
-                        **audit,
-                    )
+                    reason = type(exc).__name__ + (f"; {context}" if context else "")
+                    try:
+                        _audit_security_event(
+                            operation_id=operation_id,
+                            tool_name=tool_name,
+                            action=action,
+                            risk_level=risk_level,
+                            status="failed",
+                            params=params,
+                            reason=reason,
+                            recognised=risk_recognised,
+                            **audit,
+                        )
+                    except Exception as audit_exc:  # never mask the handler's error
+                        logger.warning("failure audit row not written: %s", audit_exc)
                     raise
             if not _safe_mode_allows(risk_level, params, risk_recognised):
                 _audit_security_event(
@@ -1369,7 +1377,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     logger.debug("pending-confirm check raised: %s", exc)
                     will_gate = False
                 if will_gate:
-                    result = _call_audited()
+                    result = _call_audited("during_confirm_token_issue")
                     _audit_security_event(
                         operation_id=operation_id,
                         tool_name=tool_name,
@@ -1630,7 +1638,10 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
 
             # Run the underlying handler. In non-strict mode a failed archive
             # does not stop it; the result and the audit row say so.
-            result = _call_audited(project_root=project_root, analysis_run_id=run_id)
+            result = _call_audited(
+                "archive_failed" if archive_failed else None,
+                project_root=project_root, analysis_run_id=run_id,
+            )
             _audit_security_event(
                 operation_id=operation_id,
                 tool_name=tool_name,
