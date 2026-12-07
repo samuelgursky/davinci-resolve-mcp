@@ -371,12 +371,23 @@ class SyncDecisionTest(unittest.TestCase):
                                 env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         lock = self.root / ".davinci-resolve-mcp-sync.lock"
         deadline = time.time() + 30
-        while not lock.exists() and proc.poll() is None and time.time() < deadline:
+        # Wait for the launcher's lock to be complete, not merely created: it
+        # creates the file and then writes it, and truncating it in between
+        # interleaves the two writes. Then swap it whole, as a new holder's
+        # file would be, never by rewriting it in place.
+        while proc.poll() is None and time.time() < deadline:
+            try:
+                if json.loads(lock.read_text(encoding="utf-8")).get("token"):
+                    break
+            except (OSError, ValueError):
+                pass
             time.sleep(0.002)
         foreign = json.dumps({"pid": os.getpid(), "startedAt": int(time.time() * 1000),
                               "token": "held-by-the-test"})
         try:
-            lock.write_text(foreign, encoding="utf-8")
+            staged = lock.with_name(lock.name + ".test")
+            staged.write_text(foreign, encoding="utf-8")
+            os.replace(staged, lock)
         except OSError:
             pass
         _, stderr = proc.communicate(timeout=120)
