@@ -2,6 +2,36 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.0 — A command-line surface over the tools
+
+### Added
+
+- **`davinci-resolve-cli`** (also `davinci-resolve-mcp cli`), contributed by Murillo Alves in #419. It runs the 37 compound tools from a shell: `davinci-resolve-cli <tool> <action> --flag value`, with a JSON envelope on stdout, logs on stderr, and exit codes that say what happened (2 usage, 3 not connected, 4 not found, 5 blocked by a gate, 124 timeout). It is for an agent or a script already working in a terminal; the MCP server is unchanged.
+  - **Finding an action:** `tools`, `search <query>`, `<tool> --help`, `<tool> <action> --describe`, and `openapi` for an OpenAPI 3.1 export.
+  - **Keeping output small:** `--fields`, `--limit`, `--offset`, `--pick`.
+  - **Several steps in one process:** `batch` (a JSON array or NDJSON, with `--snapshot` and `--continue-on-error`) and `for-each` (one timeline-item action across a track's items).
+  - **Read-only looks at the running Resolve:** `inspect`, `capabilities`, `ai-status`, and `api methods <object>`, which lists the methods the connected build exposes.
+  - **The same gates as the server.** A CLI call runs the function an MCP call runs, so safe mode, confirmation tokens, the audit log and output-path confinement apply unchanged.
+- **`docs/guides/cli-agent-guide.md`**, served by the `knowledge` tool.
+
+### Changed on landing
+
+The contribution was adapted before release. What differs from the pull request:
+
+- **`api call` was removed.** It called any method on a raw Resolve handle with the caller's arguments, which goes around every gate above, and its only check was a list of name prefixes. `davinci-resolve-cli api call ...` now answers `RAW_API_CALL_NOT_OFFERED` and calls nothing. A test fails if `src/cli.py` ever calls a run-time-chosen method with arguments.
+- **It runs from the managed install.** The contributed entry point looked for a `venv` beside the package and fell back to `python3`, which in an npm install has none of the server's dependencies. `davinci-resolve-cli` now forwards to the launcher, which uses the managed install's Python as it does for the server. Run `npx davinci-resolve-mcp setup` once first; without the dependencies the CLI says so in JSON (`DEPENDENCIES_MISSING`) and prints no traceback.
+- **The prebuilt schema cache was dropped** (7,033 lines of generated JSON and the `refresh-schema` command). It was used only when its version equalled `package.json`'s, so it went stale on every release and nothing noticed. Listings are built from the server on each run, which takes under a second.
+- **Its tests run in the release gate.** They were pytest functions, which unittest discovery does not collect; they are unittest methods now.
+- **The guide no longer cites benchmark figures.** It says what the CLI does and when to prefer it.
+- **Not carried over:** the entry point's detection of a `Support/Developer/Scripting` API path for Resolve 21.2 on macOS. If that path is real it belongs in the connection layer, where the server would get it too; it could not be checked here.
+
+### Validation
+
+- The packed-install smoke now runs the packaged `davinci-resolve-cli` from a managed install and requires JSON back.
+- Live, read-only, on DaVinci Resolve Studio 19.1.3.7 (macOS): `inspect`, `capabilities`, `status`, `api methods`, `project_manager get_current` and `timeline_markers get_all` answered correctly, and `ai-status` reported that its methods are not on this build. Before the adaptation, a `project_manager delete` through the CLI wrote its audit row, which is the check that the gates apply.
+- Not run live: any mutating action after the adaptation, `batch`, `for-each`, and anything on Resolve 21.x. `ai-status` and the 21.2 method names in `capabilities` are as the contributor reported them.
+- Not run: the CLI on Windows or Linux, beyond what CI's suites cover.
+
 ## What's New in v5.13.1 — The launcher waits out a lock that is being deleted on Windows
 
 ### Fixed
