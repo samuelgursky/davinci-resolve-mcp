@@ -2,6 +2,29 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.20 — transcript edits reach the tighten planners
+
+### Fixed
+
+- **A saved transcript correction now changes what `plan_tighten` and `plan_transcript_tighten` see.**
+  - **How it went wrong:** the dashboard saved transcript corrections, and regenerated transcripts, only to the clip's report files. The tighten planners read the `transcript_segments` and `transcript_words` rows in the analysis database, which kept the machine transcript. A deleted false start or a fixed pause was still planned against.
+  - **Saving corrections** rewrites the clip's segment and word rows in one transaction. Deleting a segment removes its words too.
+  - **Clearing corrections** restores the machine transcript in the rows.
+  - **Regenerating** a transcript writes the new one to the rows.
+  - Each of these responses gains a `db` key that says whether the rows were rewritten.
+
+### Validation
+
+- New `tests/test_transcript_edits_reach_db.py`, 4 tests:
+  - the ingest baseline;
+  - a saved correction rewrites the rows;
+  - a deleted segment removes its rows;
+  - clearing corrections restores the machine transcript.
+
+  3 fail on v5.14.19.
+- Test fix: `test_a_launcher_that_loses_the_lock_stops` replaced the launcher's lock between the file's creation and its first write, so the two writes could interleave and fail the test. It now waits for a complete lock and swaps it atomically.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.19 — plan_selects reads human corrections
 
 ### Fixed
