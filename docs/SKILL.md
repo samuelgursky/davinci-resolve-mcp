@@ -1348,8 +1348,18 @@ vision_token})` per clip to merge the visual report, rebuild Media Pool clip
 markers, and publish vision-dependent metadata to Resolve. Each Resolve shot
 marker inherits its description from `shot_descriptions[shot_index]`; missing
 entries fall back to an in-range `analysis_keyframe` and finally to a
-clip-summary-tagged fallback — never to a neighbour shot's description. The manifest exposes
-`vision_pending=True` and `pending_action` so callers know what is incomplete.
+clip-summary-tagged fallback — never to a neighbour shot's description. Pass the
+payload's `vision_token`: a wrong token, or one from an older analysis of the clip,
+is refused (`VISION_TOKEN_MISMATCH`). Omitting it while the clip waits for vision
+warns now and will be refused from the next release unless `force=true`. A commit
+leaves a `vision_receipt`; replaying the same token with the same visual returns
+it (`replayed: true`) without writing or publishing again, and the same token with
+a different visual is refused (`VISION_TOKEN_CONSUMED`). If the brain-DB write
+fails, the result carries `db_ingest.ok: false` and a warning; readers then serve
+the newer `analysis.json` and mark it `_store_divergence`, and `coverage_report`
+lists such clips under `store_divergence` until `db_ingest` repairs them. The
+manifest exposes `vision_pending=True` and `pending_action` so callers know what
+is incomplete.
 Pass `include_visuals=false`, `include_transcription=false`,
 `publish_metadata=false`, or `timed_markers=no` to opt out. Agents must not add
 those opt-out flags preemptively; use them only when requested or when a target

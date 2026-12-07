@@ -25743,7 +25743,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
       detect_sync_events(paths?|target?, event_types?, windows?) -> {files, alignment}
       add_sync_event_markers(target?|paths?|detections?, confirm?) -> {added, skipped}
       publish_clip_metadata(target?, fields?, slate_detection?, timed_markers?|write_markers?, dry_run?, confirm?) -> {results}
-      commit_vision(clip_id|file_path|clip_dir, visual, vision_token?, analysis_root?, publish_metadata?, dry_run?, confirm?) -> {analysis_json, marker_plan_json, metadata_publish}
+      commit_vision(clip_id|file_path|clip_dir, visual, vision_token?, force?, analysis_root?, publish_metadata?, dry_run?, confirm?) -> {analysis_json, marker_plan_json, metadata_publish, vision_receipt, db_ingest, warnings?}  (pass the payload's vision_token: a tokenless commit while vision is pending warns now and is refused next release unless force; a replay returns replayed:true)
       review_timeline_markers(max_samples?, analysis_root?, vision?) -> {path, samples, vision_review?}
       summarize(analysis_root?) -> project summary from existing clip reports
       get_report(report_path?) -> load manifest or a report under the analysis root
@@ -26670,8 +26670,16 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             file_path=file_path,
             clip_dir=clip_dir,
             vision_token=str(vision_token) if vision_token else None,
+            force=_coerce_bool(p.get("force"), False),
         )
         if not commit.get("success"):
+            return commit
+        if commit.get("replayed"):
+            commit["metadata_publish"] = {
+                "success": True,
+                "status": "skipped",
+                "reason": "Replay of an already-committed vision result: metadata was published by the first commit.",
+            }
             return commit
 
         record = commit.get("record") or {}

@@ -6501,8 +6501,15 @@ def commit_visual_analysis(
     clip_dir: Optional[str] = None,
     vision_token: Optional[str] = None,
     options: Optional[Dict[str, Any]] = None,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """Merge host-chat visual analysis into an already-persisted clip report.
+
+    Token rules: a report waiting for vision carries a vision_token, and the
+    commit must present it (`force=True` overrides a missing token, never a
+    wrong one). A commit records a `vision_receipt`; replaying the same token
+    with the same visual returns that receipt and writes nothing, and the same
+    token with a different visual is refused as already used.
 
     Reads analysis.json under <project_root>/clips/<clip_dir>/, validates the
     optional vision_token against the stored deferred payload, normalizes the
@@ -6528,13 +6535,42 @@ def commit_visual_analysis(
 
     existing_vision = report.get("visual") if isinstance(report.get("visual"), dict) else {}
     stored_token = existing_vision.get("vision_token") or report.get("vision_token")
-    if vision_token and stored_token and str(vision_token) != str(stored_token):
+    receipt = report.get("vision_receipt") if isinstance(report.get("vision_receipt"), dict) else None
+    visual_sha256 = hashlib.sha256(
+        json.dumps(visual, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    if vision_token and not stored_token and receipt and str(receipt.get("vision_token")) == str(vision_token):
+        if receipt.get("visual_sha256") == visual_sha256:
+            return {
+                "success": True,
+                "replayed": True,
+                "note": "This vision result was already committed with this token; nothing was written again.",
+                "vision_receipt": receipt,
+                "analysis_json": analysis_json_path,
+                "clip_dir": clip_dir_path,
+                "record": report.get("clip") or {},
+            }
         return {
             "success": False,
+            "code": "VISION_TOKEN_CONSUMED",
+            "error": "vision_token was already used to commit a different visual result. Run analyze again "
+                     "for a new deferred payload, or commit with that payload's token.",
+            "vision_receipt": receipt,
+        }
+    if vision_token and (stored_token or receipt) and str(vision_token) != str(stored_token or receipt.get("vision_token")):
+        return {
+            "success": False,
+            "code": "VISION_TOKEN_MISMATCH",
             "error": "vision_token mismatch; the analysis report has been re-analyzed since the deferred payload was issued.",
             "expected_vision_token": stored_token,
             "received_vision_token": vision_token,
         }
+    token_warnings: List[str] = []
+    if stored_token and not vision_token and not force:
+        # Warned for one release, then refused (VISION_TOKEN_REQUIRED) unless force=true.
+        token_warnings.append(
+            "commit_vision without vision_token is deprecated: this clip is waiting for vision under a "
+            "specific deferred payload, and the next release will refuse a commit without its token "
+            "(pass vision_token from that payload, or force=true).")
 
     record = report.get("clip") or {}
     normalized_visual, normalize_err = _normalize_host_chat_visual(visual, fallback_record=record)
@@ -6591,6 +6627,13 @@ def commit_visual_analysis(
     report.pop("vision_status", None)
     report.pop("vision_token", None)
     report["vision_committed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    report["vision_receipt"] = {
+        "vision_token": str(vision_token or stored_token) if (vision_token or stored_token) else None,
+        "visual_sha256": visual_sha256,
+        "committed_at": report["vision_committed_at"],
+        "forced": bool(force and stored_token and not vision_token),
+        "tokenless": bool(stored_token and not vision_token and not force),
+    }
     # C1 — DB rows first (canonical), then the derived JSON export.
     db_ingest = _ingest_report_into_db(root, report, clip_dir_path)
     _write_json(analysis_json_path, report)
@@ -6633,10 +6676,13 @@ def commit_visual_analysis(
         "index": index_status_info,
         "analysis_registry": registry_status,
         "corrections": corrections_metrics,
+        "vision_receipt": report["vision_receipt"],
         "db_ingest": {**db_ingest, **_db_ingest_summary(db_ingest)},
-        **({"warnings": [f"Database ingest failed: {db_ingest.get('error')}. The vision result is saved in "
-                         "analysis.json and readers serve it; run media_analysis(action='db_ingest') to "
-                         "repair the database."]} if not db_ingest.get("ok") else {}),
+        **({"warnings": token_warnings + ([f"Database ingest failed: {db_ingest.get('error')}. The vision result is "
+                                            "saved in analysis.json and readers serve it; run "
+                                            "media_analysis(action='db_ingest') to repair the database."]
+                                           if not db_ingest.get("ok") else [])}
+           if (token_warnings or not db_ingest.get("ok")) else {}),
     })
 
 
