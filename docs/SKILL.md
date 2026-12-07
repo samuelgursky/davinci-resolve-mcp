@@ -1991,7 +1991,7 @@ Key actions: `capture(timecode?|frame?, quality?, max_width?, format?, timeline_
 Returns MCP image content, so a multimodal assistant can look at what Resolve is
 rendering — grade, Fusion, titles, transitions — rather than inferring it from
 metadata. (For the raw camera file instead, use
-`media_analysis(action="extract_frames")`.)
+`media_pool_item(action="extract_frames")`.)
 
 - `quality="frame"` (default) exports exactly that frame with
   `Project.ExportCurrentFrameAsStill`: frame-accurate, full resolution, about

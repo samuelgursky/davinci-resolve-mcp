@@ -650,7 +650,7 @@ def prep_color_handoff(output_dir: str = "") -> str:
     return f"""Prepare a color/online handoff packet.
 
 1. Call media_analysis(action="summarize") and capture provenance.source_reports.
-2. Call render(action="list_render_presets") and timeline(action="probe_timeline_structure").
+2. Call render(action="list_presets") and timeline(action="probe_timeline_structure").
 3. Call timeline_versioning(action="list_versions") for the current timeline.
 4. Write a handoff manifest to: {target_dir}/handoff_<timestamp>.json containing:
    - provenance source_reports list (clip signatures + paths)
@@ -29909,7 +29909,7 @@ def timeline_frame(action: str, params: Optional[Dict[str, Any]] = None) -> Any:
 
     Captures Resolve's processed output — grade, Fusion, titles, transitions —
     not the source file. For the raw camera file use
-    media_analysis(action="extract_frames").
+    media_pool_item(action="extract_frames").
 
     Actions:
       capture(timecode?|frame?, quality?, max_width?, format?, timeline_name?) -> MCP image content

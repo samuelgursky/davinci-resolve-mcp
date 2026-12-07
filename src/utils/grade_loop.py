@@ -299,8 +299,10 @@ def _apply_manifest(chosen: Dict[str, Any], converged: bool) -> Dict[str, Any]:
         "strength": chosen["strength"],
         "safe_to_apply": converged,
         "apply_with": (
-            "timeline_item_color(action='apply_lut', params={'lut_path': ..., "
-            "'clip_index': ...}) — create or switch to a recoverable grade version first"
+            "graph(action='set_lut', params={'source': 'item', 'track_type': 'video', "
+            "'track_index': ..., 'item_index': ..., 'node_index': ..., 'lut_path': ...}) "
+            "— raw graph writes take no version snapshot, so first take one with "
+            "timeline_item_color(action='grade_version_snapshot', ...)"
         ),
         "blocked_reason": None if converged else (
             "The grade still carries measured damage at every strength tried. Read the "

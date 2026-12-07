@@ -50,7 +50,7 @@ orientation, not an audit.
 
 3. **Report the current project.**
 
-   `project_manager(action="get_current_project")`. If none is open, list
+   `project_manager(action="get_current")`. If none is open, list
    available projects and stop — ask which to open rather than guessing.
 
 4. **Report timelines.**
