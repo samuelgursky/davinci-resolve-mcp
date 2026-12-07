@@ -1421,7 +1421,9 @@ first.
 - `plan_selects(min_select_potential?, max_duration_seconds?, max_shots?,
   timeline_name?, analysis_root?)` — ranks shots by deep-tier
   `editorial.select_potential` / best moments (clip-level fallback for
-  standard-analyzed clips), story-spine order.
+  standard-analyzed clips), story-spine order. A current human correction to
+  `editorial.select_potential` or `description` replaces the machine value;
+  the rationale says `(human correction)` and the shot lists `human_corrected`.
   `execute_selects(plan_id)` creates a NEW selects timeline from the plan's
   per-shot source ranges — additive; nothing existing is touched.
 - `plan_tighten(timeline_name?, target_ratio?, min_pause_seconds?,

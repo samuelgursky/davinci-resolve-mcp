@@ -949,6 +949,47 @@ def export_report_file(project_root: str, clip_ref: Any, path: str) -> Optional[
     return path
 
 
+def human_shot_fields(conn: sqlite3.Connection, shot_uuid: Any) -> Dict[str, Any]:
+    """Current human corrections for one shot: {field_path: value}."""
+    out: Dict[str, Any] = {}
+    for row in conn.execute(
+        "SELECT field_path, value_json FROM subjective_fields WHERE entity_type = 'shot' "
+        "AND entity_uuid = ? AND superseded_at IS NULL AND source = 'human'",
+        (str(shot_uuid),),
+    ).fetchall():
+        try:
+            out[str(row["field_path"])] = json.loads(row["value_json"])
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def effective_shot_fields(conn: sqlite3.Connection, shot_row: Dict[str, Any],
+                          groups: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """A shot's machine field groups with current human corrections laid on top.
+
+    `groups` is the shot's extra_json (deep-vision groups such as `editorial`).
+    A human row at `editorial.select_potential` replaces that value; one at
+    `description` replaces the shot description. Returns (fields, human), where
+    `fields` holds the groups plus `description`, and `human` is what was applied.
+    Planners read through this so an editor's correction changes the next plan.
+    """
+    human = human_shot_fields(conn, shot_row.get("shot_uuid"))
+    fields: Dict[str, Any] = json.loads(json.dumps(groups or {}, default=str))
+    fields["description"] = shot_row.get("description")
+    for path, value in human.items():
+        parts = [p for p in path.split(".") if p]
+        if not parts:
+            continue
+        node = fields
+        for part in parts[:-1]:
+            if not isinstance(node.get(part), dict):
+                node[part] = {}
+            node = node[part]
+        node[parts[-1]] = value
+    return fields, human
+
+
 def store_divergence(project_root: str) -> List[Dict[str, Any]]:
     """Clips whose analysis.json is newer than their DB row (a DB write failed)."""
     out: List[Dict[str, Any]] = []
