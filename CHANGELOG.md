@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.4 — ColorTrace keeps the grade you asked it to keep
+
+### Fixed
+
+- **`timeline_item_color(action="apply_trace_plan")` no longer replaces a grade when the new version was not created.** With `version_name`, each target clip gets a new grade version and the traced grade is applied there, leaving the previous version intact. When `AddVersion` returned False, the DRX was applied anyway, onto the version the caller had asked to preserve. Now that clip stops before the apply: it is listed under `failed` with `reason: "version_not_created"`, and its active grade is not touched. The rest of the batch continues.
+- **Re-runs still work.** `AddVersion` refuses a name that already exists, so a retry after a partial batch would otherwise fail every clip that got its version the first time. When `AddVersion` returns False but the clip's active version already has that name, the apply goes ahead there and the row says `version_reused: true`.
+- **The active version is read back.** After `AddVersion` succeeds, the clip's active version is read with `GetCurrentVersion`. If it is not the new version, the clip fails with `reason: "version_not_active"` and the active version's name, and the DRX is not applied. Names are compared as trimmed text, so a numeric `version_name` matches its readback.
+- **Each row says what was checked:** `active_version_before`, `version_added`, and `version_verified` (false when the build could not report the active version, in which case `AddVersion`'s result is used alone).
+- Calls without `version_name` are unchanged.
+
+### Validation
+
+- Seven new tests in `tests/test_apply_trace_plan.py`: refused `AddVersion`; a re-run onto an existing active version; a wrong active version after `AddVersion`; a matching active version; a numeric name; a batch where every clip fails (reasons, summary counts, page restored); and a call without `version_name`. Four of them fail on v5.14.3.
+- Reviewed read-only by a second model before release. Its re-run finding (a retry would hard-fail) and its wording, normalisation and reporting findings are fixed here.
+- Not run live: no Resolve session was used. `GetCurrentVersion` is in the bundled scripting API reference; its behaviour after `AddVersion` on 19.1.3.7 and 21.x was not re-measured here. Known and unchanged: the new version is always local (`AddVersion(name, 0)`), so a clip on a remote grade moves to a local version.
+
 ## What's New in v5.14.3 — A failed archive is reported as failed
 
 ### Fixed
