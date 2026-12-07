@@ -83,8 +83,8 @@ class CandidateListTest(unittest.TestCase):
         # derived from it is also that bundle's own entry.
         lib = platform_utils._macos_lib_candidates()[0].replace("\\", "/")
         candidates = platform_utils.scripting_api_candidates("darwin", lib_path=lib)
-        if os.sep == "/":
-            self.assertEqual(candidates.count(platform_utils._macos_api_candidates()[0]), 1)
+        first_bundle = platform_utils._macos_bundles()[0] + "/Contents/Resources/Developer/Scripting"
+        self.assertEqual(candidates.count(first_bundle), 1)
         self.assertEqual(len(candidates), len(set(candidates)))
 
     def test_an_unknown_platform_has_nothing_to_look_at(self):

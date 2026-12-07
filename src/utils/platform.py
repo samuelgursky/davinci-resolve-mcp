@@ -208,7 +208,7 @@ def _system_api_candidates(platform_name):
             "/opt/resolve/Developer/Scripting",
             "/opt/resolve/libs/Fusion/Developer/Scripting",
             "/home/resolve/Developer/Scripting",
-            os.path.join(home, ".local", "share", "DaVinciResolve", "Developer", "Scripting"),
+            paths.join(home, ".local", "share", "DaVinciResolve", "Developer", "Scripting"),
         ]
     return []
 
@@ -231,7 +231,10 @@ def scripting_api_candidates(platform_name=None, lib_path=None):
         for relative in _API_RELATIVE_TO_LIB.get(platform_name, ()):
             candidates.append(paths.normpath(paths.join(lib_dir, *relative.split("/"))))
     if platform_name == "darwin":
-        candidates.extend(_macos_api_candidates())
+        # macOS paths in macOS form, whatever this is running on: the bundle
+        # list is joined with the host's separator.
+        candidates.extend(candidate.replace(os.sep, "/") if os.sep != "/" else candidate
+                          for candidate in _macos_api_candidates())
     ordered = []
     for candidate in candidates:
         if candidate not in ordered:
