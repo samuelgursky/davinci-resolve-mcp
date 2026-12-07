@@ -2,6 +2,40 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.18 — commit_vision checks its token and replays safely
+
+### Fixed
+
+- **`commit_vision` checks the pending token, and a replay is idempotent.**
+  - **How it went wrong:** the token was compared only when the caller and the report both had one. A commit without a token went through even while the clip waited on a specific deferred payload, so a late reply to an older analysis could overwrite a newer one. After a commit the token was dropped, so replaying the accepted reply committed again and published metadata again.
+  - **Wrong or stale token:** a token from an older analysis of the clip is refused with `VISION_TOKEN_MISMATCH`.
+  - **Replay:** a commit now records `vision_receipt` (the token, a hash of the visual, and when). Replaying the same token with the same visual returns that receipt with `replayed: true`. Nothing is written, and the server skips the metadata publish.
+  - **Token already used:** the same token with a different visual is refused with `VISION_TOKEN_CONSUMED`.
+
+### Deprecation
+
+- **A tokenless commit while vision is pending warns in this release.** The warning is in `warnings`, and the receipt records `tokenless: true`. From the next release it will be refused with `VISION_TOKEN_REQUIRED` unless the call passes the new `force=true`. A clip that is not waiting for vision still commits without a token. The documented flow, analyze then commit with the payload's token, is unchanged.
+
+### Documentation
+
+- `docs/SKILL.md` describes the token rules and replay. It also describes the v5.14.17 database-ingest reporting, `_store_divergence` and `coverage_report.store_divergence`.
+
+### Validation
+
+- New `tests/test_commit_vision_token.py`, 8 tests:
+  - a tokenless commit warns;
+  - a commit with the token has no warning;
+  - `force` is recorded;
+  - the matching token commits and leaves a receipt;
+  - a replay writes nothing;
+  - a used token with a different visual is refused;
+  - an older revision's reply submitted last is refused;
+  - a clip not waiting for vision still commits without a token.
+
+  6 fail on v5.14.17.
+- Still open from this item: tracking the DB commit, sidecar, metadata and marker writeback stages separately, and taking the writeback policy from the stored revision.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.17 — A failed database write no longer leaves readers serving the old analysis
 
 ### Fixed
