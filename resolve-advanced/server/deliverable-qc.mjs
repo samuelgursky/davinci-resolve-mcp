@@ -19,7 +19,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { hostBasename } from './host-path.mjs';
 import { probeMedia } from './ffprobe-media.mjs';
-import { requireFfmpeg } from './capabilities.mjs';
+import { requireFfmpeg, optionalDepMessage } from './capabilities.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -154,7 +154,7 @@ function loadSharp() {
   try {
     return require('sharp');
   } catch {
-    throw new Error("reframe_blanking_check needs the optional dep 'sharp'. Install: npm i sharp");
+    throw new Error(optionalDepMessage('sharp', 'reframe_blanking_check'));
   }
 }
 

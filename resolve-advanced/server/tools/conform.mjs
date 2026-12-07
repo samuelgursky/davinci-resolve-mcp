@@ -24,7 +24,7 @@ import { writeToolOutput } from '../output-root.mjs';
 import path from 'node:path';
 import { z } from 'zod';
 import { createRequire } from 'node:module';
-import { hasSharp } from '../capabilities.mjs';
+import { hasSharp, optionalDepMessage } from '../capabilities.mjs';
 
 const require = createRequire(import.meta.url);
 const V = '../../vendor/conform-qc';
@@ -242,7 +242,7 @@ export const conformTool = {
       };
     }
     if (action === 'verify') {
-      if (!hasSharp()) throw new Error("conform.verify (brightness-robust frame compare) needs the optional dep 'sharp'. Install: npm i sharp");
+      if (!hasSharp()) throw new Error(optionalDepMessage('sharp', 'conform.verify (brightness-robust frame compare)'));
       const verifyFn = require(`${V}/ops/verify.js`).verify;
       const p = z.object({ model: z.object({}).passthrough(), opts: z.object({}).passthrough().optional() }).parse(args);
       return verifyFn(p.model, p.opts || {});
@@ -311,7 +311,7 @@ export const conformTool = {
       if (op === 'markers') return { markers: qc.markerPlan(a.lineageDb, a.snapshotId, a.referenceRef ?? null) };
       if (op === 'propagate') return qc.propagateVerdicts(a.lineageDb, a.fromSnapshotId, a.toSnapshotId, a.referenceRef ?? null);
       // op === 'run' — comprehensive per-cut frame diff vs the reference (ffmpeg + sharp).
-      if (!hasSharp()) throw new Error("conform.qc run needs the optional dep 'sharp' (frame decode). Install: npm i sharp");
+      if (!hasSharp()) throw new Error(optionalDepMessage('sharp', 'conform.qc run (frame decode)'));
       const { makeSamplers } = await import('../qc-sampler.mjs');
       const need = ['lineageDb', 'snapshotId', 'referenceMovie', 'seqW', 'seqH', 'hrW', 'hrH'];
       for (const k of need) if (a[k] == null) throw new Error(`conform.qc run needs ${k}`);

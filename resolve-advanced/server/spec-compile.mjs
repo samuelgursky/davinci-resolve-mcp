@@ -14,13 +14,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { upsertEntity, ENTITY_KINDS } from './project-db.mjs';
+import { optionalDepMessage } from './capabilities.mjs';
 
 const require = createRequire(import.meta.url);
 function loadYaml() {
   try {
     return require('js-yaml');
   } catch {
-    throw new Error("spec compile (YAML loading) needs the optional dep 'js-yaml'. Install: npm i js-yaml");
+    throw new Error(optionalDepMessage('js-yaml', 'spec compile (YAML loading)'));
   }
 }
 

@@ -13,13 +13,14 @@ import { writeGeneratedDrx } from './drx-write.mjs';
 import { provenanceLabel } from './node-provenance.mjs';
 import { isSkin } from './skin-match.mjs';
 import { outputFileIn } from './safe-path.mjs';
+import { optionalDepMessage } from './capabilities.mjs';
 
 const require = createRequire(import.meta.url);
 function loadSharp() {
   try {
     return require('sharp');
   } catch {
-    throw new Error("saturation-match needs the optional dep 'sharp'. Install: npm i sharp");
+    throw new Error(optionalDepMessage('sharp', 'saturation-match'));
   }
 }
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));

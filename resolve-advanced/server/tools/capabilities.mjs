@@ -9,7 +9,7 @@ import { capabilities } from '../capabilities.mjs';
 export const capabilitiesTool = {
   name: 'capabilities',
   description:
-    'Report available vs. setup-needed features. The core is pure-JS (always works); audio needs ffmpeg on PATH, conform.verify needs sharp, fairlight DB path needs better-sqlite3. Action: get.',
+    'Report available vs. setup-needed features. The core is pure-JS (always works); audio needs ffmpeg on PATH; the grading catalog and frame compare need sharp; pipeline and live Project.db paths need better-sqlite3; YAML specs need js-yaml; Postgres libraries need pg. Each missing one comes with the exact install command for this server. Action: get.',
   async handler() {
     return capabilities();
   },

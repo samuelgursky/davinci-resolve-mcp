@@ -18,6 +18,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { withProjectDbWrite } from '../db-patch.mjs';
+import { optionalDepMessage } from '../capabilities.mjs';
 
 const require = createRequire(import.meta.url);
 const patcher = require('../../vendor/fairlight/index.js');
@@ -27,7 +28,7 @@ function openDb(dbPath, writable) {
   try {
     Database = require('better-sqlite3');
   } catch {
-    throw new Error("Fairlight DB path needs the optional native dependency 'better-sqlite3'. Install it: npm i better-sqlite3");
+    throw new Error(optionalDepMessage('better-sqlite3', 'Fairlight DB path'));
   }
   return new Database(dbPath, { readonly: !writable });
 }

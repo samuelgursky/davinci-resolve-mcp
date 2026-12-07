@@ -18,13 +18,14 @@ import { createRequire } from 'node:module';
 import { generateAssertedGainDRX } from './exposure-level.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { outputFileIn } from './safe-path.mjs';
+import { optionalDepMessage } from './capabilities.mjs';
 
 const require = createRequire(import.meta.url);
 function loadSharp() {
   try {
     return require('sharp');
   } catch {
-    throw new Error("white-balance-match needs the optional dep 'sharp'. Install: npm i sharp");
+    throw new Error(optionalDepMessage('sharp', 'white-balance-match'));
   }
 }
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));

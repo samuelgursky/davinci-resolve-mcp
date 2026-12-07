@@ -19205,13 +19205,21 @@ def _setup_clear_defaults(keys: Any, dry_run: bool) -> Dict[str, Any]:
     return _ok(**result)
 
 
+def _advanced_optional_report() -> Dict[str, Any]:
+    try:
+        from src.utils import advanced_optional as _advanced_optional_mod
+        return _advanced_optional_mod.report()
+    except Exception as exc:  # orientation must not fail on a probe
+        return {"present": None, "error": str(exc)}
+
+
 @mcp.tool()
 @_guard_missing_params
 def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Configure MCP conversational defaults and setup preferences.
 
     Actions:
-      schema() -> {defaults, actions}
+      schema() -> {defaults, actions, advanced_optional_dependencies}
       get_defaults() -> {defaults}
       set_defaults(defaults?|media_analysis?|updates?|destructive?|dry_run?) -> {defaults, changes}
       clear_defaults(keys?, dry_run?) -> {defaults, cleared}
@@ -19236,6 +19244,10 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                     "where the reasoning and the measured numbers live."
                 ),
             },
+            # The managed install leaves the advanced server's optional npm
+            # dependencies out. Name what each turns on and the one command
+            # that adds it, so a refusal is never a dead end.
+            "advanced_optional_dependencies": _advanced_optional_report(),
             "defaults": {
                 "media_analysis.timed_markers_default": {
                     "description": "Default answer for writing source-time analysis notes as Media Pool clip markers.",

@@ -31,7 +31,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-import { requireBetterSqlite3 } from './capabilities.mjs';
+import { requireBetterSqlite3, optionalDepMessage } from './capabilities.mjs';
 
 function loadSqlite() {
   return requireBetterSqlite3('Reversed-clip DB repair');
@@ -40,7 +40,7 @@ function loadPg() {
   try {
     return require('pg');
   } catch {
-    throw new Error("reverse-clip Postgres path needs the optional dep 'pg'. Install: npm i pg");
+    throw new Error(optionalDepMessage('pg', 'reverse-clip Postgres path'));
   }
 }
 

@@ -517,8 +517,11 @@ Operating rules an agent must know:
 - **Guards are load-bearing.** Advanced tools refuse rather than fabricate
   (silent-lie guards): a thrown "refused" error usually means wrong input space,
   log-encoded frames, or missing media — read the message before retrying.
-  Optional native deps (`better-sqlite3`, `sharp`, ffmpeg) gate some actions;
-  call the advanced `capabilities` tool for live status and install hints.
+  Optional deps (`sharp`, `better-sqlite3`, `js-yaml`, `pg`, plus ffmpeg on
+  PATH) gate some actions, and the managed install leaves the npm ones out. A
+  refusal names the exact install command; the advanced `capabilities` tool and
+  `setup(action='schema')` → `advanced_optional_dependencies` list each one
+  with what it enables and that command.
 
 Per-domain depth for both servers lives in the kernels (`docs/kernels/`), each of
 which carries an "Advanced (offline) server" section where an offline counterpart

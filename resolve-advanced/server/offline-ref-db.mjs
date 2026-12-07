@@ -31,7 +31,7 @@ import os from 'node:os';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-import { requireBetterSqlite3 } from './capabilities.mjs';
+import { requireBetterSqlite3, optionalDepMessage } from './capabilities.mjs';
 import { binaryFromEnv } from './spawn-guard.mjs';
 import { hostBasename } from './host-path.mjs';
 import { requireClosed, withProjectDbWrite } from './db-patch.mjs';
@@ -178,7 +178,7 @@ function loadPg() {
   try {
     return require('pg');
   } catch {
-    throw new Error("offline_ref Postgres path needs the optional dep 'pg'. Install: npm i pg");
+    throw new Error(optionalDepMessage('pg', 'offline_ref Postgres path'));
   }
 }
 

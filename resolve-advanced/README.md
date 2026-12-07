@@ -242,13 +242,17 @@ status + install hints):
 | Feature | Needs | Why not bundled / Install |
 |---|---|---|
 | `audio` (split/trim/convert), conform frame ops | **ffmpeg + ffprobe on PATH** | FFmpeg binaries are **GPL** — bundling them would taint this MIT package. `brew install ffmpeg` / `apt install ffmpeg` / `choco install ffmpeg`. |
-| grading/QC catalog, `conform.verify` (frame compare) | `sharp` (optional) | native module; `npm i sharp` |
-| `pipeline` (project DB), `fairlight` live-DB path, conform lineage/reverse | `better-sqlite3` (optional) | native module; `npm i better-sqlite3`. (The `.drp`-zip Fairlight path needs none.) |
-| YAML authoring (`pipeline compile` from a YAML dir) | `js-yaml` (optional) | pure JS; `npm i js-yaml` |
+| grading/QC catalog, `conform.verify` (frame compare) | `sharp` (optional) | native module |
+| `pipeline` (project DB), `project_db`/`fairlight` live-DB paths, conform lineage/reverse | `better-sqlite3` (optional) | native module. Project.db patching also runs on Node 22.16+ through `node:sqlite`; the `.drp`-zip Fairlight path needs neither. |
+| YAML authoring (`pipeline compile` from a YAML dir) | `js-yaml` (optional) | pure JS |
+| Postgres project libraries (lineage ingest, reversed-clip, `offline_ref`) | `pg` (optional) | pure JS |
 | `editorial` AAF offline preview (`parse_interchange` format `aaf`, `list_sequences` on `.aaf`) | **Python 3 + `pyaaf2`** | AAF is binary; no trustworthy pure-JS reader. The server shells out to `aaf_probe.py` (pure-Python `aaf2`). `pip install pyaaf2`. Without it, AAF **honest-refuses** with a convert-upstream hint (EDL/OTIO/`.drt` need nothing). Live AAF import is on the Python `davinci-resolve` MCP (Resolve reads AAF natively). |
 
-Missing features fail with a clear, actionable message rather than crashing; the server logs a one-line
-"needs setup" summary to stderr at startup.
+The managed install (`davinci-resolve-mcp setup`) leaves optional dependencies out, so a native build
+failure cannot break it. A feature that needs one refuses with the exact command that installs it where
+this server loads it from, `npm install --no-save --prefix "<package dir>" "<name>@<range>"`. The
+`capabilities` tool lists the same command for each, plus `install_all_optional` for all four. The server
+logs a one-line "needs setup" summary to stderr at startup.
 
 > **Choosing binaries is the operator's job, not the caller's.** A tool call cannot name the program
 > the server runs: an argument such as `ffmpegPath`, `ffprobe`, `pgDumpPath`, `findPath` or `python`

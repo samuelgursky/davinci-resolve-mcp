@@ -1293,6 +1293,26 @@ def provision_advanced_node_deps(project_dir, dry_run=False):
     return "installed"
 
 
+def advanced_optional_summary(project_dir):
+    """One line naming the advanced features left off, and the command that adds them.
+
+    The managed install omits optional npm dependencies on purpose; this line
+    keeps that from being silent. Returns "" when nothing is missing.
+    """
+    try:
+        if str(Path(project_dir)) not in sys.path:
+            sys.path.insert(0, str(Path(project_dir)))
+        from src.utils import advanced_optional
+        info = advanced_optional.report(Path(project_dir))
+    except Exception:
+        return ""
+    if not info.get("present") or not info.get("missing"):
+        return ""
+    return (f"not installed: {', '.join(info['missing'])} "
+            f"(the advanced 'capabilities' tool says what each enables). "
+            f"To add all: {info['install_all_optional']}")
+
+
 def build_advanced_npx_entry(python_path=None):
     """Fallback advanced entry that runs from the npm package, not this tree.
 
@@ -2347,6 +2367,9 @@ def main():
         print(f"  Node deps: {green(node_deps)}")
     else:
         print(f"  Node deps: {yellow(node_deps)}")
+    optional_note = advanced_optional_summary(project_dir)
+    if optional_note:
+        print(f"  Optional:  {dim(optional_note)}")
 
     # ══════════════════════════════════════════════════════════════════════
     # STEP 4: Configure MCP Clients

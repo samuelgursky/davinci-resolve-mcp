@@ -12,13 +12,14 @@
  * scopes; this is the cheap local pre-check. LOCAL & deterministic; no Resolve.
  */
 import { createRequire } from 'node:module';
+import { optionalDepMessage } from './capabilities.mjs';
 
 const require = createRequire(import.meta.url);
 function loadSharp() {
   try {
     return require('sharp');
   } catch {
-    throw new Error("gamut-legal needs the optional dep 'sharp'. Install: npm i sharp");
+    throw new Error(optionalDepMessage('sharp', 'gamut-legal'));
   }
 }
 const pct = (n, d) => (d ? +((100 * n) / d).toFixed(3) : 0);

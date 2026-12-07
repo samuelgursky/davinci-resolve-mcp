@@ -25,7 +25,7 @@ function loadSharp() {
   try {
     return require('sharp');
   } catch {
-    throw new Error("scope-read needs the optional dep 'sharp' (frame stats). Install: npm i sharp");
+    throw new Error(optionalDepMessage('sharp', 'scope-read (frame stats)'));
   }
 }
 
@@ -73,6 +73,7 @@ function hueOf(r, g, b) {
 // Import the skin gate so the skin-line readout uses the SAME classifier as skin_match
 // (one source of truth for "what is a skin pixel").
 import { isSkin } from './skin-match.mjs';
+import { optionalDepMessage } from './capabilities.mjs';
 
 /**
  * Read raw downsampled pixels from a PNG, optionally cropped to a fractional rect.

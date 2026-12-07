@@ -22,13 +22,14 @@ import { provenanceLabel, gist } from './node-provenance.mjs';
 import { isSkin } from './skin-match.mjs';
 import { outputFileIn } from './safe-path.mjs';
 import { hostBasename } from './host-path.mjs';
+import { optionalDepMessage } from './capabilities.mjs';
 
 const require = createRequire(import.meta.url);
 function loadSharp() {
   try {
     return require('sharp');
   } catch {
-    throw new Error("match-to-reference needs the optional dep 'sharp'. Install: npm i sharp");
+    throw new Error(optionalDepMessage('sharp', 'match-to-reference'));
   }
 }
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));

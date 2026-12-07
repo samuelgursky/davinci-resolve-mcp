@@ -15,7 +15,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-import { requireBetterSqlite3 } from './capabilities.mjs';
+import { requireBetterSqlite3, optionalDepMessage } from './capabilities.mjs';
 import { hostBasename } from './host-path.mjs';
 const V = '../vendor/conform-qc';
 const parse = require(`${V}/parse/index.js`);
@@ -216,7 +216,7 @@ function loadPg() {
   try {
     return require('pg');
   } catch {
-    throw new Error("live ingest Postgres path needs the optional dep 'pg'. Install: npm i pg");
+    throw new Error(optionalDepMessage('pg', 'live ingest Postgres path'));
   }
 }
 const numOrNull = (v) => {
