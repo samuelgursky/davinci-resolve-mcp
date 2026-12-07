@@ -10787,16 +10787,28 @@ def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
         return _err("extract_frames requires 'timestamps' (a non-empty list of seconds)")
     if not shutil.which("ffmpeg"):
         return _err("ffmpeg not found on PATH")
-    out_dir = p.get("output_dir") or tempfile.mkdtemp(prefix="mcp_frames_")
+    from src.utils import output_paths as _output_paths
+
+    requested_dir = p.get("output_dir") or p.get("outputDir")
     # Each frame path is ffmpeg's bare output operand, so a directory starting
     # with "-" would make it an option (#350).
-    refused = option_like_path_error(out_dir, "output_dir")
+    refused = option_like_path_error(requested_dir, "output_dir") if requested_dir else None
     if refused:
         return _err(refused, code=OPTION_LIKE_PATH_REFUSED, category="invalid_input", retryable=False)
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-    except OSError as exc:
-        return _err(f"Could not create output_dir: {exc}")
+    if requested_dir:
+        # A caller-named directory must sit inside an output root, and the
+        # frames go into a fresh directory inside it: ffmpeg runs with -y, so
+        # writing frame_0000.jpg straight into the caller's directory would
+        # replace whatever file of that name is already there.
+        try:
+            parent = _output_paths.confine_output_path(requested_dir, field="output_dir", kind="dir")
+            out_dir = _output_paths.fresh_output_dir(parent, prefix="mcp_frames_")
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
+        except OSError as exc:
+            return _err(f"Could not create output_dir: {exc}")
+    else:
+        out_dir = tempfile.mkdtemp(prefix="mcp_frames_")
     paths, errors = [], []
     for i, ts in enumerate(timestamps):
         out_path = os.path.join(out_dir, f"frame_{i:04d}.jpg")
@@ -19840,11 +19852,19 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         report_format = p.get("format") or p.get("report_format") or "markdown"
         include_steps = _setup_bool(p.get("include_steps", p.get("includeSteps")), True)
         overwrite = _setup_bool(p.get("overwrite"), False)
+        from src.utils import output_paths as _output_paths
+
+        try:
+            report_path = _output_paths.confine_optional_output_path(
+                p.get("path") or p.get("output_path") or p.get("outputPath"),
+                field="path", overwrite=overwrite)
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
         try:
             res = _execution_trace.export_execution_report(
                 execution_id=exec_id,
                 report_format=report_format,
-                output_path=p.get("path") or p.get("output_path") or p.get("outputPath"),
+                output_path=report_path,
                 overwrite=overwrite,
                 include_steps=include_steps,
             )
@@ -20164,13 +20184,30 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
 
 
 def _v2_corrections_path_for_clip(project_root: str, clip_dir: Optional[str], clip_id: Optional[str]) -> Optional[str]:
-    """Find the corrections.json path for a clip. Returns None if clip_dir can't be resolved."""
-    if clip_dir and os.path.isabs(clip_dir):
-        return os.path.join(clip_dir, "corrections.json")
+    """Find the corrections.json path for a clip. Returns None if clip_dir can't be resolved.
+
+    A caller-named clip_dir must be one of the project's clip directories: an
+    absolute path that resolves inside <project_root>/clips, or the name of a
+    directory there. Anything else raises OutputPathRefused, because the
+    corrections file is written into it.
+    """
+    clips_root = os.path.join(project_root, "clips")
+    if clip_dir:
+        from src.utils import output_paths as _output_paths
+
+        text = str(clip_dir)
+        real_root = os.path.realpath(clips_root)
+        if "\0" in text:
+            raise _output_paths.OutputPathRefused(f"clip_dir {text!r} refused: it contains a NUL byte")
+        candidate = text if os.path.isabs(text) else os.path.join(clips_root, text)
+        real_dir = os.path.realpath(candidate)
+        if os.path.dirname(real_dir) != real_root:
+            raise _output_paths.OutputPathRefused(
+                f"clip_dir {text!r} refused: it must be a directory directly inside {real_root}")
+        return os.path.join(real_dir, "corrections.json")
     # Walk clips/ to find a directory containing analysis.json with this clip_id
     if not clip_id:
         return None
-    clips_root = os.path.join(project_root, "clips")
     if not os.path.isdir(clips_root):
         return None
     for entry in os.listdir(clips_root):
@@ -20213,12 +20250,12 @@ def _v2_read_corrections(path: str, *, strict: bool = False) -> Dict[str, Any]:
 
 
 def _v2_write_corrections(path: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    from src.utils import output_paths as _output_paths
+
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp_path = path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True, default=str)
-        os.replace(tmp_path, path)
+        with _output_paths.write_atomically(path) as staging:
+            with open(staging, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, sort_keys=True, default=str)
         return {"success": True, "path": path}
     except OSError as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -20254,7 +20291,7 @@ def _v2_update_field(project_root: str, p: Dict[str, Any], *, entity_type: str) 
 
     path = _v2_corrections_path_for_clip(project_root, clip_dir, clip_id)
     if not path:
-        return _err(f"Could not locate clip directory for clip_id={clip_id} under {project_root}/clips/. Pass clip_dir explicitly if the clip directory is non-standard.")
+        return _err(f"Could not locate clip directory for clip_id={clip_id} under {project_root}/clips/. Pass clip_dir (the name of a directory there) explicitly.")
 
     try:
         data = _v2_read_corrections(path, strict=True)
@@ -26236,16 +26273,22 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             from src.utils.analysis_memory import session_start_context
             return session_start_context(project_root)
         # V2 C4: correction tools — per-clip sidecar JSON with provenance + changelog
-        if action == "update_shot_field":
-            return _v2_update_field(project_root, p, entity_type="shot")
-        if action == "update_clip_field":
-            return _v2_update_field(project_root, p, entity_type="clip")
-        if action == "get_field_history":
-            return _v2_get_field_history(project_root, p)
-        if action == "revert_field":
-            return _v2_revert_field(project_root, p)
-        if action == "list_corrections":
-            return _v2_list_corrections(project_root, p)
+        if action in ("update_shot_field", "update_clip_field", "get_field_history",
+                      "revert_field", "list_corrections"):
+            from src.utils import output_paths as _output_paths
+
+            try:
+                if action == "update_shot_field":
+                    return _v2_update_field(project_root, p, entity_type="shot")
+                if action == "update_clip_field":
+                    return _v2_update_field(project_root, p, entity_type="clip")
+                if action == "get_field_history":
+                    return _v2_get_field_history(project_root, p)
+                if action == "revert_field":
+                    return _v2_revert_field(project_root, p)
+                return _v2_list_corrections(project_root, p)
+            except _output_paths.OutputPathRefused as exc:
+                return _output_path_refused(exc)
         # C1 — DB-canonical analysis store (Phase A).
         if action == "db_status":
             from src.utils import analysis_store
@@ -33618,7 +33661,13 @@ def _fusion_group_settings_splice_inputs(p: Dict[str, Any]) -> Dict[str, Any]:
         return _err(f"template_path not found: {template_path}")
     dest_path = p.get("dest_path")
     if dest_path:
-        dest_path = os.path.abspath(str(dest_path))
+        from src.utils import output_paths as _output_paths
+
+        try:
+            dest_path = _output_paths.confine_output_path(
+                str(dest_path), field="dest_path", overwrite=_coerce_bool(p.get("overwrite"), False))
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
     else:
         root, ext = os.path.splitext(source_path)
         dest_path = f"{root}.patched{ext or '.setting'}"
@@ -34739,7 +34788,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       bulk_set_inputs(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, value
       bulk_set_expressions(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, expression
       group_settings_export(group_name, path, include_advisory?) -> {path, published_inputs, input_count}
-      group_settings_splice_inputs(source_path, template_path, dest_path?, source_group_name?, template_group_name?) -> {dest_path, summary}
+      group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?) -> {dest_path, summary}
         Replace a source .setting's `Inputs = ordered() { ... }` block with the matching block from template_path.
         Both files are read; neither GroupOperator is loaded into Resolve. Inner tools and outer structure are preserved.
       group_settings_load(group_name, settings_path, backup_path?, undo_name?) -> {settings_path, backup_path}

@@ -702,8 +702,11 @@ def export_execution_report(
         payload = json.dumps(rendered, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     else:
         payload = str(rendered)
-    with open(real_path, "w", encoding="utf-8") as fh:
-        fh.write(payload)
+    from src.utils.output_paths import write_atomically
+
+    with write_atomically(real_path) as staging:
+        with open(staging, "w", encoding="utf-8") as fh:
+            fh.write(payload)
 
     return {
         "success": True,

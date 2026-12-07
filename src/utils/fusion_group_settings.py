@@ -303,20 +303,15 @@ def splice_inputs_block(
     _, _, new_inner = _group_inputs_span(new_content, group_name=source_group_name)
     after_inputs = parse_instance_input_block(new_inner)
 
-    os.makedirs(os.path.dirname(os.path.abspath(dest_path)) or ".", exist_ok=True)
-    # Atomic write (temp + os.replace): a crash mid-write must not truncate the
-    # Fusion .setting file and leave the GroupOperator config uneditable (PS5).
-    tmp_path = f"{dest_path}.tmp-{os.getpid()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+    # Atomic write: a crash mid-write must not truncate the Fusion .setting
+    # file and leave the GroupOperator config uneditable (PS5). The staging
+    # file is created exclusively, so a planted file or link at a predictable
+    # temp name cannot redirect the write.
+    from src.utils.output_paths import write_atomically
+
+    with write_atomically(os.path.abspath(dest_path)) as staging:
+        with open(staging, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(new_content)
-        os.replace(tmp_path, dest_path)
-    finally:
-        if os.path.isfile(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
     return {
         "source_path": os.path.abspath(source_path),

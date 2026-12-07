@@ -327,7 +327,8 @@ Example trace shape returned by `resolve_control(action="get_execution_trace")`:
   Writes a Markdown or JSON audit report for a trace. The default destination is
   `logs/execution-reports/<execution_id>.md`; pass `format: "json"` for
   structured output, `include_steps: false` for a shorter summary, or
-  `overwrite: true` to replace an existing report.
+  `overwrite: true` to replace an existing report. A caller-named `path` must
+  be inside an output root (see "Where tools may write").
 - **`clear_executions(dry_run?)`**: Clears the in-memory execution trace buffer.
 - **`inspect_operation(tool?, target_action?, target_params?)`**: Evaluates operation risk
   level (`low`, `medium`, `high`, `critical`), destructive potential, confirmation
@@ -887,14 +888,19 @@ does not complete a failed live operation — the timeline is not in a project u
 imported. See `docs/kernels/timeline-conform-interchange-kernel.md`.
 
 **Where tools may write** — a caller-named output path on `timeline.author_offline`
-(`output_path`), `media_analysis.mix_plan` (`output_path`) and
-`media_analysis.grade_loop` (`output_dir`) must be absolute and resolve inside an output
-root. By default the roots are the system temp directory, `/tmp`, and the `outputs`
+(`output_path`), `media_analysis.mix_plan` (`output_path`), `media_analysis.grade_loop`
+(`output_dir`), `media_pool_item.extract_frames` (`output_dir`),
+`resolve_control.export_execution_report` (`path`) and
+`fusion_comp.group_settings_splice_inputs` (`dest_path`) must be absolute and resolve
+inside an output root. By default the roots are the system temp directory, `/tmp`, and the `outputs`
 folder in the analysis root (not the analysis root itself). `DAVINCI_RESOLVE_MCP_OUTPUT_DIR`
 (path-separator delimited) replaces them. Symlink escapes are refused. An existing file
 is replaced only with `overwrite=true`, and never if it has a second hard link. Files are
-written beside the destination and moved into place. `grade_loop` writes into a new
-subfolder of `output_dir`. Leaving the path out keeps the default location. A refusal is
+written beside the destination and moved into place. `grade_loop` and `extract_frames`
+write into a new subfolder of `output_dir`. The correction actions
+(`update_shot_field`, `update_clip_field`, `get_field_history`, `revert_field`,
+`list_corrections`) take a `clip_dir` only if it is a directory directly inside the
+project's `clips/` folder, given as a path or by name. Leaving the path out keeps the default location. A refusal is
 `OUTPUT_PATH_REFUSED`.
 
 **Offline audio and image QC on `media_analysis`** — no Resolve connection required:
@@ -2266,7 +2272,7 @@ Key actions:
   `input_name`, `expression`
 - `group_settings_export(group_name, path, include_advisory?)` — write a
   `GroupOperator` to disk and return a parsed published-input summary
-- `group_settings_splice_inputs(source_path, template_path, dest_path?, source_group_name?, template_group_name?)` —
+- `group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?)` —
   replace one `.setting` file's `Inputs = ordered() { ... }` block with the
   matching block from another, preserving inner tools and outer structure;
   balanced-brace parser handles nested `UserControls`
