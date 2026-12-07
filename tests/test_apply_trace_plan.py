@@ -205,6 +205,76 @@ class ApplyTracePlanTest(unittest.TestCase):
         self.assertEqual(self.resolve.opened, ["color", "edit"])
         self.assertEqual(second["page"], {"before": "edit", "switched": True, "restored": True})
 
+    def test_refused_add_version_leaves_the_grade_untouched(self):
+        # The caller named a version to protect the current grade. If Resolve
+        # refuses to create it, applying the DRX would replace that grade.
+        self.a.AddVersion = lambda name, vtype: False
+        compound._confirm_token_required = lambda: False
+        path = self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a), _match(1, "SHOT_B", 86448, 24, self.drx_b)])
+        out = compound._apply_trace_plan({"plan_path": path, "version_name": "traced v07"})
+        self.assertEqual(self.a.graph.calls, [], "DRX applied over the grade the caller asked to keep")
+        self.assertEqual(self.b.graph.calls, [(self.drx_b, 0)])
+        self.assertFalse(out["success"])
+        self.assertEqual(out["failed"][0]["target"]["name"], "SHOT_A")
+        self.assertIn("version_not_created", out["failed"][0]["error"])
+
+    def test_wrong_active_version_after_add_leaves_the_grade_untouched(self):
+        self.a.GetCurrentVersion = lambda: {"versionName": "Version 1", "versionType": 0}
+        compound._confirm_token_required = lambda: False
+        path = self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a)])
+        out = compound._apply_trace_plan({"plan_path": path, "version_name": "traced v07"})
+        self.assertEqual(self.a.graph.calls, [])
+        self.assertEqual(out["failed"][0]["reason"], "version_not_active")
+        self.assertIn("DRX not applied", out["failed"][0]["error"])
+        self.assertEqual(out["failed"][0]["active_version"], "Version 1")
+
+    def test_matching_active_version_applies(self):
+        self.a.GetCurrentVersion = lambda: {"versionName": "traced v07", "versionType": 0}
+        compound._confirm_token_required = lambda: False
+        path = self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a)])
+        out = compound._apply_trace_plan({"plan_path": path, "version_name": "traced v07"})
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.a.graph.calls, [(self.drx_a, 0)])
+
+    def test_without_version_name_add_version_is_not_consulted(self):
+        self.a.AddVersion = lambda name, vtype: False
+        compound._confirm_token_required = lambda: False
+        path = self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a)])
+        out = compound._apply_trace_plan({"plan_path": path})
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.a.graph.calls, [(self.drx_a, 0)])
+
+    def test_rerun_with_existing_active_version_applies(self):
+        # A retry after a partial batch: the version exists and is active, so
+        # AddVersion refuses the duplicate name but the apply belongs there.
+        self.a.AddVersion = lambda name, vtype: False
+        self.a.GetCurrentVersion = lambda: {"versionName": "traced v07", "versionType": 0}
+        compound._confirm_token_required = lambda: False
+        path = self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a)])
+        out = compound._apply_trace_plan({"plan_path": path, "version_name": "traced v07"})
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.a.graph.calls, [(self.drx_a, 0)])
+        self.assertTrue(out["applied"]["rows"][0]["version_reused"])
+
+    def test_numeric_version_name_matches_its_string_readback(self):
+        self.a.GetCurrentVersion = lambda: {"versionName": "7", "versionType": 0}
+        compound._confirm_token_required = lambda: False
+        path = self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a)])
+        out = compound._apply_trace_plan({"plan_path": path, "version_name": 7})
+        self.assertTrue(out["success"], out)
+
+    def test_version_failures_carry_a_reason_and_counts_and_restore_the_page(self):
+        self.a.AddVersion = lambda name, vtype: False
+        self.b.AddVersion = lambda name, vtype: False
+        compound._confirm_token_required = lambda: False
+        path = self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a), _match(1, "SHOT_B", 86448, 24, self.drx_b)])
+        out = compound._apply_trace_plan({"plan_path": path, "version_name": "traced v07"})
+        self.assertEqual([r["reason"] for r in out["failed"]], ["version_not_created"] * 2)
+        self.assertEqual(out["summary"]["applied"], 0)
+        self.assertEqual(out["summary"]["failed"], 2)
+        self.assertEqual(out["page"], {"before": "edit", "switched": True, "restored": True})
+        self.assertFalse(out["failed"][0]["version_verified"])
+
     def test_already_on_color_page_does_not_switch(self):
         self.resolve.page = "color"
         compound._confirm_token_required = lambda: False

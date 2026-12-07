@@ -31503,6 +31503,20 @@ def _trace_compact(rows: List[Dict[str, Any]], max_rows: int) -> Dict[str, Any]:
     return {"count": len(rows), "truncated": len(rows) > max_rows, "rows": rows[:max_rows]}
 
 
+def _trace_active_version_name(item: Any) -> Optional[str]:
+    """The item's active grade version name, or None when it cannot be read."""
+    try:
+        current = item.GetCurrentVersion()
+    except Exception:
+        return None
+    if isinstance(current, dict):
+        for key in ("versionName", "VersionName", "name"):
+            name = current.get(key)
+            if name is not None:
+                return str(name)
+    return None
+
+
 def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
     if p.get("report_path"):
         problem = _trace_report_path_problem(p.get("report_path"))
@@ -31620,8 +31634,37 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 if version_name:
                     # AddVersion switches the item to the NEW version, so the apply
-                    # lands there and the previous version stays intact.
+                    # lands there and the previous version stays intact. If that did
+                    # not happen, the apply would replace the very grade the caller
+                    # asked to keep, so this clip stops before ApplyGradeFromDRX.
+                    wanted = str(version_name).strip()
+                    rec["active_version_before"] = _trace_active_version_name(item)
                     rec["version_added"] = bool(item.AddVersion(version_name, 0))
+                    active = _trace_active_version_name(item)
+                    rec["version_verified"] = active is not None
+                    if not rec["version_added"]:
+                        if active is not None and active.strip() == wanted:
+                            # A re-run: the version already exists and is active,
+                            # which is exactly where the apply should land.
+                            rec["version_reused"] = True
+                        else:
+                            rec["reason"] = "version_not_created"
+                            rec["error"] = (
+                                f"version_not_created: AddVersion({version_name!r}) returned False "
+                                "(a version of that name may already exist without being active); "
+                                "DRX not applied, the active grade was not touched")
+                            rec["status"] = "failed"
+                            failed.append(rec)
+                            continue
+                    elif active is not None and active.strip() != wanted:
+                        rec["reason"] = "version_not_active"
+                        rec["error"] = (
+                            f"version_not_active: AddVersion({version_name!r}) returned True but the "
+                            f"active version is {active!r}; DRX not applied")
+                        rec["active_version"] = active
+                        rec["status"] = "failed"
+                        failed.append(rec)
+                        continue
                 graph = item.GetNodeGraph()
                 if not _has_method(graph, "ApplyGradeFromDRX"):
                     rec["error"] = "item graph does not expose ApplyGradeFromDRX"
