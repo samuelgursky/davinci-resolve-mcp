@@ -50,8 +50,9 @@ results exactly; see [Resolve 21.1 transcription and type reads](resolve211-tran
 
 The 34th compound tool is `timeline_versioning` (C6) — an MCP-level workflow
 tool, not a wrapper around a Resolve API method. It surfaces the
-version-on-mutate hook that auto-archives the working timeline before any
-destructive op, plus rollback and brain-edit history. See [SKILL.md](../SKILL.md)
+version-on-mutate hook that archives the current timeline before a destructive
+timeline op (actions that build a new timeline skip it), plus rollback and
+brain-edit history. See [SKILL.md](../SKILL.md)
 for usage.
 
 Workflow helpers can go beyond one-to-one API method coverage while still using

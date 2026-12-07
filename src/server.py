@@ -417,7 +417,23 @@ mcp.tool = _tool_with_default_annotations
 @mcp.prompt()
 def davinci_resolve_workflow() -> str:
     """Recommended agent workflow for this DaVinci Resolve MCP server."""
-    return """Use this DaVinci Resolve MCP server as a guarded post-production control surface.
+    return _WORKFLOW_PROMPT_TEMPLATE.format(**_workflow_prompt_facts())
+
+
+def _workflow_prompt_facts() -> Dict[str, str]:
+    """Lists in the workflow prompt, read from the code that enforces them."""
+    def tick(names):
+        return ", ".join(f"`{n}`" for n in names)
+    strict = sorted(f"{t}.{a}" for t, a in _destructive_hook.STRICT_DEFAULT_ACTIONS)
+    strict.append("timeline.delete_clips(ripple=True)")
+    return {
+        "non_mutating": tick(sorted(f"{t}.{a}" for t, a in _destructive_hook.NON_MUTATING_TIMELINE_ACTIONS)),
+        "metrics": tick(sorted(_brain_edits.METRIC_CAPTURERS)),
+        "strict": tick(strict),
+    }
+
+
+_WORKFLOW_PROMPT_TEMPLATE = """Use this DaVinci Resolve MCP server as a guarded post-production control surface.
 
 Core pattern:
 - Prefer the 37 compound tools and their action names over raw scripting.
@@ -444,10 +460,10 @@ High-value workflows:
 - Extension authoring: use script_plugin.extension_boundary_report and safe_install_extension/safe_remove_extension. Respect refresh/restart requirements.
 
 Editorial improvements + versioning (C6 — always on for destructive timeline ops):
-- Every destructive timeline op (compound, captions, ripple delete, gap close, retime, marker batch, take swap, color grade, etc.) auto-archives the working timeline to the `Archive` bin BEFORE the mutation runs. You don't need to call archive yourself.
+- A destructive timeline op (compound, captions, ripple delete, gap close, retime, marker batch, take swap, color grade, etc.) archives the CURRENT timeline to the `Archive` bin BEFORE the mutation runs. You don't need to call archive yourself. Actions that build a new timeline and leave the current one unchanged ({non_mutating}) and plan-only dry runs skip the archive. The response's `_versioning` block says what happened: `archived`, and when it is false, `skipped_reason` and `archive_error`. If the archive fails, non-strict actions still run and say so; nothing runs while the current timeline is an `_archived_vNN` copy.
 - For multi-step editorial operations, call `timeline_versioning(action="begin_run", label="<short description>", initiator="brain.chat")` first. Every subsequent destructive call within that run will reuse the same `analysis_run_id` and produce ONE archived predecessor, not N. Pair with `timeline_versioning(action="end_run")` to write a cumulative per-metric summary.
-- When you're making a deliberate edit you can measure, pass `metric`, `direction`, and `rationale` in the action params. The hook captures the live `before_value` and `after_value` from the timeline and writes a `brain_edits` row with the delta — that's the measurement substrate for tuning. Supported metrics: `duration_seconds`, `avg_performance_score`, `clip_count`, `gap_count`, `total_gap_seconds`, `redundancy_score`. `direction` is `increase` | `decrease` | `target_value`.
-- For catastrophic ops (`timeline.delete_timelines`, `timeline.delete_track`, `timeline.delete_clips(ripple=True)`), strict mode is on by default — the call REFUSES to run if the pre-mutation archive can't be created. Pass `strict=true` on any destructive op to opt in to the same protection.
+- When you're making a deliberate edit you can measure, pass `metric`, `direction`, and `rationale` in the action params. The hook captures the live `before_value` and `after_value` from the timeline and writes a `brain_edits` row with the delta — that's the measurement substrate for tuning. Metrics captured live: {metrics}. Any other metric name is recorded without before/after values. `direction` is `increase` | `decrease` | `target_value`.
+- Strict actions REFUSE to run if the pre-mutation archive can't be created: {strict}. Pass `strict=true` on any destructive op to opt in to the same protection. `media_pool.delete_timelines` is confirm-token gated but not strict.
 - Read-only inspection (list, get_current, get_property, etc.) bypasses versioning entirely — no setup needed.
 - Inspect history via `timeline_versioning(action="get_history", timeline_name=…)`, `list_versions`, `diff_versions(from_version, to_version)`, or `list_runs`. Roll back via `timeline_versioning(action="rollback", timeline_name=…, version=…)`.
 
@@ -26943,8 +26959,10 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
 def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Timeline version-on-mutate, archive, rollback, and brain-edit history (C6).
 
-    Every destructive timeline op auto-archives the working timeline to the Archive
-    bin under an analysis_run_id; these actions let you inspect and control that.
+    A destructive timeline op archives the current timeline to the Archive bin
+    under an analysis_run_id before it runs (actions that build a new timeline
+    skip it, and `_versioning` on each response says what happened); these
+    actions let you inspect and control that history.
 
     Actions:
       begin_run(label?, initiator?, analysis_run_id?) -> {success, analysis_run_id, label, initiator, started_at}
@@ -27480,8 +27498,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     - plan_swap(track_index?, timeline_start_frame | item_name, kind?, limit?)
       — alternates for one timeline item via the similarity index.
     - execute_swap(plan_id, alternate_index, confirm_token?) — replaces the
-      item in place (lift + positioned append, same slot) on the current
-      timeline (version-archived first).
+      item in place (lift + positioned append, same slot) on the plan's
+      timeline. The timeline current at confirm time is archived first, so make
+      the plan's timeline current before confirming.
     - list_plans(limit?) / get_plan(plan_id)
     """
     p = _params(params)
@@ -28418,7 +28437,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                     "operation": "edit_engine.execute_swap",
                     "warning": (
                         "Replaces one timeline item in place (lift + positioned append). "
-                        "A timeline version is archived first."
+                        "The timeline that is current when you confirm is archived first, then "
+                        "the plan's timeline is made current and edited: make the plan's "
+                        "timeline current before confirming, or the archive will not cover it."
                     ),
                     "timeline_name": plan.get("timeline_name"),
                     "slot": [item_block.get("timeline_start_frame"), item_block.get("timeline_end_frame")],

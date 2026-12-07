@@ -1376,10 +1376,14 @@ tighten, swap.
 Every loop is plan → confirm → execute. plan_* actions are dry-run by
 construction: they query the DB-canonical analysis store and return a
 per-decision rationale plus a stored `plan_id` (plans persist under
-`memory/edit_plans/` with a content fingerprint, so a stale plan cannot run
-against a changed project). execute_* actions require a `confirm_token`, run
-under the version-on-mutate hook, and return before/after duration and
-clip-count readback plus `brain_edits` rationale rows.
+`memory/edit_plans/` with a content fingerprint, which proves the plan file
+was not altered; it does not detect a project changed since planning).
+execute_* actions require a `confirm_token` and return before/after duration
+and clip-count readback plus `brain_edits` rationale rows. execute_selects,
+execute_tighten and execute_silence_ripple build a NEW timeline and archive
+nothing; execute_swap edits the plan's timeline in place and archives the
+timeline that is current at confirm time, so make the plan's timeline current
+first.
 
 - `plan_selects(min_select_potential?, max_duration_seconds?, max_shots?,
   timeline_name?, analysis_root?)` — ranks shots by deep-tier
@@ -1614,10 +1618,14 @@ through chat with the confirm-token gate.
 
 **`timeline_versioning`** — Version-on-mutate, archive, rollback, brain-edit history (C6).
 
-Every destructive timeline op (compound, captions, ripple delete, gap close,
-retime, marker batch, track add/delete, take swaps, color grade, etc.) auto-
-archives the working timeline to the `Archive` bin under an `analysis_run_id`
-before the mutation runs. This tool surfaces and controls that history.
+A destructive timeline op (compound, captions, ripple delete, gap close,
+retime, marker batch, track add/delete, take swaps, color grade, etc.) archives
+the current timeline to the `Archive` bin under an `analysis_run_id` before the
+mutation runs. Actions that build a new timeline and leave the current one
+unchanged (`timeline.duplicate`, `edit_engine` execute_selects /
+execute_tighten / execute_silence_ripple) and plan-only dry runs skip the
+archive; each response's `_versioning` block says whether a version was made.
+This tool surfaces and controls that history.
 
 Key actions:
 - `begin_run(label?, initiator?, analysis_run_id?)` — open a multi-step run.
@@ -1660,10 +1668,14 @@ Key actions:
 - `registry()` — cross-project brain-edits registry that lives at the analysis
   base root (one level above each project_root). Mirrors `analysis_registry.json`.
 
-**Strict mode** — `timeline.delete_timelines`, `timeline.delete_track`, and
+**Strict mode** — `timeline.delete_track` and
 `timeline.delete_clips(ripple=True)` REFUSE to run when the pre-mutation
 archive can't be created. Pass `strict=true` on any destructive op to opt in.
 This prevents catastrophic ops from proceeding when versioning is broken.
+`media_pool.delete_timelines` is confirm-token gated but not strict. Other
+destructive ops still run when the archive fails, and their `_versioning`
+block says `archived: false` with `archive_error`. No destructive timeline op
+runs while the current timeline is an `_archived_vNN` copy.
 
 **Action filtering** — `timeline_item.set_property(key='Notes')` and
 `timeline.set_clip_property(key='Notes'|'Comments')` bypass versioning because
@@ -1744,8 +1756,9 @@ the live timeline (using the metric vocabulary in `brain_edits.py`) and writes
 them to the `brain_edits` row. Without these, the edit is still logged but with
 null metric — gives history without requiring deliberate intent.
 
-Supported metrics: `duration_seconds`, `avg_performance_score`, `clip_count`,
-`gap_count`, `total_gap_seconds`, `redundancy_score`.
+Metrics captured live (`METRIC_CAPTURERS` in `brain_edits.py`):
+`clip_count`, `duration_seconds`, `gap_count`, `total_gap_seconds`. Any other
+metric name is recorded with null before/after values.
 
 **`timeline`** — Timeline operations: tracks, clips, import/export, generators.
 

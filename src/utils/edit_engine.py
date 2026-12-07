@@ -7,8 +7,10 @@ server.py behind the confirm-token gate and the destructive hook, which
 supplies versioning + brain_edits for free.
 
 Plans persist under ``memory/edit_plans/<plan_id>.json`` with a content
-fingerprint; execution revalidates the fingerprint so a stale plan cannot
-run against a changed project.
+fingerprint. Execution revalidates it, which proves the plan file was not
+altered after it was saved. It does NOT prove the project is unchanged since
+planning: a plan can still run against a timeline that was edited after it
+was made.
 
 Loops:
 - E1 selects  — rank shots by select potential / best moments (deep-tier
