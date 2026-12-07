@@ -278,4 +278,8 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
         "sync_marker_custom_data", "clear_annotations_by_scope", "export_review_report",
         "annotation_boundary_report",
     ],
+    'timeline_versioning': [
+        "begin_run", "end_run", "list_runs", "archive_current", "list_versions", "diff_versions",
+        "diff_timelines", "get_history", "rollback", "prune", "registry", "media_pool_changes",
+    ],
 }

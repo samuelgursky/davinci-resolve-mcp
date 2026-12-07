@@ -27112,7 +27112,9 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
                 limit=_safe_int(p.get("limit"), 50, minimum=1, maximum=1000),
             ),
         }
-    return _err(f"Unknown action: {action}")
+    return _unknown(action, ["begin_run", "end_run", "list_runs", "archive_current",
+                             "list_versions", "diff_versions", "diff_timelines", "get_history",
+                             "rollback", "prune", "registry", "media_pool_changes"])
 
 
 def _edit_engine_collect_items(tl, *, track_index: Optional[int] = None) -> List[Dict[str, Any]]:

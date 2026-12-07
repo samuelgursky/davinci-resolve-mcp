@@ -44,7 +44,21 @@ class ToolActionIndexTest(unittest.TestCase):
                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                  and any(ast.unparse(d).startswith("mcp.tool") for d in node.decorator_list)]
         without = sorted(set(tools) - set(tool_action_index.TOOL_ACTIONS))
-        self.assertEqual(without, ["timeline_versioning"])
+        self.assertEqual(without, [])
+
+    def test_timeline_versioning_list_matches_its_dispatch(self):
+        # Its list is written out by hand in the _unknown call; hold it to the
+        # `action == "..."` branches so a new action cannot go unadvertised.
+        tree = ast.parse(generator.SERVER.read_text(encoding="utf-8"))
+        fn = next(node for node in tree.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "timeline_versioning")
+        dispatched = sorted({
+            node.comparators[0].value for node in ast.walk(fn)
+            if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name)
+            and node.left.id == "action" and isinstance(node.ops[0], ast.Eq)
+            and isinstance(node.comparators[0], ast.Constant)
+        })
+        self.assertEqual(sorted(tool_action_index.TOOL_ACTIONS["timeline_versioning"]), dispatched)
 
     def test_lists_have_no_repeats_and_no_blanks(self):
         for tool, actions in tool_action_index.TOOL_ACTIONS.items():
@@ -86,8 +100,12 @@ class AdvertisedSchemaTest(unittest.TestCase):
                 self.assertIn({"type": "string"}, branches,
                               "a bare enum would have a wrong name rejected before the server could answer")
 
-    def test_a_tool_without_a_list_keeps_a_plain_string(self):
-        self.assertEqual(self.tools["timeline_versioning"].inputSchema["properties"]["action"]["type"], "string")
+    def test_every_tool_advertises_its_actions(self):
+        self.assertEqual(sorted(self.tools), sorted(tool_action_index.TOOL_ACTIONS))
+        for name, tool in self.tools.items():
+            with self.subTest(tool=name):
+                branches = tool.inputSchema["properties"]["action"].get("anyOf") or []
+                self.assertTrue([b for b in branches if "enum" in b], f"{name} advertises no action enum")
 
     def test_a_client_that_validates_first_still_sends_a_wrong_action(self):
         # The server never validates a call against this schema, so calling the
