@@ -2,6 +2,23 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.12 — `timeline_versioning` lists its actions in its schema
+
+### Fixed
+
+- **`timeline_versioning` now advertises its actions.** Every compound tool lists its valid actions as an enum in its `tools/list` schema, so a client can show them and an agent can pick one without guessing. `timeline_versioning` was the exception: it ended in a bare "Unknown action" error, which the generator that builds those lists can't read. Its schema took any string, and a wrong action got no hint. It now lists its twelve actions and names them when it gets a wrong one.
+- All 37 tools now advertise their actions.
+
+### Validation
+
+- `tests/test_tool_action_index.py`:
+  - every tool in `tools/list` advertises an enum;
+  - no decorated tool is missing from the index;
+  - `timeline_versioning`'s list equals the actions its code dispatches, so a new action cannot go unadvertised.
+
+  All three fail on v5.14.11.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.11 — Every action the server tells you to call exists
 
 ### Fixed
