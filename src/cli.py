@@ -102,7 +102,6 @@ class ToolSpec:
     is_async: bool = False
 
 
-SCHEMA_CACHE_PATH = Path(__file__).resolve().parent / "utils" / "cli_schema_cache.json"
 _CONVENTION_HINTS = ("0-based", "1-based", "track_index", "item_index", "confirm_token", "never modify")
 
 
@@ -211,69 +210,6 @@ def build_registry() -> Dict[str, ToolSpec]:
             is_async=inspect.iscoroutinefunction(tool_obj.fn),
         )
     return registry
-
-
-def _registry_to_cache_dict(registry: Dict[str, ToolSpec]) -> Dict[str, Any]:
-    """Serialize registry metadata for fast startup without importing src.server."""
-    tools_obj: Dict[str, Any] = {}
-    for name, spec in sorted(registry.items()):
-        tools_obj[name] = {
-            "summary": spec.summary,
-            "conventions": list(spec.conventions),
-            "actions": {
-                a_name: {
-                    "required": list(a.required),
-                    "optional": list(a.optional),
-                    "returns": a.returns,
-                    "note": a.note,
-                }
-                for a_name, a in sorted(spec.actions.items())
-            },
-        }
-    return {"version": _read_package_version(), "tools": tools_obj}
-
-
-def write_schema_cache(
-    registry: Optional[Dict[str, ToolSpec]] = None,
-    cache_path: Optional[Path] = None,
-) -> Path:
-    """Write lightweight CLI schema cache to disk."""
-    reg = registry if registry is not None else build_registry()
-    payload = _registry_to_cache_dict(reg)
-    target = cache_path or SCHEMA_CACHE_PATH
-    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return target
-
-
-def build_metadata_registry(*, use_cache: bool = True) -> Dict[str, ToolSpec]:
-    """Load tool metadata from cache when fresh, falling back to build_registry()."""
-    if use_cache and SCHEMA_CACHE_PATH.exists():
-        try:
-            cached = json.loads(SCHEMA_CACHE_PATH.read_text(encoding="utf-8"))
-            if cached.get("version") == _read_package_version() and isinstance(cached.get("tools"), dict):
-                reg: Dict[str, ToolSpec] = {}
-                for t_name, t_data in cached["tools"].items():
-                    actions = {
-                        a_name: ActionSpec(
-                            name=a_name,
-                            required=tuple(a_info.get("required") or ()),
-                            optional=tuple(a_info.get("optional") or ()),
-                            returns=str(a_info.get("returns") or ""),
-                            note=str(a_info.get("note") or ""),
-                        )
-                        for a_name, a_info in (t_data.get("actions") or {}).items()
-                    }
-                    reg[t_name] = ToolSpec(
-                        name=t_name,
-                        summary=str(t_data.get("summary") or ""),
-                        actions=actions,
-                        conventions=tuple(t_data.get("conventions") or ()),
-                    )
-                if reg:
-                    return reg
-        except Exception:
-            pass
-    return build_registry()
 
 
 def build_openapi_spec(registry: Dict[str, ToolSpec]) -> Dict[str, Any]:
@@ -665,14 +601,13 @@ def _root_help() -> str:
         "  davinci-resolve-cli doctor [--json]\n"
         "  davinci-resolve-cli inspect [--json]\n"
         "  davinci-resolve-cli capabilities [--json]\n"
-        "  davinci-resolve-cli refresh-schema [--json]\n"
         "  davinci-resolve-cli <tool> --help\n"
         "  davinci-resolve-cli <tool> <action> --describe\n"
         "  davinci-resolve-cli <tool> <action> [--flag value ...] [--params JSON|-] [--fields a,b] [--limit N] [--offset N] [--pick path] [--if-not-exists] [--dry-run] [--yes] [--json]\n"
         "  davinci-resolve-cli batch [--file PATH | --stdin] [--snapshot] [--continue-on-error] [--dry-run] [--yes]\n"
         "  davinci-resolve-cli for-each <tool> <action> [--track-type video|audio|subtitle] [--track-index N] [--from-item N] [--to-item N] [--snapshot] [--continue-on-error] [--dry-run] [--yes]\n"
         "  davinci-resolve-cli ai-status [--job reframe|transcribe|subtitles|scene_cuts|slate|quick_export|all] [--watch] [--interval SEC] [--timeout SEC] [--json]\n"
-        "  davinci-resolve-cli api <call|methods> <object> [method] [--args JSON] [--dry-run] [--yes]\n"
+        "  davinci-resolve-cli api methods <object> [--pattern REGEX]   (read-only listing)\n"
         "  davinci-resolve-cli openapi [--out FILE]\n\n"
         "Shortcuts:\n"
         f"{alias_lines}\n\n"
@@ -1120,7 +1055,6 @@ def _cmd_doctor(json_mode: bool) -> int:
     """Inspect local Resolve runtime, Python environment, and companion video editing tools."""
     checks: Dict[str, Any] = {
         "python": sys.version.split()[0],
-        "schema_cache": SCHEMA_CACHE_PATH.exists(),
         "binaries": {
             name: shutil.which(name)
             for name in ("ffmpeg", "ffprobe", "node")
@@ -1619,7 +1553,6 @@ def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: boo
     )
 
 
-_DESTRUCTIVE_API_PREFIXES = ("Delete", "Remove", "Reset", "Quit", "Close", "Stop")
 _SUPPORTED_API_OBJECTS = (
     "resolve",
     "project_manager",
@@ -1680,31 +1613,56 @@ def _resolve_live_api_object(
 
 
 def _cmd_api(args: List[str], json_mode: bool) -> int:
-    """Version-safe direct bridge to Resolve scripting API methods (including 21.1/21.2.1 additions)."""
+    """List the methods a live Resolve object has on the connected build. Read-only.
+
+    There is deliberately no way to CALL one from here. Every operation this
+    project performs is a typed tool action, because that is what safe mode, the
+    confirmation gates, the audit log and output-path confinement are attached
+    to. A generic "call this method with these arguments" goes around all of
+    them and cannot be risk-rated at all. A Resolve method with no tool action
+    is a missing action: open an issue or a PR for it.
+    """
+    help_text = (
+        "Usage:\n"
+        "  davinci-resolve-cli api methods <object> [--pattern REGEX] "
+        "[--track-type video] [--track-index 1] [--item-index 0] [--json]\n"
+        f"Objects: {', '.join(_SUPPORTED_API_OBJECTS)}\n"
+        "Lists what the connected Resolve build exposes. It does not call anything:\n"
+        "use a tool action (davinci-resolve-cli search <query>) to do work.\n"
+    )
     if not args or args[0] in ("-h", "--help"):
-        help_text = (
-            "Usage:\n"
-            "  davinci-resolve-cli api methods <object> [--pattern REGEX] [--json]\n"
-            "  davinci-resolve-cli api call <object> <method> [--args JSON_ARRAY] "
-            "[--track-type video] [--track-index 1] [--item-index 0] [--dry-run] [--yes] [--json]\n"
-            f"Objects: {', '.join(_SUPPORTED_API_OBJECTS)}\n"
-        )
         if json_mode:
             return _emit(_envelope(ok=True, tool="api", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
         sys.stdout.write(help_text)
         return EXIT_OK
 
     subcmd = args[0]
-    if subcmd not in ("methods", "call"):
+    if subcmd == "call":
         return _emit(
-            _envelope(ok=False, tool="api", error=f"Unknown api subcommand {subcmd!r}. Use 'methods' or 'call'."),
+            _envelope(
+                ok=False,
+                tool="api",
+                error={
+                    "code": "RAW_API_CALL_NOT_OFFERED",
+                    "message": (
+                        "This CLI does not call Resolve API methods directly: a raw call would skip safe mode, "
+                        "the confirmation gates, the audit log and output-path confinement. Use a tool action."
+                    ),
+                },
+                next_actions=["davinci-resolve-cli search <query> --json", "davinci-resolve-cli tools --json"],
+            ),
             json_mode=json_mode,
             exit_code=EXIT_USAGE,
         )
-
-    if len(args) < 2 or (subcmd == "call" and len(args) < 3):
+    if subcmd != "methods":
         return _emit(
-            _envelope(ok=False, tool="api", error="Missing <object> or <method>. Run 'davinci-resolve-cli api --help'."),
+            _envelope(ok=False, tool="api", error=f"Unknown api subcommand {subcmd!r}. Use 'methods'."),
+            json_mode=json_mode,
+            exit_code=EXIT_USAGE,
+        )
+    if len(args) < 2:
+        return _emit(
+            _envelope(ok=False, tool="api", error="Missing <object>. Run 'davinci-resolve-cli api --help'."),
             json_mode=json_mode,
             exit_code=EXIT_USAGE,
         )
@@ -1721,68 +1679,36 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
             exit_code=EXIT_USAGE,
         )
 
-    method_name = args[2] if subcmd == "call" else None
-    tail = args[3:] if subcmd == "call" else args[2:]
-
     pattern: Optional[str] = None
-    call_args: List[Any] = []
     track_type = "video"
     track_index = 1
     item_index = 0
-    dry_run = False
-    yes = False
-
-    i = 0
-    while i < len(tail):
-        tok = tail[i]
-        if tok == "--pattern" or tok.startswith("--pattern="):
-            pattern = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--pattern")
-            if "=" not in tok:
-                i += 1
-        elif tok == "--args" or tok.startswith("--args="):
-            raw_a = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--args")
-            if "=" not in tok:
-                i += 1
-            decoded = json.loads(raw_a)
-            if not isinstance(decoded, list):
-                return _emit(_envelope(ok=False, tool="api", error="--args must be a JSON array"), json_mode=json_mode, exit_code=EXIT_USAGE)
-            call_args = decoded
-        elif tok == "--track-type" or tok.startswith("--track-type="):
-            track_type = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--track-type")
-            if "=" not in tok:
-                i += 1
-        elif tok == "--track-index" or tok.startswith("--track-index="):
-            raw_ti = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--track-index")
-            if "=" not in tok:
-                i += 1
-            track_index = int(raw_ti)
-        elif tok == "--item-index" or tok.startswith("--item-index="):
-            raw_ii = tok.split("=", 1)[1] if "=" in tok else _next_val(tail, i, "--item-index")
-            if "=" not in tok:
-                i += 1
-            item_index = int(raw_ii)
-        elif tok == "--dry-run":
-            dry_run = True
-        elif tok in ("--yes", "--force", "-y"):
-            yes = True
-        elif tok in ("--json", "--human"):
-            pass
-        else:
-            return _emit(_envelope(ok=False, tool="api", error=f"Unknown flag {tok!r}"), json_mode=json_mode, exit_code=EXIT_USAGE)
-        i += 1
-
-    if subcmd == "call" and method_name and method_name.startswith(_DESTRUCTIVE_API_PREFIXES) and not yes and not dry_run:
-        return _emit(
-            _envelope(
-                ok=False,
-                tool="api",
-                action=f"{obj_name}.{method_name}",
-                error=f"Destructive API call {obj_name}.{method_name} requires --yes (or preview with --dry-run).",
-                next_actions=[f"davinci-resolve-cli api call {obj_name} {method_name} --yes --json"],
-            ),
-            json_mode=json_mode,
-            exit_code=EXIT_BLOCKED,
-        )
+    tail = args[2:]
+    try:
+        i = 0
+        while i < len(tail):
+            tok = tail[i]
+            name, has_value, inline = tok.partition("=")
+            if name in ("--pattern", "--track-type", "--track-index", "--item-index"):
+                value = inline if has_value else _next_val(tail, i, name)
+                if not has_value:
+                    i += 1
+                if name == "--pattern":
+                    pattern = value
+                elif name == "--track-type":
+                    track_type = value
+                elif name == "--track-index":
+                    track_index = int(value)
+                else:
+                    item_index = int(value)
+            elif tok in ("--json", "--human"):
+                pass
+            else:
+                raise ValueError(f"Unknown flag {tok!r}")
+            i += 1
+        matcher = re.compile(pattern, re.IGNORECASE) if pattern else None
+    except (ValueError, re.error) as exc:
+        return _emit(_envelope(ok=False, tool="api", error=str(exc)), json_mode=json_mode, exit_code=EXIT_USAGE)
 
     target_obj, err = _resolve_live_api_object(
         obj_name,
@@ -1796,7 +1722,7 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
             _envelope(
                 ok=False,
                 tool="api",
-                action=f"{obj_name}.{method_name}" if method_name else f"{obj_name}.methods",
+                action=f"{obj_name}.methods",
                 error=err,
                 next_actions=["davinci-resolve-cli status --json"] if code == EXIT_NOT_CONNECTED else [],
             ),
@@ -1805,67 +1731,16 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
         )
 
     from src.utils.resolve_probe import has_method
-    from src.utils.resolve_versions import gate_for
 
-    if subcmd == "methods":
-        methods = sorted(
-            name for name in dir(target_obj)
-            if not name.startswith("_") and has_method(target_obj, name)
-        )
-        if pattern:
-            rx = re.compile(pattern, re.IGNORECASE)
-            methods = [m for m in methods if rx.search(m)]
-        return _emit(
-            _envelope(ok=True, tool="api", action=f"{obj_name}.methods", data={"object": obj_name, "count": len(methods), "methods": methods}),
-            json_mode=json_mode,
-            exit_code=EXIT_OK,
-        )
-
-    assert method_name is not None
-    if not has_method(target_obj, method_name):
-        gate = gate_for(method_name)
-        min_ver = gate.get("introduced_in") if isinstance(gate, dict) else None
-        return _emit(
-            _envelope(
-                ok=False,
-                tool="api",
-                action=f"{obj_name}.{method_name}",
-                error={
-                    "code": "UNSUPPORTED_RESOLVE_VERSION",
-                    "message": f"Method {obj_name}.{method_name} is unavailable on the connected Resolve build.",
-                    "min_version": min_ver,
-                },
-                next_actions=[f"davinci-resolve-cli api methods {obj_name} --json"],
-            ),
-            json_mode=json_mode,
-            exit_code=EXIT_USAGE,
-        )
-
-    if dry_run:
-        return _emit(
-            _envelope(
-                ok=True,
-                tool="api",
-                action=f"{obj_name}.{method_name}",
-                dry_run=True,
-                data={"validated": True, "object": obj_name, "method": method_name, "args": call_args},
-            ),
-            json_mode=json_mode,
-            exit_code=EXIT_OK,
-        )
-
-    try:
-        fn = getattr(target_obj, method_name)
-        result = fn(*call_args)
-    except Exception as exc:
-        return _emit(
-            _envelope(ok=False, tool="api", action=f"{obj_name}.{method_name}", error=str(exc)),
-            json_mode=json_mode,
-            exit_code=EXIT_ERROR,
-        )
-
+    methods = sorted(
+        name for name in dir(target_obj)
+        if not name.startswith("_") and has_method(target_obj, name)
+    )
+    if matcher:
+        methods = [m for m in methods if matcher.search(m)]
     return _emit(
-        _envelope(ok=True, tool="api", action=f"{obj_name}.{method_name}", data={"result": result}),
+        _envelope(ok=True, tool="api", action=f"{obj_name}.methods",
+                  data={"object": obj_name, "count": len(methods), "methods": methods}),
         json_mode=json_mode,
         exit_code=EXIT_OK,
     )
@@ -2035,20 +1910,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args[0] == "doctor":
         return _cmd_doctor(json_mode)
 
-    if args[0] == "refresh-schema":
-        full_reg = build_registry()
-        cache_path = write_schema_cache(full_reg)
-        return _emit(
-            _envelope(ok=True, tool="refresh-schema", data={"written": str(cache_path), "tools": len(full_reg)}),
-            json_mode=json_mode,
-            exit_code=EXIT_OK,
-        )
-
-    use_cache = "--no-cache" not in args
-    if args[0] in ("tools", "openapi", "search") or (len(args) >= 2 and args[1] in ("-h", "--help", "actions")) or "--describe" in args:
-        registry = build_metadata_registry(use_cache=use_cache)
-    else:
+    # Built from the server itself on every run, so it cannot disagree with it.
+    try:
         registry = build_registry()
+    except ImportError as exc:
+        # The server's dependencies live in the managed install's environment.
+        # Run with any other Python and the import fails; say what to do
+        # instead of printing a traceback where JSON was expected.
+        return _emit(
+            _envelope(
+                ok=False,
+                error={
+                    "code": "DEPENDENCIES_MISSING",
+                    "message": (
+                        f"The server's Python dependencies are not available to this interpreter ({exc}). "
+                        "Run 'npx davinci-resolve-mcp setup' once, then start the CLI as "
+                        "'davinci-resolve-cli' or 'davinci-resolve-mcp cli' so it uses that install."
+                    ),
+                },
+                next_actions=["npx davinci-resolve-mcp setup"],
+            ),
+            json_mode=json_mode,
+            exit_code=EXIT_ERROR,
+        )
 
     if args[0] == "tools":
         return _cmd_tools(registry, json_mode)

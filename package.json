@@ -36,7 +36,6 @@
   "files": [
     "bin/",
     "src/**/*.py",
-    "src/utils/cli_schema_cache.json",
     "resolve-advanced/server/**/*.mjs",
     "resolve-advanced/server/**/*.py",
     "resolve-advanced/vendor/**",

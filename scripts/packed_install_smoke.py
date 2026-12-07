@@ -220,6 +220,40 @@ def check_locked_install(package: Path, managed: Path) -> List[str]:
     return problems
 
 
+def check_cli(node: str, package: Path, env: dict, managed: Path) -> List[str]:
+    """The packed `davinci-resolve-cli` runs from the managed install and answers in JSON.
+
+    Without the Python dependencies (this smoke does not build the venv) a tool
+    listing cannot be produced, and the CLI has to say so as JSON: a traceback
+    on stdout is what a caller parsing the output would choke on.
+    """
+    failures: List[str] = []
+    entry = package / "bin" / "davinci-resolve-cli.mjs"
+    if not entry.is_file() or not (managed / "src" / "cli.py").is_file():
+        return ["the package or the managed install is missing the davinci-resolve-cli entry point"]
+    for arguments, accepted in ((["--version", "--json"], ("ok",)), (["tools", "--json"], ("ok", "error"))):
+        try:
+            proc = _run([node, str(entry), *arguments], env=env, timeout=300, cwd=str(package))
+        except subprocess.TimeoutExpired:
+            failures.append(f"davinci-resolve-cli {' '.join(arguments)} did not finish within 5 minutes")
+            continue
+        try:
+            payload = json.loads(proc.stdout)
+        except ValueError:
+            failures.append(f"davinci-resolve-cli {' '.join(arguments)} did not print JSON: "
+                            f"{(proc.stdout or proc.stderr)[-400:]}")
+            continue
+        if payload.get("status") not in accepted:
+            failures.append(f"davinci-resolve-cli {' '.join(arguments)} answered {payload.get('status')!r}: "
+                            f"{str(payload.get('error'))[:300]}")
+        elif payload.get("status") == "error" and (payload.get("error") or {}).get("code") != "DEPENDENCIES_MISSING":
+            failures.append(f"davinci-resolve-cli {' '.join(arguments)} failed for a reason other than "
+                            f"missing dependencies: {str(payload.get('error'))[:300]}")
+    if not failures:
+        print("  davinci-resolve-cli: runs from the managed install")
+    return failures
+
+
 def run_checks(package: Path, managed: Path, node: str, *, provision: bool,
                expected_topics: Optional[int]) -> List[str]:
     """Sync `package` into `managed` and return the list of failures (empty = pass)."""
@@ -288,6 +322,8 @@ def run_checks(package: Path, managed: Path, node: str, *, provision: bool,
                         "so its Node dependencies are resolved fresh on every machine")
     else:
         print("  advanced lockfile: present")
+
+    failures.extend(check_cli(node, package, env, managed))
 
     if provision:
         failures.extend(check_locked_install(package, managed))

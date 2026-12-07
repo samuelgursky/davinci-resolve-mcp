@@ -1,33 +1,30 @@
 # Agent-Friendly CLI Guide (`davinci-resolve-cli`)
 
-`davinci-resolve-cli` exposes every compound tool and action from `src/server.py` directly on the command line as a lightweight, zero-overhead alternative to running a persistent MCP server for local AI coding and video-editing agents.
+`davinci-resolve-cli` runs the compound tools of `src/server.py` from the command line: the same tools and actions the MCP server offers, with JSON on stdout and an exit code that says what happened. It was contributed by Murillo Alves in PR #419.
 
 ---
 
-## Why a CLI Alongside MCP?
+## When to use it
 
-Recent empirical studies and benchmarks comparing Model Context Protocol (MCP) servers against CLI-based agent workflows highlight why offering both surfaces matters:
+Use the **MCP server** when a client connects to it and keeps the connection: that is what most assistants do, and it is where prompts and multi-client coordination live.
 
-- **Zero Ambient Token Cost (Progressive Disclosure):** Upfront MCP schema injection for large tool catalogs can consume tens of thousands of tokens before an agent starts reasoning. In the [`scalekit-inc/mcp-vs-cli-benchmark`](https://github.com/scalekit-inc/mcp-vs-cli-benchmark) suite, equivalent tasks consumed **1.3× to 80× more tokens** over naive MCP than via CLI (for example, 27,313 vs 1,365 tokens for repo metadata, and 400,013 vs 4,998 tokens for multi-item summarization). With `davinci-resolve-cli`, initial schema cost is **0 tokens**; the agent discovers actions on demand via `search` and `--describe`.
-- **Lower Latency & Single-Process Batching:** Comparative analyses — including *MCP vs CLI for AI Agents: A Comparative Analysis of Tool Integration Strategies for Autonomous Systems* (Malik et al.) and *Network and Systems Performance Characterization of MCP-Enabled LLM Agents* (Ding et al., `arXiv:2511.07426`) — report **2–5× lower latency** for local workflows when avoiding protocol serialization overhead. Our `batch` mode executes multi-step edits in a single Python process and Resolve session.
-- **Composability & Behavioral Predictability:** As shown in *Matched Capabilities, Different Behaviors* (Shi et al.), the tool interface shapes agent planning and recovery. `davinci-resolve-cli` pairs strict JSON `stdout` envelopes, semantic exit codes, `--fields` / `--limit` context protection, and `--dry-run` validation with Unix-style composability.
+Use the **CLI** when an agent or a script is already working in a shell and wants one Resolve operation at a time alongside `ffmpeg` or its own tools. Nothing is loaded into the model's context until it asks: `tools`, `search` and `--describe` are how it finds an action.
 
-Use **MCP** when you need persistent multi-client governance or remote host prompts; use **`davinci-resolve-cli`** when local coding agents (Codex, Claude Code, Gemini CLI) are orchestrating complex edits with `ffmpeg`, `whisper-cli`, or custom scripts.
+Both run the same functions. Safe mode, confirmation tokens, the audit log and output-path confinement apply to a CLI call exactly as they do to an MCP call.
 
 ---
 
-## Architecture
+## How it runs
 
-- **`src/cli.py`:** Zero business-logic duplication. Dynamically introspects `src/server.py` (`mcp._tool_manager._tools`) and `src/utils/tool_action_index.py` (`TOOL_ACTIONS`), reusing all existing Resolve guards, governance checks, and error categories.
-- **`src/utils/cli_schema_cache.json`:** Lightweight prebuilt metadata index (`refresh-schema`) so `tools`, `search`, `--help`, `--describe`, and `openapi` respond instantaneously without importing FastMCP/Pydantic.
-- **`bin/davinci-resolve-cli.mjs`:** Cross-platform Node wrapper (macOS, Linux, Windows) registered in `package.json` `"bin"`.
+- **`davinci-resolve-cli`** is a second name for **`davinci-resolve-mcp cli`**. Both run `src/cli.py` from the managed install, on the managed install's Python, which is where the server's dependencies are. Run `npx davinci-resolve-mcp setup` once first.
+- **`src/cli.py`** holds no tool logic. It reads the tools the server registers and the action lists in `src/utils/tool_action_index.py`, and builds its listings from them on every run, so it cannot disagree with the server.
 
 ---
 
 ## Discovery Commands
 
 ```bash
-# Check environment, binaries, schema cache, and Resolve scripting preference
+# Check environment, binaries, and Resolve scripting preference
 davinci-resolve-cli doctor --json
 
 # Inspect active project, timeline, page, and track counts in one lightweight call
@@ -50,9 +47,6 @@ davinci-resolve-cli timeline_item_color smart_reframe --describe
 
 # Export full OpenAPI 3.1.0 specification
 davinci-resolve-cli openapi --out openapi.json
-
-# Refresh cached metadata after editing src/server.py
-davinci-resolve-cli refresh-schema
 ```
 
 ---
@@ -94,30 +88,27 @@ Supports both JSON arrays and NDJSON (one JSON object per line), plus `--continu
 
 ---
 
-## Generic Track Fan-Out (`for-each`) & Version-Safe API Bridge (`api`)
+## Track fan-out (`for-each`), method listing and job status
 
-Apply **any** timeline-item action across all (or a range of) items on a track with `--snapshot` and `--dry-run`:
+Apply a timeline-item action across all (or a range of) items on a track with `--snapshot` and `--dry-run`:
 
 ```bash
 davinci-resolve-cli for-each timeline_item_color smart_reframe \
   --track-type video --track-index 1 --from-item 0 --to-item 4 --snapshot --dry-run --json
 ```
 
-Access newer Resolve API methods (e.g. 21.1 / 21.2.x additions such as `PerformMulticamSmartSwitch`, `SetProperties`, `SetAudioMapping`, `StartCloneMedia`) safely without breaking legacy Resolve 19.x/20.x users:
+See what the connected Resolve build exposes, and watch its background jobs:
 
 ```bash
-# Discover live callable methods on an object
+# List the methods a live object has on this build (read-only)
 davinci-resolve-cli api methods timeline_item --pattern Smart --json
 
-# Invoke a native method with has_method() capability check + destructive gate
-davinci-resolve-cli api call timeline_item PerformMulticamSmartSwitch --args '[0]' --dry-run --json
-
-# Monitor Resolve 21.2+ async AI / Quick Export jobs (version-safe)
+# Status of Resolve 21.2+ background AI / Quick Export jobs (read-only)
 davinci-resolve-cli ai-status --job all --json
 davinci-resolve-cli ai-status --job reframe --watch --interval 1 --timeout 120 --json
 ```
 
-If a method is unavailable on an older Resolve build, `api call` fails cleanly with `UNSUPPORTED_RESOLVE_VERSION` and exit code `2`.
+`api methods` lists; it does not call. There is no `api call`: the CLI does work only through tool actions, because those are what safe mode, the confirmation gates, the audit log and output-path confinement are attached to. A Resolve method that no tool action covers is a missing action, and worth an issue.
 
 ---
 
