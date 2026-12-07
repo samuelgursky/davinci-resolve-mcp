@@ -483,9 +483,18 @@ class SetupExitStatusTests(unittest.TestCase):
         # the offline guard refuses it anyway (tests/test_offline_network_isolation.py).
         env = {**_env_without_overrides(), "DAVINCI_RESOLVE_MCP_UPDATE_CHECK": "0"}
 
+        # A dead table alone no longer means "no scripting directory": setup
+        # falls back to the server's own lookup, which would find this
+        # machine's real install and then probe it.
+        api_lookup = (
+            contextlib.nullcontext() if healthy
+            else mock.patch.object(platform_utils, "discover_scripting_api", return_value=None)
+        )
+
         with mock.patch.object(
                 install, "RESOLVE_PATHS",
                 install.RESOLVE_PATHS if healthy else dead), \
+                api_lookup, \
                 mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(sys, "argv", argv), \
                 paths_patch, \

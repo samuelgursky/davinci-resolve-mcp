@@ -57,18 +57,6 @@ def get_resolve_paths():
     
     # An explicit install location wins over the platform default: Resolve is
     # not always under /Applications (external volume, custom install dir).
-    env_api = os.environ.get("RESOLVE_SCRIPT_API")
-    if env_api and os.path.isdir(env_api):
-        api_path = env_api
-        modules_path = os.path.join(api_path, "Modules")
-    elif platform_name == "darwin" and not os.path.isdir(api_path):
-        # The Mac App Store builds keep Developer/Scripting inside the bundle
-        # and never create the /Library path above.
-        for candidate in _macos_api_candidates():
-            if os.path.isdir(candidate):
-                api_path = candidate
-                modules_path = os.path.join(api_path, "Modules")
-                break
     env_lib = os.environ.get("RESOLVE_SCRIPT_LIB")
     if env_lib and os.path.isfile(env_lib):
         lib_path = env_lib
@@ -78,6 +66,17 @@ def get_resolve_paths():
         # The default is kept as the return value when discovery finds nothing,
         # so the failure message still names the location people expect.
         lib_path = discover_scripting_lib(platform_name) or lib_path
+
+    # The scripting directory is looked for the same way, after the library,
+    # because where the library turned out to be says where this install keeps
+    # the rest. The default above is kept when nothing is found, for the same
+    # reason as the library's.
+    env_api = os.environ.get("RESOLVE_SCRIPT_API")
+    if env_api and os.path.isdir(env_api):
+        api_path = env_api
+    else:
+        api_path = discover_scripting_api(platform_name, lib_path=lib_path) or api_path
+    modules_path = os.path.join(api_path, "Modules")
 
     return {
         "api_path": api_path,
@@ -147,6 +146,116 @@ def _macos_api_candidates():
     """
     inside_bundle = os.path.join("Contents", "Resources", "Developer", "Scripting")
     return [os.path.join(bundle, inside_bundle) for bundle in _macos_bundles()]
+
+
+#: The file that makes a directory the scripting directory.
+SCRIPTING_MODULE = os.path.join("Modules", "DaVinciResolveScript.py")
+
+#: From the directory holding the scripting library to where that same install
+#: keeps Developer/Scripting. An install moved to another drive or volume takes
+#: both along, so this finds the directory wherever the install is.
+_API_RELATIVE_TO_LIB = {
+    # <bundle>/Contents/Libraries/Fusion/fusionscript.so
+    "darwin": ("../../Resources/Developer/Scripting",),
+    # <install>\fusionscript.dll
+    "windows": ("Developer/Scripting", "Support/Developer/Scripting"),
+    # <root>/libs/Fusion/, <root>/libs/ or <root>/bin/
+    "linux": ("../../Developer/Scripting", "../Developer/Scripting", "Developer/Scripting"),
+}
+
+
+def _path_module(platform_name):
+    """The path rules of the platform being described, not of the one running.
+
+    The candidates are built as text, so they can be listed and tested for any
+    platform from any other. On the platform itself this is `os.path`.
+    """
+    import ntpath
+    import posixpath
+    return ntpath if platform_name == "windows" else posixpath
+
+
+def _system_api_candidates(platform_name):
+    """Where each platform's installer has put Developer/Scripting, across versions.
+
+    The layout has not been one path per platform. Windows keeps it under
+    `Support`; the macOS installer has kept it beside `Support`'s parent, and a
+    21.2 install was reported (PR #419, not confirmed here) with it under
+    `Support` there too. Both spellings are listed on both systems, so a build
+    that moves it one way or the other is found without a new release.
+    """
+    paths = _path_module(platform_name)
+    vendor = paths.join("Blackmagic Design", "DaVinci Resolve")
+    spellings = (paths.join("Developer", "Scripting"), paths.join("Support", "Developer", "Scripting"))
+    if platform_name == "darwin":
+        root = "/Library/Application Support/Blackmagic Design/DaVinci Resolve"
+        return [root + "/Developer/Scripting", root + "/Support/Developer/Scripting"]
+    if platform_name == "windows":
+        candidates = []
+        for variable, fallback in (("PROGRAMDATA", "C:\\ProgramData"), ("ALLUSERSPROFILE", None)):
+            base = os.environ.get(variable) or fallback
+            if base:
+                # Support first: it is where every Windows build so far has it.
+                candidates.extend(paths.join(base, vendor, spelling) for spelling in reversed(spellings))
+        for variable in ("PROGRAMFILES", "PROGRAMW6432"):
+            base = os.environ.get(variable)
+            if base:
+                candidates.append(paths.join(base, vendor, spellings[0]))
+        return candidates
+    if platform_name == "linux":
+        home = os.path.expanduser("~")
+        return [
+            "/opt/resolve/Developer/Scripting",
+            "/opt/resolve/libs/Fusion/Developer/Scripting",
+            "/home/resolve/Developer/Scripting",
+            os.path.join(home, ".local", "share", "DaVinciResolve", "Developer", "Scripting"),
+        ]
+    return []
+
+
+def scripting_api_candidates(platform_name=None, lib_path=None):
+    """Every place Developer/Scripting may be, most expected first. Checks nothing.
+
+    Order: the installer's system-wide locations, which stay first so a machine
+    that has one keeps using it; then the install the scripting library was
+    found in, which covers a Resolve that is running from, or was installed to,
+    somewhere no list names; then the macOS bundles, for App Store builds that
+    never write the system-wide directory.
+    """
+    if platform_name is None:
+        platform_name = get_platform()
+    candidates = list(_system_api_candidates(platform_name))
+    if lib_path:
+        paths = _path_module(platform_name)
+        lib_dir = paths.dirname(lib_path)
+        for relative in _API_RELATIVE_TO_LIB.get(platform_name, ()):
+            candidates.append(paths.normpath(paths.join(lib_dir, *relative.split("/"))))
+    if platform_name == "darwin":
+        candidates.extend(_macos_api_candidates())
+    ordered = []
+    for candidate in candidates:
+        if candidate not in ordered:
+            ordered.append(candidate)
+    return ordered
+
+
+def discover_scripting_api(platform_name=None, lib_path=None):
+    """The Developer/Scripting directory of the Resolve on this machine, or None.
+
+    A candidate that actually holds `Modules/DaVinciResolveScript.py` wins over
+    one that merely exists: an uninstall can leave the directory behind empty,
+    and with two Resolves installed only one of the candidates may be whole.
+    Failing that, the first candidate that exists at all is returned, which is
+    what this lookup did before it checked contents.
+    """
+    candidates = scripting_api_candidates(platform_name, lib_path=lib_path)
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, SCRIPTING_MODULE)):
+            return candidate
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            return candidate
+    return None
 
 
 def _linux_lib_candidates():
