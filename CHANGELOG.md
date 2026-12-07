@@ -2,6 +2,30 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.7 — The agent instructions say what the safety layer actually does
+
+### Fixed
+
+- **The workflow prompt no longer names a strict action that isn't strict.** It listed `timeline.delete_timelines` as refusing to run without an archive. That action is `media_pool.delete_timelines`, and it is confirm-token gated but not strict. The strict list is now built from the code that enforces it: `timeline.delete_track` and `timeline.delete_clips(ripple=True)`.
+- **The metric list matches what is measured.** The prompt and `docs/SKILL.md` listed `avg_performance_score` and `redundancy_score` as captured. Nothing captures them, so a declared edit on those metrics always had empty before/after values. The list is now read from `METRIC_CAPTURERS` (`clip_count`, `duration_seconds`, `gap_count`, `total_gap_seconds`), and the text says other names are recorded without values.
+- **"Every destructive op archives first" is corrected** in the prompt, `docs/SKILL.md`, the API coverage page and the `timeline_versioning` description. Actions that build a new timeline (`timeline.duplicate`, the `edit_engine` variant builders) and plan-only dry runs skip the archive. When the archive fails, a non-strict action still runs and its `_versioning` block says so. Nothing runs while the current timeline is an archive copy.
+- **The swap confirmation names the timeline it archives.** `execute_swap` archives the timeline that is current when you confirm, then switches to the plan's timeline and edits it. The warning used to say only "a timeline version is archived first". It now tells you to make the plan's timeline current before confirming.
+- **The edit-engine docs no longer promise stale-plan protection.** The plan fingerprint proves the plan file was not altered after it was saved. It does not detect a project that changed since planning, and the docs now say so.
+
+### Validation
+
+- `tests/test_workflow_prompt_matches_code.py`, seven tests:
+  - every strict action the prompt names is strict;
+  - the named non-strict action is not strict;
+  - the prompt's metric list equals `METRIC_CAPTURERS`;
+  - the archive exemptions equal the non-mutating set;
+  - no file claims the stale-plan guarantee;
+  - the swap text names the archived timeline;
+  - `docs/SKILL.md`'s strict and metric lists match the code.
+
+  The first six fail against the v5.14.6 text.
+- Not run live: no Resolve session was used.
+
 ## What's New in v5.14.6 — Building a variant no longer adds a version of the timeline you started from
 
 ### Fixed
