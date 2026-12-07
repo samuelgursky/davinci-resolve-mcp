@@ -2,6 +2,29 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.17 — A failed database write no longer leaves readers serving the old analysis
+
+### Fixed
+
+- **A failed brain-DB ingest is reported, and readers serve the newer record.**
+  - **How it went wrong:** analysis, reuse and `commit_vision` write the brain DB first and `analysis.json` second. A DB failure was only a `db_ingest_error` inside a clip result, or a `db_ingest` block in the `commit_vision` response that nothing checked. Readers prefer the DB, so after a failed ingest they kept serving the previous analysis. A committed vision result could look lost, or a re-analysis could look ignored.
+  - **Reported at every level:** every ingest result carries `ok`. Each clip result carries `db_ingest: {ok, error?, effect?}`, with `db_ingest_error` kept for compatibility. An analysis run lists `db_ingest_failed_clips` and adds a top-level warning, and `commit_vision` adds a warning. These are not counted as clip failures, because `analysis.json` was written.
+  - **Readers serve the newer record:** when a clip's `analysis.json` is strictly newer than its DB row, readers serve it with the human overlay still applied, and add `_store_divergence` saying so and how to repair it. "Newer" uses the latest of `analyzed_at`, `vision_committed_at`, `deep_shots_committed_at` and `vision_expired_at`. When the two match, or the sidecar is older, the DB is served exactly as before.
+  - **`coverage_report`** lists such clips under `store_divergence` and counts them in `summary.clips_store_divergent`.
+
+### Validation
+
+- New `tests/test_ingest_failure_surfaced.py`, 7 tests:
+  - matching and older sidecars serve the DB with no flag;
+  - a newer re-analysis is served and flagged;
+  - a newer vision commit is served;
+  - human corrections still overlay a served sidecar;
+  - a DB write that raises comes back as `ok: false` with the repair step;
+  - a successful ingest reports `ok: true`.
+
+  6 fail on v5.14.16; the seventh is the control.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.16 — Every Project.db write goes through one guarded path
 
 ### Fixed
