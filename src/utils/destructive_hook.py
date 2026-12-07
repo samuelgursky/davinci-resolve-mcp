@@ -326,9 +326,16 @@ NON_TIMELINE_WRITE_TOOLS: frozenset = frozenset({
 #: version-on-mutate archiving. `timeline.duplicate` copies the current timeline
 #: into a new one; archiving the untouched source before it wrote an
 #: `_archived_vNN` sibling that read as evidence of an edit that never happened
-#: (issue #366).
+#: (issue #366). The edit-engine variant builders are the same case: each
+#: assembles a NEW timeline from a plan and leaves the current one as it was, so
+#: archiving the current timeline first added a version that recorded no edit.
+#: They stay confirm-gated and audited. `execute_swap` edits a timeline in place
+#: and keeps archiving.
 NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("timeline", "duplicate"),
+    ("edit_engine", "execute_selects"),
+    ("edit_engine", "execute_tighten"),
+    ("edit_engine", "execute_silence_ripple"),
 })
 
 

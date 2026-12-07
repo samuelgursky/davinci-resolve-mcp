@@ -27447,8 +27447,11 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     Every loop is plan → confirm → execute. plan_* actions are dry-run by
     construction: they query the DB-canonical analysis store and return a
     per-decision rationale plus a stored plan_id. execute_* actions require a
-    confirm_token, run under the version-on-mutate hook (the timeline is
-    archived first), and return before/after metrics as readback.
+    confirm_token and return before/after metrics as readback.
+    execute_selects, execute_tighten and execute_silence_ripple build a NEW
+    timeline and leave the current one unchanged, so no version of the current
+    timeline is archived. execute_swap edits the current timeline in place and
+    archives a version of it first.
 
     Actions:
     - plan_selects(min_select_potential?, max_duration_seconds?, timeline_name?,
