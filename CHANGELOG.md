@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.11 — Every action the server tells you to call exists
+
+### Fixed
+
+Several places told an agent to call an action that doesn't exist, so following the text produced "Unknown action".
+
+- **`grade_loop`'s apply manifest** said to apply the chosen LUT with `timeline_item_color(action='apply_lut')`. It now says `graph(action='set_lut')` with that action's real parameters: `source: 'item'`, track, item and node indices, and `lut_path`. It also notes that raw graph writes take no version snapshot, so take one first with `timeline_item_color(action='grade_version_snapshot')`.
+- **The colour-handoff prompt** called `render(action='list_render_presets')`. It now calls `render(action='list_presets')`.
+- **The frame-capture help** (`timeline_frame` and `docs/SKILL.md`) pointed raw-file frames at `media_analysis(action='extract_frames')`. That action is on `media_pool_item`.
+- **The `resolve-session` skill** called `project_manager(action='get_current_project')`. It now calls `get_current`, in every copy of the skill (`.agents`, `.claude` and the plugin).
+
+### Validation
+
+- `tests/test_action_references_resolve.py` checks every `tool(action='...')` string in `src/`, `docs/` and the agent skills against the generated action index. The three dead references in `src/` fail it on v5.14.10.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.10 — The npm package ships the scripts it runs
 
 ### Fixed
