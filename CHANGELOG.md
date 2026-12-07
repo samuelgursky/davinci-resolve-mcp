@@ -2,6 +2,26 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.9 — Two shots inside one second are both kept
+
+### Fixed
+
+- **Shots whose bounds round to the same second no longer overwrite each other.** A shot's id is derived from its clip and its start and end rounded to whole seconds. Two distinct shots that round the same way, for example 10.1–10.4 s and 9.6–10.4 s, got the same id, and the second replaced the first in the brain DB. Now the first keeps the rounded id, and any later shot in the same report that collides gets an id derived from its millisecond bounds. Frame-to-shot mapping uses the same ids.
+- **Ingest returns `shot_uuid_collisions`,** the number of shots that needed a millisecond id.
+- **Existing shots are not re-keyed.** A report with no collisions produces exactly the ids it did before, so stored relationships, embeddings and fields still match. Entries with identical bounds are still one shot.
+
+### Validation
+
+- `tests/test_shot_uuid_collisions.py`, five tests:
+  - two colliding shots both persist, and the first keeps today's id;
+  - collision ids are stable across a re-ingest;
+  - a report with no collisions keeps today's ids;
+  - identical bounds are one shot;
+  - a frame maps to the collided shot.
+
+  All five fail on v5.14.8. On v5.14.8 the colliding pair is stored as one row.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.8 — Re-analysing a clip keeps its shot relationships
 
 ### Fixed
