@@ -2,6 +2,44 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.13 — Three actions no longer write wherever the caller says (security)
+
+### Security
+
+- **Caller-named output paths are confined.** Three actions wrote to the path a caller named with no confinement and no refusal to overwrite. A prompt-injected agent could replace any file you can write, such as a shell profile or a project file, by naming it as the output. GHSA-8vh3-54gx-85jp fixed the same class in the advanced (Node) server. The three actions:
+  - `timeline(action="author_offline")` `output_path`;
+  - `media_analysis(action="mix_plan")` `output_path`, written with `ffmpeg -y`;
+  - `media_analysis(action="grade_loop")` `output_dir`.
+- **The rules,** in the new `src/utils/output_paths.py`, a port of the advanced server's output-root rule:
+  - The path must be absolute and resolve, after realpath, inside an output root.
+  - By default the roots are the system temp directory, `/tmp`, and an `outputs` folder in the analysis root. The analysis root itself is not a root, because it holds registries and analysis state. `DAVINCI_RESOLVE_MCP_OUTPUT_DIR` replaces the defaults.
+  - Symlinks at the destination, symlinked parents that leave a root, and directories owned by another user are refused.
+  - An existing file is replaced only with the new `overwrite=true`, and never if it has a second hard link.
+- **How files are written:** each file goes to a private temporary file beside the destination and is moved into place, so a symlink planted after the check is replaced rather than written through. `grade_loop` writes into a new subfolder of `output_dir`, so it never replaces a `.cube` that was already there.
+- **Behaviour change:**
+  - A path outside the roots now returns `OUTPUT_PATH_REFUSED`, and nothing is written.
+  - Leaving the path out keeps the previous default location.
+  - On macOS, `/tmp` is accepted alongside the system temp directory.
+
+Affected: 2.101.0 (grade_loop), 2.102.0 (mix_plan) and 2.103.0 (author_offline) through 5.14.12. An advisory will be published.
+
+### Validation
+
+- `tests/test_output_path_confinement.py`, 22 tests:
+  - **Helper:** inside and outside a root; `..` traversal; symlinked parent; symlink and dangling symlink at the destination; existing file with and without `overwrite`; hard link; relative, empty and NUL paths; directory kind; default roots exclude the analysis root; the atomic write replaces a late symlink and leaves nothing behind on failure; a vanishing component is a refusal.
+  - **Each handler:** refuses outside the root and writes nothing; writes inside the root; respects `overwrite`; writes through a staging file (mix_plan) or a fresh subfolder (grade_loop).
+
+  Six of the handler tests fail on v5.14.12.
+- Reviewed by a second model, which probed bypasses on macOS. These findings are fixed here:
+  - the analysis root as a default root;
+  - the post-check symlink window;
+  - hard links;
+  - `grade_loop` replacing existing children;
+  - an unhandled `OSError`.
+
+  Further unconfined write sites it listed are the next item.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.12 — `timeline_versioning` lists its actions in its schema
 
 ### Fixed
