@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.10 — The npm package ships the scripts it runs
+
+### Fixed
+
+- **Offline interchange authoring works from an npm install.** The offline tier writes an importable DRT, OTIO or EDL file when Resolve cannot be scripted, for example on free 21.1. It runs `scripts/author_interchange.mjs`, but the package's `files` list didn't include that script. Every npx install reported the tier unavailable. It now ships.
+- **The control panel's advanced-server bridge ships too.** The panel runs `resolve-advanced/scripts/panel-bridge.mjs` for advanced-server features. The package left it out, so those features answered "panel bridge missing" from an npm install.
+
+### Validation
+
+- `tests/test_packaged_script_references.py` finds every script path under `scripts/` that the Python code runs and checks that a `package.json` `files` pattern covers it. Both missing scripts fail it on v5.14.9.
+- The packed-install smoke now checks offline authoring from the unpacked package: the tier must report available and write an EDL. On v5.14.9's file list it fails because the bridge script is missing. With this release it writes the file.
+- Not run live: no Resolve session was needed.
+
 ## What's New in v5.14.9 — Two shots inside one second are both kept
 
 ### Fixed
