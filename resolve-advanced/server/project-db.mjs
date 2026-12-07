@@ -11,6 +11,7 @@
  * No Date.now() in this runtime — callers pass `now` (ISO string).
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -50,8 +51,49 @@ CREATE TABLE IF NOT EXISTS drift (entity_slug TEXT, field TEXT, intent_json TEXT
 
 `;
 
+// Tables only this DB has. An existing file is opened for writing only if it
+// already carries them: openProjectDb switches the file to WAL and adds every
+// table below, which would quietly change any other SQLite file, a Resolve
+// Project.db included.
+const PIPELINE_MARKER_TABLES = ['entities', 'pipeline_runs', 'provenance_events'];
+
+function assertPipelineSchema(Database, dbPath) {
+  let st;
+  try {
+    st = fs.statSync(dbPath);
+  } catch {
+    return; // nothing there yet: a new DB is created
+  }
+  if (!st.isFile()) throw new Error(`dbPath ${dbPath} is not a file`);
+  if (st.size === 0) return;
+  let probe;
+  try {
+    probe = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const have = new Set(
+      probe.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name),
+    );
+    const missing = PIPELINE_MARKER_TABLES.filter((t) => !have.has(t));
+    if (missing.length) {
+      throw new Error(
+        `dbPath ${dbPath} refused: it is an existing SQLite file without the pipeline schema ` +
+          `(missing ${missing.join(', ')}). Name a new file, or a pipeline DB this tool created.`,
+      );
+    }
+    const columns = new Set(probe.prepare('PRAGMA table_info(entities)').all().map((c) => c.name));
+    if (!columns.has('resolved_json') || !columns.has('content_hash')) {
+      throw new Error(`dbPath ${dbPath} refused: its entities table is not the pipeline's.`);
+    }
+  } catch (err) {
+    if (/refused|is not a file/.test(String(err && err.message))) throw err;
+    throw new Error(`dbPath ${dbPath} refused: it exists and is not a readable SQLite database (${err.message})`);
+  } finally {
+    if (probe) probe.close();
+  }
+}
+
 export function openProjectDb(dbPath) {
   const Database = loadSqlite();
+  assertPipelineSchema(Database, dbPath);
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
   db.exec(SCHEMA);

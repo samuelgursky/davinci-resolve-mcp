@@ -17,6 +17,7 @@ import { reconcile, driftReport } from '../readback.mjs';
 import { CATALOG, listCatalog, getDescriptor } from '../tool-catalog.mjs';
 import { planRun, executeStage, approveGate, markStageApplied } from '../runner.mjs';
 import { drxTool } from './drx.mjs';
+import { resolveOutputPath } from '../output-root.mjs';
 
 const need = (v, name) => {
   if (v === undefined || v === null) throw new Error(`${name} required`);
@@ -47,7 +48,10 @@ export const pipelineTool = {
   description:
     "DB-as-truth pipeline foundation (canonical SQLite project DB). Actions: compile (YAML dir or inline specs → resolved entity tree w/ type→series→episode→deliverable inheritance + validation), list_entities, get_entity, ancestry, catalog (agent-routable tool descriptors + when_to_use/not_for), plan (build a run from an episode's resolved pipeline:), execute_stage (deterministic stages dispatch to the drx tool with agent-supplied inputs; Resolve-apply stages return a plan — Node can't drive Resolve), approve_gate, mark_applied, readback (record decoded actual + detect intent↔actual drift), get_run, list_runs, provenance, drift. Pass `now` (ISO) — this runtime has no clock.",
   async handler({ action, args = {} }) {
-    const dbPath = () => need(args.dbPath, 'dbPath');
+    // The DB is created or reused, so an existing file is accepted, but only
+    // inside an output root; openProjectDb then refuses one without the
+    // pipeline schema.
+    const dbPath = () => resolveOutputPath(need(args.dbPath, 'dbPath'), { field: 'dbPath', overwrite: true });
     const withDb = (fn) => {
       const db = openProjectDb(dbPath());
       try {

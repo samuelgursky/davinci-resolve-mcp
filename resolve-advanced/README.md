@@ -90,6 +90,9 @@ Inside the root:
 - `offline_ref` `set`/`clear` take a required `outputPath`. To rewrite the source in place,
   pass its own path with `overwrite: true`; the source is first copied to a new
   `<file>.bak` (or `.bak.1`, `.bak.2`, ...), never over an older backup.
+- `pipeline` `dbPath` names the pipeline's own SQLite database, which every action creates or
+  reuses. It must be inside the root. An existing file is opened only if it already holds the
+  pipeline's tables, so a Resolve `Project.db` or any other SQLite file is refused unchanged.
 
 The rule applies to calls arriving through MCP, where the arguments may have been steered by
 content the agent read. Code that imports the library functions chooses its own paths.

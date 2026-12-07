@@ -79,6 +79,11 @@ report it (see below).
   existing file without `overwrite: true` is refused. Like the log paths above,
   the root is widened only through the server's environment, never by a tool
   argument.
+- The Python server confines caller-named output paths the same way. They must be
+  inside the system temp directory, `/tmp`, the `outputs` folder of the analysis root, or
+  the directories listed in `DAVINCI_RESOLVE_MCP_OUTPUT_DIR`. The advanced server's
+  `pipeline` `dbPath` must be inside its output root, and an existing file is opened only
+  if it already holds the pipeline's tables.
 - Source media is immutable by default. This server must not modify, transcode,
   proxy, relink, replace, or create derivatives of source media unless the user
   explicitly asks for that exact operation.
