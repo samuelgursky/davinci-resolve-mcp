@@ -2,6 +2,27 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.22 — media_pool_item_markers advertises only marker actions
+
+### Changed
+
+- **Five clip actions leave `media_pool_item_markers`' advertised list and docstring:** `get_name`, `set_name`, `link_full_resolution_media`, `monitor_growing_file` and `replace_clip_preserve_sub_clip`.
+  - They belong to `media_pool_item`.
+  - They still work on `media_pool_item_markers`, so no existing caller breaks.
+  - Both tools now run one shared implementation, so the two copies cannot drift, and the action registry rates each action the same on either tool.
+  - The markers docstring points to `media_pool_item` for them.
+
+### Validation
+
+- New `tests/test_markers_shared_clip_actions.py`, 4 tests:
+  - both tools reach the one handler for each action;
+  - the risk rating is identical on both tools;
+  - the markers tool no longer advertises them;
+  - the shared handler still does the work.
+  All four fail on v5.14.21.
+- The action-list drift test records them as accepted aliases.
+- `docs/reference/readwrite-symmetry.md` is regenerated: one fewer `set_name` occurrence, since the markers copy is no longer advertised.
+
 ## What's New in v5.14.21 — edit_engine documents every action
 
 ### Documentation
