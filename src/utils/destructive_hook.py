@@ -1290,6 +1290,27 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             assessment = assess_action_risk(tool_name, action, params)
             risk_level = assessment.level.value
             risk_recognised = assessment.recognised
+
+            def _call_audited(**audit: Any) -> Any:
+                # A handler that raises used to leave no audit row: the log went
+                # silent exactly when something broke. Record the failure, then
+                # let the exception continue untouched (the granular hook does
+                # the same).
+                try:
+                    return fn(action, params, *args, **kwargs)
+                except BaseException as exc:
+                    _audit_security_event(
+                        operation_id=operation_id,
+                        tool_name=tool_name,
+                        action=action,
+                        risk_level=risk_level,
+                        status="failed",
+                        params=params,
+                        reason=type(exc).__name__,
+                        recognised=risk_recognised,
+                        **audit,
+                    )
+                    raise
             if not _safe_mode_allows(risk_level, params, risk_recognised):
                 _audit_security_event(
                     operation_id=operation_id,
@@ -1313,7 +1334,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS):
                 skipped_reason = ("not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
                                   else "source_timeline_unchanged")
-                result = fn(action, params, *args, **kwargs)
+                result = _call_audited()
                 _audit_security_event(
                     operation_id=operation_id,
                     tool_name=tool_name,
@@ -1348,7 +1369,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     logger.debug("pending-confirm check raised: %s", exc)
                     will_gate = False
                 if will_gate:
-                    result = fn(action, params, *args, **kwargs)
+                    result = _call_audited()
                     _audit_security_event(
                         operation_id=operation_id,
                         tool_name=tool_name,
@@ -1402,7 +1423,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                 )
                 # No Resolve / no project — let the underlying handler run; it
                 # will either succeed (e.g. in dry-run) or surface its own error.
-                result = fn(action, params, *args, **kwargs)
+                result = _call_audited()
                 _audit_security_event(
                     operation_id=operation_id,
                     tool_name=tool_name,
@@ -1429,7 +1450,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             # a separate provenance table. Branch here so the rest of the
             # wrapper only handles the timeline path.
             if tool_name == "media_pool":
-                result = fn(action, params, *args, **kwargs)
+                result = _call_audited(project_root=project_root, analysis_run_id=run_id)
                 _audit_security_event(
                     operation_id=operation_id,
                     tool_name=tool_name,
@@ -1609,7 +1630,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
 
             # Run the underlying handler. In non-strict mode a failed archive
             # does not stop it; the result and the audit row say so.
-            result = fn(action, params, *args, **kwargs)
+            result = _call_audited(project_root=project_root, analysis_run_id=run_id)
             _audit_security_event(
                 operation_id=operation_id,
                 tool_name=tool_name,
