@@ -22,6 +22,13 @@ Release history for the DaVinci Resolve MCP Server. The latest release is summar
   All five fail on v5.14.8. On v5.14.8 the colliding pair is stored as one row.
 - Not run live: no Resolve session was needed.
 
+### Dependencies
+
+- From Dependabot (#420):
+  - `sharp` 0.35.5 → 0.35.6, in both the root and `resolve-advanced`. The root manifest now matches `resolve-advanced`.
+  - `prettier` 3.10.1 → 3.10.2, a dev dependency in `resolve-advanced`.
+- Both lockfiles are rewritten in npm 10's format. Dependabot's newer npm added `libc` fields, and npm 10 removes them when it installs, so provisioning the advanced server rewrote its lockfile and the packed-install check failed. The locked versions are unchanged.
+
 ## What's New in v5.14.8 — Re-analysing a clip keeps its shot relationships
 
 ### Fixed
