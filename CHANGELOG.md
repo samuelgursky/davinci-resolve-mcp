@@ -2,6 +2,25 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.6 — Building a variant no longer adds a version of the timeline you started from
+
+### Fixed
+
+- **`edit_engine` `execute_selects`, `execute_tighten` and `execute_silence_ripple` no longer archive the current timeline.** Each builds a new timeline from a plan and leaves the current one unchanged, but the destructive hook archived the current timeline before each run anyway. Every variant you built added an `_archived_vNN` copy and a version row that recorded no edit, burying the versions that do. These three now skip the archive, as `timeline.duplicate` already does. They are still confirm-gated and still audited. The audit reason is `source_timeline_unchanged`, and the response's `_versioning` block says `archived: false` with the same reason.
+- **`execute_swap` is unchanged:** it edits the current timeline in place and still archives a version first.
+- The `edit_engine` tool description now says which actions archive.
+
+### Validation
+
+- `tests/test_variant_builders_no_archive.py`, four tests:
+  - each of the three builders adds no version row;
+  - each is audited with `source_timeline_unchanged`;
+  - they are still registered destructive;
+  - `execute_swap` still adds exactly one version.
+
+  The first two fail on v5.14.5.
+- Not run live: no Resolve session was used.
+
 ## What's New in v5.14.5 — The audit log records calls that fail
 
 ### Fixed
