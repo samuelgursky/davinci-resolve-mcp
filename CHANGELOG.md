@@ -2,6 +2,30 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.5 — The audit log records calls that fail
+
+### Fixed
+
+- **A destructive compound action that raises now leaves a `failed` audit row.** The compound hook only wrote to `security-audit.jsonl` when the handler returned, so a call that reached Resolve and then raised left no row at all. The log was silent exactly when something broke. Each such call now writes one `status: "failed"` row whose `reason` is the exception type, and then the exception propagates unchanged. The granular hook already did this.
+- **The failure row keeps its context.** When the pre-edit archive had already failed, the row's reason ends in `; archive_failed`. When the raise happened while a confirm token was being issued, it ends in `; during_confirm_token_issue`. Media-pool rows carry `project_root` and `analysis_run_id`.
+- **A broken audit write never hides the real error.** In both the compound and granular hooks, the failure row is written inside its own guard. If the write itself fails, a warning is logged and the handler's original exception still reaches the caller.
+- Calls that return are audited exactly as before.
+
+### Validation
+
+- Eleven tests in `tests/test_hook_failure_audit.py`, covering:
+  - every hook path: timeline, media-pool, non-timeline write, pending confirm, and no project context;
+  - exactly one failed row per failed call;
+  - `project_root` carried through;
+  - `KeyboardInterrupt`;
+  - the archive-failed context;
+  - a failing audit write in both hooks;
+  - a returning handler.
+
+  Nine of them fail on v5.14.4.
+- Reviewed read-only by a second model before release. Its masking, context and test-gap findings are fixed here.
+- Not run live: no Resolve session was used.
+
 ## What's New in v5.14.4 — ColorTrace keeps the grade you asked it to keep
 
 ### Fixed
