@@ -1410,6 +1410,8 @@ _TOKEN_GATED_DESTRUCTIVE_ACTIONS = frozenset({
     ("folder", "remove_motion_blur"),
     ("media_pool_item", "remove_motion_blur"),
     ("project_settings", "generate_speech"),
+    # Retention deletes archive copies from the bin (each kept as a .drt).
+    ("timeline_versioning", "prune"),
 })
 
 
@@ -19215,6 +19217,7 @@ def _advanced_optional_report() -> Dict[str, Any]:
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("setup")
 def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Configure MCP conversational defaults and setup preferences.
 
@@ -19501,7 +19504,10 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
         )
 
     if action in {"clear_defaults", "clear", "reset"}:
-        return _setup_clear_defaults(p.get("keys"), dry_run)
+        # Read from p in this branch so the dry-run drift guard sees the
+        # caller's flag reach the clear (it is the same value as `dry_run`).
+        return _setup_clear_defaults(
+            p.get("keys"), _setup_bool(p.get("dry_run", p.get("dryRun")), False))
 
     return _unknown(action, ["schema", "get_defaults", "set_defaults", "clear_defaults"])
 
@@ -21180,6 +21186,7 @@ def _close_control_panel() -> Dict[str, Any]:
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("layout_presets")
 def layout_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Manage DaVinci Resolve UI layout presets.
 
@@ -22635,6 +22642,7 @@ _PROJECT_MANAGER_FOLDERS_ACTIONS = ActionTable("project_manager_folders", (
 @mcp.tool(description=_PROJECT_MANAGER_FOLDERS_ACTIONS.describe(
     "Navigate and manage project folders in the Project Manager."))
 @_guard_missing_params
+@_destructive_op("project_manager_folders")
 def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Dispatches to _PROJECT_MANAGER_FOLDERS_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
@@ -22651,6 +22659,7 @@ def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("project_manager_cloud")
 def project_manager_cloud(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Cloud project operations (requires DaVinci Resolve cloud infrastructure).
 
@@ -22690,6 +22699,7 @@ def project_manager_cloud(action: str, params: Optional[Dict[str, Any]] = None) 
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("project_manager_database")
 def project_manager_database(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Manage DaVinci Resolve project databases.
 
@@ -24263,6 +24273,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("media_storage")
 def media_storage(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Browse storage volumes and import media into the Media Pool.
 
@@ -27045,6 +27056,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("timeline_versioning")
 def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Timeline version-on-mutate, archive, rollback, and brain-edit history (C6).
 
@@ -27080,9 +27092,12 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
       rollback(timeline_name, version, analysis_run_id?) -> {success, restored_timeline_name, archive_of_previous}
         Restore an archived version. Archives current state first; restored copy
         gets a "_rolled_back_<HHMMSS>" suffix.
-      prune(timeline_name, keep_n=10) -> {success, pruned, kept, details}
+      prune(timeline_name, keep_n=10, confirm_token?) -> {success, pruned, kept, details}
         Collapse old versions to .drt exports under _soul/timeline_versions/<slug>/,
         delete the archived timeline from the bin, keep the DB row for rollback.
+        HIGH: the first call returns a confirm_token and the versions it would
+        prune; repeat the call with that token to prune. A version whose .drt
+        export fails is left in the bin.
       registry() -> {entries, registry_path}
         Read the cross-project brain_edits registry that lives one level above
         each project root (analogous to analysis_registry.json).
@@ -27182,12 +27197,35 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
     if action == "prune":
         if not p.get("timeline_name"):
             return _err("timeline_name required")
+        timeline_name = str(p["timeline_name"])
+        keep_n = _safe_int(p.get("keep_n"), 10, minimum=1, maximum=1000)
+        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+            plan = _timeline_versioning.plan_prune(
+                project_root=project_root, timeline_name=timeline_name, keep_n=keep_n,
+            )
+            if not plan["to_prune"]:
+                return {"success": True, "pruned": 0, "kept": plan["kept"],
+                        "note": "nothing to prune"}
+            return _issue_confirm_token(
+                action="timeline_versioning.prune", params=p,
+                preview={"operation": "timeline_versioning.prune",
+                         "warning": ("Deletes these archive copies from the Archive bin. "
+                                     "Each is exported to a .drt first, and rollback can "
+                                     "re-import it, but the bin copy is gone."),
+                         "timeline_name": timeline_name,
+                         "keep_n": keep_n,
+                         "versions_to_prune": plan["to_prune"][:50]},
+                timeline=None,
+            )
+        blocked = _consume_confirm_token(action="timeline_versioning.prune", params=p)
+        if blocked:
+            return blocked
         return _timeline_versioning.prune_archived_versions(
             resolve=resolve_h,
             project=project_h,
             project_root=project_root,
-            timeline_name=str(p["timeline_name"]),
-            keep_n=_safe_int(p.get("keep_n"), 10, minimum=1, maximum=1000),
+            timeline_name=timeline_name,
+            keep_n=keep_n,
         )
     if action == "registry":
         return {"success": True, **_brain_edits.read_brain_edits_registry(project_root)}
@@ -33174,6 +33212,7 @@ _GALLERY_ACTIONS = ActionTable("gallery", (
 @mcp.tool(description=_GALLERY_ACTIONS.describe(
     "Gallery album management.", footer="album_index is 0-based into the still albums list."))
 @_guard_missing_params
+@_destructive_op("gallery")
 def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Dispatches to _GALLERY_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
@@ -33578,6 +33617,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("color_group")
 def color_group(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Manage color groups and their node graphs.
 

@@ -97,6 +97,22 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
     # them. Plus the 21.0 AI deblur, rated MEDIUM: it creates media, and is
     # registered so it is audited and its dry run is honest.
     "folder": frozenset({"remove_motion_blur"}),
+    # Project-level and app-level writes on tools that carried no
+    # @_destructive_op until the write backlog was closed: every gate now sees
+    # them. None mutates the working timeline (NON_TIMELINE_WRITE_TOOLS).
+    "color_group": frozenset({"set_name"}),
+    "gallery": frozenset({"create_power_grade_album", "create_still_album",
+                          "set_album_name", "set_current_album"}),
+    "layout_presets": frozenset({"delete", "import_preset", "load", "save", "update"}),
+    "media_storage": frozenset({"add_clip_mattes", "add_timeline_mattes", "import_to_pool"}),
+    "project_manager_cloud": frozenset({"create", "import_project", "load", "restore"}),
+    "project_manager_database": frozenset({"set_current"}),
+    "project_manager_folders": frozenset({"create", "delete"}),
+    "setup": frozenset({"clear", "clear_defaults", "configure", "reset", "set", "set_defaults"}),
+    # The version chain itself. Registered under a timeline tool but listed in
+    # NON_MUTATING_TIMELINE_ACTIONS: none of the three edits the working
+    # timeline, and rollback archives the current state on its own.
+    "timeline_versioning": frozenset({"archive_current", "prune", "rollback"}),
     "fusion_comp": frozenset({"add_modifier", "delete_keyframe", "delete_tool"}),
     "gallery_stills": frozenset({"delete_stills"}),
     "media_pool_item": frozenset({"remove_motion_blur"}),
@@ -318,6 +334,9 @@ NON_TIMELINE_WRITE_TOOLS: frozenset = frozenset({
     "folder", "gallery_stills", "media_pool_item", "media_pool_item_markers",
     "project_manager", "project_settings", "render", "render_presets",
     "resolve_control",
+    "color_group", "gallery", "layout_presets", "media_storage",
+    "project_manager_cloud", "project_manager_database", "project_manager_folders",
+    "setup",
 })
 
 
@@ -336,6 +355,11 @@ NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("edit_engine", "execute_selects"),
     ("edit_engine", "execute_tighten"),
     ("edit_engine", "execute_silence_ripple"),
+    # The version chain: archive_current and rollback add a timeline, prune
+    # removes archive copies. The working timeline is untouched by all three.
+    ("timeline_versioning", "archive_current"),
+    ("timeline_versioning", "rollback"),
+    ("timeline_versioning", "prune"),
 })
 
 
@@ -419,6 +443,13 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("lut", "attenuate"),
     ("lut", "install"),
     ("lut", "remove"),
+    # setup's writers all honour dry_run and report what would change.
+    ("setup", "set"),
+    ("setup", "set_defaults"),
+    ("setup", "configure"),
+    ("setup", "clear"),
+    ("setup", "clear_defaults"),
+    ("setup", "reset"),
 })
 
 

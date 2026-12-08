@@ -67,15 +67,15 @@ GRANULAR = Path(__file__).resolve().parents[1] / "src" / "granular"
 RISK_TABLES = ("_CRITICAL_ACTIONS", "_HIGH_RISK_ACTIONS", "_MEDIUM_RISK_ACTIONS",
                "_LOW_RISK_ACTIONS", "_GRAPH_LUT_ACTIONS")
 WRITE_STYLE = re.compile(
-    r"^(set|delete|remove|create|add|import|install|move|apply|update|write|replace|rename|clear|reset|insert|append|link|relink|save|load|restore|archive|duplicate|ripple|lift|overwrite|bulk|safe_(?!.*(probe|report)))"
+    r"^(set|delete|remove|create|add|import|install|move|apply|update|write|replace|rename|clear|reset|insert|append|link|relink|save|load|restore|archive|duplicate|ripple|lift|overwrite|bulk|prune|rollback|unlink|expand|patch|safe_(?!.*(probe|report)))"
 )
 
-#: Write-style actions with no risk rating and no registry entry, as of v3.0.1.
+#: Write-style actions with no risk rating and no registry entry (v3.0.1; the
+#: name pattern widened to prune/rollback/unlink/expand/patch in v5.14.24).
 #: This list may only shrink. Rating or registering one of these makes the
 #: stale-entry test fail until it is removed here; adding a new unrated
 #: write-style action fails the other test until it is rated or listed.
 UNRATED_WRITE_BACKLOG = frozenset({
-    "color_group.set_name",
     "edit_engine.setup_sheet",
     "folder.clear_audio_classification",
     "folder.clear_transcription",
@@ -92,18 +92,9 @@ UNRATED_WRITE_BACKLOG = frozenset({
     "fusion_comp.set_input",
     "fusion_comp.set_position",
     "fusion_comp.set_text_plus",
-    "gallery.create_power_grade_album",
-    "gallery.create_still_album",
-    "gallery.set_album_name",
-    "gallery.set_current_album",
     "gallery_stills.import_stills",
     "gallery_stills.set_label",
     "graph.set_node_cache",
-    "layout_presets.delete",
-    "layout_presets.import_preset",
-    "layout_presets.load",
-    "layout_presets.save",
-    "layout_presets.update",
     "media_pool.add_subfolder",
     "media_pool.import_folder",
     "media_pool.import_media",
@@ -118,6 +109,7 @@ UNRATED_WRITE_BACKLOG = frozenset({
     "media_pool.safe_unlink",
     "media_pool.set_current_folder",
     "media_pool.set_selected",
+    "media_pool.unlink",
     "media_pool_item.clear_audio_classification",
     "media_pool_item.clear_clip_color",
     "media_pool_item.clear_mark_in_out",
@@ -132,6 +124,7 @@ UNRATED_WRITE_BACKLOG = frozenset({
     "media_pool_item.set_metadata",
     "media_pool_item.set_name",
     "media_pool_item.set_third_party_metadata",
+    "media_pool_item.unlink_proxy",
     "media_pool_item_markers.add",
     "media_pool_item_markers.add_flag",
     "media_pool_item_markers.clear_flags",
@@ -139,9 +132,6 @@ UNRATED_WRITE_BACKLOG = frozenset({
     "media_pool_item_markers.replace_clip_preserve_sub_clip",
     "media_pool_item_markers.set_name",
     "media_pool_item_markers.update_custom_data",
-    "media_storage.add_clip_mattes",
-    "media_storage.add_timeline_mattes",
-    "media_storage.import_to_pool",
     "project_manager.create",
     "project_manager.import_project",
     "project_manager.load",
@@ -153,13 +143,6 @@ UNRATED_WRITE_BACKLOG = frozenset({
     "project_manager.safe_set_current_database",
     "project_manager.safe_set_project_settings",
     "project_manager.save",
-    "project_manager_cloud.create",
-    "project_manager_cloud.import_project",
-    "project_manager_cloud.load",
-    "project_manager_cloud.restore",
-    "project_manager_database.set_current",
-    "project_manager_folders.create",
-    "project_manager_folders.delete",
     "project_settings.add_color_group",
     "project_settings.apply_fairlight_preset",
     "project_settings.insert_audio",
@@ -187,11 +170,6 @@ UNRATED_WRITE_BACKLOG = frozenset({
     "resolve_control.save_user_preferences_preset",
     "resolve_control.set_keyframe_mode",
     "resolve_control.set_mcp_update_policy",
-    "setup.clear",
-    "setup.clear_defaults",
-    "setup.reset",
-    "setup.set",
-    "setup.set_defaults",
     "timeline.apply_look_to_items",
     "timeline.bulk_set_item_properties",
     "timeline.bulk_set_title_text",
@@ -214,7 +192,6 @@ UNRATED_WRITE_BACKLOG = frozenset({
     "timeline_markers.clear_annotations_by_scope",
     "timeline_markers.move_annotations",
     "timeline_markers.set_current_timecode",
-    "timeline_versioning.archive_current",
 })
 
 

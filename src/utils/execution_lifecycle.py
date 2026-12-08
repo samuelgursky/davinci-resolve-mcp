@@ -213,6 +213,13 @@ class RiskClassificationHook(LifecycleHook):
         # original. No Resolve undo reaches it, and it changes how that media
         # is interpreted by every other application that reads it.
         ("timeline_item", "update_sidecar"),
+        # Version-chain retention: exports each old archive copy to a .drt and
+        # deletes it from the Archive bin. Rollback can re-import the .drt, but
+        # the bin copy every recovery path looks for first is gone, and a
+        # failed export is the only copy. Confirm-token gated.
+        ("timeline_versioning", "prune"),
+        # DeleteFolder removes the Project Manager folder and every project in it.
+        ("project_manager_folders", "delete"),
     }
 
     #: Mutating, but bounded and trivially reversible — a marker, a clip colour,
@@ -278,6 +285,32 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline_item_takes", "add"),
         ("timeline_item_takes", "select"),
         ("graph", "set_node_enabled"),
+        # Version chain: both only ADD a timeline. archive_current duplicates the
+        # current timeline into the Archive bin; rollback duplicates an archived
+        # version back out under a new name (archiving the current state first)
+        # and leaves every existing timeline as it was.
+        ("timeline_versioning", "archive_current"),
+        ("timeline_versioning", "rollback"),
+        # Names and empty containers: a renamed color group, a new or renamed
+        # gallery album, a new Project Manager folder. One inverse each.
+        ("color_group", "set_name"),
+        ("gallery", "create_still_album"),
+        ("gallery", "create_power_grade_album"),
+        ("gallery", "set_album_name"),
+        ("gallery", "set_current_album"),
+        ("project_manager_folders", "create"),
+        # Adds to the pool from Media Storage; nothing existing is altered.
+        ("media_storage", "import_to_pool"),
+        ("media_storage", "add_clip_mattes"),
+        ("media_storage", "add_timeline_mattes"),
+        # UI layout presets: Resolve's window layout, not project content.
+        ("layout_presets", "save"),
+        ("layout_presets", "load"),
+        ("layout_presets", "import_preset"),
+        # Cloud projects created or restored as NEW projects; nothing replaced.
+        ("project_manager_cloud", "create"),
+        ("project_manager_cloud", "import_project"),
+        ("project_manager_cloud", "restore"),
     }
 
     #: A real assessment landing between LOW and HIGH: existing content or
@@ -392,6 +425,23 @@ class RiskClassificationHook(LifecycleHook):
         # Importing or switching the active comp changes what renders.
         ("timeline_item_fusion", "import_comp"),
         ("timeline_item_fusion", "load_comp"),
+        # Overwrites a saved layout preset, or deletes one. Window layout only,
+        # but neither has an inverse.
+        ("layout_presets", "update"),
+        ("layout_presets", "delete"),
+        # Switching the open project or database closes the current project.
+        # An unsaved Untitled Project is lost on the switch.
+        ("project_manager_cloud", "load"),
+        ("project_manager_database", "set_current"),
+        # MCP server preferences, the safe-mode and confirm-token switches among
+        # them. Every change is recorded and can be set back, but a changed
+        # gate changes what every later call is allowed to do.
+        ("setup", "set"),
+        ("setup", "set_defaults"),
+        ("setup", "configure"),
+        ("setup", "clear"),
+        ("setup", "clear_defaults"),
+        ("setup", "reset"),
     }
 
     #: Raw graph LUT writes. Their level follows the graph they target (see

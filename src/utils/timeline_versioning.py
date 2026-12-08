@@ -673,6 +673,32 @@ def rollback_to_version(
 # ── Retention ─────────────────────────────────────────────────────────────────
 
 
+def plan_prune(*, project_root: str, timeline_name: str, keep_n: int = 10) -> Dict[str, Any]:
+    """What `prune_archived_versions` would collapse, without touching anything.
+
+    The confirm-token preview reads this, so the versions a caller approves are
+    the versions the prune selects (older than the newest `keep_n`, and not
+    already collapsed to a .drt).
+    """
+    keep_n = max(1, int(keep_n))
+    conn = timeline_brain_db.connect(project_root)
+    rows = conn.execute(
+        """
+        SELECT version, archived_timeline_name, drt_export_path
+        FROM timeline_versions
+        WHERE timeline_name = ?
+        ORDER BY version DESC
+        """,
+        (timeline_name,),
+    ).fetchall()
+    to_prune = [
+        {"version": row["version"], "archived_timeline_name": row["archived_timeline_name"]}
+        for row in rows[keep_n:]
+        if not row["drt_export_path"]
+    ]
+    return {"total": len(rows), "kept": min(keep_n, len(rows)), "to_prune": to_prune}
+
+
 def prune_archived_versions(
     *,
     resolve: Any,
@@ -734,13 +760,19 @@ def prune_archived_versions(
             logger.warning("Export(%s) returned False", export_path)
             continue
 
-        # Now remove the timeline from the bin. Resolve has no DeleteTimeline on
-        # a single timeline handle; project.DeleteTimelines() expects a list.
+        # Now remove the timeline from the bin. DeleteTimelines is a MediaPool
+        # method that takes a list; it used to be called on the Project, which
+        # has no such method, so nothing was ever removed. Its bool is
+        # unreliable, so the removal is read back by name.
         try:
-            removed = project.DeleteTimelines([tl])
+            reported = bool(media_pool.DeleteTimelines([tl]))
         except Exception as exc:
             logger.warning("DeleteTimelines failed for '%s': %s", archived_name, exc)
-            removed = False
+            reported = False
+        removed = _find_timeline_by_name(project, archived_name) is None
+        if reported != removed:
+            logger.warning("DeleteTimelines reported %s for '%s' but the bin read back %s",
+                           reported, archived_name, "removed" if removed else "still present")
 
         with timeline_brain_db.transaction(project_root) as txn:
             txn.execute(

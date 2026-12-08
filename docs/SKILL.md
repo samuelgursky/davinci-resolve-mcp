@@ -1700,9 +1700,12 @@ Key actions:
   addressable entity is a media_pool_item, not a timeline.
 - `rollback(timeline_name, version, analysis_run_id?)` — archive current first,
   then duplicate the archived version back as a new `<name>_rolled_back_<HHMMSS>`.
-- `prune(timeline_name, keep_n=10)` — collapse old versions to `.drt` exports
-  under `<project>/_soul/timeline_versions/<slug>/` and remove them from the
-  bin. DB row preserved with `drt_export_path` populated for later rollback.
+- `prune(timeline_name, keep_n=10, confirm_token?)` — collapse old versions to
+  `.drt` exports under `<project>/_soul/timeline_versions/<slug>/` and remove
+  them from the bin. DB row preserved with `drt_export_path` populated for later
+  rollback. Rated HIGH: safe mode blocks it, and the first call returns a
+  `confirm_token` with the versions it would prune. A version whose export
+  fails stays in the bin.
 - `registry()` — cross-project brain-edits registry that lives at the analysis
   base root (one level above each project_root). Mirrors `analysis_registry.json`.
 

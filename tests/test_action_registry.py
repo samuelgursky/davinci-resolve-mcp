@@ -282,8 +282,13 @@ class _Gallery:
 
 
 def _payload(result):
-    """The tool's own fields, without the envelope the call wrapper adds."""
-    return {key: value for key, value in result.items() if key != "_operation"}
+    """The tool's own fields, without the envelope the call wrapper adds.
+
+    `security`, `operation_id` and `_versioning` are the write gate's
+    annotations: gallery and project-folder writes carry them since both tools
+    took `@_destructive_op` (v5.14.24)."""
+    envelope = {"_operation", "security", "operation_id", "_versioning"}
+    return {key: value for key, value in result.items() if key not in envelope}
 
 
 class ConvertedToolsBehaveAsBeforeTest(unittest.TestCase):
