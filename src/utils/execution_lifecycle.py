@@ -220,6 +220,21 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline_versioning", "prune"),
         # DeleteFolder removes the Project Manager folder and every project in it.
         ("project_manager_folders", "delete"),
+        # Media identity: which file a pool clip points at. Every timeline use
+        # of the clip changes with it, and Resolve keeps no record of the old
+        # path. Each is confirm-token gated and logs the old and new path to
+        # media_pool_changes. The safe_/_checked variants add a dry-run preview,
+        # not a different effect, so they rate the same.
+        ("media_pool", "relink"),
+        ("media_pool", "unlink"),
+        ("media_pool", "safe_relink"),
+        ("media_pool", "safe_unlink"),
+        ("media_pool", "link_full_resolution_checked"),
+        ("media_pool_item", "replace_clip"),
+        ("media_pool_item", "replace_clip_preserve_sub_clip"),
+        ("media_pool_item", "link_full_resolution_media"),
+        ("media_pool_item_markers", "replace_clip_preserve_sub_clip"),
+        ("media_pool_item_markers", "link_full_resolution_media"),
     }
 
     #: Mutating, but bounded and trivially reversible — a marker, a clip colour,
@@ -442,6 +457,12 @@ class RiskClassificationHook(LifecycleHook):
         ("setup", "clear"),
         ("setup", "clear_defaults"),
         ("setup", "reset"),
+        # Proxy attachment. The original media is untouched and the proxy can be
+        # unlinked or relinked, but renders and playback read the proxy when
+        # proxies are in use. Logged to media_pool_changes with the old path.
+        ("media_pool_item", "link_proxy"),
+        ("media_pool_item", "unlink_proxy"),
+        ("media_pool", "link_proxy_checked"),
     }
 
     #: Raw graph LUT writes. Their level follows the graph they target (see

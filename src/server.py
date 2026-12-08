@@ -1412,6 +1412,18 @@ _TOKEN_GATED_DESTRUCTIVE_ACTIONS = frozenset({
     ("project_settings", "generate_speech"),
     # Retention deletes archive copies from the bin (each kept as a .drt).
     ("timeline_versioning", "prune"),
+    # Media identity: which file a clip points at. The token's preview names
+    # every clip and its current path.
+    ("media_pool", "relink"),
+    ("media_pool", "unlink"),
+    ("media_pool", "safe_relink"),
+    ("media_pool", "safe_unlink"),
+    ("media_pool", "link_full_resolution_checked"),
+    ("media_pool_item", "replace_clip"),
+    ("media_pool_item", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item", "link_full_resolution_media"),
+    ("media_pool_item_markers", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item_markers", "link_full_resolution_media"),
 })
 
 
@@ -15656,7 +15668,16 @@ def _safe_relink(mp, root, p: Dict[str, Any]):
     clips, missing = resolved
     if _coerce_bool(p.get("dry_run")):
         return _ok(folder_path=folder_path, clips=_clip_summaries(clips), missing=missing)
-    return {"success": bool(mp.RelinkClips(clips, folder_path)), "count": len(clips), "missing": missing}
+    gate = _media_identity_gate(
+        "media_pool.safe_relink", p, clips, new_path=folder_path,
+        warning="Relinks these clips to files found under folder_path. Every timeline use "
+                "shows the new files; the old paths are recorded in media_pool_changes.")
+    if gate:
+        return gate
+    before = [_clip_identity(c) for c in clips]
+    return _with_media_identity(
+        {"success": bool(mp.RelinkClips(clips, folder_path)), "count": len(clips), "missing": missing},
+        before, clips)
 
 
 def _safe_unlink(mp, root, p: Dict[str, Any]):
@@ -15666,7 +15687,16 @@ def _safe_unlink(mp, root, p: Dict[str, Any]):
     clips, missing = resolved
     if _coerce_bool(p.get("dry_run")):
         return _ok(clips=_clip_summaries(clips), missing=missing)
-    return {"success": bool(mp.UnlinkClips(clips)), "count": len(clips), "missing": missing}
+    gate = _media_identity_gate(
+        "media_pool.safe_unlink", p, clips,
+        warning="Takes these clips offline. The paths they pointed at are recorded in "
+                "media_pool_changes; relink restores them.")
+    if gate:
+        return gate
+    before = [_clip_identity(c) for c in clips]
+    return _with_media_identity(
+        {"success": bool(mp.UnlinkClips(clips)), "count": len(clips), "missing": missing},
+        before, clips)
 
 
 def _parse_rate(value):
@@ -16555,6 +16585,7 @@ def _link_proxy_checked(root, p: Dict[str, Any]):
             ),
         )
         return out
+    identity_before = [_clip_identity(clip)]
     verification = verify_by_readback(
         mutate=lambda: clip.LinkProxyMedia(proxy_path),
         observe=lambda: _proxy_link_readback(clip),
@@ -16588,7 +16619,7 @@ def _link_proxy_checked(root, p: Dict[str, Any]):
             compatibility=compatibility,
         ),
     )
-    return out
+    return _with_media_identity(out, identity_before, [clip])
 
 
 def _link_full_resolution_checked(root, p: Dict[str, Any]):
@@ -16604,7 +16635,12 @@ def _link_full_resolution_checked(root, p: Dict[str, Any]):
         return _err(path_err)
     if _coerce_bool(p.get("dry_run")):
         return _ok(clip=_media_pool_item_summary(clip), path=path)
-    return {"success": bool(clip.LinkFullResolutionMedia(path))}
+    gate = _media_identity_gate("media_pool.link_full_resolution_checked", p, [clip],
+                                warning=_REPLACE_WARNING, new_path=path)
+    if gate:
+        return gate
+    before = [_clip_identity(clip)]
+    return _with_media_identity({"success": bool(clip.LinkFullResolutionMedia(path))}, before, [clip])
 
 
 def _set_clip_marks(root, mp, p: Dict[str, Any]):
@@ -24816,12 +24852,27 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="relinked")
         if clips_err:
             return clips_err
-        return {"success": bool(mp.RelinkClips(clips, p["folder_path"]))}
+        gate = _media_identity_gate(
+            "media_pool.relink", p, clips, new_path=p["folder_path"],
+            warning="Relinks these clips to files found under folder_path. Every timeline use "
+                    "shows the new files; the old paths are recorded in media_pool_changes.")
+        if gate:
+            return gate
+        before = [_clip_identity(c) for c in clips]
+        return _with_media_identity(
+            {"success": bool(mp.RelinkClips(clips, p["folder_path"]))}, before, clips)
     elif action == "unlink":
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="unlinked")
         if clips_err:
             return clips_err
-        return {"success": bool(mp.UnlinkClips(clips))}
+        gate = _media_identity_gate(
+            "media_pool.unlink", p, clips,
+            warning="Takes these clips offline. The paths they pointed at are recorded in "
+                    "media_pool_changes; relink restores them.")
+        if gate:
+            return gate
+        before = [_clip_identity(c) for c in clips]
+        return _with_media_identity({"success": bool(mp.UnlinkClips(clips))}, before, clips)
     elif action == "export_metadata":
         path = p["path"]
         if p.get("clip_ids") is None:
@@ -25103,6 +25154,53 @@ def _keyed_get(getter, key):
     return getter(key), None
 
 
+def _clip_identity(clip: Any) -> Dict[str, Any]:
+    """Which file a pool clip points at: the state a media-identity write changes."""
+    out: Dict[str, Any] = {}
+    for key, getter in (("clip_id", lambda: clip.GetUniqueId()), ("name", lambda: clip.GetName()),
+                        ("file_path", lambda: clip.GetClipProperty("File Path")),
+                        ("proxy_path", lambda: clip.GetClipProperty("Proxy Media Path"))):
+        try:
+            out[key] = getter()
+        except Exception:
+            out[key] = None
+    return out
+
+
+def _media_identity_gate(
+    action_key: str, p: Dict[str, Any], clips: List[Any], *,
+    warning: str, new_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Confirm-token gate for a write that changes which file clips point at.
+
+    The preview names every clip and the path it points at now, so the caller
+    approves a specific change. Returns a response to send back (the token, or a
+    refusal), or None to proceed.
+    """
+    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        preview: Dict[str, Any] = {
+            "operation": action_key,
+            "warning": warning,
+            "clips": [_clip_identity(c) for c in clips][:50],
+            "clip_count": len(clips),
+        }
+        if new_path is not None:
+            preview["new_path"] = new_path
+        return _issue_confirm_token(action=action_key, params=p, preview=preview, timeline=None)
+    return _consume_confirm_token(action=action_key, params=p, timeline=None)
+
+
+def _with_media_identity(result: Any, before: List[Dict[str, Any]], clips: List[Any]) -> Any:
+    """Attach the before and read-back after identity; the write gate logs both."""
+    if isinstance(result, dict):
+        result["media_identity"] = {"before": before, "after": [_clip_identity(c) for c in clips]}
+    return result
+
+
+_REPLACE_WARNING = ("Points this clip at a different file. Every timeline use of the clip "
+                    "shows the new file; the old path is recorded in media_pool_changes.")
+
+
 # Clip actions that media_pool_item owns and media_pool_item_markers also
 # accepts, for callers written before they moved. One implementation serves
 # both tools, so they cannot drift, and the action registry rates them the same
@@ -25123,7 +25221,13 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
         full_res_path = p.get("path") or p.get("full_res_media_path") or p.get("fullResMediaPath")
         if not full_res_path:
             return _err("Provide path or full_res_media_path")
-        return {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}
+        gate = _media_identity_gate("media_pool_item.link_full_resolution_media", p, [clip],
+                                    warning=_REPLACE_WARNING, new_path=full_res_path)
+        if gate:
+            return gate
+        before = [_clip_identity(clip)]
+        return _with_media_identity(
+            {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}, before, [clip])
     if action == "monitor_growing_file":
         missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
         if missing:
@@ -25136,7 +25240,13 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
         replacement_path = p.get("path") or p.get("file_path") or p.get("filePath")
         if not replacement_path:
             return _err("Provide path or file_path")
-        return {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}
+        gate = _media_identity_gate("media_pool_item.replace_clip_preserve_sub_clip", p, [clip],
+                                    warning=_REPLACE_WARNING, new_path=replacement_path)
+        if gate:
+            return gate
+        before = [_clip_identity(clip)]
+        return _with_media_identity(
+            {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}, before, [clip])
     return _err(f"not a shared clip action: {action}")
 
 
@@ -25393,11 +25503,19 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     elif action == "clear_clip_color":
         return {"success": bool(clip.ClearClipColor())}
     elif action == "link_proxy":
-        return {"success": bool(clip.LinkProxyMedia(p["proxy_path"]))}
+        before = [_clip_identity(clip)]
+        return _with_media_identity(
+            {"success": bool(clip.LinkProxyMedia(p["proxy_path"]))}, before, [clip])
     elif action == "unlink_proxy":
-        return {"success": bool(clip.UnlinkProxyMedia())}
+        before = [_clip_identity(clip)]
+        return _with_media_identity({"success": bool(clip.UnlinkProxyMedia())}, before, [clip])
     elif action == "replace_clip":
-        return {"success": bool(clip.ReplaceClip(p["path"]))}
+        gate = _media_identity_gate("media_pool_item.replace_clip", p, [clip],
+                                    warning=_REPLACE_WARNING, new_path=p["path"])
+        if gate:
+            return gate
+        before = [_clip_identity(clip)]
+        return _with_media_identity({"success": bool(clip.ReplaceClip(p["path"]))}, before, [clip])
     elif action in ("get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
                     "replace_clip_preserve_sub_clip"):
         return _media_pool_item_shared_action(clip, action, p)

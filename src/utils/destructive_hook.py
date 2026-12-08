@@ -115,11 +115,17 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
     "timeline_versioning": frozenset({"archive_current", "prune", "rollback"}),
     "fusion_comp": frozenset({"add_modifier", "delete_keyframe", "delete_tool"}),
     "gallery_stills": frozenset({"delete_stills"}),
-    "media_pool_item": frozenset({"remove_motion_blur"}),
+    "media_pool_item": frozenset({"remove_motion_blur",
+                                  # Media identity; logged to media_pool_changes.
+                                  "replace_clip", "replace_clip_preserve_sub_clip",
+                                  "link_full_resolution_media", "link_proxy", "unlink_proxy"}),
     "media_pool_item_markers": frozenset({
         "delete_at_frame",
         "delete_by_color",
         "delete_by_custom_data",
+        # Shared with media_pool_item (one handler, same rating).
+        "replace_clip_preserve_sub_clip",
+        "link_full_resolution_media",
     }),
     # apply_spec creates projects, bins and timelines and changes settings.
     # It was missing here, so safe mode and the audit log never saw it, while
@@ -151,6 +157,13 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "auto_sync_audio",
         "set_clip_marks",
         "clear_clip_marks",
+        # Media identity (which file a clip points at).
+        "relink",
+        "unlink",
+        "safe_relink",
+        "safe_unlink",
+        "link_proxy_checked",
+        "link_full_resolution_checked",
     }),
     "edit_engine": frozenset({
         "execute_selects",
@@ -363,6 +376,22 @@ NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
 })
 
 
+#: Writes on the per-clip tools that change which file a clip points at. They
+#: live on NON_TIMELINE_WRITE_TOOLS but are logged like the media_pool tool's
+#: writes: a `media_pool_changes` row carrying the clip's path before and after
+#: (the handler attaches both as `media_identity`). Resolve keeps no record of
+#: the old path, so this row is the only way back.
+MEDIA_POOL_CHANGE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
+    ("media_pool_item", "replace_clip"),
+    ("media_pool_item", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item", "link_full_resolution_media"),
+    ("media_pool_item", "link_proxy"),
+    ("media_pool_item", "unlink_proxy"),
+    ("media_pool_item_markers", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item_markers", "link_full_resolution_media"),
+})
+
+
 # ── Strict-mode allowlist ───────────────────────────────────────────────────
 #
 # Actions in this set REFUSE to run if the version-on-mutate archive fails. For
@@ -443,6 +472,10 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("lut", "attenuate"),
     ("lut", "install"),
     ("lut", "remove"),
+    ("media_pool", "safe_relink"),
+    ("media_pool", "safe_unlink"),
+    ("media_pool", "link_proxy_checked"),
+    ("media_pool", "link_full_resolution_checked"),
     # setup's writers all honour dry_run and report what would change.
     ("setup", "set"),
     ("setup", "set_defaults"),
@@ -1376,8 +1409,9 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     recognised=risk_recognised,
                 )
 
-            if (tool_name in NON_TIMELINE_WRITE_TOOLS
-                    or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS):
+            pool_change = tool_name == "media_pool" or (tool_name, action) in MEDIA_POOL_CHANGE_ACTIONS
+            if not pool_change and (tool_name in NON_TIMELINE_WRITE_TOOLS
+                                    or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS):
                 skipped_reason = ("not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
                                   else "source_timeline_unchanged")
                 result = _call_audited()
@@ -1495,7 +1529,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             # Media-pool destructive ops don't archive a timeline; they log to
             # a separate provenance table. Branch here so the rest of the
             # wrapper only handles the timeline path.
-            if tool_name == "media_pool":
+            if pool_change:
                 result = _call_audited(project_root=project_root, analysis_run_id=run_id)
                 _audit_security_event(
                     operation_id=operation_id,
@@ -1508,13 +1542,19 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     analysis_run_id=run_id,
                     recognised=risk_recognised,
                 )
+                identity = result.get("media_identity") if isinstance(result, dict) else None
+                after_state = _summarise_result(result)
+                if isinstance(identity, dict):
+                    after_state = {**(after_state or {}), "clips": identity.get("after")}
                 try:
                     media_pool_changes.log_media_pool_change(
                         project_root=project_root,
                         analysis_run_id=run_id,
-                        action=action,
+                        action=action if tool_name == "media_pool" else f"{tool_name}.{action}",
                         params=params if isinstance(params, dict) else None,
-                        after_state=_summarise_result(result),
+                        before_state=({"clips": identity.get("before")}
+                                      if isinstance(identity, dict) else None),
+                        after_state=after_state,
                         initiator=initiator,
                     )
                 except Exception as exc:

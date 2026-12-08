@@ -1128,6 +1128,15 @@ flags a cut-off preview — `source` says which route ran),
 `remove_motion_blur(deblur_option?)` (Resolve 21+; AI Extras / confirm-token gated as noted above),
 `get_audio_mapping`, `get_mark_in_out`, `set_mark_in_out`
 
+Media identity: `replace_clip`, `replace_clip_preserve_sub_clip` and
+`link_full_resolution_media` here, like `media_pool`'s `relink`, `unlink`,
+`safe_relink`, `safe_unlink` and `link_full_resolution_checked`, are HIGH. Safe
+mode blocks them, and the first call returns a `confirm_token` whose preview
+lists each clip's current path. The proxy links are MEDIUM. Every applied
+identity write records the clip's paths before and after in
+`timeline_versioning(action="media_pool_changes")`; Resolve itself keeps no
+record of the old path.
+
 **`media_pool_item_markers`** — Markers and flags on clips in the Media Pool.
 All actions require a `clip_id`.
 
