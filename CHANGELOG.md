@@ -2,6 +2,23 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.27 — appending to a timeline archives it first
+
+### Fixed
+
+- **`media_pool.append_to_timeline` changed the cut with no version to roll back to.**
+  - Every `media_pool` write took the pool-change path: a `media_pool_changes` row and no timeline archive. That is right for imports, bins and clip moves.
+  - An append, though, writes onto the current timeline.
+  - It now archives that timeline before running, once per analysis run, and leaves a `brain_edits` row, like a timeline tool's write.
+  - A `timeline_id`/`timeline_name` pin makes its timeline current before the archive, so the pinned timeline is the one copied.
+- The other `media_pool` writes are unchanged.
+
+### Validation
+
+- New `tests/test_append_to_timeline_archives.py`, 2 tests:
+  - two appends in one run archive once and log two edits; this fails on v5.14.26;
+  - control: `create_timeline` still logs only a pool change and archives nothing.
+
 ## What's New in v5.14.26 — bulk, grade and Fusion writers archive before they run
 
 ### Fixed
