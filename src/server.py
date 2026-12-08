@@ -19352,7 +19352,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.safe_mode": {
-                    "description": "When enabled, safe mode blocks high/dangerous destructive actions unless allow_risky_operation=true is passed. It can be switched on from here; switching it off is operator-only (edit the preferences file).",
+                    "description": "When enabled, safe mode blocks high/critical-risk actions, and any action with no established risk rating, unless allow_risky_operation=true is passed. It can be switched on from here; switching it off is operator-only (edit the preferences file).",
                     "values": [True, False],
                     "storage": _media_analysis_preferences_path(),
                 },
@@ -23766,6 +23766,9 @@ def _prepare_delivery_job(proj, p: Dict[str, Any]):
 
 
 def _render_job_lifecycle_probe(proj, p: Dict[str, Any]):
+    if _coerce_bool(p.get("dry_run")):
+        # A dry run plans the job it would add and delete, and adds nothing.
+        return _prepare_render_job(proj, {**p, "dry_run": True, "require_temp_target": True})
     prepared = _prepare_render_job(proj, {**p, "dry_run": False, "require_temp_target": True})
     if prepared.get("error") or not prepared.get("success"):
         return prepared

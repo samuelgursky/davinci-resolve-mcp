@@ -259,6 +259,10 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline_item_color", "propose_grade"),
         # Deletes every marker/annotation in the scope it is given.
         ("timeline_markers", "clear_annotations_by_scope"),
+        # CloseProject closes WITHOUT saving: unsaved work in the open project
+        # is lost. Quit ends Resolve the same way.
+        ("project_manager", "close"),
+        ("resolve_control", "quit"),
     }
 
     #: Mutating, but bounded and trivially reversible — a marker, a clip colour,
@@ -413,6 +417,32 @@ class RiskClassificationHook(LifecycleHook):
         ("render_presets", "import_burnin"),
         ("resolve_control", "import_user_preferences_preset"),
         ("resolve_control", "save_user_preferences_preset"),
+        # Additive analysis written onto clips (transcripts, classification,
+        # IntelliSearch and slate data), frames written to files, a growing-file
+        # watch, stills grabbed into the gallery, annotations copied, an
+        # interchange file or a spliced .setting written, a render stopped,
+        # an update reminder silenced.
+        ("folder", "transcribe_audio"),
+        ("folder", "perform_audio_classification"),
+        ("folder", "analyze_for_intellisearch"),
+        ("folder", "analyze_for_slate"),
+        ("media_pool_item", "transcribe_audio"),
+        ("media_pool_item", "perform_audio_classification"),
+        ("media_pool_item", "analyze_for_intellisearch"),
+        ("media_pool_item", "analyze_for_slate"),
+        ("media_pool_item", "extract_frames"),
+        ("media_pool_item", "monitor_growing_file"),
+        ("media_pool_item_markers", "monitor_growing_file"),
+        ("gallery_stills", "grab_and_export"),
+        ("timeline_ai", "grab_still"),
+        ("timeline_ai", "grab_all_stills"),
+        ("media_pool", "copy_clip_annotations"),
+        ("timeline_markers", "copy_annotations"),
+        ("timeline", "author_offline"),
+        ("fusion_comp", "group_settings_splice_inputs"),
+        ("render", "stop"),
+        ("resolve_control", "ignore_mcp_update"),
+        ("resolve_control", "snooze_mcp_update"),
     }
 
     #: A real assessment landing between LOW and HIGH: existing content or
@@ -612,6 +642,25 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline", "safe_set_audio_properties"),
         ("timeline", "safe_auto_sync_audio"),
         ("timeline_markers", "move_annotations"),
+        # Writes the name pattern missed. Clip metadata copied, normalised or
+        # reorganised into bins; marker custom data synced.
+        ("media_pool", "copy_metadata"),
+        ("media_pool", "normalize_metadata"),
+        ("media_pool", "organize_clips"),
+        ("timeline_markers", "sync_marker_custom_data"),
+        # Saves the open project and switches to a scratch project and back.
+        ("media_pool", "capture_media_template"),
+        # 21.0 AI speech: renders NEW media (confirm-token gated).
+        ("project_settings", "generate_speech"),
+        # Render queue and output: jobs added with new render settings, renders
+        # started (output files written, existing ones replaced).
+        ("render", "start"),
+        ("render", "quick_export"),
+        ("render", "prepare_render_job"),
+        ("render", "prepare_delivery_job"),
+        ("render", "render_job_lifecycle_probe"),
+        ("edit_engine", "generate_captions"),
+        ("fusion_comp", "render"),
     }
 
     #: Raw graph LUT writes. Their level follows the graph they target (see
@@ -655,6 +704,174 @@ class RiskClassificationHook(LifecycleHook):
         ("project_manager", "snapshot"),
         # Builds a setup sheet (shot list) from the timeline's items.
         ("edit_engine", "setup_sheet"),
+        # Reads whose names carry no read verb: plans, audits, capability and
+        # boundary reports, lists, searches, probes that change nothing, file
+        # exports of what is already there, frame captures and contact sheets.
+        # Every dispatched action now has a rating, so safe mode can refuse the
+        # ones that do not (`destructive_hook._inner`).
+        # color_group
+        ("color_group", "list"),
+        # dctl
+        ("dctl", "list"),
+        ("dctl", "path"),
+        ("dctl", "template"),
+        ("dctl", "validate"),
+        # edit_engine
+        ("edit_engine", "conform_lint"),
+        ("edit_engine", "first_impression"),
+        ("edit_engine", "journal"),
+        ("edit_engine", "plan_beat_cuts"),
+        ("edit_engine", "plan_broll"),
+        ("edit_engine", "plan_dead_space_markers"),
+        ("edit_engine", "plan_prebalance"),
+        ("edit_engine", "plan_reference_match"),
+        ("edit_engine", "plan_report"),
+        ("edit_engine", "plan_selects"),
+        ("edit_engine", "plan_silence_ripple"),
+        ("edit_engine", "plan_string_out"),
+        ("edit_engine", "plan_swap"),
+        ("edit_engine", "plan_tighten"),
+        ("edit_engine", "plan_transcript_tighten"),
+        ("edit_engine", "plan_turnover"),
+        ("edit_engine", "propose_structure"),
+        ("edit_engine", "rank_takes"),
+        ("edit_engine", "rule_of_six_audit"),
+        ("edit_engine", "search_spoken_content"),
+        ("edit_engine", "sound_density_audit"),
+        ("edit_engine", "split_edit_audit"),
+        # folder
+        ("folder", "export"),
+        ("folder", "is_stale"),
+        # fuse_plugin
+        ("fuse_plugin", "list"),
+        ("fuse_plugin", "path"),
+        ("fuse_plugin", "template"),
+        ("fuse_plugin", "validate"),
+        # fusion_comp
+        ("fusion_comp", "find_tool"),
+        ("fusion_comp", "fusion_boundary_report"),
+        ("fusion_comp", "fusion_graph_capabilities"),
+        ("fusion_comp", "group_settings_export"),
+        # graph
+        ("graph", "action_help"),
+        # knowledge
+        ("knowledge", "capabilities"),
+        ("knowledge", "get"),
+        ("knowledge", "schema"),
+        ("knowledge", "search"),
+        ("knowledge", "topics"),
+        # layout_presets
+        ("layout_presets", "list"),
+        ("layout_presets", "export"),
+        # lut
+        ("lut", "capabilities"),
+        ("lut", "list"),
+        ("lut", "path"),
+        # media_pool
+        ("media_pool", "ingest_capabilities"),
+        ("media_pool", "media_pool_boundary_report"),
+        ("media_pool", "metadata_field_inventory"),
+        # project_manager
+        ("project_manager", "database_capabilities"),
+        ("project_manager", "diff_to_spec"),
+        ("project_manager", "lint"),
+        ("project_manager", "list"),
+        ("project_manager", "plan_spec"),
+        ("project_manager", "preset_lifecycle_probe"),
+        ("project_manager", "project_boundary_report"),
+        ("project_manager", "project_capabilities"),
+        ("project_manager", "project_settings_snapshot"),
+        # project_manager_database
+        ("project_manager_database", "list"),
+        # project_manager_folders
+        ("project_manager_folders", "list"),
+        # project_settings
+        ("project_settings", "project_summary"),
+        # render
+        ("render", "is_rendering"),
+        ("render", "quick_export_capabilities"),
+        ("render", "quick_export_presets"),
+        ("render", "render_capabilities"),
+        ("render", "resolve_delivery_target"),
+        ("render", "validate_render_settings"),
+        ("render", "verify_output"),
+        # resolve_control
+        ("resolve_control", "api_surface"),
+        ("resolve_control", "api_truth"),
+        ("resolve_control", "control_panel_status"),
+        ("resolve_control", "describe_api"),
+        ("resolve_control", "is_studio"),
+        ("resolve_control", "job_status"),
+        ("resolve_control", "mcp_update_status"),
+        ("resolve_control", "report_issue"),
+        ("resolve_control", "runtime_mode"),
+        ("resolve_control", "search_api"),
+        ("resolve_control", "transport_status"),
+        ("resolve_control", "verification_stats"),
+        # script_plugin
+        ("script_plugin", "categories"),
+        ("script_plugin", "extension_boundary_report"),
+        ("script_plugin", "extension_capabilities"),
+        ("script_plugin", "list"),
+        ("script_plugin", "path"),
+        ("script_plugin", "refresh_or_restart_required"),
+        ("script_plugin", "template"),
+        ("script_plugin", "validate"),
+        # setup
+        ("setup", "capabilities"),
+        ("setup", "get"),
+        ("setup", "options"),
+        ("setup", "schema"),
+        # timeline
+        ("timeline", "action_help"),
+        ("timeline", "audio_capabilities"),
+        ("timeline", "audio_mapping_report"),
+        ("timeline", "audio_mix_capability_report"),
+        ("timeline", "build_relink_plan"),
+        ("timeline", "clip_where"),
+        ("timeline", "compare_timelines"),
+        ("timeline", "conform_boundary_report"),
+        ("timeline", "conform_capabilities"),
+        ("timeline", "detect_gaps_overlaps"),
+        ("timeline", "detect_missing_media"),
+        ("timeline", "edit_kernel_capabilities"),
+        ("timeline", "export"),
+        ("timeline", "extract_source_frame_ranges"),
+        ("timeline", "fairlight_boundary_report"),
+        ("timeline", "film_preflight"),
+        ("timeline", "film_snapshot"),
+        ("timeline", "list"),
+        ("timeline", "marker_thumbnail_review"),
+        ("timeline", "offline_fallback_capabilities"),
+        ("timeline", "propose_cuts"),
+        ("timeline", "source_range_report"),
+        ("timeline", "story_spine_report"),
+        ("timeline", "subtitle_generation_probe"),
+        ("timeline", "thumbnail_contact_sheet"),
+        ("timeline", "title_property_scan"),
+        ("timeline", "transcription_capabilities"),
+        ("timeline", "voice_isolation_capabilities"),
+        # timeline_frame
+        ("timeline_frame", "capabilities"),
+        ("timeline_frame", "capture"),
+        # timeline_item_color
+        ("timeline_item_color", "action_help"),
+        ("timeline_item_color", "color_group_capabilities"),
+        ("timeline_item_color", "gallery_capabilities"),
+        ("timeline_item_color", "grade_boundary_report"),
+        ("timeline_item_color", "grade_capabilities"),
+        ("timeline_item_color", "grade_evidence_base"),
+        ("timeline_item_color", "grade_version_snapshot"),
+        # timeline_markers
+        ("timeline_markers", "annotation_boundary_report"),
+        ("timeline_markers", "annotation_capabilities"),
+        ("timeline_markers", "compare_cue_sheets"),
+        ("timeline_markers", "normalize_marker_payload"),
+        # timeline_versioning
+        ("timeline_versioning", "diff_timelines"),
+        ("timeline_versioning", "diff_versions"),
+        ("timeline_versioning", "media_pool_changes"),
+        ("timeline_versioning", "registry"),
     })
     #: Navigation: what is current, selected or shown changes, and no content
     #: does. Rated LOW and not destructive, so they need no gate and archive
@@ -673,6 +890,24 @@ class RiskClassificationHook(LifecycleHook):
         # A UI snapshot: page, current timeline and playhead, saved and put back.
         ("resolve_control", "save_state"),
         ("resolve_control", "restore_state"),
+        # UI and session state: the viewer, Finder reveal, playback transport,
+        # the control panel, Resolve launch, undo brackets, LUT list refresh,
+        # the MCP's own execution journal and analysis-run bookkeeping.
+        ("media_pool", "refresh"),
+        ("media_pool_item", "open_in_viewer"),
+        ("media_storage", "reveal"),
+        ("fusion_comp", "start_undo"),
+        ("fusion_comp", "end_undo"),
+        ("project_settings", "refresh_luts"),
+        ("resolve_control", "transport_press"),
+        ("resolve_control", "open_control_panel"),
+        ("resolve_control", "close_control_panel"),
+        ("resolve_control", "launch"),
+        ("resolve_control", "begin_execution"),
+        ("resolve_control", "end_execution"),
+        ("resolve_control", "disable_background_tasks_for_current_session"),
+        ("timeline_versioning", "begin_run"),
+        ("timeline_versioning", "end_run"),
     })
 
     @classmethod

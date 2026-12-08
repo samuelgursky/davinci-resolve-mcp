@@ -150,6 +150,17 @@ class WriteEnforcementRatchetTest(unittest.TestCase):
         new = sorted(self._unrated() - UNRATED_WRITE_BACKLOG)
         self.assertEqual(new, [], "rate or register these write-style actions")
 
+    def test_every_dispatched_action_has_a_rating(self) -> None:
+        """Safe mode fails closed on an unrated action (v5.14.29), so an action
+        that ships without a rating would be refused whenever safe mode is on.
+        Rate it here instead: a write in a risk table (and registered), a read
+        in `_READ_ONLY_PAIRS` or a read verb prefix, navigation in
+        `_NAVIGATION_ACTIONS`."""
+        unrated = sorted(f"{tool}.{action}"
+                         for tool, (_, actions) in self.tools.items() for action in actions
+                         if not classify_operation_risk(tool, action, {}).recognised)
+        self.assertEqual(unrated, [], "dispatched actions with no risk rating")
+
     def test_the_backlog_has_no_stale_entries(self) -> None:
         """The ratchet: once an entry is rated or registered it comes off the
         list, so the list can only get shorter."""

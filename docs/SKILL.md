@@ -420,6 +420,13 @@ timeline into an Archive bin first, as the compound hook does: a granular write
 has no recovery version, and a refused-or-audited call is the whole of its
 safety. Use the compound server when you want the archive.
 
+**Compound safe mode fails closed.** On the compound server every dispatched
+action carries a risk rating. While `destructive.safe_mode` is on, HIGH and
+CRITICAL actions are refused unless the call passes
+`allow_risky_operation: true`, and so is any action the server does not have a
+rating for. A refused call's message says which case applied. Reads,
+navigation and LOW/MEDIUM writes run as before.
+
 ### The advanced server (`davinci-resolve-advanced-mcp`)
 
 The same package ships an optional third surface: an offline Node server (18

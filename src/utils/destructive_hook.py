@@ -96,7 +96,9 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
     # delete) on tools that carried no @_destructive_op, so safe mode never saw
     # them. Plus the 21.0 AI deblur, rated MEDIUM: it creates media, and is
     # registered so it is audited and its dry run is honest.
-    "folder": frozenset({"remove_motion_blur", "clear_transcription", "clear_audio_classification"}),
+    "folder": frozenset({"remove_motion_blur", "clear_transcription", "clear_audio_classification",
+                         "transcribe_audio", "perform_audio_classification",
+                         "analyze_for_intellisearch", "analyze_for_slate"}),
     # Project-level and app-level writes on tools that carried no
     # @_destructive_op until the write backlog was closed: every gate now sees
     # them. None mutates the working timeline (NON_TIMELINE_WRITE_TOOLS).
@@ -121,8 +123,9 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "safe_connect_tools", "disconnect", "copy_tool", "set_position", "auto_arrange",
         "set_input", "safe_set_inputs", "bulk_set_inputs", "bulk_set_expressions",
         "set_text_plus", "set_attrs", "set_frame_range", "group_settings_load",
+        "group_settings_splice_inputs", "render",
     }),
-    "gallery_stills": frozenset({"delete_stills", "import_stills", "set_label"}),
+    "gallery_stills": frozenset({"delete_stills", "import_stills", "set_label", "grab_and_export"}),
     "media_pool_item": frozenset({"remove_motion_blur",
                                   # Media identity; logged to media_pool_changes.
                                   "replace_clip", "replace_clip_preserve_sub_clip",
@@ -131,7 +134,10 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
                                   "set_name", "set_clip_color", "clear_clip_color",
                                   "set_mark_in_out", "clear_mark_in_out", "set_metadata",
                                   "set_third_party_metadata", "set_clip_property",
-                                  "clear_transcription", "clear_audio_classification"}),
+                                  "clear_transcription", "clear_audio_classification",
+                                  "transcribe_audio", "perform_audio_classification",
+                                  "analyze_for_intellisearch", "analyze_for_slate",
+                                  "extract_frames", "monitor_growing_file"}),
     "media_pool_item_markers": frozenset({
         "delete_at_frame",
         "delete_by_color",
@@ -144,6 +150,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "add_flag",
         "clear_flags",
         "update_custom_data",
+        "monitor_growing_file",
     }),
     # apply_spec creates projects, bins and timelines and changes settings.
     # It was missing here, so safe mode and the audit log never saw it, while
@@ -154,15 +161,18 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
                                   "create", "safe_project_create", "load",
                                   "safe_set_current_database", "safe_set_project_settings",
                                   "import_project", "safe_project_import", "restore",
-                                  "safe_project_restore", "safe_project_export", "save"}),
+                                  "safe_project_restore", "safe_project_export", "save",
+                                  "close"}),
     "project_settings": frozenset({"delete_color_group", "set_setting", "set_preset",
                                    "apply_fairlight_preset", "load_burnin_preset",
                                    "insert_audio", "reset_intellisearch_analysis",
-                                   "set_name", "add_color_group"}),
+                                   "set_name", "add_color_group", "generate_speech"}),
     "render": frozenset({"delete_all_jobs", "delete_job", "delete_preset",
                          "set_settings", "safe_set_render_settings", "set_format_and_codec",
                          "set_mode", "load_preset", "safe_quick_export", "add_job",
-                         "save_preset"}),
+                         "save_preset", "start", "stop", "quick_export",
+                         "prepare_render_job", "prepare_delivery_job",
+                         "render_job_lifecycle_probe"}),
     "render_presets": frozenset({"delete_burnin", "import_render", "import_burnin"}),
     # set_high_priority: an app-wide setting with no getter on any build, and
     # irreversible for the session before 21.1 (issue #207). A write every gate
@@ -170,7 +180,8 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
     "resolve_control": frozenset({"delete_user_preferences_preset", "set_high_priority",
                                   "load_user_preferences_preset", "import_user_preferences_preset",
                                   "save_user_preferences_preset", "set_mcp_update_policy",
-                                  "clear_mcp_update_preferences", "clear_executions"}),
+                                  "clear_mcp_update_preferences", "clear_executions",
+                                  "quit", "ignore_mcp_update", "snooze_mcp_update"}),
     "media_pool": frozenset({
         "delete_clips",
         "delete_folders",
@@ -188,6 +199,13 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "auto_sync_audio",
         "set_clip_marks",
         "clear_clip_marks",
+        # Metadata copied/normalised, clips organised into bins, annotations
+        # copied onto clips, a scratch-project media capture.
+        "copy_metadata",
+        "normalize_metadata",
+        "organize_clips",
+        "copy_clip_annotations",
+        "capture_media_template",
         # Imports and bins: added to the pool.
         "add_subfolder",
         "import_media",
@@ -205,6 +223,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "link_full_resolution_checked",
     }),
     "edit_engine": frozenset({
+        "generate_captions",
         "execute_selects",
         "execute_tighten",
         "execute_silence_ripple",
@@ -256,6 +275,8 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         # apply call (preview=false) mutates; is_preview_only keeps the default
         # preview call from archiving a version.
         "film_stems_return",
+        # An interchange file written from the timeline.
+        "author_offline",
         # New timelines, renames, audio properties, pool audio sync.
         "set_name",
         "create_variant_from_ranges",
@@ -269,6 +290,8 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "apply_look_to_items",
     }),
     "timeline_markers": frozenset({
+        "copy_annotations",
+        "sync_marker_custom_data",
         "clear_annotations_by_scope",
         "move_annotations",
         "add",
@@ -278,6 +301,8 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "update_custom_data",
     }),
     "timeline_ai": frozenset({
+        "grab_still",
+        "grab_all_stills",
         "detect_scene_cuts",
         "analyze_dolby_vision",
         "create_subtitles",
@@ -441,6 +466,14 @@ NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("timeline", "import_from_drp"),
     ("timeline", "import_timeline_checked"),
     ("timeline", "safe_auto_sync_audio"),
+    # Files written from the timeline and stills grabbed into the gallery:
+    # the cut is unchanged.
+    ("timeline", "author_offline"),
+    ("timeline_ai", "grab_still"),
+    ("timeline_ai", "grab_all_stills"),
+    ("edit_engine", "generate_captions"),
+    ("fusion_comp", "group_settings_splice_inputs"),
+    ("fusion_comp", "render"),
     # LUT exports write a file from the item's grade and change nothing in the
     # timeline; archiving it first only added a version recording no edit.
     ("timeline_item_color", "export_lut"),
@@ -592,6 +625,12 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("timeline", "import_timeline_checked"),
     ("timeline", "safe_auto_sync_audio"),
     ("timeline", "safe_set_audio_properties"),
+    ("media_pool", "copy_clip_annotations"),
+    ("media_pool", "copy_metadata"),
+    ("media_pool", "normalize_metadata"),
+    ("media_pool", "organize_clips"),
+    ("render", "prepare_render_job"),
+    ("render", "render_job_lifecycle_probe"),
     # setup's writers all honour dry_run and report what would change.
     ("setup", "set"),
     ("setup", "set_defaults"),
@@ -898,6 +937,8 @@ def _security_block_response(
     recognised: bool = True,
     override_hint: str = "params.allow_risky_operation=true",
 ) -> Dict[str, Any]:
+    what = (f"{risk_level}-risk action" if recognised
+            else "action with no established risk rating")
     return {
         "success": False,
         "status": "blocked_by_security_policy",
@@ -911,7 +952,7 @@ def _security_block_response(
         },
         "error": {
             "message": (
-                f"Safe mode blocked {risk_level}-risk action "
+                f"Safe mode blocked {what} "
                 f"'{tool_name}.{action}'. "
                 f"Re-call with {override_hint}, or disable "
                 "destructive.safe_mode in setup defaults."
@@ -954,21 +995,33 @@ def _safe_mode_allows(
 ) -> bool:
     """Whether safe mode lets this call through.
 
-    Only an established HIGH or CRITICAL is blocked. Failing closed on
-    `recognised=False` was measured and rejected: 80 of the 108 registered
-    destructive actions match no risk rule today, `timeline.add_track` and
-    `timeline.duplicate` among them, so it would block three quarters of all
-    edits and teach users to leave safe mode off — weaker in practice than a
-    narrow gate they keep on. The unclassified actions are reported via
-    `risk_established` instead, and want classifying rather than blanket-gating.
+    Safe mode blocks an established HIGH or CRITICAL, and fails closed on an
+    action with no rating at all (`recognised=False`). Every action the
+    compound tools dispatch is rated (tests/test_write_enforcement_ratchet.py
+    fails on a new unrated one), so the unrated case is a new action that
+    skipped classification, and refusing it is the safe default.
+    `allow_risky_operation=true` overrides either refusal for one call.
     """
     if not _safe_mode_enabled():
         return True
-    if risk_level not in SAFE_MODE_BLOCKED_RISK_LEVELS:
+    if recognised and risk_level not in SAFE_MODE_BLOCKED_RISK_LEVELS:
         return True
     if isinstance(params, dict) and params.get("allow_risky_operation") is True:
         return True
     return False
+
+
+def _is_known_action(tool_name: str, action: str) -> bool:
+    """Whether `action` is one the tool advertises. An unknown name goes to the
+    tool's own "unknown action" error (which lists the valid ones) instead of a
+    safe-mode refusal. A tool missing from the index cannot be checked, so every
+    action counts as known."""
+    try:
+        from src.utils.tool_action_index import TOOL_ACTIONS
+    except Exception:
+        return True
+    actions = TOOL_ACTIONS.get(tool_name)
+    return True if actions is None else action in actions
 
 
 def _resolve_versioning_context() -> Optional[Tuple[Any, Any, str, Optional[str]]]:
@@ -1472,6 +1525,34 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     action=action,
                     assessment=assessment,
                 )
+
+            if (
+                _safe_mode_enabled()
+                and action not in DESTRUCTIVE_ACTIONS_BY_TOOL.get(tool_name, frozenset())
+                and _is_known_action(tool_name, action)
+            ):
+                # Fail closed: an action safe mode cannot rate is refused, not
+                # waved through as a read. Rated reads and navigation pass.
+                unregistered = assess_action_risk(tool_name, action, params)
+                if not _safe_mode_allows(unregistered.level.value, params, unregistered.recognised):
+                    operation_id = f"op_{uuid.uuid4().hex[:12]}"
+                    _audit_security_event(
+                        operation_id=operation_id,
+                        tool_name=tool_name,
+                        action=action,
+                        risk_level=unregistered.level.value,
+                        status="blocked",
+                        params=params,
+                        reason="safe_mode_unrated",
+                        recognised=False,
+                    )
+                    return _security_block_response(
+                        operation_id=operation_id,
+                        tool_name=tool_name,
+                        action=action,
+                        risk_level=unregistered.level.value,
+                        recognised=False,
+                    )
 
             if not is_destructive(tool_name, action, params):
                 return fn(action, params, *args, **kwargs)
