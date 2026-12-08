@@ -2,6 +2,48 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.24 — nine more tools that write are gated, and prune really prunes
+
+### Fixed
+
+- **Nine tools that write had no `@_destructive_op`, so safe mode, the dry-run refusal and the audit log never saw their writes.** The affected tools are `color_group`, `gallery`, `layout_presets`, `media_storage`, `project_manager_cloud`, `project_manager_database`, `project_manager_folders`, `setup` and `timeline_versioning`.
+  - Each now carries the hook.
+  - 28 of their write actions are rated and registered.
+  - Their reads pass through unchanged.
+- **`timeline_versioning.prune` is rated HIGH and asks before it deletes.**
+  - It removes archive copies from the Archive bin, which every recovery path looks for first.
+  - Safe mode now blocks it.
+  - The first call returns a `confirm_token` and the versions it would prune; repeating the call with the token prunes.
+- **`prune` never removed anything from the bin.**
+  - It called `DeleteTimelines` on the Project, which has no such method. The method belongs to the media pool.
+  - So the database recorded each version as collapsed to a `.drt` while the bin copy stayed.
+  - It now deletes through the media pool and reads the bin back to report what was really removed.
+- **`project_manager_folders.delete` is rated HIGH.** It removes a Project Manager folder together with the projects in it, so safe mode now blocks it.
+- **New ratings for the other writes:**
+  - Switching the open project or database is MEDIUM: `project_manager_cloud.load` and `project_manager_database.set_current`. An unsaved Untitled Project is lost on the switch.
+  - `setup`'s preference writers are MEDIUM and audited. They include the safe-mode and confirm-token switches.
+  - Layout-preset overwrite and delete are MEDIUM.
+  - The rest are LOW: they rename something or add a new item.
+- **None of these writes archives the working timeline.** `archive_current`, `rollback` and `prune` edit only the version chain.
+
+### Changed
+
+- **The write ratchet's name pattern now also matches `prune`, `rollback`, `unlink`, `expand` and `patch`.**
+  - `prune` and `rollback` are rated in this release.
+  - `media_pool.unlink` and `media_pool_item.unlink_proxy` join the unrated backlog, to be rated with the other media-identity writers.
+
+### Validation
+
+- New `tests/test_write_backlog_undecorated_tools.py`, 11 tests:
+  - the widened pattern, with a mutation check: an unregistered `prune_things` write fails the ratchet;
+  - both HIGH ratings;
+  - `prune` blocked by safe mode with an audit row, its confirm gate, and its audited run;
+  - `project_manager_folders.delete` blocked by safe mode, with a read on the same tool as the control;
+  - `prune` deleting through the media pool and reading the bin back.
+  Ten fail on v5.14.23; the read control passes on both.
+- The unrated write backlog drops from 140 to 116 entries: 26 rated, 2 added by the wider pattern.
+- `tests/test_action_registry.py` now ignores the write gate's `security`, `operation_id` and `_versioning` annotations when it compares gallery and project-folder results.
+
 ## What's New in v5.14.23 — every optional advanced feature names its install command
 
 ### Changed
