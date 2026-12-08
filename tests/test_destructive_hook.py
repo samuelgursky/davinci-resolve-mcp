@@ -128,9 +128,9 @@ class ActionFiltering(unittest.TestCase):
         # Issue #83: renaming a timeline is content-preserving, so it must NOT
         # trigger version-on-mutate (renames were spawning redundant _archived
         # copies, and renaming an archive archived the archive).
-        self.assertFalse(
-            destructive_hook.is_destructive("timeline", "set_name", {"name": "New Name"})
-        )
+        # Since v5.14.28 the rename is registered so every gate sees it, and
+        # NON_MUTATING_TIMELINE_ACTIONS is what keeps it from archiving.
+        self.assertIn(("timeline", "set_name"), destructive_hook.NON_MUTATING_TIMELINE_ACTIONS)
         # A content-changing timeline edit still archives.
         self.assertTrue(destructive_hook.is_destructive("timeline", "add_track"))
 

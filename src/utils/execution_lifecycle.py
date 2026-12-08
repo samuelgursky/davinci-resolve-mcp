@@ -257,6 +257,8 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline_item_color", "safe_apply_drx"),
         ("timeline_item_color", "safe_copy_grade"),
         ("timeline_item_color", "propose_grade"),
+        # Deletes every marker/annotation in the scope it is given.
+        ("timeline_markers", "clear_annotations_by_scope"),
     }
 
     #: Mutating, but bounded and trivially reversible — a marker, a clip colour,
@@ -368,6 +370,49 @@ class RiskClassificationHook(LifecycleHook):
         ("graph", "set_node_cache"),
         # Writes a LUT file from the item's grade; the grade is untouched.
         ("timeline_item_color", "safe_export_lut"),
+        # New timelines (renames, imports, a variant built from ranges); the
+        # existing ones are untouched.
+        ("timeline", "set_name"),
+        ("timeline", "create_variant_from_ranges"),
+        ("timeline", "import_from_drp"),
+        ("timeline", "import_timeline_checked"),
+        # Adds to the pool: media, folders, image sequences, timelines, bins.
+        ("media_pool", "add_subfolder"),
+        ("media_pool", "import_media"),
+        ("media_pool", "import_folder"),
+        ("media_pool", "import_timeline"),
+        ("media_pool", "safe_import_media"),
+        ("media_pool", "safe_import_folder"),
+        ("media_pool", "safe_import_sequence"),
+        # Clip labels, colours, marks, markers and flags: one inverse each.
+        ("media_pool_item", "set_name"),
+        ("media_pool_item", "set_clip_color"),
+        ("media_pool_item", "clear_clip_color"),
+        ("media_pool_item", "set_mark_in_out"),
+        ("media_pool_item", "clear_mark_in_out"),
+        ("media_pool_item_markers", "set_name"),
+        ("media_pool_item_markers", "add"),
+        ("media_pool_item_markers", "add_flag"),
+        ("media_pool_item_markers", "clear_flags"),
+        ("media_pool_item_markers", "update_custom_data"),
+        ("gallery_stills", "import_stills"),
+        ("gallery_stills", "set_label"),
+        # New or imported projects, presets and jobs; nothing replaced, nothing
+        # opened. Export writes a .drp and changes no project.
+        ("project_manager", "import_project"),
+        ("project_manager", "safe_project_import"),
+        ("project_manager", "restore"),
+        ("project_manager", "safe_project_restore"),
+        ("project_manager", "safe_project_export"),
+        ("project_manager", "save"),
+        ("project_settings", "set_name"),
+        ("project_settings", "add_color_group"),
+        ("render", "add_job"),
+        ("render", "save_preset"),
+        ("render_presets", "import_render"),
+        ("render_presets", "import_burnin"),
+        ("resolve_control", "import_user_preferences_preset"),
+        ("resolve_control", "save_user_preferences_preset"),
     }
 
     #: A real assessment landing between LOW and HIGH: existing content or
@@ -525,6 +570,48 @@ class RiskClassificationHook(LifecycleHook):
         ("fusion_comp", "set_attrs"),
         ("fusion_comp", "set_frame_range"),
         ("fusion_comp", "group_settings_load"),
+        # Switching the open project or database closes the current one; an
+        # unsaved Untitled Project is lost. CreateProject opens the new
+        # project, so creating one is a switch too.
+        ("project_manager", "load"),
+        ("project_manager", "create"),
+        ("project_manager", "safe_project_create"),
+        ("project_manager", "safe_set_current_database"),
+        # Project, render and preference settings changed in place.
+        ("project_manager", "safe_set_project_settings"),
+        ("project_settings", "set_setting"),
+        ("project_settings", "set_preset"),
+        ("project_settings", "apply_fairlight_preset"),
+        ("project_settings", "load_burnin_preset"),
+        ("render", "set_settings"),
+        ("render", "safe_set_render_settings"),
+        ("render", "set_format_and_codec"),
+        ("render", "set_mode"),
+        ("render", "load_preset"),
+        ("resolve_control", "load_user_preferences_preset"),
+        ("resolve_control", "set_mcp_update_policy"),
+        ("resolve_control", "clear_mcp_update_preferences"),
+        # Renders a file from the timeline: writes output, edits nothing.
+        ("render", "safe_quick_export"),
+        # Inserts audio into the current timeline at the playhead. Archived
+        # like a timeline write (TIMELINE_EDITS_FROM_OTHER_TOOLS).
+        ("project_settings", "insert_audio"),
+        # Analysis results and records cleared; re-runnable, not restorable.
+        ("project_settings", "reset_intellisearch_analysis"),
+        ("media_pool_item", "clear_transcription"),
+        ("media_pool_item", "clear_audio_classification"),
+        ("folder", "clear_transcription"),
+        ("folder", "clear_audio_classification"),
+        ("resolve_control", "clear_executions"),
+        # Clip metadata and properties: arbitrary keys (reel, timecode, input
+        # LUT among them), so the blast radius is whatever the caller set.
+        ("media_pool_item", "set_metadata"),
+        ("media_pool_item", "set_third_party_metadata"),
+        ("media_pool_item", "set_clip_property"),
+        # Timeline audio and markers changed in place; pool clips synced.
+        ("timeline", "safe_set_audio_properties"),
+        ("timeline", "safe_auto_sync_audio"),
+        ("timeline_markers", "move_annotations"),
     }
 
     #: Raw graph LUT writes. Their level follows the graph they target (see
@@ -566,6 +653,26 @@ class RiskClassificationHook(LifecycleHook):
     _READ_ONLY_PAIRS = frozenset({
         ("dctl", "validate_native"),
         ("project_manager", "snapshot"),
+        # Builds a setup sheet (shot list) from the timeline's items.
+        ("edit_engine", "setup_sheet"),
+    })
+    #: Navigation: what is current, selected or shown changes, and no content
+    #: does. Rated LOW and not destructive, so they need no gate and archive
+    #: nothing; safe mode never blocks them. Without this they fell to the
+    #: name heuristic ("set_"/"restore_") and read as unestablished writes.
+    _NAVIGATION_ACTIONS = frozenset({
+        ("timeline", "set_current"),
+        ("timeline_markers", "set_current_timecode"),
+        ("media_pool", "set_current_folder"),
+        ("media_pool", "set_selected"),
+        ("project_manager_folders", "open"),
+        ("project_manager_folders", "goto_parent"),
+        ("project_manager_folders", "goto_root"),
+        ("resolve_control", "open_page"),
+        ("resolve_control", "set_keyframe_mode"),
+        # A UI snapshot: page, current timeline and playhead, saved and put back.
+        ("resolve_control", "save_state"),
+        ("resolve_control", "restore_state"),
     })
 
     @classmethod
@@ -650,6 +757,11 @@ class RiskClassificationHook(LifecycleHook):
                 else BlastRadius.ITEM
             )
             reasons.append(f"Recoverable edit to existing state: {action}")
+        elif pair in cls._NAVIGATION_ACTIONS:
+            level = RiskLevel.LOW
+            destructive = False
+            radius = BlastRadius.ITEM
+            reasons.append(f"Navigation: '{action}' changes what is current or shown, not content")
         elif any(action.startswith(p) for p in cls._READ_ONLY_PREFIXES) or action in {"read", "status", "info"} or pair in cls._READ_ONLY_PAIRS:
             level = RiskLevel.LOW
             destructive = False

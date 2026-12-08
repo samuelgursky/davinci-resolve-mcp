@@ -96,7 +96,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
     # delete) on tools that carried no @_destructive_op, so safe mode never saw
     # them. Plus the 21.0 AI deblur, rated MEDIUM: it creates media, and is
     # registered so it is audited and its dry run is honest.
-    "folder": frozenset({"remove_motion_blur"}),
+    "folder": frozenset({"remove_motion_blur", "clear_transcription", "clear_audio_classification"}),
     # Project-level and app-level writes on tools that carried no
     # @_destructive_op until the write backlog was closed: every gate now sees
     # them. None mutates the working timeline (NON_TIMELINE_WRITE_TOOLS).
@@ -122,11 +122,16 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "set_input", "safe_set_inputs", "bulk_set_inputs", "bulk_set_expressions",
         "set_text_plus", "set_attrs", "set_frame_range", "group_settings_load",
     }),
-    "gallery_stills": frozenset({"delete_stills"}),
+    "gallery_stills": frozenset({"delete_stills", "import_stills", "set_label"}),
     "media_pool_item": frozenset({"remove_motion_blur",
                                   # Media identity; logged to media_pool_changes.
                                   "replace_clip", "replace_clip_preserve_sub_clip",
-                                  "link_full_resolution_media", "link_proxy", "unlink_proxy"}),
+                                  "link_full_resolution_media", "link_proxy", "unlink_proxy",
+                                  # Labels, colours, marks, metadata, analysis clears.
+                                  "set_name", "set_clip_color", "clear_clip_color",
+                                  "set_mark_in_out", "clear_mark_in_out", "set_metadata",
+                                  "set_third_party_metadata", "set_clip_property",
+                                  "clear_transcription", "clear_audio_classification"}),
     "media_pool_item_markers": frozenset({
         "delete_at_frame",
         "delete_by_color",
@@ -134,20 +139,38 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         # Shared with media_pool_item (one handler, same rating).
         "replace_clip_preserve_sub_clip",
         "link_full_resolution_media",
+        "set_name",
+        "add",
+        "add_flag",
+        "clear_flags",
+        "update_custom_data",
     }),
     # apply_spec creates projects, bins and timelines and changes settings.
     # It was missing here, so safe mode and the audit log never saw it, while
     # it could also run shell hooks from the spec (GHSA-x2fm-g3cm-6x5w). The
     # hooks no longer run from an MCP call; this entry makes the rest gated.
     "project_manager": frozenset({"apply_spec", "archive", "delete",
-                                  "safe_project_archive", "safe_project_delete"}),
-    "project_settings": frozenset({"delete_color_group"}),
-    "render": frozenset({"delete_all_jobs", "delete_job", "delete_preset"}),
-    "render_presets": frozenset({"delete_burnin"}),
+                                  "safe_project_archive", "safe_project_delete",
+                                  "create", "safe_project_create", "load",
+                                  "safe_set_current_database", "safe_set_project_settings",
+                                  "import_project", "safe_project_import", "restore",
+                                  "safe_project_restore", "safe_project_export", "save"}),
+    "project_settings": frozenset({"delete_color_group", "set_setting", "set_preset",
+                                   "apply_fairlight_preset", "load_burnin_preset",
+                                   "insert_audio", "reset_intellisearch_analysis",
+                                   "set_name", "add_color_group"}),
+    "render": frozenset({"delete_all_jobs", "delete_job", "delete_preset",
+                         "set_settings", "safe_set_render_settings", "set_format_and_codec",
+                         "set_mode", "load_preset", "safe_quick_export", "add_job",
+                         "save_preset"}),
+    "render_presets": frozenset({"delete_burnin", "import_render", "import_burnin"}),
     # set_high_priority: an app-wide setting with no getter on any build, and
     # irreversible for the session before 21.1 (issue #207). A write every gate
     # must see, even though it touches no project content.
-    "resolve_control": frozenset({"delete_user_preferences_preset", "set_high_priority"}),
+    "resolve_control": frozenset({"delete_user_preferences_preset", "set_high_priority",
+                                  "load_user_preferences_preset", "import_user_preferences_preset",
+                                  "save_user_preferences_preset", "set_mcp_update_policy",
+                                  "clear_mcp_update_preferences", "clear_executions"}),
     "media_pool": frozenset({
         "delete_clips",
         "delete_folders",
@@ -165,6 +188,14 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "auto_sync_audio",
         "set_clip_marks",
         "clear_clip_marks",
+        # Imports and bins: added to the pool.
+        "add_subfolder",
+        "import_media",
+        "import_folder",
+        "import_timeline",
+        "safe_import_media",
+        "safe_import_folder",
+        "safe_import_sequence",
         # Media identity (which file a clip points at).
         "relink",
         "unlink",
@@ -225,12 +256,21 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         # apply call (preview=false) mutates; is_preview_only keeps the default
         # preview call from archiving a version.
         "film_stems_return",
+        # New timelines, renames, audio properties, pool audio sync.
+        "set_name",
+        "create_variant_from_ranges",
+        "import_from_drp",
+        "import_timeline_checked",
+        "safe_set_audio_properties",
+        "safe_auto_sync_audio",
         # Bulk item and grade writers.
         "bulk_set_item_properties",
         "bulk_set_title_text",
         "apply_look_to_items",
     }),
     "timeline_markers": frozenset({
+        "clear_annotations_by_scope",
+        "move_annotations",
         "add",
         "delete_at_frame",
         "delete_by_custom_data",
@@ -393,6 +433,14 @@ NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("edit_engine", "execute_selects"),
     ("edit_engine", "execute_tighten"),
     ("edit_engine", "execute_silence_ripple"),
+    # New timelines and renames, and a sync of pool clips: the current
+    # timeline's cut is unchanged. A rename archived nothing before it was
+    # registered either (issue #83); it is registered now only to be gated.
+    ("timeline", "set_name"),
+    ("timeline", "create_variant_from_ranges"),
+    ("timeline", "import_from_drp"),
+    ("timeline", "import_timeline_checked"),
+    ("timeline", "safe_auto_sync_audio"),
     # LUT exports write a file from the item's grade and change nothing in the
     # timeline; archiving it first only added a version recording no edit.
     ("timeline_item_color", "export_lut"),
@@ -421,13 +469,14 @@ MEDIA_POOL_CHANGE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
 })
 
 
-#: media_pool actions that change a timeline's cut. They archive the timeline
-#: they edit (and leave a brain_edits row) like a timeline tool's write,
-#: instead of taking the pool-change path the rest of `media_pool` takes.
-#: AppendToTimeline writes onto the current timeline, which is the one the
-#: archive copies.
-MEDIA_POOL_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
+#: Actions of non-timeline tools that change a timeline's cut. They archive
+#: the timeline they edit (and leave a brain_edits row) like a timeline tool's
+#: write, instead of the pool-change path (`media_pool`) or no archive at all
+#: (NON_TIMELINE_WRITE_TOOLS). Both write onto the current timeline, which is
+#: the one the archive copies.
+TIMELINE_EDITS_FROM_OTHER_TOOLS: FrozenSet[Tuple[str, str]] = frozenset({
     ("media_pool", "append_to_timeline"),
+    ("project_settings", "insert_audio"),
 })
 
 
@@ -526,6 +575,23 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("timeline_item_color", "safe_copy_grade"),
     ("timeline_item_color", "safe_export_lut"),
     ("timeline_item_color", "safe_set_cdl"),
+    ("media_pool", "safe_import_folder"),
+    ("media_pool", "safe_import_media"),
+    ("media_pool", "safe_import_sequence"),
+    ("project_manager", "safe_project_create"),
+    ("project_manager", "safe_project_export"),
+    ("project_manager", "safe_project_import"),
+    ("project_manager", "safe_project_restore"),
+    ("project_manager", "safe_set_current_database"),
+    ("project_manager", "safe_set_project_settings"),
+    ("render", "safe_quick_export"),
+    ("render", "safe_set_render_settings"),
+    ("resolve_control", "clear_executions"),
+    ("timeline", "create_variant_from_ranges"),
+    ("timeline", "import_from_drp"),
+    ("timeline", "import_timeline_checked"),
+    ("timeline", "safe_auto_sync_audio"),
+    ("timeline", "safe_set_audio_properties"),
     # setup's writers all honour dry_run and report what would change.
     ("setup", "set"),
     ("setup", "set_defaults"),
@@ -1460,11 +1526,14 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                 )
 
             pool_change = (
-                (tool_name == "media_pool" and (tool_name, action) not in MEDIA_POOL_TIMELINE_ACTIONS)
+                (tool_name == "media_pool" and (tool_name, action) not in TIMELINE_EDITS_FROM_OTHER_TOOLS)
                 or (tool_name, action) in MEDIA_POOL_CHANGE_ACTIONS
             )
-            if not pool_change and (tool_name in NON_TIMELINE_WRITE_TOOLS
-                                    or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS):
+            if not pool_change and (
+                (tool_name in NON_TIMELINE_WRITE_TOOLS
+                 and (tool_name, action) not in TIMELINE_EDITS_FROM_OTHER_TOOLS)
+                or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS
+            ):
                 skipped_reason = ("not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
                                   else "source_timeline_unchanged")
                 result = _call_audited()
