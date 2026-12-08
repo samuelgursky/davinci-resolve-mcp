@@ -421,6 +421,16 @@ MEDIA_POOL_CHANGE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
 })
 
 
+#: media_pool actions that change a timeline's cut. They archive the timeline
+#: they edit (and leave a brain_edits row) like a timeline tool's write,
+#: instead of taking the pool-change path the rest of `media_pool` takes.
+#: AppendToTimeline writes onto the current timeline, which is the one the
+#: archive copies.
+MEDIA_POOL_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
+    ("media_pool", "append_to_timeline"),
+})
+
+
 # ── Strict-mode allowlist ───────────────────────────────────────────────────
 #
 # Actions in this set REFUSE to run if the version-on-mutate archive fails. For
@@ -1449,7 +1459,10 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     recognised=risk_recognised,
                 )
 
-            pool_change = tool_name == "media_pool" or (tool_name, action) in MEDIA_POOL_CHANGE_ACTIONS
+            pool_change = (
+                (tool_name == "media_pool" and (tool_name, action) not in MEDIA_POOL_TIMELINE_ACTIONS)
+                or (tool_name, action) in MEDIA_POOL_CHANGE_ACTIONS
+            )
             if not pool_change and (tool_name in NON_TIMELINE_WRITE_TOOLS
                                     or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS):
                 skipped_reason = ("not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
