@@ -2177,6 +2177,14 @@ boundary helpers: `grade_capabilities`, `probe_grade_item`,
 support map, and `docs/guides/color-decision-guide.md` for the practical distinction
 between direct API color controls and opaque full-grade artifacts.
 
+The grade writers are rated and archive the timeline before they run (once per
+analysis run) with a `brain_edits` row: `bulk_match_to_hero`, `safe_copy_grade`,
+`safe_apply_drx` and `timeline.apply_look_to_items` are HIGH, so safe mode blocks
+them; `safe_set_cdl` and `grade_version_restore` are MEDIUM. `propose_grade` only
+plans unless `execute=true`. LUT exports (`export_lut`, `safe_export_lut`) write a
+file and archive nothing. Fusion graph writes (`fusion_comp` `add_tool`,
+`set_input`, `bulk_set_inputs`, `set_text_plus` and the rest) archive the same way.
+
 **`timeline_item_takes`** — Take management.
 
 Key actions: `add(clip_id, start_frame?, end_frame?)`, `get_count`,

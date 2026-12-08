@@ -37,9 +37,20 @@ PREVIEW_DEFAULT_TRUE_ACTIONS: frozenset = frozenset({
     ("timeline", "film_stems_return"),
 })
 
+#: Actions that only plan unless `execute` is explicitly true. `propose_grade`
+#: validates a grade recommendation and returns it as a plan; with
+#: `execute=true` it applies it through the bulk-match, CDL or DRX path.
+EXECUTE_DEFAULT_FALSE_ACTIONS: frozenset = frozenset({
+    ("timeline_item_color", "propose_grade"),
+})
+
 
 def is_preview_only(tool_name: str, action: str, params: Optional[Dict[str, Any]]) -> bool:
-    """True iff this is a `preview`-gated action called in preview mode."""
+    """True iff this is a `preview`-gated (or `execute`-gated) action called
+    in plan mode: nothing is written."""
+    if (tool_name, action) in EXECUTE_DEFAULT_FALSE_ACTIONS:
+        value = params.get("execute") if isinstance(params, dict) else None
+        return not coerce_bool(value, False)
     if (tool_name, action) not in PREVIEW_DEFAULT_TRUE_ACTIONS:
         return False
     value = params.get("preview") if isinstance(params, dict) else None
@@ -235,6 +246,17 @@ class RiskClassificationHook(LifecycleHook):
         ("media_pool_item", "link_full_resolution_media"),
         ("media_pool_item_markers", "replace_clip_preserve_sub_clip"),
         ("media_pool_item_markers", "link_full_resolution_media"),
+        # Grade writers that replace grades wholesale, like copy_grades and
+        # apply_grade_from_drx above. The safe_ variants and bulk_match_to_hero
+        # keep their own dry run and confirm token; apply_look_to_items copies a
+        # grade (or sets a CDL) across every item it names. propose_grade only
+        # plans unless execute=true (EXECUTE_DEFAULT_FALSE_ACTIONS), and then
+        # routes through the DRX path.
+        ("timeline", "apply_look_to_items"),
+        ("timeline_item_color", "bulk_match_to_hero"),
+        ("timeline_item_color", "safe_apply_drx"),
+        ("timeline_item_color", "safe_copy_grade"),
+        ("timeline_item_color", "propose_grade"),
     }
 
     #: Mutating, but bounded and trivially reversible — a marker, a clip colour,
@@ -326,6 +348,26 @@ class RiskClassificationHook(LifecycleHook):
         ("project_manager_cloud", "create"),
         ("project_manager_cloud", "import_project"),
         ("project_manager_cloud", "restore"),
+        # Fusion graph additions and layout: a new tool, mask, keyframe or
+        # connection, a copied tool, node positions. One inverse each (delete,
+        # disconnect, undo).
+        ("fusion_comp", "add_tool"),
+        ("fusion_comp", "safe_add_tool"),
+        ("fusion_comp", "add_fusion_mask"),
+        ("fusion_comp", "add_keyframe"),
+        ("fusion_comp", "connect"),
+        ("fusion_comp", "safe_connect_tools"),
+        ("fusion_comp", "disconnect"),
+        ("fusion_comp", "copy_tool"),
+        ("fusion_comp", "set_position"),
+        ("fusion_comp", "auto_arrange"),
+        # Keyframes added, interpolation changed, caches toggled.
+        ("timeline_item", "add_keyframe"),
+        ("timeline_item", "set_keyframe_interpolation"),
+        ("timeline_item_fusion", "set_cache"),
+        ("graph", "set_node_cache"),
+        # Writes a LUT file from the item's grade; the grade is untouched.
+        ("timeline_item_color", "safe_export_lut"),
     }
 
     #: A real assessment landing between LOW and HIGH: existing content or
@@ -463,6 +505,26 @@ class RiskClassificationHook(LifecycleHook):
         ("media_pool_item", "link_proxy"),
         ("media_pool_item", "unlink_proxy"),
         ("media_pool", "link_proxy_checked"),
+        # Bulk item writes: properties, clip enable/colour or title text across
+        # every item named. Each is set back by hand, but there are many.
+        ("timeline", "bulk_set_item_properties"),
+        ("timeline", "bulk_set_title_text"),
+        # Grade state changed in place, like set_cdl and load_version.
+        ("timeline_item_color", "safe_set_cdl"),
+        ("timeline_item_color", "grade_version_restore"),
+        # Keyframe values and an item's burn-in preset.
+        ("timeline_item", "modify_keyframe"),
+        ("timeline_item", "load_burnin_preset"),
+        # Fusion writes that change an existing tool: input values, expressions,
+        # attributes, the comp's frame range, a loaded .setting.
+        ("fusion_comp", "set_input"),
+        ("fusion_comp", "safe_set_inputs"),
+        ("fusion_comp", "bulk_set_inputs"),
+        ("fusion_comp", "bulk_set_expressions"),
+        ("fusion_comp", "set_text_plus"),
+        ("fusion_comp", "set_attrs"),
+        ("fusion_comp", "set_frame_range"),
+        ("fusion_comp", "group_settings_load"),
     }
 
     #: Raw graph LUT writes. Their level follows the graph they target (see

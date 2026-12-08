@@ -113,7 +113,15 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
     # NON_MUTATING_TIMELINE_ACTIONS: none of the three edits the working
     # timeline, and rollback archives the current state on its own.
     "timeline_versioning": frozenset({"archive_current", "prune", "rollback"}),
-    "fusion_comp": frozenset({"add_modifier", "delete_keyframe", "delete_tool"}),
+    "fusion_comp": frozenset({
+        "add_modifier", "delete_keyframe", "delete_tool",
+        # Every Fusion graph write, so each archives the timeline (once per run)
+        # and leaves a brain_edits row.
+        "add_tool", "safe_add_tool", "add_fusion_mask", "add_keyframe", "connect",
+        "safe_connect_tools", "disconnect", "copy_tool", "set_position", "auto_arrange",
+        "set_input", "safe_set_inputs", "bulk_set_inputs", "bulk_set_expressions",
+        "set_text_plus", "set_attrs", "set_frame_range", "group_settings_load",
+    }),
     "gallery_stills": frozenset({"delete_stills"}),
     "media_pool_item": frozenset({"remove_motion_blur",
                                   # Media identity; logged to media_pool_changes.
@@ -217,6 +225,10 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         # apply call (preview=false) mutates; is_preview_only keeps the default
         # preview call from archiving a version.
         "film_stems_return",
+        # Bulk item and grade writers.
+        "bulk_set_item_properties",
+        "bulk_set_title_text",
+        "apply_look_to_items",
     }),
     "timeline_markers": frozenset({
         "add",
@@ -257,6 +269,10 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "add_transition",
         "set_speed",
         "set_fades",
+        "add_keyframe",
+        "set_keyframe_interpolation",
+        "modify_keyframe",
+        "load_burnin_preset",
     }),
     "timeline_item_markers": frozenset({
         "add",
@@ -275,6 +291,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "import_comp",
         "load_comp",
         "rename_comp",
+        "set_cache",
     }),
     "timeline_item_color": frozenset({
         "set_cdl",
@@ -294,6 +311,13 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "rename_version",
         "set_color_cache",
         "set_fusion_cache",
+        "bulk_match_to_hero",
+        "safe_apply_drx",
+        "safe_copy_grade",
+        "safe_set_cdl",
+        "safe_export_lut",
+        "grade_version_restore",
+        "propose_grade",
     }),
     "timeline_item_takes": frozenset({
         "add",
@@ -307,6 +331,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "apply_arri_cdl_lut",
         "apply_grade_from_drx",
         "reset_all_grades",
+        "set_node_cache",
     }),
 }
 
@@ -368,6 +393,10 @@ NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("edit_engine", "execute_selects"),
     ("edit_engine", "execute_tighten"),
     ("edit_engine", "execute_silence_ripple"),
+    # LUT exports write a file from the item's grade and change nothing in the
+    # timeline; archiving it first only added a version recording no edit.
+    ("timeline_item_color", "export_lut"),
+    ("timeline_item_color", "safe_export_lut"),
     # The version chain: archive_current and rollback add a timeline, prune
     # removes archive copies. The working timeline is untouched by all three.
     ("timeline_versioning", "archive_current"),
@@ -476,6 +505,17 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("media_pool", "safe_unlink"),
     ("media_pool", "link_proxy_checked"),
     ("media_pool", "link_full_resolution_checked"),
+    ("fusion_comp", "safe_add_tool"),
+    ("fusion_comp", "safe_connect_tools"),
+    ("fusion_comp", "safe_set_inputs"),
+    ("timeline", "apply_look_to_items"),
+    ("timeline", "bulk_set_item_properties"),
+    ("timeline_item_color", "bulk_match_to_hero"),
+    ("timeline_item_color", "grade_version_restore"),
+    ("timeline_item_color", "safe_apply_drx"),
+    ("timeline_item_color", "safe_copy_grade"),
+    ("timeline_item_color", "safe_export_lut"),
+    ("timeline_item_color", "safe_set_cdl"),
     # setup's writers all honour dry_run and report what would change.
     ("setup", "set"),
     ("setup", "set_defaults"),

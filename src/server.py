@@ -1424,6 +1424,11 @@ _TOKEN_GATED_DESTRUCTIVE_ACTIONS = frozenset({
     ("media_pool_item", "link_full_resolution_media"),
     ("media_pool_item_markers", "replace_clip_preserve_sub_clip"),
     ("media_pool_item_markers", "link_full_resolution_media"),
+    # Grade writers that carry their own token: the issuing call writes nothing.
+    ("timeline_item_color", "bulk_match_to_hero"),
+    ("timeline_item_color", "safe_copy_grade"),
+    ("timeline_item_color", "safe_apply_drx"),
+    ("timeline_item_color", "propose_grade"),
 })
 
 
