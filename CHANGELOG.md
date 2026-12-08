@@ -2,6 +2,42 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.29 — safe mode fails closed
+
+### Fixed
+
+- **Every dispatched action now has a risk rating.**
+  - About 190 actions that were never rated are now classified. Most are reads (about 140) or navigation; the rest are writes.
+  - A new test fails the suite if any action a compound tool dispatches has no rating.
+- **Safe mode now refuses an action that has no rating.**
+  - Before, an unregistered action that nobody had rated went straight past safe mode.
+  - It is now refused unless the call passes `allow_risky_operation: true`, and an audit row records `safe_mode_unrated`.
+  - The refusal message says the action has no established risk rating.
+  - With safe mode off, nothing changes.
+- **HIGH:** `project_manager.close` and `resolve_control.quit`.
+- **MEDIUM:**
+  - Metadata writes: `copy_metadata`, `normalize_metadata`, `organize_clips` and `sync_marker_custom_data`.
+  - `capture_media_template` and `generate_speech`.
+  - Render jobs: `start`, `quick_export`, `prepare_render_job`, `prepare_delivery_job` and `render_job_lifecycle_probe`.
+  - `generate_captions` and `fusion_comp.render`.
+- **LOW:**
+  - Analysis runs, frame extraction and growing-file monitoring.
+  - Still grabs and annotation copies.
+  - Offline-reference authoring and group settings splicing.
+  - `render.stop`, and snoozing or ignoring an update.
+- **Navigation:** `media_pool.refresh`, viewer and reveal, undo grouping, LUT refresh, transport, panel open/close, launch, and the execution and versioning run markers. These are LOW and never blocked.
+- **`render.render_job_lifecycle_probe` honours `dry_run`.** A dry run prepares the job against a temp target and starts nothing.
+
+### Docs
+
+- The `destructive.safe_mode` setting description and `docs/SKILL.md` now say what safe mode blocks.
+
+### Validation
+
+- New `tests/test_safe_mode_fails_closed.py`, 6 tests. Two fail on v5.14.28.
+- New ratchet test `test_every_dispatched_action_has_a_rating`.
+- `tests/test_destructive_hook.py`: the unestablished-action test now expects the action to be allowed with safe mode off and blocked with it on.
+
 ## What's New in v5.14.28 — the unrated write backlog is empty
 
 ### Fixed
