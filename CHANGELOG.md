@@ -2,6 +2,17 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.30 — Windows test fix; ships v5.14.25 to v5.14.29
+
+v5.14.25 through v5.14.29 were not published to npm: two tests added in v5.14.25 failed on Windows CI. This release carries all of their changes. See the entries below.
+
+### Fixed
+
+- **Three test files now close the timeline-brain database before deleting their temp directory.**
+  - Files: `tests/test_media_identity_writes.py`, `tests/test_safe_mode_fails_closed.py` and `tests/test_write_backlog_undecorated_tools.py`.
+  - Windows cannot delete an open SQLite file, so the cleanup raised `PermissionError` there.
+  - Only tests changed.
+
 ## What's New in v5.14.29 — safe mode fails closed
 
 ### Fixed
