@@ -2,6 +2,39 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.26 — bulk, grade and Fusion writers archive before they run
+
+### Fixed
+
+- **Grade writers that replace grades wholesale were not registered.**
+  - The writers: `timeline.apply_look_to_items`, `timeline_item_color.bulk_match_to_hero`, `safe_copy_grade` and `safe_apply_drx`.
+  - No timeline version was archived before they ran, no `brain_edits` row recorded them, and safe mode never saw them.
+  - They are now HIGH: archived before running (once per analysis run), logged, and blocked by safe mode.
+  - Their own dry runs and confirm tokens are kept. A call that only issues a token archives nothing.
+- **`propose_grade` is registered too.**
+  - It only plans unless `execute=true`, and its plan call stays a read.
+  - With `execute=true` it applies through the DRX path, so it rates HIGH.
+- **More writers are registered and archive the same way:**
+  - MEDIUM: `safe_set_cdl` and `grade_version_restore` (both in-place grade changes), and the bulk item writers `timeline.bulk_set_item_properties` and `bulk_set_title_text`.
+  - Fusion writes that change an existing tool are MEDIUM: `set_input`, `safe_set_inputs`, `bulk_set_inputs`, `bulk_set_expressions`, `set_text_plus`, `set_attrs`, `set_frame_range` and `group_settings_load`.
+  - Fusion additions and layout are LOW: `add_tool`, `safe_add_tool`, `add_fusion_mask`, `add_keyframe`, `connect`, `safe_connect_tools`, `disconnect`, `copy_tool`, `set_position` and `auto_arrange`.
+  - Item keyframe and cache writers: `timeline_item` `add_keyframe`, `set_keyframe_interpolation` (LOW), `modify_keyframe` and `load_burnin_preset` (MEDIUM); `timeline_item_fusion.set_cache` and `graph.set_node_cache` (LOW).
+- **Exporting a LUT no longer archives the timeline.**
+  - `timeline_item_color.export_lut` was registered under a timeline tool, so every export first wrote an archive copy that recorded no edit.
+  - It and the newly registered `safe_export_lut` skip archiving.
+
+### Validation
+
+- New `tests/test_bulk_and_grade_writers_archive.py`, 7 tests:
+  - one bulk grade call adds one archive and one `brain_edits` row;
+  - two in one run archive once;
+  - a Fusion input write archives;
+  - LUT exports archive nothing;
+  - `propose_grade` writes only when executed;
+  - the ratings.
+  All seven fail on v5.14.25.
+- The unrated write backlog drops from 103 to 77 entries.
+
 ## What's New in v5.14.25 — writes that change which file a clip points at ask first and leave a record
 
 ### Fixed
