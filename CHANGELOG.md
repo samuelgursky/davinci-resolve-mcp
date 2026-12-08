@@ -2,6 +2,53 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.28 — the unrated write backlog is empty
+
+### Fixed
+
+- **The last 77 write-style actions with no risk rating and no registry entry are rated by what they do.**
+  - Each write is now seen by safe mode, the dry-run refusal and the audit log.
+  - The write ratchet's backlog, 140 entries when this work began, is empty. A new unrated write-style action fails the suite.
+- **Navigation is a class of its own: LOW, and not a write.**
+  - Covered: `timeline.set_current`, `timeline_markers.set_current_timecode`, `media_pool.set_current_folder`/`set_selected`, the Project Manager folder moves, `resolve_control` `open_page`, `set_keyframe_mode`, `save_state` and `restore_state`.
+  - Safe mode never blocks them, and they archive nothing.
+  - Before, the name heuristic read them as unestablished writes.
+- **`project_settings.insert_audio` archives the timeline it writes into.**
+  - It inserts audio into the current timeline from a non-timeline tool.
+  - It now archives first, like `media_pool.append_to_timeline`.
+- **HIGH:** `timeline_markers.clear_annotations_by_scope`, which deletes every marker in its scope.
+- **MEDIUM:**
+  - Switching the open project or database: `project_manager` `load`, `create`, `safe_project_create` and `safe_set_current_database`. CreateProject opens the new project, so creating one closes the current project.
+  - Project, render and preference settings.
+  - `render.safe_quick_export`.
+  - Clip metadata and property writes.
+  - Analysis clears (transcription, audio classification, IntelliSearch) and `resolve_control.clear_executions`.
+  - Timeline audio properties, pool audio sync and `move_annotations`.
+- **LOW:**
+  - Imports and new bins.
+  - New or imported timelines, projects, presets and render jobs.
+  - Clip names, colours, marks, markers and flags.
+  - Project and timeline renames.
+  - `project_manager.save`.
+- **`edit_engine.setup_sheet` is rated a read.** It builds a report and writes nothing.
+- **Timeline renames, imports, variants built from ranges and pool audio sync are now gated, but still archive nothing.**
+  - They do not change the current timeline's cut.
+  - Issue #83's rule that a rename never archives still holds.
+
+### Validation
+
+- New `tests/test_write_backlog_closed.py`, 7 tests:
+  - the backlog is empty;
+  - navigation is LOW, not destructive and unregistered;
+  - selected ratings;
+  - `set_current` passes under safe mode and archives nothing;
+  - `insert_audio` archives, while `set_setting` does not;
+  - safe mode blocks `clear_annotations_by_scope`, with an audit row.
+  Six fail on v5.14.27; the `set_current` control passes on both.
+- 17 more handlers with a native dry run are listed as such, so their dry runs are honoured and not refused.
+- `tests/test_destructive_hook.py`: the issue #83 assertion now checks that a rename never archives, not that it is unregistered.
+- `tests/_envelope_helpers.domain_payload` also strips the write gate's `security` and `operation_id` annotations, which project-setting writes now carry.
+
 ## What's New in v5.14.27 — appending to a timeline archives it first
 
 ### Fixed
