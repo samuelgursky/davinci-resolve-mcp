@@ -20,7 +20,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from src.utils import destructive_hook, media_pool_changes
+from src.utils import destructive_hook, media_pool_changes, timeline_brain_db
 from src.utils.execution_lifecycle import classify_operation_risk
 
 HIGH = [
@@ -88,6 +88,7 @@ class ReplaceClipGateTest(unittest.TestCase):
     def tearDown(self) -> None:
         (destructive_hook._PROVIDER, destructive_hook._PREFERENCE_PROVIDER,
          destructive_hook._PENDING_CONFIRM_CHECK) = self.saved
+        timeline_brain_db.close_all()  # Windows cannot delete an open SQLite file
         self.tmp.cleanup()
 
     def _prefs(self, *, safe_mode: bool) -> None:

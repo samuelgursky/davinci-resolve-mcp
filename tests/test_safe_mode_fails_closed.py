@@ -15,7 +15,7 @@ import os
 import tempfile
 import unittest
 
-from src.utils import destructive_hook
+from src.utils import destructive_hook, timeline_brain_db
 
 
 class SafeModeFailsClosedTest(unittest.TestCase):
@@ -31,6 +31,7 @@ class SafeModeFailsClosedTest(unittest.TestCase):
     def tearDown(self) -> None:
         (destructive_hook._PROVIDER, destructive_hook._PREFERENCE_PROVIDER,
          destructive_hook._PENDING_CONFIRM_CHECK) = self.saved
+        timeline_brain_db.close_all()  # Windows cannot delete an open SQLite file
         self.tmp.cleanup()
 
     def _prefs(self, *, safe_mode: bool) -> None:
