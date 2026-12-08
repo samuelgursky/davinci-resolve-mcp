@@ -2,6 +2,34 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.25 — writes that change which file a clip points at ask first and leave a record
+
+### Fixed
+
+- **Media-identity writes passed every gate.**
+  - `media_pool_item.replace_clip` was a bare `ReplaceClip(path)` call on a tool that carried the hook but had no registry entry for the action. Safe mode, the audit log and the confirm gate never saw it.
+  - Every timeline use of the clip then showed a different file, and Resolve keeps no record of the old path.
+  - The same held for relink, unlink, the full-resolution link and the proxy links.
+- **Rated HIGH:**
+  - `media_pool_item`'s `replace_clip`, `replace_clip_preserve_sub_clip` and `link_full_resolution_media`, including the copies on `media_pool_item_markers`;
+  - `media_pool`'s `relink`, `unlink`, `safe_relink`, `safe_unlink` and `link_full_resolution_checked`.
+  - The `safe_`/`_checked` variants add a dry-run preview but have the same effect, so they rate the same.
+- **What HIGH means for these:**
+  - Safe mode blocks them.
+  - The first call returns a `confirm_token` whose preview lists each clip and the path it points at now.
+- **Proxy links are MEDIUM:** `link_proxy`, `unlink_proxy` and `link_proxy_checked`. The original media is untouched.
+- **Every applied identity write leaves a `media_pool_changes` row** with each clip's file and proxy path before the call and as read back after it. `timeline_versioning(action="media_pool_changes")` lists them. The response carries the same before/after as `media_identity`.
+
+### Validation
+
+- New `tests/test_media_identity_writes.py`, 5 tests:
+  - the HIGH and MEDIUM ratings and registry entries;
+  - safe mode blocking `replace_clip`, with an audit row;
+  - the confirm token naming the current path, with no write and no row;
+  - an applied `replace_clip` logging the old and new path.
+  All five fail on v5.14.24.
+- The unrated write backlog drops from 116 to 103 entries.
+
 ## What's New in v5.14.24 — nine more tools that write are gated, and prune really prunes
 
 ### Fixed
