@@ -258,6 +258,13 @@ the fix is the archive taken before the edit. These refusals are
 ran. This guard catches the switch; it does not lock clients out of each other.
 For concurrent agents, pin every call and give each agent its own timeline.
 
+Calls into Resolve are serialised machine-wide. Every tool body, including
+`media_analysis`, holds one gate that is shared by this server's threads, any
+other server instance and the control panel. A second call waits. If another
+process holds the gate for longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds
+(default 30), the call returns `RESOLVE_BUSY` with `state.busy_with` naming the
+holder. Retry once that operation finishes.
+
 The envelope is namespaced under `_operation` rather than merged into the top
 level because `status`, `operation`, `warnings`, `result` and `changes` are all
 already domain keys on this server (a background job's `status` is `"done"`, a

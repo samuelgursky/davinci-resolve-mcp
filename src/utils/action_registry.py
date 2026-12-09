@@ -206,6 +206,24 @@ def _list_constants(tree: ast.Module) -> Dict[str, List[str]]:
     return constants
 
 
+def tool_bodies_in_source(tree: ast.Module) -> Dict[str, List[ast.AST]]:
+    """{tool: the function nodes that make up its body}, for every `@mcp.tool` function.
+
+    Usually just the decorated function. An async tool that runs its work in a
+    worker thread (media_analysis) is a thin wrapper around a module-level
+    ``_<tool>_sync`` function, so that function's body is the tool's too: code that
+    reads a tool's dispatch from source must read both.
+    """
+    functions = {node.name: node for node in tree.body
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    bodies: Dict[str, List[ast.AST]] = {}
+    for name, node in functions.items():
+        if not any(ast.unparse(decorator).startswith("mcp.tool") for decorator in node.decorator_list):
+            continue
+        bodies[name] = [node] + ([functions[f"_{name}_sync"]] if f"_{name}_sync" in functions else [])
+    return bodies
+
+
 def advertised_actions_in_source(tree: ast.Module) -> Dict[str, List[str]]:
     """{tool: the actions it names as valid}, for every `@mcp.tool` function in a module.
 
@@ -219,15 +237,12 @@ def advertised_actions_in_source(tree: ast.Module) -> Dict[str, List[str]]:
     tables = tables_in_source(tree)
     constants = _list_constants(tree)
     found: Dict[str, List[str]] = {}
-    for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    for name, nodes in tool_bodies_in_source(tree).items():
+        if name in tables:
+            found[name] = list(tables[name]["actions"])
             continue
-        if not any(ast.unparse(decorator).startswith("mcp.tool") for decorator in node.decorator_list):
-            continue
-        if node.name in tables:
-            found[node.name] = list(tables[node.name]["actions"])
-            continue
-        for call in ast.walk(node):
+        calls = [call for body in nodes for call in ast.walk(body)]
+        for call in calls:
             if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                     and call.func.id == "_unknown" and len(call.args) >= 2):
                 continue
@@ -248,6 +263,6 @@ def advertised_actions_in_source(tree: ast.Module) -> Dict[str, List[str]]:
                         break
             if names:
                 # Keep the order written, drop repeats.
-                found[node.name] = list(dict.fromkeys(names))
+                found[name] = list(dict.fromkeys(names))
             break
     return found

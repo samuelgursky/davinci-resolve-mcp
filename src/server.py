@@ -902,13 +902,13 @@ dvr_script = None
 _resolve_lock = threading.RLock()
 from src.utils import resolve_acquire as _resolve_acquire  # noqa: E402
 from src.utils.action_registry import Action, ActionTable  # noqa: E402
-# Serializes synchronous tool bodies once they run off the event loop (see
-# _install_threaded_tool_dispatch): the Resolve scripting bridge executes one
-# call at a time, so two sync tool bodies must never enter it concurrently. No
-# body re-acquires it, so a plain Lock (not RLock) states the invariant. The
-# async media_analysis tool is not wrapped and does not take this lock; it is
-# assumed not to run concurrently with another tool (true for a serial client).
-_bridge_lock = threading.Lock()
+# Every tool body runs under the Resolve gate (src/utils/resolve_gate.py): one
+# re-entrant lock in this process plus a file lock shared with the control panel
+# and any other server instance, because the scripting bridge executes one call
+# at a time for the whole machine. Sync tools take it in
+# _install_threaded_tool_dispatch; media_analysis, the async tool, takes it in
+# its own wrapper (_run_gated_off_loop).
+from src.utils import resolve_gate  # noqa: E402
 
 # On Windows the fusionscript native bridge DLL must be locatable before the
 # Python import machinery attempts to load it.  Setting PYTHONHOME, prepending
@@ -3601,6 +3601,74 @@ def _annotation_boundary_report(tl, p: Dict[str, Any]):
         "capabilities": _annotation_capabilities(),
         "annotations": _probe_annotations(tl, p),
     }
+
+async def _run_gated_off_loop(label: str, fn, *args):
+    """Run ``fn(*args)`` in a worker thread under the Resolve gate.
+
+    The async tool's counterpart of _install_threaded_tool_dispatch's wrapper:
+    the event loop keeps servicing the transport, and a client cancellation is
+    re-raised after the body finishes rather than answered twice (#272).
+    """
+    import anyio
+    from anyio.lowlevel import checkpoint_if_cancelled
+
+    def call():
+        try:
+            with resolve_gate.hold(label):
+                return fn(*args)
+        except resolve_gate.ResolveGateBusy as exc:
+            return _gate_busy_error(exc)
+    try:
+        return await anyio.to_thread.run_sync(call)
+    finally:
+        await checkpoint_if_cancelled()
+
+
+def _run_coroutine_here(fn, *args, **kwargs):
+    """Run the coroutine function ``fn`` to completion from synchronous code.
+
+    Uses a private event loop in this thread. When this thread already runs a
+    loop (a caller awaiting the tool inline), runs it on a helper thread instead.
+    The coroutines run this way use neither the MCP session nor the request
+    context, so they need no particular loop.
+    """
+    import asyncio
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(fn(*args, **kwargs))
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, fn(*args, **kwargs)).result()
+
+
+def _gate_busy_error(exc: "resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
+    """The RESOLVE_BUSY error for a call that timed out waiting on the Resolve gate.
+
+    Names the long operation when one is registered (resolve_busy), else the
+    gate holder from its sidecar.
+    """
+    op = resolve_busy.current_long_op() or {}
+    holder = exc.holder or {}
+    label = op.get("label") or holder.get("label") or "another process"
+    age = op.get("age_seconds") if op else holder.get("age_seconds")
+    return _err(
+        f"Resolve is busy with {label}"
+        + (f" (running for {age}s)" if age is not None else "")
+        + f"; this call waited {exc.waited:.0f}s for the scripting bridge. Retry after it completes.",
+        code="RESOLVE_BUSY", category="busy",
+        remediation="Wait for the named operation to finish, then retry this call.",
+        state={
+            "busy_with": label,
+            "age_seconds": age,
+            "same_process": False,
+            "holder_pid": holder.get("pid") or op.get("pid"),
+            "waited_seconds": round(exc.waited, 1),
+        },
+    )
+
 
 def _check():
     busy = resolve_busy.wait_until_free()
@@ -25926,6 +25994,19 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
     vision-dependent metadata to Resolve. Works with any MCP client whose chat
     model is vision-capable; no sampling/createMessage support required.
     """
+    if resolve_gate.held_by_current_thread():
+        # This thread already holds the gate (the control panel calling the tool
+        # directly from inside a gated block): a worker could never take it.
+        return _media_analysis_sync(action, params, ctx)
+    label = f"media_analysis.{action}" if action else "media_analysis"
+    return await _run_gated_off_loop(label, _media_analysis_sync, action, params, ctx)
+
+
+def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, ctx: Optional[Context] = None) -> Dict[str, Any]:
+    """The body of media_analysis. Synchronous: it runs in a worker thread under
+    the Resolve gate, so its Resolve calls and ffmpeg work neither block the event
+    loop nor run alongside another tool's Resolve calls. Its async helpers run on a
+    private event loop in the same thread (_run_coroutine_here)."""
     p = _params(_media_analysis_apply_setup_defaults(action, dict(params or {})))
 
     # First-run frame-sampling prompt: if the user has never chosen a sampling
@@ -26781,7 +26862,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
         return _apply_sync_event_markers(proj, detection, p)
 
     if action == "publish_clip_metadata":
-        return await _publish_clip_metadata_from_analysis(proj, p, ctx)
+        return _run_coroutine_here(_publish_clip_metadata_from_analysis, proj, p, ctx)
 
     if action == "commit_vision":
         visual = p.get("visual") or p.get("visual_analysis") or p.get("visualAnalysis")
@@ -26836,7 +26917,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
                 publish_params["_pre_resolved_report_paths"] = {
                     str(committed_clip_id): committed_report_path,
                 }
-            commit["metadata_publish"] = await _publish_clip_metadata_from_analysis(proj, publish_params, ctx)
+            commit["metadata_publish"] = _run_coroutine_here(_publish_clip_metadata_from_analysis, proj, publish_params, ctx)
         else:
             commit["metadata_publish"] = {
                 "success": True,
@@ -26942,12 +27023,12 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
         # vision/transcription. Default: unchanged blocking semantics.
         # The start_batch_job handler lives ABOVE this block in the dispatch
         # chain, so we can't just rewrite `action` and fall through — we
-        # re-enter the tool with the rewritten action via await so the
+        # re-enter the tool body with the rewritten action so the
         # handler chain restarts from the top.
         async_mode = _media_analysis_async_mode(p, dry_run_explicit=dry_run_explicit)
         if async_mode:
             p["_async_mode"] = async_mode
-            return await media_analysis("start_batch_job", p, ctx)
+            return _media_analysis_sync("start_batch_job", p, ctx)
         action = "plan"
 
     if action == "coverage_report":
@@ -27031,7 +27112,8 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
         ):
             return _e2_wrap(_media_analysis_missing_capabilities_response(plan))
         if not _coerce_bool(p.get("dry_run"), True):
-            executed = await execute_media_analysis_plan_async(
+            executed = _run_coroutine_here(
+                execute_media_analysis_plan_async,
                 plan,
                 params=p,
                 capabilities=caps,
@@ -27083,7 +27165,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
                 publish_params["target"] = normalized_target
                 if not _has_any_param(publish_params, "dry_run", "dryRun"):
                     publish_params["dry_run"] = False
-                publish_result = await _publish_clip_metadata_from_analysis(proj, publish_params, ctx)
+                publish_result = _run_coroutine_here(_publish_clip_metadata_from_analysis, proj, publish_params, ctx)
                 result["metadata_publish"] = _compact_metadata_publish_for_response(publish_result, verbose=verbose)
                 result["success"] = bool(result["success"] and publish_result.get("success"))
             return _e2_wrap(result)
@@ -37369,8 +37451,8 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     60s launch wait) freezes the whole server — including the stdio read loop —
     until it returns. Wrapping each sync tool as an async function that offloads
     to a worker thread keeps the event loop servicing the transport. Bodies are
-    serialized on _bridge_lock so the single-threaded Resolve bridge is never
-    entered concurrently. A body that outlives a client cancellation runs to
+    serialized on the Resolve gate (resolve_gate.hold) so the single-threaded
+    Resolve bridge is never entered concurrently, by this process or another. A body that outlives a client cancellation runs to
     completion (the bridge is never left half-mutated) still holding the lock,
     and its result is then discarded rather than sent.
 
@@ -37402,12 +37484,17 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             "loop, so a slow Resolve call blocks the connection until it returns.")
         return 0
 
-    def _offloaded(fn):
+    def _offloaded(fn, tool_name):
         @functools.wraps(fn)
         async def run_off_thread(**kwargs):
+            label = f"{tool_name}.{kwargs.get('action')}" if kwargs.get("action") else tool_name
+
             def call():
-                with _bridge_lock:
-                    return fn(**kwargs)
+                try:
+                    with resolve_gate.hold(label):
+                        return fn(**kwargs)
+                except resolve_gate.ResolveGateBusy as exc:
+                    return _gate_busy_error(exc)
             try:
                 return await anyio.to_thread.run_sync(call)
             finally:
@@ -37428,7 +37515,7 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             continue
         original = getattr(tool, "fn", None)
         try:
-            tool.fn = _offloaded(original)
+            tool.fn = _offloaded(original, getattr(tool, "name", None) or getattr(original, "__name__", "tool"))
             tool.is_async = True
         except Exception as exc:  # unexpected SDK shape — keep the original tool
             # Both or neither: an async function the SDK still believes is sync

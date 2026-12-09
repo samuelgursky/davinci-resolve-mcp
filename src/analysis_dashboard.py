@@ -12203,18 +12203,41 @@ def _safe_id(obj: Any) -> Optional[str]:
 # ── Resolve scripting API serialization ─────────────────────────────────────
 # The dashboard runs on a ThreadingHTTPServer, so /api/boot, /api/projects and
 # /api/resolve/media can land on separate threads concurrently (especially at
-# startup). DaVinci's scripting API is not thread-safe, so every entry point that
-# talks to it acquires this re-entrant lock for the full duration of its calls.
-_RESOLVE_API_LOCK = threading.RLock()
+# startup). DaVinci's scripting API is not thread-safe, and the panel shares
+# Resolve with the MCP server, a separate process. So every entry point that
+# talks to it holds the Resolve gate (src/utils/resolve_gate.py) for the full
+# duration of its calls: re-entrant in this process, and a file lock shared with
+# every server instance. Waiting on another process times out into
+# ResolveGateBusy.
+from src.utils import resolve_gate as _resolve_gate  # noqa: E402
+
+_RESOLVE_API_LOCK = _resolve_gate.GateLock("control_panel")
 _RESOLVE_ENV_READY = False
 
 
 def _serialize_resolve(func):
-    """Decorator: hold the Resolve API lock for the whole call."""
+    """Decorator: hold the Resolve gate for the whole call."""
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         with _RESOLVE_API_LOCK:
             return func(*args, **kwargs)
+    return wrapper
+
+
+def _gated_tool_proxy(func):
+    """Decorator for panel endpoints that call server tool functions directly.
+
+    A direct call skips the server's dispatch wrapper, and with it the gate, so
+    hold it here. A timeout on another process becomes a RESOLVE_BUSY answer.
+    """
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            with _RESOLVE_API_LOCK:
+                return func(*args, **kwargs)
+        except _resolve_gate.ResolveGateBusy as exc:
+            return {"success": False, "error": str(exc), "code": "RESOLVE_BUSY",
+                    "busy_with": (exc.holder or {}).get("label")}
     return wrapper
 
 
@@ -12385,6 +12408,7 @@ _AI_CONSOLE_FOLDER_OPS = frozenset({
 })
 
 
+@_gated_tool_proxy
 def _run_resolve_ai_op(body: Dict[str, Any]) -> Dict[str, Any]:
     """Dispatch one AI Console op to the right consolidated server tool.
 
@@ -14290,6 +14314,7 @@ def combined_clip_analysis(project_root: str, body: Dict[str, Any]) -> Dict[str,
     }
 
 
+@_gated_tool_proxy
 def _v2_create_timeline_from_clips(body: Dict[str, Any]) -> Dict[str, Any]:
     """POST /api/resolve/create_timeline_from_clips → proxies media_pool
     action="create_timeline_from_clips". Body: {name?, clip_ids: [str, ...]}.
@@ -14305,6 +14330,7 @@ def _v2_create_timeline_from_clips(body: Dict[str, Any]) -> Dict[str, Any]:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+@_gated_tool_proxy
 def _v2_open_clip_in_resolve(body: Dict[str, Any]) -> Dict[str, Any]:
     """Proxy POST /api/resolve/open_clip → media_pool_item(open_in_viewer) /
     resolve_control(save_state|restore_state). Used by the shot-detail
@@ -14441,6 +14467,7 @@ def get_edit_plan_payload(project_root: str, plan_id: str) -> Dict[str, Any]:
     return {"success": True, "corrupt": False, "plan": plan}
 
 
+@_gated_tool_proxy
 def proxy_timeline_versioning_action(body: Dict[str, Any]) -> Dict[str, Any]:
     """Bridge dashboard → MCP server timeline_versioning tool.
 

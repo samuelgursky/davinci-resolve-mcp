@@ -44,6 +44,13 @@ if "RESOLVE_MCP_LOG_FILE" not in os.environ:
         tempfile.mkdtemp(prefix="resolve-mcp-test-logs-"), "server.log"
     )
 
+# The Resolve gate's cross-process lock file: a private one, so the suite never
+# waits on (or blocks) a real server or control panel running on this machine.
+if "RESOLVE_MCP_GATE_LOCK" not in os.environ:
+    os.environ["RESOLVE_MCP_GATE_LOCK"] = os.path.join(
+        tempfile.mkdtemp(prefix="resolve-mcp-test-gate-"), "gate.lock"
+    )
+
 from . import offline_guard  # noqa: E402 - after the log redirect above
 
 offline_guard.install()

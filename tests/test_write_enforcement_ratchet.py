@@ -58,7 +58,7 @@ from pathlib import Path
 
 from src.granular.common import _annotations_for_tool_name
 from src.utils import destructive_hook
-from src.utils.action_registry import tables_in_source
+from src.utils.action_registry import tables_in_source, tool_bodies_in_source
 from src.utils.api_truth import API_TRUTH
 from src.utils.execution_lifecycle import RiskClassificationHook, RiskLevel, classify_operation_risk
 
@@ -78,20 +78,26 @@ WRITE_STYLE = re.compile(
 UNRATED_WRITE_BACKLOG: frozenset = frozenset({
 })
 
+#: Tools with no write gate at all (no `@_destructive_op`), so the rating and
+#: registration checks below do not apply to them yet. media_analysis is async,
+#: and the ratchet read only sync tools until v5.14.32, so it was never checked.
+#: Removing a tool from this set is how its gating lands: the pin test below
+#: fails once the tool is decorated, until it is taken out of here.
+UNGATED_TOOLS: frozenset = frozenset({"media_analysis"})
+
 
 def _tools():
     """{tool: (decorated, dispatched_actions)} for every @mcp.tool in server.py."""
     tree = ast.parse(SERVER.read_text(encoding="utf-8"))
     tables = tables_in_source(tree)
     out = {}
-    for fn in tree.body:
-        if not isinstance(fn, ast.FunctionDef):
-            continue
+    # Async tools too, read through their `_<tool>_sync` body: only FunctionDef
+    # was inspected before, so media_analysis was never under the ratchet.
+    for name, bodies in tool_bodies_in_source(tree).items():
+        fn = bodies[0]
         decorators = [ast.unparse(d) for d in fn.decorator_list]
-        if not any(d.startswith("mcp.tool") for d in decorators):
-            continue
         actions = set()
-        for node in ast.walk(fn):
+        for node in (n for body in bodies for n in ast.walk(body)):
             if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "action":
                 for comp in node.comparators:
                     if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
@@ -103,16 +109,25 @@ def _tools():
         # literal names in its ActionTable. Without this the ratchet goes blind
         # for exactly the tools that were converted, and a rated write on one of
         # them would read as "a rule that matches nothing".
-        actions |= set(tables.get(fn.name, {}).get("actions", ()))
-        out[fn.name] = (any("_destructive_op" in d for d in decorators), actions)
+        actions |= set(tables.get(name, {}).get("actions", ()))
+        out[name] = (any("_destructive_op" in d for d in decorators), actions)
     return out
 
 
 class WriteEnforcementRatchetTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.tools = _tools()
+        cls.all_tools = _tools()
+        cls.tools = {name: entry for name, entry in cls.all_tools.items() if name not in UNGATED_TOOLS}
         cls.registry = destructive_hook.DESTRUCTIVE_ACTIONS_BY_TOOL
+
+    def test_ungated_tools_are_still_ungated(self) -> None:
+        """An exemption expires when its tool is gated: take it out of UNGATED_TOOLS."""
+        for name in UNGATED_TOOLS:
+            self.assertIn(name, self.all_tools, f"{name} is no longer a tool")
+            decorated, actions = self.all_tools[name]
+            self.assertFalse(decorated, f"{name} is gated now: remove it from UNGATED_TOOLS")
+            self.assertTrue(actions, f"the ratchet reads no actions for {name}")
 
     def test_every_rated_write_is_enforced(self) -> None:
         """Raw registry membership, not is_destructive(): an action whose default
