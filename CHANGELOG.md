@@ -2,6 +2,36 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.34 — analysis runs and confirm tokens are scoped to the project
+
+### Fixed
+
+- **The current analysis run is tracked per project.**
+  - It was one value per process. A run opened in one project absorbed the edits made after switching to another, and stamped them with a run id that exists only in the first project's database.
+  - The auto-run idle timer was shared the same way: activity in one project kept another project's idle run open.
+  - Runs, initiators and idle timers are now keyed by the project root's real path.
+  - `current_run_id()` and `current_run_initiator()` take an optional project root. Without one, they read the project touched most recently, which is the old single-project behaviour.
+  - The write hook, the edit-engine provenance rows and the control panel's run list pass their project.
+- **Confirm tokens are bound to the project that was open when they were issued.**
+  - Tokens were bound to an action, a fingerprint of its params and, for timeline-scoped actions, the timeline (#408), but not the project.
+  - The same params can name a different folder, bin or clip in another project. A token issued for `project_manager_folders.delete`, `timeline_versioning.prune` or a media relink could be spent after a switch.
+  - It is now refused with `PROJECT_CHANGED`, naming both projects.
+  - Reading the project never connects to or launches Resolve. With no project known, nothing is bound.
+
+### Docs
+
+- `docs/SKILL.md` covers the project binding, per-project runs, and the rule that a networked server process serves one editor whose clients share one Resolve, one current project and one token store.
+
+### Validation
+
+- New `tests/test_project_scoped_state.py`, 8 tests:
+  - interleaved projects each attribute to their own run;
+  - ending one project's run leaves the other's;
+  - idle timers are per project;
+  - initiators are per project;
+  - a token from another project is refused.
+  Five fail or error on v5.14.33. The controls pass on both: the root-less read, a same-project token, and a token with no project known.
+
 ## What's New in v5.14.33 — media_analysis writes go through the write gate
 
 ### Fixed
