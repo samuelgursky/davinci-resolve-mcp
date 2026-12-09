@@ -175,6 +175,107 @@ test('parseEbur128 extracts integrated LUFS + true peak from a summary block', (
   assert.equal(m.truePeakDbtp, -2.1);
 });
 
+test('parseEbur128 ignores per-100ms progress lines, metadata, and Sample peak before Summary', () => {
+  const stderr = [
+    "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':",
+    '  Metadata:',
+    '    DPI: 72',
+    '    comment         : Summary: pre-filter metadata',
+    '[Parsed_ebur128_0 @ 0x7f0001] t: 0.0999773  TARGET:-23 LUFS    M:-120.7 S:-120.7     I: -70.0 LUFS       LRA:   0.0 LU  FTPK: -18.1 dBFS  TPK: -18.1 dBFS',
+    '[Parsed_ebur128_0 @ 0x7f0001] t: 0.199977   TARGET:-23 LUFS    M:-120.7 S:-120.7     I: -70.0 LUFS       LRA:   0.0 LU  FTPK: -18.1 dBFS  TPK: -18.1 dBFS',
+    '[Parsed_ebur128_0 @ 0x7f0001] t: 0.499977   TARGET:-23 LUFS    M: -15.9 S:-120.7     I: -15.9 LUFS       LRA:   0.0 LU  FTPK:  -2.4 dBFS  TPK:  -2.4 dBFS',
+    '[Parsed_ebur128_0 @ 0x7f0001] Summary:',
+    '',
+    '  Integrated loudness:',
+    '    I:         -15.3 LUFS',
+    '    Threshold: -25.3 LUFS',
+    '',
+    '  Loudness range:',
+    '    LRA:         2.0 LU',
+    '    Threshold: -35.3 LUFS',
+    '    LRA low:   -16.4 LUFS',
+    '    LRA high:  -14.4 LUFS',
+    '',
+    '  Sample peak:',
+    '    Peak:       -2.3 dBFS',
+    '',
+    '  True peak:',
+    '    Peak:       -2.0 dBFS',
+    '[out#0/null @ 0x7f0002] video:0KiB audio:258KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown',
+  ].join('\n');
+  const m = parseEbur128(stderr);
+  assert.equal(m.integratedLufs, -15.3);
+  assert.equal(m.lra, 2.0);
+  assert.equal(m.truePeakDbtp, -2.0);
+});
+
+test('parseEbur128 stops at trailing log lines (CRLF), scopes True peak, and returns nulls without a real summary', () => {
+  // Trailing log line supplies Peak after a CRLF summary that omits True peak — cutoff must prevent it leaking in.
+  const crlfWithTrailing = [
+    '[Parsed_ebur128_0 @ 0x7f0001] Summary:',
+    '',
+    '  Integrated loudness:',
+    '    I:         -18.5 LUFS',
+    '',
+    '  Loudness range:',
+    '    LRA:         4.2 LU',
+    '[other_filter @ 0x7f0003] True peak:',
+    '    Peak:       -9.9 dBFS',
+  ].join('\r\n');
+  assert.deepEqual(parseEbur128(crlfWithTrailing), { integratedLufs: -18.5, lra: 4.2, truePeakDbtp: null });
+
+  // Sample peak alone must never be reported as truePeakDbtp.
+  const sampleOnly = [
+    '[Parsed_ebur128_0 @ 0x7f0001] Summary:',
+    '  Integrated loudness:',
+    '    I:         -20.0 LUFS',
+    '  Loudness range:',
+    '    LRA:         3.1 LU',
+    '  Sample peak:',
+    '    Peak:       -3.0 dBFS',
+  ].join('\n');
+  assert.deepEqual(parseEbur128(sampleOnly), { integratedLufs: -20.0, lra: 3.1, truePeakDbtp: null });
+
+  // Silent True peak (-inf) must stay null, never fall back to a numeric Sample peak.
+  const silentTruePeak = `${sampleOnly}\n  True peak:\n    Peak:       -inf dBFS\n`;
+  assert.deepEqual(parseEbur128(silentTruePeak), { integratedLufs: -20.0, lra: 3.1, truePeakDbtp: null });
+
+  // Positive true peak parses cleanly.
+  const positivePeak = [
+    '[Parsed_ebur128_0 @ 0x7f0001] Summary:',
+    '  Integrated loudness:',
+    '    I:         -14.0 LUFS',
+    '  Loudness range:',
+    '    LRA:         1.5 LU',
+    '  True peak:',
+    '    Peak:        0.4 dBFS',
+  ].join('\n');
+  assert.deepEqual(parseEbur128(positivePeak), { integratedLufs: -14.0, lra: 1.5, truePeakDbtp: 0.4 });
+
+  // Absent a real ebur128 Summary header (metadata spoof, bare snippet, progress-only, empty), return nulls.
+  const nulls = { integratedLufs: null, lra: null, truePeakDbtp: null };
+  const metadataSpoof = [
+    "Input #0, matroska,webm, from 'noaudio.mkv':",
+    '  Metadata:',
+    '    COMMENT         : Summary:',
+    '                    :   Integrated loudness:',
+    '                    :     I:         -16.0 LUFS',
+    '                    :   Loudness range:',
+    '                    :     LRA:         4.0 LU',
+    '                    :   True peak:',
+    '                    :     Peak:       -1.5 dBFS',
+  ].join('\n');
+  assert.deepEqual(parseEbur128(metadataSpoof), nulls);
+  assert.deepEqual(parseEbur128('I: -16.0 LUFS\nLRA: 4.5 LU\nPeak: -1.5 dBFS\n'), nulls);
+  assert.deepEqual(
+    parseEbur128(
+      '[Parsed_ebur128_0 @ 0x7f0001] t: 0.0999773  TARGET:-23 LUFS    M:-120.7 S:-120.7     I: -70.0 LUFS       LRA:   0.0 LU  FTPK: -18.1 dBFS  TPK: -18.1 dBFS\n',
+    ),
+    nulls,
+  );
+  assert.deepEqual(parseEbur128(''), nulls);
+});
+
 // ── real media (gated) ────────────────────────────────────────────────
 test('deliverable_qc probes a real render and checks its spec', { skip: !FF }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dq-'));
@@ -231,11 +332,36 @@ test('renderFilename splits a Windows render path on both separators and keeps a
 test('loudness_qc measures a real file vs a target', { skip: !FF }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lq-'));
   const f = path.join(dir, 'tone.wav');
-  const r = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=1000:duration=3', '-y', f], { encoding: 'utf8' });
+  // Two sustained levels (5s at -12 dB + 5s at 0 dB) give genuine dynamics (I ≈ -23.8 LUFS, LRA ≈ 12.0 LU)
+  // rather than relying on a single-window 3s boundary quirk.
+  const r = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', "sine=frequency=1000:duration=10,volume='if(lt(t,5),0.25,1)':eval=frame", '-y', f], {
+    encoding: 'utf8',
+  });
   assert.equal(r.status, 0, r.stderr);
-  const res = loudnessQc(f, { truePeakMax: 0.0 });
-  assert.equal(typeof res.measured.integratedLufs, 'number');
-  assert.ok('pass' in res);
+  const res = loudnessQc(f, { integrated: -23.8, integratedTol: 2.0, truePeakMax: 0.0, lraMax: 16.0 });
+  assert.equal(res.pass, true, JSON.stringify(res.checks));
+  assert.ok(res.measured.lra >= 8 && res.measured.lra <= 16, `expected lra near 12 LU, got ${res.measured.lra}`);
+});
+
+test('loudness_qc rejects a video-only file whose metadata mimics an ebur128 summary', { skip: !FF }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lq-noaudio-'));
+  const f = path.join(dir, 'noaudio.mkv');
+  const spoof = [
+    '[Parsed_ebur128_0 @ 0x0] Summary:',
+    '  Integrated loudness:',
+    '    I:         -16.0 LUFS',
+    '  Loudness range:',
+    '    LRA:         4.0 LU',
+    '  True peak:',
+    '    Peak:       -1.5 dBFS',
+  ].join('\n');
+  const r = spawnSync(
+    'ffmpeg',
+    ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=64x64:d=0.2', '-pix_fmt', 'yuv420p', '-metadata', `comment=${spoof}`, '-y', f],
+    { encoding: 'utf8' },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.throws(() => loudnessQc(f, { integrated: -16.0, truePeakMax: -1.0 }), /produced no summary/);
 });
 
 test('deliverable tool dispatches expand_deliverable', async () => {
