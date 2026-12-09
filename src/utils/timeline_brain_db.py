@@ -12,9 +12,10 @@ It coexists with the existing `jobs.sqlite` (operational job tracking) and
 migration (C1) lands, these tables move into the unified DB; until then, this is
 a dedicated standalone store.
 
-Concurrency: single-process access expected (Resolve is single-user). WAL mode
-enabled to make reads from the control panel non-blocking against writes from
-the MCP server.
+Concurrency: each thread gets its own connection (see `connect`); SQLite's file
+lock serialises writers, with busy_timeout and transaction()'s retries absorbing
+contention. WAL mode keeps reads from the control panel non-blocking against
+writes from the MCP server.
 """
 
 from __future__ import annotations
@@ -24,8 +25,9 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
-from typing import Callable, Dict, Iterator, Optional, Tuple
+from typing import Callable, Dict, Iterator, Optional, Set, Tuple
 
 logger = logging.getLogger("resolve-mcp.timeline-brain-db")
 
@@ -42,7 +44,16 @@ BUSY_TIMEOUT_MS = 5000
 _BUSY_RETRY_BACKOFF_SECONDS = (0.1, 0.3, 0.5)
 
 _CONNECTION_LOCK = threading.Lock()
-_CONNECTIONS: Dict[str, sqlite3.Connection] = {}
+# One connection per (DB path, thread). A single connection shared across
+# threads let a second thread's BEGIN IMMEDIATE run inside the first thread's
+# open transaction -- an error, or worse, writes that commit or roll back with
+# someone else's transaction. Each thread now gets its own connection and SQLite
+# serialises writers through the file lock (busy_timeout + transaction()'s
+# retries). Outer key: realpath'd DB path; inner key: thread ident, with a weak
+# reference to the thread so a dead thread's connection can be closed.
+_CONNECTIONS: Dict[str, Dict[int, Tuple["weakref.ref[threading.Thread]", sqlite3.Connection]]] = {}
+# DB paths whose schema and migrations have run in this process.
+_SCHEMA_READY: Set[str] = set()
 
 
 def db_path_for_project(project_root: str) -> str:
@@ -236,42 +247,66 @@ def _create_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def connect(project_root: str) -> sqlite3.Connection:
-    """Return a cached, schema-initialised connection for `project_root`.
+def _close_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
 
-    On first open: creates the tables if missing, then runs any pending
-    migrations to bring the schema up to SCHEMA_VERSION.
+
+def _prune_dead_threads(per_thread: Dict[int, Tuple["weakref.ref[threading.Thread]", sqlite3.Connection]]) -> None:
+    """Close connections whose owning thread has exited. Caller holds the lock."""
+    for ident, (ref, conn) in list(per_thread.items()):
+        owner = ref()
+        if owner is None or not owner.is_alive():
+            del per_thread[ident]
+            _close_quietly(conn)
+
+
+def connect(project_root: str) -> sqlite3.Connection:
+    """Return this thread's cached, schema-initialised connection for `project_root`.
+
+    Each thread gets its own connection to a project's DB; the same thread gets
+    the same connection back. On the first open in this process: creates the
+    tables if missing, then runs any pending migrations to bring the schema up to
+    SCHEMA_VERSION.
     """
     if not project_root:
         raise ValueError("project_root is required")
     path = _cache_key(project_root)
+    me = threading.current_thread()
     with _CONNECTION_LOCK:
-        existing = _CONNECTIONS.get(path)
-        if existing is not None:
-            return existing
+        per_thread = _CONNECTIONS.setdefault(path, {})
+        entry = per_thread.get(me.ident)
+        if entry is not None and entry[0]() is me:
+            return entry[1]
+        _prune_dead_threads(per_thread)
         _ensure_parent_dir(path)
+        # check_same_thread=False only so close_all()/close() may close another
+        # thread's connection; each connection is used by its own thread.
         conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         conn.row_factory = sqlite3.Row
         _init_pragmas(conn)
-        _create_schema(conn)
-        _run_pending_migrations(conn)
-        _CONNECTIONS[path] = conn
+        if path not in _SCHEMA_READY:
+            _create_schema(conn)
+            _run_pending_migrations(conn)
+            _SCHEMA_READY.add(path)
+        per_thread[me.ident] = (weakref.ref(me), conn)
         return conn
 
 
 def close_all() -> None:
-    """Close every cached connection. Intended for tests + shutdown."""
+    """Close every cached connection, on every thread. Intended for tests + shutdown."""
     with _CONNECTION_LOCK:
-        for conn in _CONNECTIONS.values():
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+        for per_thread in _CONNECTIONS.values():
+            for _ref, conn in per_thread.values():
+                _close_quietly(conn)
         _CONNECTIONS.clear()
+        _SCHEMA_READY.clear()
 
 
 def close(project_root: str) -> None:
-    """Drop and close the cached connection for `project_root`, if any.
+    """Drop and close every thread's cached connection for `project_root`, if any.
 
     Callers that are about to delete or move a project's analysis root need
     this. On Windows the open handle makes `_soul/timeline_brain.sqlite`
@@ -281,12 +316,10 @@ def close(project_root: str) -> None:
     """
     path = _cache_key(project_root)
     with _CONNECTION_LOCK:
-        conn = _CONNECTIONS.pop(path, None)
-    if conn is not None:
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
+        per_thread = _CONNECTIONS.pop(path, None) or {}
+        _SCHEMA_READY.discard(path)
+    for _ref, conn in per_thread.values():
+        _close_quietly(conn)
 
 
 @contextmanager
