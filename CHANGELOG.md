@@ -2,6 +2,48 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.36 — per-client timeline locks
+
+### Added
+
+- **A client can lock a timeline on a shared server.**
+  - `timeline(action="lock", params={timeline_id?, note?})` claims a timeline for the calling MCP client. It defaults to the current timeline and never switches to it.
+  - While the lock is held, a timeline write from another client that would land on it is refused with `TIMELINE_LOCKED` before anything runs. The refusal names the holder and carries the lock in `state`.
+  - That covers:
+    - every registered write to the pinned or current timeline, including a confirm-token preview;
+    - a timeline rename;
+    - `media_pool(action="delete_timelines")` on a locked id;
+    - the `--full` server's timeline, timeline-item and node-graph writes.
+  - Reads, native dry runs, navigation and writes to other timelines are unaffected. The holder writes as before.
+- `timeline(action="unlock", params={timeline_id? | all?})` releases a lock you hold. Another client's lock cannot be released.
+- `timeline(action="list_locks")` lists each lock's timeline, project, holder client, note, age and `yours`, plus locks that just lapsed. It needs no Resolve connection.
+- **Locks lapse on their own:** when the holder disconnects, when it makes no request for `RESOLVE_MCP_TIMELINE_LOCK_IDLE` seconds (default 1800), and when the server restarts. A crashed client cannot hold a timeline forever.
+
+### Notes
+
+- Locks live in one server process and belong to MCP client sessions. Nothing refuses the Resolve UI, another server process, the control panel or the batch CLI, since none of them is a client of that process.
+- With no locks held, the write path does no extra Resolve read.
+
+### Docs
+
+- `docs/SKILL.md` and `docs/install.md` cover when to lock, what a lock refuses, how it lapses, and what to do on `TIMELINE_LOCKED`.
+
+### Validation
+
+- New `tests/test_timeline_locks.py`, 15 tests, against a fake project with two timelines and fake MCP sessions in the SDK's request context:
+  - refusal before the write runs;
+  - the holder unaffected;
+  - other timelines, reads and pinned calls;
+  - rename and timeline delete;
+  - take and release by another client;
+  - `unlock all`;
+  - disconnect and idle lapse;
+  - calls with no client;
+  - no Resolve read when nothing is locked;
+  - the `--full` server's writes.
+- `tests/test_networked_clients.py` gains a case on the real streamable-http transport: one client locks, the other's write is refused, and the holder's write lands.
+- With the lock check unregistered, the five refusal tests fail.
+
 ## What's New in v5.14.35 — a networked server tells its clients apart
 
 ### Fixed
