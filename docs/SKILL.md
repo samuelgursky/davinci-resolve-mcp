@@ -432,7 +432,10 @@ action carries a risk rating. While `destructive.safe_mode` is on, HIGH and
 CRITICAL actions are refused unless the call passes
 `allow_risky_operation: true`, and so is any action the server does not have a
 rating for. A refused call's message says which case applied. Reads,
-navigation and LOW/MEDIUM writes run as before.
+navigation and LOW/MEDIUM writes run as before. `media_analysis` is covered too.
+`cleanup_artifacts` is MEDIUM when it deletes frames only, and HIGH with
+`frames_only: false`, which deletes the whole analysis root, brain database and
+human corrections included.
 
 ### The advanced server (`davinci-resolve-advanced-mcp`)
 

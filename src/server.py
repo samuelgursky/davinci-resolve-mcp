@@ -26002,6 +26002,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
     return await _run_gated_off_loop(label, _media_analysis_sync, action, params, ctx)
 
 
+@_destructive_op("media_analysis")
 def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, ctx: Optional[Context] = None) -> Dict[str, Any]:
     """The body of media_analysis. Synchronous: it runs in a worker thread under
     the Resolve gate, so its Resolve calls and ffmpeg work neither block the event

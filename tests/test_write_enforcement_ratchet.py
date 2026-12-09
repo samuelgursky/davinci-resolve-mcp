@@ -80,10 +80,10 @@ UNRATED_WRITE_BACKLOG: frozenset = frozenset({
 
 #: Tools with no write gate at all (no `@_destructive_op`), so the rating and
 #: registration checks below do not apply to them yet. media_analysis is async,
-#: and the ratchet read only sync tools until v5.14.32, so it was never checked.
-#: Removing a tool from this set is how its gating lands: the pin test below
-#: fails once the tool is decorated, until it is taken out of here.
-UNGATED_TOOLS: frozenset = frozenset({"media_analysis"})
+#: and the ratchet read only sync tools until v5.14.32, so it was never checked;
+#: it is gated (on its `_media_analysis_sync` body) since v5.14.33. The pin test
+#: below fails once a listed tool is decorated, until it is taken out of here.
+UNGATED_TOOLS: frozenset = frozenset()
 
 
 def _tools():
@@ -95,7 +95,7 @@ def _tools():
     # was inspected before, so media_analysis was never under the ratchet.
     for name, bodies in tool_bodies_in_source(tree).items():
         fn = bodies[0]
-        decorators = [ast.unparse(d) for d in fn.decorator_list]
+        decorators = [ast.unparse(d) for body in bodies for d in body.decorator_list]
         actions = set()
         for node in (n for body in bodies for n in ast.walk(body)):
             if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "action":

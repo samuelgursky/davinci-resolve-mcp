@@ -74,6 +74,51 @@ SAFE_MODE_BLOCKED_RISK_LEVELS: FrozenSet[str] = frozenset({
 # replace_clip/link_*). The test_destructive_registry_drift guard asserts every
 # string here is a real handler so this can't regress.
 DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
+    # media_analysis writes: local analysis data, settings, human field edits,
+    # clip markers and clip metadata published into Resolve. None touches a
+    # timeline's cut, so NON_TIMELINE_WRITE_TOOLS keeps them out of archiving.
+    "media_analysis": frozenset({
+        "add_sync_event_markers",
+        "analyze_bin",
+        "analyze_clip",
+        "analyze_file",
+        "analyze_project",
+        "analyze_sequence",
+        "analyze_timeline",
+        "backfill_words",
+        "build_embeddings",
+        "build_index",
+        "cancel_batch_job",
+        "cleanup_artifacts",
+        "commit_bin_summary",
+        "commit_entities",
+        "commit_shot_relationships",
+        "commit_shot_vision",
+        "commit_story_beats",
+        "commit_vision",
+        "db_ingest",
+        "deepen",
+        "detect_entities",
+        "detect_shot_relationships",
+        "grade_loop",
+        "measure_loudness",
+        "mix_plan",
+        "plan",
+        "publish_clip_metadata",
+        "rebuild_index",
+        "resolve_output_root",
+        "resume_batch_job",
+        "revert_field",
+        "run_batch_job_slice",
+        "set_ai_governance",
+        "set_caps_preset",
+        "set_panel_state",
+        "start_batch_job",
+        "strata_run",
+        "update_clip_field",
+        "update_shot_field",
+        "vision_pending_sweep",
+    }),
     # Plugin-folder writes. These create, replace and delete files that Resolve
     # and Fusion later load and run: a Fuse registers on the next restart, a
     # Resolve-page script runs when clicked. Until they were listed here every
@@ -433,7 +478,7 @@ NO_ARCHIVE_ON_KEYS: Dict[Tuple[str, str], frozenset] = {
 # that there is no project state to log.
 
 NON_TIMELINE_WRITE_TOOLS: frozenset = frozenset({
-    "dctl", "fuse_plugin", "lut", "script_plugin",
+    "dctl", "fuse_plugin", "lut", "script_plugin", "media_analysis",
     "folder", "gallery_stills", "media_pool_item", "media_pool_item_markers",
     "project_manager", "project_settings", "render", "render_presets",
     "resolve_control",
@@ -574,6 +619,20 @@ DRY_RUN_DEFAULT_TRUE_ACTIONS: frozenset = frozenset({
 # action here without one and the test refuses.
 
 NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
+    # media_analysis: these preview or plan under dry_run themselves.
+    ("media_analysis", "analyze_bin"),
+    ("media_analysis", "analyze_clip"),
+    ("media_analysis", "analyze_file"),
+    ("media_analysis", "analyze_project"),
+    ("media_analysis", "analyze_sequence"),
+    ("media_analysis", "analyze_timeline"),
+    ("media_analysis", "commit_vision"),
+    ("media_analysis", "grade_loop"),
+    ("media_analysis", "measure_loudness"),
+    ("media_analysis", "mix_plan"),
+    ("media_analysis", "plan"),
+    ("media_analysis", "publish_clip_metadata"),
+    ("media_analysis", "start_batch_job"),
     ("media_pool", "clear_clip_marks"),
     ("timeline_markers", "add"),
     ("timeline_item_color", "apply_trace_plan"),

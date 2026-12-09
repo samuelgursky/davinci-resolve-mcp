@@ -27,7 +27,9 @@ def _scan_native_dry_run_actions() -> set:
     with open(_SERVER_PY, encoding="utf-8") as handle:
         src = handle.read()
     tree = ast.parse(src)
-    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    # Async helpers too: media_analysis's body runs them through
+    # `_run_coroutine_here(helper, *args)`, which reaches() reads as a call.
+    funcs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
     def reads_dry_run(nodes) -> bool:
         return any(
@@ -60,6 +62,10 @@ def _scan_native_dry_run_actions() -> set:
             for c in ast.walk(n):
                 if isinstance(c, ast.Call):
                     name = getattr(c.func, "id", None)
+                    if name == "_run_coroutine_here" and c.args and isinstance(c.args[0], ast.Name):
+                        # _run_coroutine_here(helper, *args) calls helper(*args).
+                        name = c.args[0].id
+                        c = ast.Call(func=c.args[0], args=c.args[1:], keywords=c.keywords)
                     if name in funcs and name not in seen and passes_params(c):
                         seen.add(name)
                         if reaches([funcs[name]], depth + 1, seen):

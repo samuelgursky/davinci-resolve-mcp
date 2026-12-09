@@ -35,8 +35,10 @@ class DestructiveDecoratorCoverage(unittest.TestCase):
             # Look for either order — @mcp.tool() before @_destructive_op or vice
             # versa — followed by the def line.
             pattern = re.compile(
+                # An async tool is decorated on its synchronous body,
+                # `_<tool>_sync`, which runs in a worker thread (media_analysis).
                 rf"@_destructive_op\(\"{re.escape(tool_name)}\"\)\s*\n"
-                rf"def\s+{re.escape(tool_name)}\s*\(",
+                rf"def\s+(?:{re.escape(tool_name)}|_{re.escape(tool_name)}_sync)\s*\(",
                 re.MULTILINE,
             )
             if not pattern.search(self.source):
@@ -64,12 +66,12 @@ class DestructiveDecoratorCoverage(unittest.TestCase):
         self.assertEqual(len(matches), len(re.findall(r"^@_destructive_op\(", self.source, re.MULTILINE)),
                          "a @_destructive_op was not matched to its function, so it was not checked")
         for match in matches:
-            self.assertEqual(
-                match.group("tool"), match.group("fn"),
+            self.assertIn(
+                match.group("fn"), (match.group("tool"), f"_{match.group('tool')}_sync"),
                 msg=(
                     f"@_destructive_op(\"{match.group('tool')}\") sits above "
-                    f"def {match.group('fn')}(...) — the tool name and function "
-                    f"name must match."
+                    f"def {match.group('fn')}(...) — the function must be the tool "
+                    f"or its `_<tool>_sync` body."
                 ),
             )
 

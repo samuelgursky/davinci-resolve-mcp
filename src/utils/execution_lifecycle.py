@@ -273,6 +273,33 @@ class RiskClassificationHook(LifecycleHook):
     #: them unrecognised, i.e. it warns that the risk is unestablished for the
     #: actions whose risk is the best established of any we dispatch.
     _LOW_RISK_ACTIONS: Set[Tuple[str, str]] = {
+        # media_analysis: analysis runs, commits, indexes and job control that write local
+        # analysis data only; add_sync_event_markers adds clip markers (markers are LOW).
+        ("media_analysis", "measure_loudness"),
+        ("media_analysis", "mix_plan"),
+        ("media_analysis", "grade_loop"),
+        ("media_analysis", "build_index"),
+        ("media_analysis", "rebuild_index"),
+        ("media_analysis", "build_embeddings"),
+        ("media_analysis", "backfill_words"),
+        ("media_analysis", "db_ingest"),
+        ("media_analysis", "strata_run"),
+        ("media_analysis", "deepen"),
+        ("media_analysis", "vision_pending_sweep"),
+        ("media_analysis", "commit_shot_vision"),
+        ("media_analysis", "commit_entities"),
+        ("media_analysis", "commit_shot_relationships"),
+        ("media_analysis", "commit_story_beats"),
+        ("media_analysis", "commit_bin_summary"),
+        ("media_analysis", "set_panel_state"),
+        ("media_analysis", "start_batch_job"),
+        ("media_analysis", "run_batch_job_slice"),
+        ("media_analysis", "cancel_batch_job"),
+        ("media_analysis", "resume_batch_job"),
+        ("media_analysis", "resolve_output_root"),
+        ("media_analysis", "detect_entities"),
+        ("media_analysis", "detect_shot_relationships"),
+        ("media_analysis", "add_sync_event_markers"),
         # Attaching a modifier to one Fusion input: one undo step, and
         # disconnect(tool, input) removes it. (#250)
         ("fusion_comp", "add_modifier"),
@@ -451,6 +478,23 @@ class RiskClassificationHook(LifecycleHook):
     #: MEDIUM was overwhelmingly the `else` fallthrough, which made an assessed
     #: MEDIUM and an unrated action indistinguishable by level alone.
     _MEDIUM_RISK_ACTIONS: Set[Tuple[str, str]] = {
+        # media_analysis: settings, human field edits, and actions that can write clip
+        # metadata into Resolve. cleanup_artifacts is HIGH when frames_only=false (below).
+        ("media_analysis", "update_shot_field"),
+        ("media_analysis", "update_clip_field"),
+        ("media_analysis", "revert_field"),
+        ("media_analysis", "set_ai_governance"),
+        ("media_analysis", "set_caps_preset"),
+        ("media_analysis", "publish_clip_metadata"),
+        ("media_analysis", "commit_vision"),
+        ("media_analysis", "plan"),
+        ("media_analysis", "analyze_file"),
+        ("media_analysis", "analyze_clip"),
+        ("media_analysis", "analyze_bin"),
+        ("media_analysis", "analyze_project"),
+        ("media_analysis", "analyze_sequence"),
+        ("media_analysis", "analyze_timeline"),
+        ("media_analysis", "cleanup_artifacts"),
         # Plugin-folder installs: a new file, or a replaced one with
         # overwrite=true, that Resolve or Fusion will later load and run.
         # MEDIUM, not HIGH: audited and dry-run-honest, but not blocked by
@@ -700,6 +744,30 @@ class RiskClassificationHook(LifecycleHook):
     #: "risk unestablished" — noise on the one call an agent makes before
     #: planning (project_manager.snapshot, #251).
     _READ_ONLY_PAIRS = frozenset({
+        # media_analysis: capability probes, status, queries, reports and plans.
+        ("media_analysis", "capabilities"),
+        ("media_analysis", "grade_loop_capabilities"),
+        ("media_analysis", "mix_plan_capabilities"),
+        ("media_analysis", "image_qc_capabilities"),
+        ("media_analysis", "recheck_capabilities"),
+        ("media_analysis", "install_guidance"),
+        ("media_analysis", "batch_job_status"),
+        ("media_analysis", "index_status"),
+        ("media_analysis", "db_status"),
+        ("media_analysis", "strata_status"),
+        ("media_analysis", "summarize"),
+        ("media_analysis", "session_start_context"),
+        ("media_analysis", "find_similar"),
+        ("media_analysis", "strata_query"),
+        ("media_analysis", "take_diff"),
+        ("media_analysis", "cut_candidates"),
+        ("media_analysis", "coverage_report"),
+        ("media_analysis", "timeline_strata"),
+        ("media_analysis", "prepare_bin_briefing"),
+        ("media_analysis", "plan_story_beats"),
+        ("media_analysis", "assess_grade"),
+        ("media_analysis", "review_timeline_markers"),
+        ("media_analysis", "detect_sync_events"),
         ("dctl", "validate_native"),
         ("project_manager", "snapshot"),
         # Builds a setup sheet (shot list) from the timeline's items.
@@ -949,6 +1017,11 @@ class RiskClassificationHook(LifecycleHook):
             and pair not in cls._MEDIUM_RISK_ACTIONS
             and pair not in cls._GRAPH_LUT_ACTIONS
             and (action.startswith("delete_") or action.startswith("remove_"))
+        ) or (
+            # frames_only=false deletes the whole analysis root, brain DB included,
+            # and with it every human correction. Frames alone are regenerable.
+            pair == ("media_analysis", "cleanup_artifacts")
+            and not coerce_bool(params.get("frames_only", params.get("framesOnly")), True)
         ):
             level = RiskLevel.HIGH
             destructive = True
