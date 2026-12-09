@@ -2,6 +2,54 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.35 — a networked server tells its clients apart
+
+### Fixed
+
+- **Confirm tokens are bound to the MCP client that was shown the preview.**
+  - A networked server (`--transport streamable-http` or `sse`) serves several clients from one process, and they shared one token store.
+  - One client could spend a token minted for another, confirming a destructive edit whose preview its own user never saw.
+  - Another client presenting the token now gets `CONFIRM_TOKEN_OTHER_CLIENT`, naming the owner. The token is not spent and stays good for the client that holds it.
+  - This applies to the granular server's tokens too. Outside an MCP request (the control panel) no client is known and nothing is bound.
+- **Records name the client that acted.**
+  - On a networked server the actor stamped on brain edits, timeline versions and the Resolve AI ledger becomes `network-http:<pid>:<client-id>`, and `current_actor()` carries `{id, name, version}` from the client's `initialize`.
+  - stdio has one client per process, so its records keep the `<instance>:<pid>` form.
+- **`RESOLVE_BUSY` names the client holding Resolve** on a networked server, so a waiting client can see whether another agent is the one holding Resolve.
+- **Two networked servers no longer erase each other's state file.**
+  - Stopping one server deleted the transport record of another still running, and the control panel lost its URL and token.
+  - A server now clears the record only while it still names its own pid, and the panel's stop button clears only the server it signalled.
+  - A second server logs a warning when it replaces a live server's record.
+- **A networked server stopped with SIGTERM left its state file, bearer token included, on disk.**
+  - uvicorn shuts down on SIGTERM, then re-raises the signal with the default handler, which killed the process before the cleanup ran.
+  - The control panel's stop button deleted the file itself, which hid the leak. Any other SIGTERM (`kill`, a service manager, a container stop) left the token in place.
+  - The server now exits through its cleanup on SIGTERM. On Windows, SIGTERM terminates the process and no handler runs.
+
+### Added
+
+- `resolve_control(action="connected_clients")` lists the MCP clients this process serves: name, version, connected, request count, last request and idle time, plus `you` (the caller) and the transport URL. The token is never included. It needs no Resolve connection.
+- `--host` and `--port` command-line flags for the networked transports. They take precedence over `DAVINCI_MCP_HOST` and `DAVINCI_MCP_PORT`. On stdio they are refused rather than ignored.
+- `--full` combines with `--transport`, so the granular server can be served over the network. Before, `--full` always started stdio and ignored `--transport`.
+- An unknown `--transport`, a non-numeric or out-of-range `--port`, or a flag with no value now exits with a message on stderr.
+
+### Docs
+
+- `docs/SKILL.md` replaces "one editor per networked process" with the multi-client model:
+  - per-client tokens and actors;
+  - `connected_clients`;
+  - pin the timeline on a shared server.
+- `docs/install.md` documents `--host`/`--port`, `--full --transport`, multiple clients and side-by-side servers.
+
+### Validation
+
+- New `tests/test_networked_clients.py`, 10 tests. Two of them start the real streamable-http transport on a loopback port, with the real bearer middleware and threaded dispatch, and connect two real MCP clients:
+  - a token minted by one client is refused for the other and still spends for its owner;
+  - each client gets its own actor and sees the other in `connected_clients`, and the listing never contains the token.
+- One spawns a server process, sends it SIGTERM, and checks that the state file is gone.
+- The others cover argument parsing, state-file ownership, and behaviour outside a request.
+- Each fix was reverted to confirm its test catches it:
+  - without the token binding, the second client spends the first client's token;
+  - without the SIGTERM handler, the state file is left behind.
+
 ## What's New in v5.14.34 — analysis runs and confirm tokens are scoped to the project
 
 ### Fixed
