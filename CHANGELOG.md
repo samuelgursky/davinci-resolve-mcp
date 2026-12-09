@@ -2,6 +2,32 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.33 — media_analysis writes go through the write gate
+
+### Fixed
+
+- **`media_analysis` had no write gate.**
+  - The tool carried no `@_destructive_op`, so safe mode, the security audit log and the dry-run refusal never saw any of its writes.
+  - `cleanup_artifacts` with `frames_only: false` deletes the whole analysis root, including the brain database and every human correction in it. It ran under safe mode like a read.
+  - The write ratchet read only sync tools until v5.14.32, so it never flagged this. 63 of the tool's 76 actions had no rating.
+- **The tool's synchronous body is now decorated** (`_media_analysis_sync`, which runs in a worker thread under the Resolve gate). Every action is rated:
+  - **Read:** capability probes, status, queries, reports, briefings and plans, `detect_sync_events`, `assess_grade` and `review_timeline_markers`.
+  - **LOW:** analysis runs, commits, indexes, embeddings and job control that write local analysis data only, plus `add_sync_event_markers`.
+  - **MEDIUM:**
+    - Settings: `set_ai_governance` and `set_caps_preset`.
+    - Human field edits: `update_shot_field`, `update_clip_field` and `revert_field`.
+    - Actions that can write clip metadata into Resolve: `publish_clip_metadata`, `commit_vision`, `plan` and the `analyze_*` actions.
+  - **`cleanup_artifacts`:** MEDIUM, or HIGH with `frames_only: false`. Safe mode blocks the HIGH case unless `allow_risky_operation: true` is passed.
+- Its writes never archive a timeline (`NON_TIMELINE_WRITE_TOOLS`).
+- The 13 actions that preview under `dry_run` themselves are listed as native dry runs, so their previews still run instead of being refused.
+
+### Validation
+
+- New `tests/test_media_analysis_write_gate.py`, 6 tests. Three fail on v5.14.32: safe mode blocking a whole-root cleanup, the ratings, and timeline archiving being off. The three controls pass on both: a frames-only cleanup and a publish dry run reach the tool body, and LOW writes and reads run under safe mode.
+- `media_analysis` is off the ratchet's `UNGATED_TOOLS` list.
+- The decorator-coverage test accepts a tool decorated on its `_<tool>_sync` body.
+- The native-dry-run scanner follows `_run_coroutine_here(helper, ...)` into async helpers. That is how it sees the publish preview.
+
 ## What's New in v5.14.32 — one gate in front of Resolve, for every tool and the control panel
 
 ### Fixed
