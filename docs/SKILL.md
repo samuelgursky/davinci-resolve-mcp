@@ -265,6 +265,13 @@ process holds the gate for longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds
 (default 30), the call returns `RESOLVE_BUSY` with `state.busy_with` naming the
 holder. Retry once that operation finishes.
 
+A confirm token is bound to the project that was open when it was issued. Spent
+after a project switch, it is refused with `PROJECT_CHANGED`. The current
+analysis run is tracked per project, so edits made after a switch are recorded
+against that project's run. A networked server process serves one editor: its
+clients (an agent, the control panel, a second agent) share one Resolve, one
+current project and one set of confirm tokens. Give two editors two processes.
+
 The envelope is namespaced under `_operation` rather than merged into the top
 level because `status`, `operation`, `warnings`, `result` and `changes` are all
 already domain keys on this server (a background job's `status` is `"done"`, a

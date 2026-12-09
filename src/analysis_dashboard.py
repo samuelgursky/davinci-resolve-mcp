@@ -15957,7 +15957,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({
                     "success": True,
                     "runs": _ar.list_runs(project_root=self.state.project_root, limit=limit),
-                    "current_run_id": _ar.current_run_id(),
+                    "current_run_id": _ar.current_run_id(self.state.project_root),
                 })
             except Exception as exc:
                 self._json({"success": False, "error": f"{type(exc).__name__}: {exc}"})

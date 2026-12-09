@@ -168,11 +168,18 @@ class ConfirmTokenStore:
         params: Optional[Dict[str, Any]],
         preview: Dict[str, Any],
         target_timeline: Optional[Dict[str, Any]] = None,
+        target_project: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Mint a token and return the pending_user_decision response shape."""
+        """Mint a token and return the pending_user_decision response shape.
+
+        `target_project` ({name, id}) binds the token to the project that was open
+        when it was issued: a token is a confirmation of one mutation in one
+        project, and the same params can name a different object after a switch.
+        """
         token = uuid.uuid4().hex
         expires_at = time.time() + self.ttl_seconds
         bound_timeline = _normalized_timeline_ref(target_timeline)
+        bound_project = _normalized_timeline_ref(target_project)
         rec: Dict[str, Any] = {
             "action": action,
             "fingerprint": self.fingerprint(action, params),
@@ -181,6 +188,8 @@ class ConfirmTokenStore:
         }
         if bound_timeline is not None:
             rec["target_timeline"] = bound_timeline
+        if bound_project is not None:
+            rec["target_project"] = bound_project
         with self.lock:
             self.gc()
             self.tokens[token] = rec
@@ -203,6 +212,8 @@ class ConfirmTokenStore:
         })
         if bound_timeline is not None:
             body["target_timeline"] = dict(bound_timeline)
+        if bound_project is not None:
+            body["target_project"] = dict(bound_project)
         return body
 
     def consume(
@@ -211,6 +222,7 @@ class ConfirmTokenStore:
         action: str,
         params: Optional[Dict[str, Any]],
         target_timeline: Optional[Dict[str, Any]] = None,
+        target_project: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Redeem a token.
 
@@ -259,6 +271,30 @@ class ConfirmTokenStore:
                     "Either re-issue the token with current params or roll back "
                     "the params change."
                 ),
+            )
+        expected_pr = _normalized_timeline_ref(rec.get("target_project"))
+        current_pr = _normalized_timeline_ref(target_project)
+        if (
+            expected_pr is not None
+            and current_pr is not None
+            and current_pr["id"] != expected_pr["id"]
+        ):
+            exp_name, cur_name = expected_pr["name"], current_pr["name"]
+            return self._err(
+                f"confirm_token was issued in project {exp_name!r}, but {cur_name!r} is "
+                f"open now; refusing rather than mutating {cur_name!r}",
+                code="PROJECT_CHANGED",
+                category="busy",
+                retryable=False,
+                remediation=(
+                    f"Open project {exp_name!r} again, or re-call {action} without "
+                    f"confirm_token in {cur_name!r} to obtain a token for it."
+                ),
+                state={
+                    "expected_project": dict(expected_pr),
+                    "current_project": dict(current_pr),
+                    "stage": "confirm_token validation",
+                },
             )
         expected_tl = _normalized_timeline_ref(rec.get("target_timeline"))
         current_tl = _normalized_timeline_ref(target_timeline)

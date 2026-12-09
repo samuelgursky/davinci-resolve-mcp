@@ -16,12 +16,16 @@ A *run* groups a sequence of destructive operations under a single ID so that:
    "control_panel", "brain.chat", "agent.batch", "user.explicit"). The
    `brain_edits.initiator` column is populated from the active run.
 
-Process-level state: a single `current_run_id` per process. The MCP server and
-the dashboard are separate processes, each with their own current run; that's
+Process-level state: one current run per *project* per process, keyed by the
+project root's real path. A single process-wide run let a run opened in one
+project absorb the edits made after switching to another, stamping them with a
+run id that exists only in the first project's database. The MCP server and the
+dashboard are separate processes, each with their own current runs; that's
 intentional — a dashboard-initiated archive shouldn't get bundled into the
-brain's in-flight run.
+brain's in-flight run. Calls that pass no project root read the run of the
+project touched most recently (the single-project behaviour).
 
-Threading: `_CURRENT_RUN` access is guarded by a lock, but a run is logically
+Threading: run state is guarded by a lock, but a run is logically
 single-threaded. If two requests overlap with different `begin_run` calls,
 the second one's begin replaces the first — the first run remains in the DB
 but no longer accumulates edits. We could enforce stack-style nesting later if
@@ -32,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -42,10 +47,37 @@ from src.utils import timeline_brain_db
 logger = logging.getLogger("resolve-mcp.analysis-runs")
 
 _LOCK = threading.Lock()
-_CURRENT_RUN: Dict[str, Optional[str]] = {"id": None, "initiator": None, "label": None}
+# {project key: {"id", "initiator", "label"}} -- the open run of each project.
+_RUNS: Dict[str, Dict[str, Optional[str]]] = {}
+# B3 — Auto-run idle tracking, per project. Bumped on every destructive call within a run.
+_LAST_DESTRUCTIVE_AT: Dict[str, float] = {}
+# The project most recently given a run or a destructive call, for root-less reads.
+_LAST_KEY: Optional[str] = None
 
-# B3 — Auto-run idle tracking. Bumped on every destructive call within a run.
-_LAST_DESTRUCTIVE_AT: Dict[str, float] = {"epoch": 0.0}
+
+def _key(project_root: Optional[str]) -> Optional[str]:
+    """The state key for a project root (realpath'd, so two spellings agree)."""
+    if project_root:
+        return os.path.realpath(project_root)
+    return _LAST_KEY
+
+
+def _active(key: Optional[str]) -> Dict[str, Optional[str]]:
+    """The run record for a key. Caller holds _LOCK."""
+    return _RUNS.get(key, {}) if key else {}
+
+
+def _set_active(key: Optional[str], run_id: Optional[str], initiator: Optional[str] = None,
+                label: Optional[str] = None) -> None:
+    """Caller holds _LOCK."""
+    global _LAST_KEY
+    if not key:
+        return
+    if run_id is None:
+        _RUNS.pop(key, None)
+    else:
+        _RUNS[key] = {"id": run_id, "initiator": initiator, "label": label}
+        _LAST_KEY = key
 _DEFAULT_AUTO_RUN_IDLE_TIMEOUT_S = 90.0
 
 
@@ -82,17 +114,17 @@ def begin_run(
             """,
             (run_id, label, initiator, started_at),
         )
+    key = _key(project_root)
     with _LOCK:
-        # If an earlier run is still active, log a warning — the user probably
-        # forgot to end_run.
-        if _CURRENT_RUN["id"] and _CURRENT_RUN["id"] != run_id:
+        # If an earlier run is still active in this project, log a warning — the
+        # user probably forgot to end_run.
+        previous = _active(key).get("id")
+        if previous and previous != run_id:
             logger.warning(
                 "begin_run replacing previously-active run %s with %s (no end_run was called)",
-                _CURRENT_RUN["id"], run_id,
+                previous, run_id,
             )
-        _CURRENT_RUN["id"] = run_id
-        _CURRENT_RUN["initiator"] = initiator
-        _CURRENT_RUN["label"] = label
+        _set_active(key, run_id, initiator, label)
     return {
         "success": True,
         "analysis_run_id": run_id,
@@ -109,14 +141,13 @@ def end_run(
 ) -> Dict[str, Any]:
     """Close a run. Aggregates brain_edits + version count into `summary_json`."""
     target_run_id: Optional[str] = analysis_run_id
+    key = _key(project_root)
     with _LOCK:
-        active = _CURRENT_RUN["id"]
+        active = _active(key).get("id")
         if target_run_id is None:
             target_run_id = active
-        if active == target_run_id:
-            _CURRENT_RUN["id"] = None
-            _CURRENT_RUN["initiator"] = None
-            _CURRENT_RUN["label"] = None
+        if active and active == target_run_id:
+            _set_active(key, None)
     if not target_run_id:
         return {"success": False, "error": "no active run; pass analysis_run_id to end a specific run"}
 
@@ -152,10 +183,11 @@ def end_run(
     }
 
 
-def current_run_id() -> Optional[str]:
-    """Read the active process-level run ID. None if no run is open."""
+def current_run_id(project_root: Optional[str] = None) -> Optional[str]:
+    """The open run of `project_root` (default: the project touched most recently).
+    None if no run is open there."""
     with _LOCK:
-        return _CURRENT_RUN["id"]
+        return _active(_key(project_root)).get("id")
 
 
 # ── B3 — Auto-run lifecycle ──────────────────────────────────────────────────
@@ -178,15 +210,14 @@ def ensure_auto_run_for_destructive(
     """
     timeout = float(idle_timeout_seconds if idle_timeout_seconds is not None else _DEFAULT_AUTO_RUN_IDLE_TIMEOUT_S)
     now = time.time()
+    key = _key(project_root)
     with _LOCK:
-        active = _CURRENT_RUN["id"]
-        last = _LAST_DESTRUCTIVE_AT["epoch"]
+        active = _active(key).get("id")
+        last = _LAST_DESTRUCTIVE_AT.get(key, 0.0) if key else 0.0
         if active and last and (now - last) > timeout:
             # idle timeout — auto-close before opening fresh
             stale_id = active
-            _CURRENT_RUN["id"] = None
-            _CURRENT_RUN["initiator"] = None
-            _CURRENT_RUN["label"] = None
+            _set_active(key, None)
         else:
             stale_id = None
 
@@ -196,27 +227,33 @@ def ensure_auto_run_for_destructive(
         except Exception as exc:  # never block the destructive call on close failure
             logger.warning("auto end_run for %s failed: %s", stale_id, exc)
 
+    global _LAST_KEY
     with _LOCK:
-        if _CURRENT_RUN["id"]:
-            _LAST_DESTRUCTIVE_AT["epoch"] = now
-            return str(_CURRENT_RUN["id"])
+        open_id = _active(key).get("id")
+        if open_id:
+            _LAST_DESTRUCTIVE_AT[key] = now
+            _LAST_KEY = key
+            return str(open_id)
 
     # Open a fresh auto-run.
     result = begin_run(project_root=project_root, label=f"auto-{_now_iso()}", initiator="auto")
     with _LOCK:
-        _LAST_DESTRUCTIVE_AT["epoch"] = now
+        if key:
+            _LAST_DESTRUCTIVE_AT[key] = now
     return str(result["analysis_run_id"])
 
 
-def bump_idle_timer() -> None:
+def bump_idle_timer(project_root: Optional[str] = None) -> None:
     """Called by destructive_hook on every wrap entry within an active run."""
     with _LOCK:
-        _LAST_DESTRUCTIVE_AT["epoch"] = time.time()
+        key = _key(project_root)
+        if key:
+            _LAST_DESTRUCTIVE_AT[key] = time.time()
 
 
-def current_run_initiator() -> Optional[str]:
+def current_run_initiator(project_root: Optional[str] = None) -> Optional[str]:
     with _LOCK:
-        return _CURRENT_RUN["initiator"]
+        return _active(_key(project_root)).get("initiator")
 
 
 def get_run(project_root: str, analysis_run_id: str) -> Optional[Dict[str, Any]]:
@@ -262,12 +299,12 @@ def list_runs(project_root: str, *, limit: int = 50) -> List[Dict[str, Any]]:
 
 
 def _reset_for_test() -> None:
-    """Tests only: clear the process-level current run."""
+    """Tests only: clear every project's current run."""
+    global _LAST_KEY
     with _LOCK:
-        _CURRENT_RUN["id"] = None
-        _CURRENT_RUN["initiator"] = None
-        _CURRENT_RUN["label"] = None
-        _LAST_DESTRUCTIVE_AT["epoch"] = 0.0
+        _RUNS.clear()
+        _LAST_DESTRUCTIVE_AT.clear()
+        _LAST_KEY = None
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────

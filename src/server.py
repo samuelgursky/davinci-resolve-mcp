@@ -2455,6 +2455,20 @@ def _confirm_target_timeline(action: str, timeline=None) -> Optional[Dict[str, A
     return _timeline_ref(timeline) if timeline is not None else None
 
 
+def _confirm_target_project() -> Optional[Dict[str, Any]]:
+    """The open project as {name, id}, to bind every confirm token to; None if unknown."""
+    try:
+        r = resolve if resolve is not None else None
+        pm = r.GetProjectManager() if r is not None else None
+        proj = pm.GetCurrentProject() if pm is not None else None
+        if proj is None:
+            return None
+        return {"name": str(proj.GetName()), "id": str(proj.GetUniqueId())}
+    except Exception as exc:  # a stale handle must not fail the call it guards
+        logger.debug("Could not describe the current project: %s", exc)
+        return None
+
+
 def _issue_confirm_token(
     *, action: str, params: Optional[Dict[str, Any]], preview: Dict[str, Any], timeline=None,
 ) -> Dict[str, Any]:
@@ -2464,6 +2478,7 @@ def _issue_confirm_token(
         params=params,
         preview=preview,
         target_timeline=_confirm_target_timeline(action, timeline),
+        target_project=_confirm_target_project(),
     )
 
 
@@ -2478,6 +2493,7 @@ def _consume_confirm_token(
         action=action,
         params=params,
         target_timeline=_confirm_target_timeline(action, timeline),
+        target_project=_confirm_target_project(),
     )
 
 
@@ -28516,7 +28532,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             readback["usage_summary"] = {"items": len(usage), "by_track_type": by_type}
         except Exception:
             pass
-        run_id = _analysis_runs.current_run_id()
+        run_id = _analysis_runs.current_run_id(project_root)
         try:
             _brain_edits.log_brain_edit(
                 project_root=project_root,
@@ -28613,7 +28629,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                 )
             except Exception as diff_exc:
                 structural_diff = {"error": f"{type(diff_exc).__name__}: {diff_exc}"}
-        run_id = _analysis_runs.current_run_id()
+        run_id = _analysis_runs.current_run_id(project_root)
         try:
             _brain_edits.log_brain_edit(
                 project_root=project_root,
@@ -28738,7 +28754,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                 )
             except Exception as diff_exc:
                 structural_diff = {"error": f"{type(diff_exc).__name__}: {diff_exc}"}
-        run_id = _analysis_runs.current_run_id()
+        run_id = _analysis_runs.current_run_id(project_root)
         try:
             _brain_edits.log_brain_edit(
                 project_root=project_root,
@@ -28912,7 +28928,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         appended = _guarded_append(mp, tl, [row])
         after = _edit_engine_capture(tl)
         after["track_counts"] = _edit_engine_track_counts(tl)
-        run_id = _analysis_runs.current_run_id()
+        run_id = _analysis_runs.current_run_id(project_root)
         try:
             _brain_edits.log_brain_edit(
                 project_root=project_root,

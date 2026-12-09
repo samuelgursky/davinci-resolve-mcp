@@ -1123,18 +1123,18 @@ def _extract_analysis_run_id(params: Optional[Dict[str, Any]], project_root: Opt
             )
         except Exception as exc:
             logger.debug("auto-run open failed; falling back to ephemeral id: %s", exc)
-    active = analysis_runs.current_run_id()
+    active = analysis_runs.current_run_id(project_root)
     if active:
-        analysis_runs.bump_idle_timer()
+        analysis_runs.bump_idle_timer(project_root)
         return active
     return timeline_versioning.new_analysis_run_id()
 
 
-def _extract_initiator(params: Optional[Dict[str, Any]]) -> Optional[str]:
-    """Provenance label for the row. Explicit param > current run initiator > None."""
+def _extract_initiator(params: Optional[Dict[str, Any]], project_root: Optional[str] = None) -> Optional[str]:
+    """Provenance label for the row. Explicit param > the project's current run initiator > None."""
     if isinstance(params, dict) and params.get("initiator"):
         return str(params["initiator"])
-    return analysis_runs.current_run_initiator()
+    return analysis_runs.current_run_initiator(project_root)
 
 
 def _extract_metric(params: Optional[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -1786,7 +1786,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             resolve_h, project_h, project_root, project_name = ctx
             run_id = _extract_analysis_run_id(params, project_root=project_root)
             metric, direction, rationale = _extract_metric(params)
-            initiator = _extract_initiator(params)
+            initiator = _extract_initiator(params, project_root)
 
             # Media-pool destructive ops don't archive a timeline; they log to
             # a separate provenance table. Branch here so the rest of the
