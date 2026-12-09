@@ -52,6 +52,15 @@ def parse_frame_rate(value: Any) -> Optional[float]:
         return None
     if isinstance(value, (int, float)):
         return float(value) if float(value) > 0 else None
+    # ffprobe spells NTSC rates as a ratio ("30000/1001"); reading only the
+    # numerator made that 30000 fps.
+    ratio = re.search(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", str(value))
+    if ratio:
+        denominator = float(ratio.group(2))
+        if denominator <= 0:
+            return None
+        fps = float(ratio.group(1)) / denominator
+        return fps if fps > 0 else None
     match = re.search(r"\d+(?:\.\d+)?", str(value))
     if not match:
         return None

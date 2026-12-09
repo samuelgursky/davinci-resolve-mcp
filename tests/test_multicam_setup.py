@@ -161,6 +161,26 @@ class MulticamSetupTests(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual([row["record_frame"] for row in plan["append_rows"]], [120, 240])
 
+    def test_rational_frame_rate_is_divided_not_read_as_its_numerator(self):
+        # ffprobe spells NTSC rates as a ratio. Reading only the numerator gave
+        # fps=30000, and source_timecode sync then offset each angle by 1000x.
+        clip_a = MediaPoolItemStub("a", "A001.mov", {"Frames": "48", "Start TC": "01:00:05:00"})
+        clip_b = MediaPoolItemStub("b", "B001.mov", {"Frames": "72", "Start TC": "01:00:10:00"})
+        plan, err = build_multicam_setup_plan(
+            FolderStub([clip_a, clip_b]),
+            {
+                "clip_ids": ["a", "b"],
+                "sync_mode": "source_timecode",
+                "timeline_start_timecode": "01:00:00:00",
+                "frame_rate": "30000/1001",
+            },
+            find_clip,
+        )
+
+        self.assertIsNone(err)
+        self.assertAlmostEqual(plan["angles"][0]["fps"], 29.97, places=2)
+        self.assertEqual([row["record_frame"] for row in plan["append_rows"]], [150, 300])
+
     def test_setup_multicam_timeline_creates_tracks_and_appends_audio_when_requested(self):
         project = ProjectStub()
         pool = MediaPoolStub(self.root)
