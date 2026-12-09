@@ -910,6 +910,10 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline", "film_preflight"),
         ("timeline", "film_snapshot"),
         ("timeline", "list"),
+        ("timeline", "list_locks"),
+        # Per-client locks: process-local state, no Resolve or project write.
+        ("timeline", "lock"),
+        ("timeline", "unlock"),
         ("timeline", "marker_thumbnail_review"),
         ("timeline", "offline_fallback_capabilities"),
         ("timeline", "propose_cuts"),

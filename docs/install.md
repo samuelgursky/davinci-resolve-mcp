@@ -302,8 +302,11 @@ python3 src/server.py --full --transport streamable-http --port 8001
 One networked server can serve several clients. Each client's confirm tokens
 are its own, records name the client that acted, and
 `resolve_control(action="connected_clients")` lists who is connected. Every
-client still drives the same Resolve, open project and current timeline, so
-give concurrent agents their own timelines and pin them on each call. Two
+client still drives the same Resolve, open project and current timeline. Give
+concurrent agents their own timelines, pin them on each call, and have each
+agent lock its timeline (`timeline(action="lock")`). Another client's writes
+to a locked timeline are then refused until the holder unlocks, disconnects or
+goes idle for `RESOLVE_MCP_TIMELINE_LOCK_IDLE` seconds (default 1800). Two
 networked servers can run side by side on different ports; the control panel
 shows the one that started last.
 

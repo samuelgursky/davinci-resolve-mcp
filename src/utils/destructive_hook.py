@@ -864,6 +864,83 @@ the wrapper skips the pre-mutation archive — there's nothing yet to archive.
 
 _PENDING_CONFIRM_CHECK: Optional[_PendingConfirmCheck] = None
 
+_TimelineLockCheck = Callable[..., Optional[Dict[str, Any]]]
+"""Called as fn(tool_name, action, params, timeline_ids=None) for a write that
+lands on a timeline. Returns an error body when another MCP client holds the
+lock on the timeline it would change, else None. `timeline_ids` names targets
+read from params (a timeline delete); None means the pinned or current one."""
+
+_TIMELINE_LOCK_CHECK: Optional[_TimelineLockCheck] = None
+
+#: Writes the archive path skips (NON_MUTATING_TIMELINE_ACTIONS) that still
+#: change the timeline itself, so a lock on it must stop them.
+LOCKED_TIMELINE_EXTRA_WRITES: FrozenSet[Tuple[str, str]] = frozenset({
+    ("timeline", "set_name"),
+})
+
+#: Writes that name the timelines they change in params instead of acting on
+#: the current one: (tool, action) -> param holding a list of timeline ids.
+TIMELINE_TARGETS_FROM_PARAMS: Dict[Tuple[str, str], str] = {
+    ("media_pool", "delete_timelines"): "timeline_ids",
+}
+
+#: Granular modules whose writes land on the current timeline.
+GRANULAR_TIMELINE_MODULES: FrozenSet[str] = frozenset({
+    "src.granular.timeline", "src.granular.timeline_item", "src.granular.graph",
+})
+
+#: Granular writes in those modules that only navigate. A lock must never stop
+#: another client switching away from a locked timeline or moving the playhead.
+GRANULAR_LOCK_EXEMPT: FrozenSet[str] = frozenset({
+    "set_current_timeline", "timeline_set_current_timecode",
+})
+
+
+def register_timeline_lock_check(fn: Optional[_TimelineLockCheck]) -> None:
+    """Install the per-client timeline-lock check (see src/utils/timeline_locks)."""
+    global _TIMELINE_LOCK_CHECK
+    _TIMELINE_LOCK_CHECK = fn
+
+
+def writes_current_timeline(tool_name: str, action: str) -> bool:
+    """True when this registered write changes the pinned or current timeline.
+
+    The same split the wrapper makes before archiving: media-pool changes and
+    the non-timeline tools are out, and so are the actions that leave the source
+    timeline's cut unchanged, except the renames in LOCKED_TIMELINE_EXTRA_WRITES.
+    """
+    key = (tool_name, action)
+    if key in LOCKED_TIMELINE_EXTRA_WRITES:
+        return True
+    if (tool_name == "media_pool" and key not in TIMELINE_EDITS_FROM_OTHER_TOOLS) \
+            or key in MEDIA_POOL_CHANGE_ACTIONS:
+        return False
+    if tool_name in NON_TIMELINE_WRITE_TOOLS and key not in TIMELINE_EDITS_FROM_OTHER_TOOLS:
+        return False
+    return key not in NON_MUTATING_TIMELINE_ACTIONS
+
+
+def _timeline_lock_block(tool_name: str, action: str,
+                         params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The lock check's refusal for this registered write, or None."""
+    if _TIMELINE_LOCK_CHECK is None:
+        return None
+    if _explicit_dry_run_requested(params) and not lacks_native_dry_run(tool_name, action, params):
+        return None  # a native dry run changes nothing
+    ids_key = TIMELINE_TARGETS_FROM_PARAMS.get((tool_name, action))
+    try:
+        if ids_key is not None:
+            raw = (params or {}).get(ids_key)
+            ids = [str(t) for t in raw] if isinstance(raw, (list, tuple)) else (
+                [str(raw)] if raw else [])
+            return _TIMELINE_LOCK_CHECK(tool_name, action, params, timeline_ids=ids)
+        if not writes_current_timeline(tool_name, action):
+            return None
+        return _TIMELINE_LOCK_CHECK(tool_name, action, params)
+    except Exception as exc:  # the check must never break the write it guards
+        logger.warning("timeline lock check raised: %s", exc)
+        return None
+
 
 def _timeline_id(timeline: Any) -> Optional[str]:
     """A timeline's unique id, or None when the handle cannot say."""
@@ -1496,6 +1573,26 @@ def granular_destructive_op(
                     override_hint=f"{GRANULAR_OVERRIDE_PARAM}=true",
                 ))
 
+            if (_TIMELINE_LOCK_CHECK is not None
+                    and getattr(fn, "__module__", "") in GRANULAR_TIMELINE_MODULES
+                    and action not in GRANULAR_LOCK_EXEMPT):
+                try:
+                    locked = _TIMELINE_LOCK_CHECK("granular", action, params)
+                except Exception as exc:
+                    logger.warning("timeline lock check raised: %s", exc)
+                    locked = None
+                if locked is not None:
+                    _audit_security_event(
+                        operation_id=operation_id,
+                        tool_name="granular",
+                        action=action,
+                        risk_level=level,
+                        status="blocked",
+                        params=params,
+                        reason="timeline_locked",
+                    )
+                    return _block_for(fn, locked)
+
             try:
                 result = fn(*args, **kwargs)
             except BaseException as exc:
@@ -1662,6 +1759,26 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     tool_name=tool_name,
                     action=action,
                     risk_level=risk_level,
+                    recognised=risk_recognised,
+                )
+
+            locked = _timeline_lock_block(tool_name, action, params)
+            if locked is not None:
+                _audit_security_event(
+                    operation_id=operation_id,
+                    tool_name=tool_name,
+                    action=action,
+                    risk_level=risk_level,
+                    status="blocked",
+                    params=params,
+                    reason="timeline_locked",
+                    recognised=risk_recognised,
+                )
+                return _annotate_security(
+                    locked,
+                    operation_id=operation_id,
+                    risk_level=risk_level,
+                    blocked=True,
                     recognised=risk_recognised,
                 )
 

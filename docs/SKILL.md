@@ -279,6 +279,21 @@ the client in their actor (`network-http:<pid>:<client-id>`), and a
 connected and which one you are; check it before a destructive edit on a shared
 server, and pin the timeline on every call.
 
+**Lock the timeline you are editing on a shared server.**
+`timeline(action="lock", params={"timeline_id": ...})` claims it for your
+client without switching to it. While you hold it, another client's write that
+would land on it is refused with `TIMELINE_LOCKED` before anything runs. That
+covers edits, a confirm-token preview, a rename and
+`media_pool(action="delete_timelines")`. Reads, dry runs, navigation and other
+timelines are unaffected. `unlock` (or `unlock` with `all=true`) releases it,
+and `list_locks` shows who holds what. A lock lapses when its holder
+disconnects or makes no request for `RESOLVE_MCP_TIMELINE_LOCK_IDLE` seconds
+(default 1800), and when the server restarts. Another client cannot release
+yours. Locks live in one server process. They do not stop the Resolve UI,
+another server process, the control panel or the batch CLI. On
+`TIMELINE_LOCKED`, work on a duplicate or another timeline; do not retry the
+write in a loop.
+
 The envelope is namespaced under `_operation` rather than merged into the top
 level because `status`, `operation`, `warnings`, `result` and `changes` are all
 already domain keys on this server (a background job's `status` is `"done"`, a

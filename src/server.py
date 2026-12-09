@@ -164,7 +164,7 @@ from src.utils.media_analysis import (
     summarize_reports as summarize_media_analysis_reports,
 )
 from src.utils.sync_detection import detect_sync_events_for_records as detect_media_sync_events
-from src.utils import actor_identity, background_jobs, client_session, resolve_busy
+from src.utils import actor_identity, background_jobs, client_session, resolve_busy, timeline_locks
 from src.utils.resolve_busy import long_resolve_op
 from src.utils.media_analysis_jobs import (
     MEDIA_EXTENSIONS,
@@ -1835,6 +1835,9 @@ _TIMELINE_SCOPED_TOOLS = frozenset({
 #: by `timeline_id`, and the imports use `timeline_name` for the new timeline.
 _TIMELINE_PIN_EXEMPT = frozenset({
     ("timeline", "list"), ("timeline", "set_current"),
+    # Locks name their timeline by id without making it current: switching
+    # would move every other client's current timeline for the call.
+    ("timeline", "lock"), ("timeline", "unlock"), ("timeline", "list_locks"),
     ("timeline", "import_timeline_checked"), ("timeline", "import_from_drp"),
 })
 #: Actions of other tools that write to the current timeline and so take a pin
@@ -3617,6 +3620,99 @@ def _annotation_boundary_report(tl, p: Dict[str, Any]):
         "capabilities": _annotation_capabilities(),
         "annotations": _probe_annotations(tl, p),
     }
+
+def _no_client_for_lock_error(action: str) -> Dict[str, Any]:
+    return _err(
+        f"timeline.{action} needs an MCP client: a lock belongs to the client session "
+        "that takes it, and this call arrived outside one",
+        code="NO_MCP_CLIENT", category="invalid_input", retryable=False,
+        remediation="Call it through an MCP client of the server.",
+    )
+
+
+def _lock_target(proj, p) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
+    """(timeline, error) for lock/unlock: params timeline_id, else the current one."""
+    want = next((p.get(k) for k in _PIN_ID_KEYS if p.get(k)), None)
+    if want:
+        tl = _find_timeline_by_id(proj, want)[0]
+        if tl is None:
+            return None, _err(
+                f"No timeline with id {want!r} in this project",
+                code="TIMELINE_NOT_FOUND", category="invalid_input",
+                remediation="List timelines with timeline(action='list') and pass one of their ids.",
+                state={"timeline_id": str(want)})
+        return tl, None
+    tl = proj.GetCurrentTimeline()
+    if tl is None:
+        return None, _err("No current timeline to lock; pass timeline_id",
+                          code="NO_CURRENT_TIMELINE", category="invalid_input")
+    return tl, None
+
+
+def _timeline_locked_error(held: Dict[str, Any], what: str) -> Dict[str, Any]:
+    owner = client_session.client_label(held.get("client")) or "another client"
+    name = (held.get("timeline") or {}).get("name") or (held.get("timeline") or {}).get("id")
+    return _err(
+        f"Timeline {name!r} is locked by {owner}; refusing {what} rather than editing a "
+        "timeline another client is working on",
+        code="TIMELINE_LOCKED", category="busy", retryable=False,
+        remediation=(
+            "Work on another timeline (timeline duplicate makes a copy you can lock), or "
+            "wait for the holder to unlock. A lock lapses when its holder disconnects or "
+            f"is idle for {int(timeline_locks.idle_limit())}s; timeline list_locks shows it."),
+        state={"lock": held, "stage": "timeline lock"},
+    )
+
+
+def _timeline_lock_action(action: str, proj, p) -> Dict[str, Any]:
+    me = client_session.current_client()
+    if me is None:
+        return _no_client_for_lock_error(action)
+    tl, err = _lock_target(proj, p)
+    if err:
+        return err
+    ref = _timeline_ref(tl)
+    if ref is None:
+        return _err("Could not read the timeline's id", code="RESOLVE_API_FAILED",
+                    category="resolve_api_failed")
+    if action == "lock":
+        got = timeline_locks.acquire(ref, _confirm_target_project(), me,
+                                     note=p.get("note") if p.get("note") is not None else None)
+        if not got["acquired"]:
+            return _timeline_locked_error(got["held_by"], "the lock")
+        return _ok(lock=got["lock"], already_held=got["already_held"],
+                   idle_limit_seconds=timeline_locks.idle_limit())
+    out = timeline_locks.release(ref["id"], me["id"])
+    if not out["released"] and out.get("reason") == "held_by_another_client":
+        return _timeline_locked_error(out["held_by"], "the unlock")
+    return _ok(**out)
+
+
+def _timeline_lock_check(tool_name: str, action: str, params, timeline_ids=None):
+    """destructive_hook's lock check: refuse a write onto another client's locked timeline."""
+    if not timeline_locks.any_locks():
+        return None  # the common case: no Resolve read at all
+    me = client_session.current_client_id()
+    if me is None:
+        return None  # no MCP client (batch CLI, panel): nobody to refuse
+    if timeline_ids is None:
+        tl = _pinned_timeline.get()
+        if tl is None:
+            _, proj, err = _check()
+            tl = _current_timeline_of(proj) if proj is not None and not err else None
+        ref = _timeline_ref(tl) if tl is not None else None
+        ids = [ref["id"]] if ref else []
+    else:
+        ids = [str(t) for t in timeline_ids]
+    for tid in ids:
+        held = timeline_locks.holder(tid)
+        if held and not held["yours"]:
+            return _timeline_locked_error(held, f"{tool_name}.{action}")
+    return None
+
+
+_destructive_hook.register_timeline_lock_check(_timeline_lock_check)
+
 
 def _client_gate_label(label: str) -> str:
     """Count the request against its MCP client; on a networked server, name the
@@ -29053,6 +29149,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
 
 
 _TIMELINE_ACTIONS = [
+    "lock", "unlock", "list_locks",
     "set_output_blanking", "normalize_audio_level", "auto_align_clips", "get_normalize_audio_modes", "get_output_blanking",
     # Offline authoring — served without a Resolve connection, above the _check() gate.
     "author_offline", "offline_fallback_capabilities",
@@ -29110,6 +29207,18 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       get_output_blanking() -> {blanking} — documented on Resolve 21.1+. Pixel coordinates; empty on a clip inheriting timeline blanking.
       list() -> {timelines}
       get_current() -> {name, id, start_frame, end_frame, start_timecode}
+      lock(timeline_id?, note?) -> {success, lock, already_held} — claim a timeline for
+        the calling MCP client (default: the current timeline; never switches it). While
+        held, another client's timeline write that would land on it — including a
+        confirm-token preview and media_pool delete_timelines — is refused with
+        TIMELINE_LOCKED; reads, dry runs and other timelines are unaffected. Lapses when
+        the holder disconnects or is idle RESOLVE_MCP_TIMELINE_LOCK_IDLE seconds (1800).
+        For a networked server with several clients; it cannot stop the Resolve UI,
+        another server process, or the control panel.
+      unlock(timeline_id? | all?) -> {success, released} — release your lock (all=true:
+        every lock you hold). Another client's lock cannot be released; it lapses.
+      list_locks() -> {locks, count, lapsed, idle_limit_seconds} — each lock's timeline,
+        holder client and `yours`. No connection needed.
       film_stems_return(delivery_dir, preview?, expected_timeline_id?, expected_fingerprint?) -> verified new-track film stem import; preview defaults true
       film_snapshot() -> cue_sheet, structural snapshot and picture_fingerprint for later picture-change comparison; read-only
       film_preflight(delivery_dir?, expected_picture_fingerprint?, tempo_evidence?, calibration_evidence?, capture_profile?, loudness_path?, target_lufs?, true_peak_max?) -> read-only film handoff checks; missing evidence stays unknown
@@ -29397,9 +29506,19 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                             "media_start_tc_frame per clip so source frames are "
                             "timecode-absolute, or the import can produce an empty timeline."
                         ))
+    if action == "list_locks":
+        return _ok(**timeline_locks.list_locks())
+    if action == "unlock" and _coerce_bool(p.get("all"), False):
+        me = client_session.current_client_id()
+        if me is None:
+            return _no_client_for_lock_error(action)
+        return _ok(released=timeline_locks.release_all(me), all=True)
     pm, proj, err = _check()
     if err:
         return err
+
+    if action in ("lock", "unlock"):
+        return _timeline_lock_action(action, proj, p)
 
     if action == "film_stems_return":
         from src.utils.film_stem_return import prepare_return

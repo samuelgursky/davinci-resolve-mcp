@@ -156,6 +156,15 @@ def note_request(label: Optional[str] = None) -> Optional[str]:
     return client_id
 
 
+def client_record(client_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """A copy of one client's record, or None if this process never saw it."""
+    if not client_id:
+        return None
+    with _LOCK:
+        rec = _RECORDS.get(client_id)
+        return dict(rec) if rec is not None else None
+
+
 def list_clients() -> List[Dict[str, Any]]:
     """Every client this process has seen, most recently active first."""
     now = time.time()

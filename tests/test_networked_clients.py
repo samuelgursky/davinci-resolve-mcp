@@ -55,6 +55,14 @@ def _build_server():
             "clients": server._connected_clients_payload(),
         }
 
+    @app.tool()
+    def lock_current() -> dict:
+        return server.timeline("lock", {})
+
+    @app.tool()
+    def rename_first_clip(name: str) -> dict:
+        return server.timeline_item("set_name", {"item_index": 0, "name": name})
+
     server._install_threaded_tool_dispatch(app)
     return app
 
@@ -155,6 +163,33 @@ class NetworkedClientsTests(unittest.TestCase):
         self.assertIn("alice-agent", stolen["error"]["message"])
         # The refusal did not burn the token: its owner can still spend it.
         self.assertTrue(kept.get("success"), kept)
+
+    def test_a_locked_timeline_refuses_the_other_clients_write(self):
+        from contextlib import AsyncExitStack
+
+        import src.server as server
+        from src.utils import timeline_locks
+        from tests.test_timeline_locks import _Project, _Timeline
+
+        tl = _Timeline("Shared", "uid-shared")
+        proj = _Project([tl], current=tl)
+        self.addCleanup(timeline_locks._reset_for_test)
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                alice = await self._session(stack, "alice-agent")
+                bob = await self._session(stack, "bob-agent")
+                locked = await self._call(alice, "lock_current")
+                refused = await self._call(bob, "rename_first_clip", name="bob was here")
+                allowed = await self._call(alice, "rename_first_clip", name="alice cut")
+                return locked, refused, allowed
+
+        with mock.patch.object(server, "_check", return_value=(object(), proj, None)):
+            locked, refused, allowed = self._run(scenario)
+        self.assertTrue(locked["success"], locked)
+        self.assertEqual(refused["error"]["code"], "TIMELINE_LOCKED")
+        self.assertNotIn("error", allowed)
+        self.assertEqual(tl.items[0].name, "alice cut")
 
     def test_each_client_has_its_own_actor_and_sees_the_other(self):
         from contextlib import AsyncExitStack
