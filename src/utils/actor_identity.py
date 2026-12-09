@@ -16,11 +16,17 @@ Each entry point declares itself once at startup via set_instance():
     batch-cli      — the headless batch runner
 
 actor_string() is the compact form persisted in DB columns: "<instance>:<pid>".
+
+A networked process serves several MCP clients at once, so there the pid alone
+does not say who acted. Inside a request on a networked instance the string
+gains the client: "<instance>:<pid>:<client-id>", and current_actor() adds a
+`client` block ({id, name, version}). stdio has exactly one client per process,
+so its records keep the two-part form.
 """
 from __future__ import annotations
 
 import os
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 _instance = "stdio"
 
@@ -38,9 +44,28 @@ def get_instance() -> str:
     return _instance
 
 
+def is_networked() -> bool:
+    """True for a process serving MCP over a network transport."""
+    return _instance.startswith("network-")
+
+
+def _networked_client() -> Optional[Dict[str, Any]]:
+    if not is_networked():
+        return None
+    from src.utils import client_session
+
+    return client_session.current_client()
+
+
 def current_actor() -> Dict[str, Any]:
-    return {"instance": _instance, "pid": os.getpid()}
+    actor: Dict[str, Any] = {"instance": _instance, "pid": os.getpid()}
+    client = _networked_client()
+    if client:
+        actor["client"] = client
+    return actor
 
 
 def actor_string() -> str:
-    return f"{_instance}:{os.getpid()}"
+    base = f"{_instance}:{os.getpid()}"
+    client = _networked_client()
+    return f"{base}:{client['id']}" if client else base

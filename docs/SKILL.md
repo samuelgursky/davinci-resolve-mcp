@@ -268,9 +268,16 @@ holder. Retry once that operation finishes.
 A confirm token is bound to the project that was open when it was issued. Spent
 after a project switch, it is refused with `PROJECT_CHANGED`. The current
 analysis run is tracked per project, so edits made after a switch are recorded
-against that project's run. A networked server process serves one editor: its
-clients (an agent, the control panel, a second agent) share one Resolve, one
-current project and one set of confirm tokens. Give two editors two processes.
+against that project's run. A networked server process can serve several MCP clients
+at once. They share one Resolve, one open project and one current timeline, but
+each client is told apart. A confirm token is bound to the client that was shown
+the preview: another client presenting it gets `CONFIRM_TOKEN_OTHER_CLIENT`, and
+the token stays good for its owner. Records written on a networked server carry
+the client in their actor (`network-http:<pid>:<client-id>`), and a
+`RESOLVE_BUSY` reply names the client holding Resolve. Call
+`resolve_control(action="connected_clients")` to see which clients are
+connected and which one you are; check it before a destructive edit on a shared
+server, and pin the timeline on every call.
 
 The envelope is namespaced under `_operation` rather than merged into the top
 level because `status`, `operation`, `warnings`, `result` and `changes` are all

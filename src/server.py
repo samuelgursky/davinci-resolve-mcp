@@ -164,7 +164,7 @@ from src.utils.media_analysis import (
     summarize_reports as summarize_media_analysis_reports,
 )
 from src.utils.sync_detection import detect_sync_events_for_records as detect_media_sync_events
-from src.utils import actor_identity, background_jobs, resolve_busy
+from src.utils import actor_identity, background_jobs, client_session, resolve_busy
 from src.utils.resolve_busy import long_resolve_op
 from src.utils.media_analysis_jobs import (
     MEDIA_EXTENSIONS,
@@ -3617,6 +3617,16 @@ def _annotation_boundary_report(tl, p: Dict[str, Any]):
         "capabilities": _annotation_capabilities(),
         "annotations": _probe_annotations(tl, p),
     }
+
+def _client_gate_label(label: str) -> str:
+    """Count the request against its MCP client; on a networked server, name the
+    client in the gate label so another client's RESOLVE_BUSY says who holds Resolve."""
+    client_session.note_request(label)
+    if not actor_identity.is_networked():
+        return label
+    who = client_session.client_label()
+    return f"{label} [client {who}]" if who else label
+
 
 async def _run_gated_off_loop(label: str, fn, *args):
     """Run ``fn(*args)`` in a worker thread under the Resolve gate.
@@ -19766,6 +19776,13 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           fragment (#token=…); the panel refuses every request without it, so
           give the user that exact URL, not a bare http://127.0.0.1:8765.
       control_panel_status() -> {running, pid, port, url}
+      connected_clients() -> {instance, networked, transport, you, clients, count}
+        — Which MCP clients this server process is serving. On a networked server
+          (--transport streamable-http|sse) several clients share one Resolve, one
+          open project and one current timeline; check here before a destructive
+          edit to see whether another client is active. `you` is the calling
+          client. transport is {transport, url, loopback} — never the token.
+          No connection needed.
       close_control_panel() -> {success, was_running}
       save_state() -> {state_token, page, current_timeline_id, current_timecode, selected_clip_ids}
         — Captures the current Resolve UI state so it can be restored after a preview.
@@ -20045,6 +20062,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         return _open_control_panel(p)
     elif action == "control_panel_status":
         return _control_panel_status()
+    elif action == "connected_clients":
+        return _connected_clients_payload()
     elif action == "close_control_panel":
         return _close_control_panel()
     elif action == "save_state":
@@ -20295,7 +20314,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         if err:
             return _err(err)
         return {"success": bool(r.ExportUserPreferencesPreset(clean["name"], clean["path"]))}
-    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","close_control_panel","save_state","restore_state"])
+    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state"])
 
 
 # ─── V2 C4: Per-field corrections with provenance + changelog ────────────────
@@ -20715,6 +20734,27 @@ def _control_panel_pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _connected_clients_payload() -> Dict[str, Any]:
+    """resolve_control(action="connected_clients"): the MCP clients of this process."""
+    transport = None
+    if actor_identity.is_networked():
+        from src.utils.mcp_transport import read_transport_state
+
+        state = read_transport_state() or {}
+        if state.get("pid") == os.getpid():
+            transport = {k: state.get(k) for k in ("transport", "url", "loopback")}
+    clients = client_session.list_clients()
+    return _ok(
+        instance=actor_identity.get_instance(),
+        networked=actor_identity.is_networked(),
+        transport=transport,
+        you=client_session.current_client(),
+        clients=clients,
+        count=len(clients),
+        connected=sum(1 for c in clients if c.get("connected")),
+    )
 
 
 def _control_panel_status() -> Dict[str, Any]:
@@ -26014,7 +26054,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
         # This thread already holds the gate (the control panel calling the tool
         # directly from inside a gated block): a worker could never take it.
         return _media_analysis_sync(action, params, ctx)
-    label = f"media_analysis.{action}" if action else "media_analysis"
+    label = _client_gate_label(f"media_analysis.{action}" if action else "media_analysis")
     return await _run_gated_off_loop(label, _media_analysis_sync, action, params, ctx)
 
 
@@ -37504,7 +37544,8 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     def _offloaded(fn, tool_name):
         @functools.wraps(fn)
         async def run_off_thread(**kwargs):
-            label = f"{tool_name}.{kwargs.get('action')}" if kwargs.get("action") else tool_name
+            label = _client_gate_label(
+                f"{tool_name}.{kwargs.get('action')}" if kwargs.get("action") else tool_name)
 
             def call():
                 try:
@@ -37615,6 +37656,20 @@ if __name__ == "__main__":
     start_background_update_check(VERSION, project_dir, logger, env=_setup_update_env())
     _install_threaded_tool_dispatch(mcp)
 
+    # --transport stdio (default) | sse | streamable-http, plus --host/--port for
+    # the networked modes. Networked modes bind loopback by default and require a
+    # bearer token (see src/utils/mcp_transport). Parsed before --full so the
+    # granular server can be served over the network too.
+    from src.utils.mcp_transport import TransportArgsError, parse_transport_args
+    try:
+        transport, net_host, net_port = parse_transport_args(sys.argv)
+    except TransportArgsError as exc:
+        logger.error(str(exc))
+        print(f"davinci-resolve-mcp: {exc}", file=sys.stderr, flush=True)
+        sys.exit(2)
+    if transport != "stdio":
+        actor_identity.set_instance("network-sse" if transport == "sse" else "network-http")
+
     # Support --full flag to run the 390-tool granular server instead
     if "--full" in sys.argv:
         logger.info("Starting full 390-tool granular server...")
@@ -37624,26 +37679,19 @@ if __name__ == "__main__":
 
         connect_at_startup()
         _install_threaded_tool_dispatch(granular_mcp)
-        run_fastmcp_stdio(granular_mcp)
+        if transport != "stdio":
+            from src.utils.mcp_transport import run_networked
+            logger.info(f"Starting granular server ({transport} transport)")
+            run_networked(granular_mcp, transport, host=net_host, port=net_port)
+        else:
+            run_fastmcp_stdio(granular_mcp)
         sys.exit(0)
 
-    # --transport stdio (default) | sse | streamable-http. Networked modes bind
-    # loopback by default and require a bearer token (see src/utils/mcp_transport).
-    transport = "stdio"
-    if "--transport" in sys.argv:
-        _i = sys.argv.index("--transport")
-        if _i + 1 < len(sys.argv):
-            transport = sys.argv[_i + 1]
-            del sys.argv[_i:_i + 2]
-    if transport in ("sse", "streamable-http"):
-        from src.utils.mcp_transport import run_networked
-        actor_identity.set_instance("network-sse" if transport == "sse" else "network-http")
-        logger.info(f"Starting DaVinci Resolve MCP Server ({transport} transport)")
-        run_networked(mcp, transport)
-        sys.exit(0)
     if transport != "stdio":
-        logger.error(f"Unknown --transport {transport!r}; use stdio|sse|streamable-http")
-        sys.exit(2)
+        from src.utils.mcp_transport import run_networked
+        logger.info(f"Starting DaVinci Resolve MCP Server ({transport} transport)")
+        run_networked(mcp, transport, host=net_host, port=net_port)
+        sys.exit(0)
 
     logger.info("Starting DaVinci Resolve MCP Server (37 compound tools)")
     run_fastmcp_stdio(mcp)

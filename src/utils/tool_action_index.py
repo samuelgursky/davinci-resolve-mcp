@@ -180,7 +180,7 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
         "save_user_preferences_preset", "load_user_preferences_preset",
         "delete_user_preferences_preset", "import_user_preferences_preset",
         "export_user_preferences_preset", "open_control_panel", "control_panel_status",
-        "close_control_panel", "save_state", "restore_state",
+        "connected_clients", "close_control_panel", "save_state", "restore_state",
     ],
     'script_plugin': [
         "path", "categories", "list", "install", "remove", "read", "validate", "template",

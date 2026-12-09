@@ -156,7 +156,21 @@ def write_transport_state(transport, host, port, token):
         logger.warning("could not write transport state: %s", exc)
 
 
-def clear_transport_state():
+def clear_transport_state(pid=None):
+    """Remove the state file. With `pid`, only if the file still names that pid.
+
+    A server clears its own record at shutdown. Two networked servers can run at
+    once (different ports); without the pid check the first to stop deleted the
+    record of the one still running, and the control panel lost its URL and token.
+    """
+    if pid is not None:
+        try:
+            with open(TRANSPORT_STATE_PATH, encoding="utf-8") as fh:
+                recorded = json.load(fh).get("pid")
+        except (OSError, ValueError, AttributeError):
+            return
+        if recorded != pid:
+            return
     try:
         os.remove(TRANSPORT_STATE_PATH)
     except OSError:
@@ -196,12 +210,103 @@ def _stderr_is_interactive() -> bool:
         return False
 
 
-def run_networked(mcp, transport):
+TRANSPORTS = ("stdio", "sse", "streamable-http")
+
+
+class TransportArgsError(ValueError):
+    """A --transport/--host/--port argument the server cannot start with."""
+
+
+def _take_flag(argv, flag):
+    """Pop `flag VALUE` or `flag=VALUE` from argv; return VALUE or None."""
+    for i, arg in enumerate(argv):
+        if arg == flag:
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                raise TransportArgsError(f"{flag} needs a value")
+            value = argv[i + 1]
+            del argv[i:i + 2]
+            return value
+        if arg.startswith(flag + "="):
+            del argv[i]
+            return arg.split("=", 1)[1]
+    return None
+
+
+def parse_transport_args(argv):
+    """Read --transport, --host and --port out of argv (edited in place).
+
+    Returns (transport, host, port); host and port are None when not given, and
+    run_networked then falls back to $DAVINCI_MCP_HOST / $DAVINCI_MCP_PORT and the
+    loopback default. --host/--port without a networked transport is an error:
+    stdio has no address, and silently ignoring them would leave someone
+    believing they had moved a server that never listened.
+    """
+    transport = _take_flag(argv, "--transport") or "stdio"
+    host = _take_flag(argv, "--host")
+    port_raw = _take_flag(argv, "--port")
+    if transport not in TRANSPORTS:
+        raise TransportArgsError(
+            f"Unknown --transport {transport!r}; use {'|'.join(TRANSPORTS)}")
+    port = None
+    if port_raw is not None:
+        try:
+            port = int(port_raw)
+        except ValueError:
+            raise TransportArgsError(f"--port must be a number, not {port_raw!r}") from None
+        if not 0 < port < 65536:
+            raise TransportArgsError(f"--port {port} is out of range (1-65535)")
+    if transport == "stdio" and (host is not None or port is not None):
+        raise TransportArgsError(
+            "--host/--port apply only to --transport streamable-http or sse")
+    return transport, host, port
+
+
+def _warn_if_other_instance_recorded():
+    other = read_transport_state()
+    if other and other.get("pid") != os.getpid():
+        logger.warning(
+            "Another networked MCP server is already running (pid %s, %s). This "
+            "one replaces it in %s, so the control panel will show this server; "
+            "the other keeps serving its clients.",
+            other.get("pid"), other.get("url"), TRANSPORT_STATE_PATH,
+        )
+
+
+def _exit_cleanly_on_sigterm():
+    """Make SIGTERM unwind through run_networked's `finally`. Returns an undo.
+
+    uvicorn catches SIGTERM, shuts down gracefully, then restores the handler it
+    found and re-raises the signal. With the default handler that kills the
+    process inside uvicorn.run, so the `finally` never ran and the state file,
+    bearer token included, stayed on disk after every SIGTERM. The control
+    panel's stop button sends SIGTERM and deleted the file itself, which hid
+    this. Raising SystemExit from the handler uvicorn restores lets the cleanup
+    run. Only the main thread may set signal handlers; elsewhere this does nothing.
+    """
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+    try:
+        previous = signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+    except (ValueError, OSError, AttributeError):
+        return lambda: None
+
+    def restore():
+        try:
+            signal.signal(signal.SIGTERM, previous)
+        except (ValueError, OSError, TypeError):
+            pass
+    return restore
+
+
+def run_networked(mcp, transport, host=None, port=None):
     """Serve `mcp` over an authenticated HTTP transport ('sse'|'streamable-http')."""
     import uvicorn
 
-    host = os.environ.get("DAVINCI_MCP_HOST") or mcp.settings.host or "127.0.0.1"
-    port = int(os.environ.get("DAVINCI_MCP_PORT") or mcp.settings.port or 8000)
+    host = host or os.environ.get("DAVINCI_MCP_HOST") or mcp.settings.host or "127.0.0.1"
+    port = int(port or os.environ.get("DAVINCI_MCP_PORT") or mcp.settings.port or 8000)
     mcp.settings.host = host
     mcp.settings.port = port
     token, generated = resolve_token()
@@ -251,8 +356,11 @@ def run_networked(mcp, transport):
             print(f"davinci-resolve-mcp: bearer token for this session: {token}",
                   file=sys.stderr, flush=True)
 
+    _warn_if_other_instance_recorded()
     write_transport_state(transport, host, port, token)
+    restore_sigterm = _exit_cleanly_on_sigterm()
     try:
         uvicorn.run(app, host=host, port=port, log_level="warning")
     finally:
-        clear_transport_state()
+        clear_transport_state(pid=os.getpid())
+        restore_sigterm()

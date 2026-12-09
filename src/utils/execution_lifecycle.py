@@ -866,6 +866,7 @@ class RiskClassificationHook(LifecycleHook):
         # resolve_control
         ("resolve_control", "api_surface"),
         ("resolve_control", "api_truth"),
+        ("resolve_control", "connected_clients"),
         ("resolve_control", "control_panel_status"),
         ("resolve_control", "describe_api"),
         ("resolve_control", "is_studio"),

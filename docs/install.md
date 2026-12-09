@@ -290,6 +290,23 @@ names; a request whose `Host` header is none of them gets 421. A wildcard bind
 client never sends the wildcard as its Host, and the bearer token is then the
 only gate. Restrict a non-loopback bind with a host firewall.
 
+`--host` and `--port` set the address on the command line and win over
+`DAVINCI_MCP_HOST` / `DAVINCI_MCP_PORT`. `--full` combines with `--transport`
+to serve the granular server over the network:
+
+```bash
+python3 src/server.py --transport streamable-http --host 192.168.1.50 --port 8000
+python3 src/server.py --full --transport streamable-http --port 8001
+```
+
+One networked server can serve several clients. Each client's confirm tokens
+are its own, records name the client that acted, and
+`resolve_control(action="connected_clients")` lists who is connected. Every
+client still drives the same Resolve, open project and current timeline, so
+give concurrent agents their own timelines and pin them on each call. Two
+networked servers can run side by side on different ports; the control panel
+shows the one that started last.
+
 Run the read-only doctor against Network mode explicitly:
 
 ```bash

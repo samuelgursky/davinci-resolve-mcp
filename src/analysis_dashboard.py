@@ -15091,7 +15091,9 @@ def _transport_stop() -> Dict[str, Any]:
             os.kill(pid, _sig.SIGTERM)
         except (OSError, ProcessLookupError):
             pass
-    clear_transport_state()
+    # Only the record of the server just signalled: a second server that wrote
+    # the file meanwhile keeps its entry.
+    clear_transport_state(pid=pid if isinstance(pid, int) else None)
     return {"success": True}
 
 
