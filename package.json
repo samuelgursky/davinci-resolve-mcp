@@ -1,6 +1,6 @@
 {
   "name": "davinci-resolve-mcp",
-  "version": "5.14.31",
+  "version": "5.14.32",
   "description": "NPM bootstrapper for the DaVinci Resolve MCP Server.",
   "license": "MIT",
   "author": "Samuel Gursky <samgursky@gmail.com>",

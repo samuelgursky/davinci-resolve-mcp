@@ -2,6 +2,50 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.32 — one gate in front of Resolve, for every tool and the control panel
+
+### Fixed
+
+- **Calls into the Resolve scripting bridge are serialised across the machine, not only within each server.**
+  - The bridge runs one call at a time.
+  - Before, sync tools serialised only against each other in one server.
+  - The async `media_analysis` tool took no lock at all, so one of its branches could enter Resolve while another tool was inside.
+  - The control panel, a separate process, held a lock of its own. A second server instance sharing the same Resolve held none.
+- **One gate now covers all of them** (`src/utils/resolve_gate.py`).
+  - In-process, it is a re-entrant lock. A serial client's own calls still queue as before.
+  - Across processes, it is a file lock: `fcntl` on macOS and Linux, `msvcrt` on Windows.
+  - A wait on another process gives up after `RESOLVE_MCP_GATE_TIMEOUT` seconds (default 30) and returns the existing `RESOLVE_BUSY` error. `state.busy_with` names the holder: the registered long operation if there is one, else the holder's tool and action.
+- **`media_analysis` no longer runs on the event loop.**
+  - Its body, including the Resolve calls and the ffmpeg work, runs in a worker thread under the gate. The connection stays responsive during long analysis calls.
+  - Its async helpers run on a private event loop in the same thread.
+  - Callers that `await media_analysis(...)` are unchanged.
+- **The control panel's Resolve lock is the gate.**
+  - Its endpoints that call server tools directly hold the gate too. These are the AI console ops, create-timeline-from-clips, open-in-Resolve and the timeline-version proxy.
+  - Those direct calls skip the server's dispatch wrapper. If the gate is busy, they answer `RESOLVE_BUSY`.
+- If the panel calls `media_analysis` while it already holds the gate, the body runs inline instead of waiting on itself.
+
+### Docs
+
+- `docs/SKILL.md` describes the gate, the timeout and the `RESOLVE_BUSY` answer.
+
+### Validation
+
+- New `tests/test_resolve_gate.py`, 11 tests:
+  - a sync tool and `media_analysis` against a fake Resolve that counts re-entry: none;
+  - the event loop keeps running while `media_analysis` works;
+  - two interpreters contend for the gate (this runs on the Windows CI cell too);
+  - a dispatched tool and a panel proxy answer `RESOLVE_BUSY` naming the other process's holder;
+  - the panel lock is the cross-process gate;
+  - no deadlock when `media_analysis` runs inside a held gate;
+  - every async tool takes the gate itself.
+  Six fail on v5.14.31; the in-process, cross-process and inline-deadlock controls pass on both.
+- The suite points the gate at a private lock file (`tests/__init__.py`), so it never waits on a real server on the same machine.
+- Source scanners follow a tool into its `_<tool>_sync` body (`action_registry.tool_bodies_in_source`). This keeps `media_analysis` in the generated action index.
+- The write ratchet now reads async tools too. Until now it inspected only sync tools, so `media_analysis` was never checked.
+  - `media_analysis` has no write gate, so 63 of its 76 actions have no rating.
+  - It is listed in `UNGATED_TOOLS`, and a test fails once it is gated until it is taken off that list.
+- Overhead: about 17 µs per gate hold. A no-op dispatched tool went from 70 µs to 90 µs per call; a call that reaches Resolve pays its own round trip on top.
+
 ## What's New in v5.14.31 — each thread gets its own database connection
 
 ### Fixed
