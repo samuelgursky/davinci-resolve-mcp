@@ -2,6 +2,30 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.31 — each thread gets its own database connection
+
+### Fixed
+
+- **The timeline-brain database no longer shares one connection across threads.**
+  - Each project's database had a single cached connection that every thread used.
+  - A second thread's write transaction then started on a connection already inside the first thread's transaction. Either it failed ("cannot start a transaction within a transaction"), or its writes committed or rolled back with the other thread's.
+  - Each thread now gets its own connection, and SQLite's file lock serialises writers. `busy_timeout` and the existing retries absorb the wait.
+  - The schema and migrations run once per database per process, not once per thread.
+  - A connection whose thread has exited is closed the next time another thread opens one.
+  - `close()` and `close_all()` close every thread's connection.
+  - The public `connect` and `transaction` API is unchanged.
+
+### Validation
+
+- New `tests/test_brain_db_thread_connections.py`, 6 tests:
+  - 8 threads × 200 concurrent transactions all land;
+  - one thread rolling back every write leaves the other threads' rows intact;
+  - each thread gets its own connection, and the same thread gets its own back;
+  - a dead thread's connection is closed;
+  - `close_all` closes every thread's connection;
+  - `busy_timeout` is set on every connection.
+  Four fail on v5.14.30; the `close_all` and `busy_timeout` controls pass on both.
+
 ## What's New in v5.14.30 — Windows test fix; ships v5.14.25 to v5.14.29
 
 v5.14.25 through v5.14.29 were not published to npm: two tests added in v5.14.25 failed on Windows CI. This release carries all of their changes. See the entries below.
