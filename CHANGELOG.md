@@ -2,6 +2,21 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.39 — deterministic gradient fixtures
+
+### Tests
+
+- **`test_grade_loop.TestEndToEnd` measured a different source clip on every run.** ffmpeg's `gradients` source picks a random seed unless one is given, and the seed changes the ramp's geometry: about 10 levels on average across most of the frame. Once, on the v5.14.38 publish run, `test_converges_after_backing_off` failed on Python 3.10 Linux while the same commit passed in every other run.
+  - The fixture now pins `seed=19`. Across 65 seeds that seed gave the widest margin on both sides of the `washed_out` gate, on ffmpeg 9.0.2 (macOS) and 8.0.1 (Ubuntu 26.04 amd64, the CI build).
+  - The `image_qc` `DiscriminationTests` gradient is pinned too.
+- The convergence assertion now prints each rung's flags, chroma ratio, damage and noise, so a future failure shows which gate moved.
+- New `tests/test_fixture_seeds.py` fails when a seed-dependent lavfi source (`gradients`, `anoisesrc`, `cellauto`, `life`, `sierpinski`) in the tests or scripts has no explicit seed.
+
+### Validation
+
+- I could not reproduce the original CI failure. 65 random seeds pass under CI's ffmpeg build in an emulated amd64 container, and 40 pass on macOS. The remaining difference is probably CPU-specific SIMD paths on CI hardware. Pinning the seed removes the run-to-run variation, and the new diagnostics will show the cause if it ever recurs.
+- Test-only change: no server or Resolve behavior changed, so a live Resolve test is not required.
+
 ## What's New in v5.14.38 — managed-install tests behind a node version-manager shim
 
 ### Tests
