@@ -2,6 +2,21 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.37 — loudness_qc reads the real ebur128 summary
+
+### Fixed
+
+- **`deliverable(action="loudness_qc")` reported `integratedLufs: -70` and `lra: 0` on real media.** The parser took the first `I:` / `LRA:` it found in ffmpeg's stderr, and that was always an early per-100 ms progress line, logged before the 400 ms momentary window has filled. As a result, `target.integrated` failed on correct mixes and `target.lraMax` passed on any mix.
+  - The parser now reads only the final `[… ebur128 …] Summary:` block, stops at the next ffmpeg log line, and takes each value from its own section: `Integrated loudness`, `Loudness range` and `True peak`.
+  - When there is no real summary, it returns nulls, so `loudness_qc` refuses the file. This matches the Python parser (`src/utils/loudness_parse.py`, fixed in v2.103.1).
+  - Container metadata can no longer stand in for a measurement. Before, `DPI: 72` was read as `I:`, and a video-only file with a forged `Summary:` comment passed. `Sample peak:` is no longer reported as true peak.
+- Thanks to @BCzyzewski for the diagnosis, fix and tests ([#422](https://github.com/samuelgursky/davinci-resolve-mcp/pull/422)).
+
+### Validation
+
+- 4 new or strengthened tests fail against the previous parser and pass with the fix. The full `resolve-advanced` suite passes (1355 tests, 0 failed) on Node 20 with ffmpeg 9.0.2.
+- No Resolve behavior changed: this is an offline ffmpeg-backed check, so a live Resolve test is not required.
+
 ## What's New in v5.14.36 — per-client timeline locks
 
 ### Added
