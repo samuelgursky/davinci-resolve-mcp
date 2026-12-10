@@ -337,9 +337,14 @@ class TestEndToEnd(unittest.TestCase):
 
         cls.dir = tempfile.mkdtemp(prefix="grade_loop_e2e_")
         cls.source = os.path.join(cls.dir, "gradient.mp4")
+        # `gradients` picks a random seed by default, and the seed changes the
+        # ramp's geometry (about 10 levels on average across most of the frame),
+        # so an unpinned source is a different fixture every run. Seed 19 clears
+        # both washed_out boundaries by the widest margin measured on ffmpeg
+        # 9.0.2 (macOS) and 8.0.1 (Ubuntu, the CI build).
         subprocess.run(
             ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-             "gradients=s=960x540:c0=0x101820:c1=0xD8E8F0:x0=0:y0=0:x1=960:y1=540:d=2:r=24",
+             "gradients=s=960x540:c0=0x101820:c1=0xD8E8F0:x0=0:y0=0:x1=960:y1=540:d=2:r=24:seed=19",
              "-frames:v", "48", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p",
              "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
              cls.source],
@@ -365,10 +370,25 @@ class TestEndToEnd(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.dir, ignore_errors=True)
 
+    @staticmethod
+    def _rungs(result):
+        """Every rung's flags and chroma ratio, so a failure says which gate moved."""
+        rungs = []
+        for attempt in result["attempts"]:
+            frames = result["reports"].get(str(attempt["strength"])) or [{}]
+            report = frames[0].get("report") or {}
+            src = (report.get("source") or {}).get("mean_chroma")
+            out = (report.get("result") or {}).get("mean_chroma")
+            ratio = round(out / src, 3) if src and out is not None else None
+            rungs.append({"strength": attempt["strength"], "flags": attempt["flags"],
+                          "chroma_ratio": ratio, "damage": report.get("damage"),
+                          "noise": report.get("noise_amplification")})
+        return rungs
+
     def test_converges_after_backing_off(self):
         result = grade_loop.run(self.source, self.recoverable, times=[0.5],
                                 output_dir=os.path.join(self.dir, "a"))
-        self.assertTrue(result["converged"], result["summary"])
+        self.assertTrue(result["converged"], f'{result["summary"]} rungs={self._rungs(result)}')
         self.assertLess(result["chosen"]["strength"], 1.0)
         self.assertIn("washed_out", result["attempts"][0]["flags"])
         self.assertEqual(result["chosen"]["flags"], [])

@@ -172,7 +172,9 @@ class DiscriminationTests(unittest.TestCase):
         cls.src = os.path.join(cls.tmp, "src.png")
         # A source with a smooth gradient (banding-prone) and mid-tone texture,
         # deliberately kept clear of white so a gentle grade cannot clip it.
-        cls._ff(["-f", "lavfi", "-i", "gradients=s=480x180:c0=0x0d1420:c1=0x7a94b8:x0=0:y0=0:x1=0:y1=180:d=1:n=2",
+        # `gradients` seeds randomly by default and the seed reshapes the ramp, so
+        # the seed is pinned (tests/test_fixture_seeds.py enforces it).
+        cls._ff(["-f", "lavfi", "-i", "gradients=s=480x180:c0=0x0d1420:c1=0x7a94b8:x0=0:y0=0:x1=0:y1=180:d=1:n=2:seed=1",
                  "-frames:v", "1", sky])
         cls._ff(["-f", "lavfi", "-i", "testsrc2=s=480x90:d=1", "-vf",
                  "eq=contrast=0.55:brightness=-0.06,noise=alls=6:allf=t", "-frames:v", "1", ground])
