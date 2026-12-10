@@ -37,6 +37,25 @@ def _node_version(cmd):
         return None
 
 
+def _real_node(cmd):
+    """The node binary itself, when `cmd` is a wrapper in front of it.
+
+    A version-manager shim on PATH runs the real node only after putting its
+    own toolchain directory, which holds a real npm, at the front of the
+    child's PATH. The provisioning tests below put a fake npm first on PATH;
+    behind such a shim the real npm wins, and they fail on a registry 404 for
+    their fixture package instead of testing provisioning. Running node by its
+    own path keeps the PATH the test set.
+    """
+    try:
+        real = subprocess.run([cmd, "-e", "process.stdout.write(process.execPath)"],
+                              capture_output=True, text=True, timeout=10,
+                              check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return cmd
+    return real if real and os.path.isfile(real) else cmd
+
+
 def find_node():
     """A Node >= the repo floor, or None.
 
@@ -47,7 +66,7 @@ def find_node():
     """
     on_path = shutil.which("node")
     if on_path and (_node_version(on_path) or (0, 0)) >= NODE_MIN:
-        return on_path
+        return _real_node(on_path)
     nvm_dir = Path.home() / ".nvm" / "versions" / "node"
     best = None
     if nvm_dir.is_dir():
