@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.38 — managed-install tests behind a node version-manager shim
+
+### Tests
+
+- **Five `ProvisionFollowsTheLockfileTest` cases failed when the `node` first on `PATH` was a version-manager shim.** A shim like that puts its own toolchain `bin` at the front of the child's `PATH` before running the real node. That directory holds a real `npm`, so it won over the test's fake one and the run hit a registry 404 for the fixture package.
+  - The tests now run node by its resolved `process.execPath`. With a plain `node` on `PATH` nothing changes. If the probe fails, the old behaviour is kept.
+- Thanks to @Kenmege for the diagnosis and fix ([#423](https://github.com/samuelgursky/davinci-resolve-mcp/pull/423)).
+
+### Validation
+
+- Reproduced with a synthetic shim in front of Node 20. `tests.test_managed_install_sync` failed 5 of 53 before the change and passes after it, both behind the shim and on a plain `PATH`.
+- Test-only change: no server or Resolve behavior changed, so a live Resolve test is not required.
+
 ## What's New in v5.14.37 — loudness_qc reads the real ebur128 summary
 
 ### Fixed
