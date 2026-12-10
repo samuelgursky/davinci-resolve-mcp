@@ -106,17 +106,57 @@ export function deliverableQc(file, spec = {}, opts = {}) {
 }
 
 // ── loudness_qc ────────────────────────────────────────────────────────
-/** Parse ffmpeg ebur128 stderr Summary block → { integratedLufs, truePeakDbtp, lra, threshold }. */
+/** Parse ffmpeg ebur128 stderr Summary block → { integratedLufs, truePeakDbtp, lra }. */
 export function parseEbur128(stderr) {
-  const grab = (label) => {
-    const re = new RegExp(`${label}:\\s*(-?\\d+(?:\\.\\d+)?)`);
-    const m = re.exec(stderr);
-    return m ? Number(m[1]) : null;
-  };
-  // The Summary block prints "I:", "LRA:", "Peak:" under headers; match the trailing values.
-  const integratedLufs = grab('I') ?? grab('Integrated loudness\\s*[\\s\\S]*?I');
-  const lra = grab('LRA') ?? grab('Loudness range\\s*[\\s\\S]*?LRA');
-  const truePeakDbtp = grab('Peak');
+  const empty = { integratedLufs: null, lra: null, truePeakDbtp: null };
+  const lines = String(stderr ?? '').split(/\r?\n/);
+
+  // Locate the final ebur128 Summary header (`[Parsed_ebur128_0 @ 0x...] Summary:`).
+  // Require the real ebur128 log-line header (never container metadata or progress lines),
+  // matching src/utils/loudness_parse.py: absent a summary, return nulls rather than a guess.
+  let startIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/^\[[^\]]*ebur128[^\]]*\]\s*Summary:[ \t]*$/.test(lines[i])) {
+      startIdx = i + 1;
+      break;
+    }
+  }
+  if (startIdx < 0) return empty;
+
+  let section = null;
+  let integratedLufs = null;
+  let lra = null;
+  let truePeakDbtp = null;
+
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i];
+    // Every ffmpeg log line after the indented Summary body carries a `[component @ addr]` prefix.
+    if (line.startsWith('[')) break;
+    // Belt-and-suspenders guard against unprefixed ebur128 progress lines (`TARGET:` only appears there).
+    if (line.includes('TARGET:')) continue;
+
+    if (/^\s*Integrated loudness:[ \t]*$/.test(line)) {
+      section = 'integrated';
+    } else if (/^\s*Loudness range:[ \t]*$/.test(line)) {
+      section = 'lra';
+    } else if (/^\s*True peak:[ \t]*$/.test(line)) {
+      section = 'truePeak';
+    } else if (/^\s*\S.*:[ \t]*$/.test(line)) {
+      // Another section header (e.g. "  Sample peak:") — leave the current section so its fields
+      // cannot leak into the previous section's measurement.
+      section = null;
+    } else if (section === 'integrated') {
+      const m = /^\s+I:\s*([+-]?\d+(?:\.\d+)?)\s*LUFS\b/.exec(line);
+      if (m) integratedLufs = Number(m[1]) || 0;
+    } else if (section === 'lra') {
+      const m = /^\s+LRA:\s*([+-]?\d+(?:\.\d+)?)\s*LU\b/.exec(line);
+      if (m) lra = Number(m[1]) || 0;
+    } else if (section === 'truePeak') {
+      const m = /^\s+Peak:\s*([+-]?\d+(?:\.\d+)?)\s*dBFS\b/.exec(line);
+      if (m) truePeakDbtp = Number(m[1]) || 0;
+    }
+  }
+
   return { integratedLufs, lra, truePeakDbtp };
 }
 
