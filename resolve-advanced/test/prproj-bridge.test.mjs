@@ -9,11 +9,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 import { parsePrproj, parsePrprojDoc, listPrprojSequences } from '../server/prproj.mjs';
 import { eventsToOTIO, eventsToEDL, authorInterchange } from '../server/author-interchange.mjs';
-import { parseOTIO } from '../server/editorial.mjs';
+import { parseOTIO, parseXMEMLEvents } from '../server/editorial.mjs';
 import { drt } from '../server/libs.mjs';
 import { editorialTool } from '../server/tools/editorial.mjs';
 
@@ -343,6 +344,81 @@ test('otio: an ASSUMED media timecode origin is reported, not hidden', async () 
   assert.match(without.mediaOriginAssumed[0].reason, /origin/i);
   // Assuming 0 is still what gets emitted — the point is that you are TOLD.
   assert.equal(without.doc.tracks.children[0].children[0].source_range.start_time.value, 0);
+});
+
+// The parsers number tracks V, V2 … / A, A2 … in track order. The writers only knew 'A', so A2 went
+// out as picture and V2 was laid end to end behind V1, moving every clip after it.
+const cutOf = (track, source, recIn, recOut, extra = {}) => ({
+  track, source, srcIn: 0, srcOut: recOut - recIn, recIn, recOut, speed: 100, reverse: false, fps: 24, ...extra,
+});
+const LANE_EVENTS = [
+  cutOf('V', 'interview.mov', 0, 120), cutOf('V', 'street.mov', 120, 240),
+  cutOf('V2', 'cutaway.mov', 48, 96),
+  cutOf('A', 'interview.mov', 0, 120), cutOf('A', 'street.mov', 120, 240),
+  cutOf('A2', 'music.wav', 0, 240),
+];
+const placed = (events) => events.map((e) => `${e.track} ${e.source} ${e.recIn}-${e.recOut}`);
+
+test('otio: every track keeps its own lane and its clips keep their record positions', () => {
+  const doc = eventsToOTIO(LANE_EVENTS);
+  assert.deepEqual(doc.tracks.children.map((t) => [t.kind, t.name]), [
+    ['Video', 'Video 1'], ['Video', 'Video 2'], ['Audio', 'Audio 1'], ['Audio', 'Audio 2'],
+  ]);
+  assert.deepEqual(placed(parseOTIO(doc)), placed(LANE_EVENTS));
+  assert.equal(doc.tracks.source_range.duration.value, 240);
+});
+
+test('otio: lanes go out in number order, and an unused lane is a gap like in Resolve\'s own export', () => {
+  const events = [
+    cutOf('V10', 'ten.mov', 0, 24), cutOf('V2', 'two.mov', 0, 48), cutOf('V1', 'one.mov', 0, 96),
+    cutOf('A3', 'music.wav', 0, 72),
+  ];
+  const tracks = eventsToOTIO(events).tracks.children;
+  assert.deepEqual(tracks.map((t) => t.name), [
+    ...Array.from({ length: 10 }, (_, i) => `Video ${i + 1}`), 'Audio 1', 'Audio 2', 'Audio 3',
+  ]);
+  const unused = tracks.find((t) => t.name === 'Video 3');
+  assert.deepEqual(unused.children.map((c) => [c.OTIO_SCHEMA, c.source_range.duration.value]), [['Gap.1', 96]]);
+  assert.deepEqual(placed(parseOTIO({ tracks: { children: tracks } })), [
+    'V one.mov 0-96', 'V2 two.mov 0-48', 'V10 ten.mov 0-24', 'A3 music.wav 0-72',
+  ]);
+});
+
+test('otio: a transition and a retime stay with their clip on an upper lane', () => {
+  const back = parseOTIO(eventsToOTIO([
+    cutOf('V', 'base.mov', 0, 240),
+    cutOf('V2', 'x.mov', 24, 72), cutOf('V2', 'y.mov', 72, 120, { speed: 50, transition: { type: 'Cross Dissolve', duration: 12, recStart: 66 } }),
+    cutOf('A', 'base.mov', 0, 240),
+    cutOf('A2', 'm.wav', 0, 100), cutOf('A2', 'n.wav', 100, 240, { transition: { type: 'Cross Fade (+3dB)', duration: 24, recStart: 88 } }),
+  ]));
+  const y = back.find((e) => e.source === 'y.mov');
+  assert.deepEqual([y.track, y.recIn, y.recOut, y.speed, y.transition.duration, y.transition.inOffset], ['V2', 72, 120, 50, 12, 6]);
+  const n = back.find((e) => e.source === 'n.wav');
+  assert.deepEqual([n.track, n.recIn, n.recOut, n.transition.duration, n.transition.inOffset], ['A2', 100, 240, 24, 12]);
+  assert.equal(back.filter((e) => e.transition).length, 2);
+});
+
+test('edl: no audio lane is written as a picture event', () => {
+  const lines = eventsToEDL(LANE_EVENTS).split('\n').filter((l) => /^\d{3}/.test(l));
+  assert.deepEqual(lines.map((l) => l.split(/\s+/)[1]), ['INTERVIE', 'CUTAWAY', 'STREET']);
+});
+
+test('drt: every track keeps its own lane in the built file', async () => {
+  const out = await authorInterchange([...LANE_EVENTS, cutOf('A4', 'fx.wav', 24, 48)], 'drt', { name: 'Lanes' });
+  const drtPath = path.join(TMP, 'lanes.drt');
+  fs.writeFileSync(drtPath, out.buffer);
+  const [timeline] = (await drt().parseDRT(drtPath)).timelines;
+  const clips = (tracks) => tracks.map((t) => t.clips.map((c) => `${c.mediaFilePath} ${c.start}`));
+  assert.deepEqual(clips(timeline.videoTracks), [['interview.mov 0', 'street.mov 120'], ['cutaway.mov 48']]);
+  assert.deepEqual(clips(timeline.audioTracks), [['interview.mov 0', 'street.mov 120'], ['music.wav 0'], [], ['fx.wav 24']]);
+});
+
+test('convert_to_interchange action: Resolve\'s own multi-track XML converts to OTIO with nothing moved', async () => {
+  const sourcePath = fileURLToPath(new URL('./fixtures/E114_resolve_audio_xfade_export.xml', import.meta.url));
+  const source = parseXMEMLEvents(fs.readFileSync(sourcePath, 'utf8'));
+  assert.deepEqual([...new Set(source.map((e) => e.track))], ['V', 'A', 'A2']);
+  const r = await editorialTool.handler({ action: 'convert_to_interchange', args: { sourcePath, target: 'otio' } });
+  assert.deepEqual(placed(parseOTIO(r.content)), placed(source));
 });
 
 // E132: a REAL Premiere 2025 project (measured on a 130 MB colour turnover,

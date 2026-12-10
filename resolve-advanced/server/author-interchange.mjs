@@ -30,10 +30,21 @@ export function framesToTc(frames, fps) {
   return `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}:${pad(ff)}`;
 }
 
+/**
+ * Events per lane: V[0] is V1, V[1] is V2 …, and A the same way. The parsers number lanes
+ * 'V', 'V2' … / 'A', 'A2' …; a lane no event uses stays as an empty list, so the ones above it keep
+ * their number. Any other label lands on V1, including one of more than three digits: a stray number
+ * must not ask for a million empty lanes.
+ */
 const byTrack = (events) => {
   const groups = { V: [], A: [] };
-  for (const e of events) groups[e.track === 'A' ? 'A' : 'V'].push(e);
-  for (const k of Object.keys(groups)) groups[k].sort((a, b) => (a.recIn ?? 0) - (b.recIn ?? 0));
+  for (const e of events) {
+    const [, kind, num] = /^([VA])(\d{0,3})$/.exec(String(e.track)) || [null, 'V', ''];
+    const lane = Math.max(1, Number(num));
+    while (groups[kind].length < lane) groups[kind].push([]);
+    groups[kind][lane - 1].push(e);
+  }
+  for (const list of [...groups.V, ...groups.A]) list.sort((a, b) => (a.recIn ?? 0) - (b.recIn ?? 0));
   return groups;
 };
 
@@ -61,6 +72,7 @@ export function otioMediaOriginAssumed(events) {
 
 const rt = (value, rate) => ({ OTIO_SCHEMA: 'RationalTime.1', rate: Number(rate), value: Number(value) });
 const tr = (start, duration, rate) => ({ OTIO_SCHEMA: 'TimeRange.1', duration: rt(duration, rate), start_time: rt(start, rate) });
+const gap = (duration, rate) => ({ OTIO_SCHEMA: 'Gap.1', metadata: {}, source_range: tr(0, duration, rate), effects: [], markers: [], enabled: true });
 const basename = (p) => String(p || '').split('/').pop() || 'UNKNOWN';
 
 /**
@@ -91,6 +103,8 @@ const basename = (p) => String(p || '').split('/').pop() || 'UNKNOWN';
  *   - `enabled: true` on stack, tracks and clips; `metadata` objects present (Resolve stamps
  *     its own `Resolve_OTIO` block and reads the tracks' back).
  *   - `global_start_time` on the timeline, and track names in Resolve's own form ("Video 1").
+ *     Each lane is its own track; a lane with no clips is one gap over the whole timeline, which
+ *     is how Resolve writes its unused tracks (E117 and E120 exports).
  *
  * Give the media's TC origin per event as `mediaStartTcFrame` (or an already-absolute
  * `srcTcFrame`). Without it this falls back to a 0 origin, which only imports when the media
@@ -104,24 +118,16 @@ export function eventsToOTIO(events, opts = {}) {
   const startFrame = opts.startFrame ?? opts.globalStartFrame ?? 0;
   const groups = byTrack(events);
   const tracks = [];
-  for (const [kind, list] of [
-    ['Video', groups.V],
-    ['Audio', groups.A],
+  for (const [kind, lane, list] of [
+    ...groups.V.map((l, i) => ['Video', i + 1, l]),
+    ...groups.A.map((l, i) => ['Audio', i + 1, l]),
   ]) {
-    if (!list.length) continue;
     const children = [];
     let rec = 0;
     for (const e of list) {
       const recIn = e.recIn ?? rec;
       if (recIn > rec) {
-        children.push({
-          OTIO_SCHEMA: 'Gap.1',
-          metadata: {},
-          source_range: { OTIO_SCHEMA: 'TimeRange.1', duration: rt(recIn - rec, fps), start_time: rt(0, fps) },
-          effects: [],
-          markers: [],
-          enabled: true,
-        });
+        children.push(gap(recIn - rec, fps));
         rec = recIn;
       }
       const recDur = (e.recOut ?? recIn) - recIn;
@@ -185,7 +191,7 @@ export function eventsToOTIO(events, opts = {}) {
     tracks.push({
       OTIO_SCHEMA: 'Track.1',
       metadata: {},
-      name: `${kind} 1`,
+      name: `${kind} ${lane}`,
       source_range: tr(0, rec, fps),
       effects: [],
       markers: [],
@@ -195,6 +201,11 @@ export function eventsToOTIO(events, opts = {}) {
     });
   }
   const stackDur = tracks.reduce((m, t) => Math.max(m, t.source_range.duration.value), 0);
+  for (const t of tracks) {
+    if (t.children.length) continue;
+    t.children.push(gap(stackDur, fps));
+    t.source_range = tr(0, stackDur, fps);
+  }
   return {
     OTIO_SCHEMA: 'Timeline.1',
     metadata: {},
@@ -778,7 +789,7 @@ export function eventsToAssembleSpec(events, opts = {}) {
 
 export function eventsToEDL(events, opts = {}) {
   const fps = opts.fps || events.find((e) => e.fps)?.fps || 24;
-  const vids = events.filter((e) => e.track !== 'A').sort((a, b) => (a.recIn ?? 0) - (b.recIn ?? 0) || (a.recOut ?? 0) - (b.recOut ?? 0));
+  const vids = events.filter((e) => !/^A\d*$/.test(String(e.track))).sort((a, b) => (a.recIn ?? 0) - (b.recIn ?? 0) || (a.recOut ?? 0) - (b.recOut ?? 0));
   const lines = [`TITLE: ${opts.name || 'CONFORMED'}`, 'FCM: NON-DROP FRAME'];
   const reelOf = (e) =>
     String(e.source || 'AX')
@@ -870,8 +881,8 @@ export function eventsToDrtSpec(events, opts = {}) {
         frameRate: fps,
         startTimecode: opts.startTimecode || '01:00:00:00',
         resolution: opts.resolution || '1920x1080',
-        videoTracks: groups.V.length ? [mkTrack(groups.V)] : [],
-        audioTracks: groups.A.length ? [mkTrack(groups.A)] : [],
+        videoTracks: groups.V.map(mkTrack),
+        audioTracks: groups.A.map(mkTrack),
       },
     ],
     metadata: { source: 'author-interchange', ...(opts.metadata || {}) },
