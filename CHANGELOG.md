@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.41 — caption blocks stay within the duration cap
+
+### Fixes
+
+- **`generate_captions` could produce blocks longer than `max_block_seconds`.** `build_blocks` decided whether the next word still fit by comparing the word's *start* with the cap. Taking the word in keeps the block on screen until the word *ends*. With continuous speech and the default 7 s cap, the first block ran to 7.9 s.
+  - The check now uses the next word's end, falling back to its start when it has no end time. A single word longer than the cap still gets its own block, as before.
+- Thanks to @SanderYaz for the diagnosis and fix ([#425](https://github.com/samuelgursky/davinci-resolve-mcp/pull/425)).
+
+### Validation
+
+- New test in `tests/test_captions.py`; it fails without the fix. All 36 caption tests pass with it.
+- Pure caption grouping: no Resolve call changed, so a live Resolve test is not required.
+
 ## What's New in v5.14.40 — interchange conversion keeps every track
 
 ### Fixes
