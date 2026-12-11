@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.42 — drop-frame labels that name no frame are refused
+
+### Fixes
+
+- **`timecode_to_frames` accepted drop-frame labels that do not exist.** Drop-frame timecode skips `;00` and `;01` (`;00` to `;03` at 59.94) at the start of every minute except every tenth. Those labels were counted anyway, so `00:01:00;00` at 29.97 came back as frame 1798, two frames *before* `00:00:59;29` (1799). Multicam angles sorted or offset by that value could land out of order.
+  - Such a label now returns `None`, like any other impossible timecode, and callers report it as unparseable. Every tenth minute (`00:10:00;00`) and every label from `;02` on are unchanged.
+- Thanks to @jackpenna7-lab for the diagnosis and fix ([#426](https://github.com/samuelgursky/davinci-resolve-mcp/pull/426)).
+
+### Validation
+
+- New `tests/test_drop_frame_skipped_labels.py` covers 29.97 and 59.94, the tenth-minute exception, and a round trip of every frame in 12 minutes; it fails without the fix.
+- Pure timecode arithmetic: no Resolve call changed, so a live Resolve test is not required.
+
 ## What's New in v5.14.41 — caption blocks stay within the duration cap
 
 ### Fixes
