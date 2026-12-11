@@ -179,7 +179,10 @@ def build_blocks(
         text_now = " ".join(_clean(w) for w in current)
         text_next = f"{text_now} {_clean(following)}"
         block_start = _word_time(current[0], "start_seconds", "start") or 0.0
-        would_be_long = ((next_start or 0.0) - block_start) > max_block_seconds
+        # Measured to where the following word *ends*: taking it in puts the
+        # block on screen until then, not merely until it starts.
+        next_end = _word_time(following, "end_seconds", "end") or next_start
+        would_be_long = ((next_end or 0.0) - block_start) > max_block_seconds
         would_not_fit = len(text_next) > capacity or _wrap(text_next, max_chars_per_line, max_lines) is None
 
         score = _break_score(word, gap, pause_break_seconds)
