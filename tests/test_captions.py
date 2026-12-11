@@ -65,6 +65,15 @@ class BlockRuleTests(unittest.TestCase):
         for block in self.blocks:
             self.assertLessEqual(block["duration_seconds"], captions.DEFAULT_MAX_BLOCK_SECONDS + 0.01, block)
 
+    def test_the_word_that_would_cross_the_duration_cap_starts_a_new_block(self) -> None:
+        # The word at 7.0s starts inside the cap but ends at 7.9s, past it.
+        words = [{"word": "la", "start": float(i), "end": i + 0.9} for i in range(10)]
+        blocks = captions.build_blocks(words)
+        self.assertEqual(
+            [(b["start_seconds"], b["end_seconds"]) for b in blocks],
+            [(0.0, 6.9), (7.0, 9.9)],
+        )
+
     def test_blocks_are_ordered_and_never_overlap(self) -> None:
         for previous, following in zip(self.blocks, self.blocks[1:]):
             self.assertLessEqual(previous["end_seconds"], following["start_seconds"], (previous, following))
