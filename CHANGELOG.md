@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.43 — .cube files with a byte-order mark load
+
+### Fixes
+
+- **A valid `.cube` LUT saved with a UTF-8 byte-order mark was refused.** Notepad and many Windows tools start UTF-8 files with a BOM. `read_cube` decoded the file as plain UTF-8, so the BOM stayed attached to the first keyword: a cube starting with `TITLE` failed with "expected 3 values, got 2", and one starting with `LUT_3D_SIZE` lost its size line. LUT summaries and attenuation could not open the file.
+  - The file is now read as `utf-8-sig`, which drops a leading BOM and decodes everything else exactly as before.
+- Thanks to @jackpenna7-lab for the diagnosis and fix ([#427](https://github.com/samuelgursky/davinci-resolve-mcp/pull/427)).
+
+### Validation
+
+- New `tests/test_cube_lut_bom.py` covers a TITLE-first and a LUT_3D_SIZE-first cube and the summary path; it fails without the fix.
+- File parsing only: no Resolve call changed, so a live Resolve test is not required.
+
 ## What's New in v5.14.42 — drop-frame labels that name no frame are refused
 
 ### Fixes
