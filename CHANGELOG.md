@@ -2,6 +2,30 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.40 — interchange conversion keeps every track
+
+### Fixes
+
+- **`editorial` `convert_to_interchange` changed the cut when the source had more than one video or audio track.** It returned no warning. The parsers name tracks `V`, `V2` … and `A`, `A2` …, but the writers only knew `V` and `A`. The result:
+  - `A2` and higher went out as picture.
+  - Every picture clip was laid end to end on one track, so a clip on `V2` pushed every clip after it out of position.
+- **OTIO** now writes one track per lane, in number order (`Video 1`, `Video 2`, `Audio 1` …). A lane with no clips is one gap over the whole timeline, so `V3` stays `V3` when `V2` is unused. Resolve writes its own unused tracks the same way.
+- **Flat DRT** writes one track per lane.
+- **EDL** leaves out every audio lane, not only `A`.
+- Not changed: `V2` and higher still share the EDL's single picture track at their own record times. OTIO markers are still zero-length clips on the first video track.
+- Thanks to @agerescue for the diagnosis and fix ([#424](https://github.com/samuelgursky/davinci-resolve-mcp/pull/424)).
+
+### Tests
+
+- **`test_image_tool_structured_output` connected to a running Resolve.** Its Python 3.10 probe starts a child process. That child replaced `PYTHONPATH` instead of appending to it, which dropped the offline guard's `offline_child_site`. So the child called `scriptapp("Resolve")` for real, and it hung for the full 120 s timeout while an open Resolve was busy with another script.
+  - The child now keeps the inherited `PYTHONPATH` and appends the repo. With the same busy Resolve open, the module passes in under a second.
+
+### Validation
+
+- Six new tests in `resolve-advanced/test/prproj-bridge.test.mjs`. All six fail without the fix. One converts the E114 fixture, a real Resolve export with an `A2` track.
+- Full `resolve-advanced` suite with a fresh `npm ci` on Node 20: 1297 passed, 0 failed, 64 skipped.
+- Checked offline only: the converted files were not imported into a live Resolve.
+
 ## What's New in v5.14.39 — deterministic gradient fixtures
 
 ### Tests

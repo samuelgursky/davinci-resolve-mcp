@@ -93,7 +93,13 @@ _PY310_PROBE = textwrap.dedent(
 
 class ImageToolsUnderPy310InferenceTest(unittest.TestCase):
     def test_capture_survives_the_py310_output_schema_inference(self):
-        env = dict(os.environ, PYTHONPATH=REPO)
+        # Append to the inherited PYTHONPATH, never replace it: the offline guard
+        # puts tests/offline_child_site first there, and that is what keeps this
+        # child from connecting to a running Resolve. Replaced, the child called
+        # scriptapp("Resolve") for real and hung for the full timeout whenever an
+        # open Resolve was busy with another script.
+        inherited = os.environ.get("PYTHONPATH")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [inherited, REPO])))
         proc = subprocess.run(
             [sys.executable, "-c", _PY310_PROBE],
             cwd=REPO, env=env, capture_output=True, text=True, timeout=120,
