@@ -76,6 +76,11 @@ def timecode_to_frames(timecode: Any, fps: Any, *, drop_frame: Optional[bool] = 
 
     Semicolon timecode implies drop-frame. When drop_frame is not specified,
     29.97/59.94 colon timecode is treated as non-drop-frame.
+
+    Drop-frame skips the labels ;00 and ;01 (;00 to ;03 at 59.94) at the top
+    of every minute except every tenth, so `00:01:00;00` names no frame. Such
+    a label returns None like any other invalid timecode; counted naively it
+    lands two frames before the label that precedes it.
     """
     rate = parse_frame_rate(fps)
     if rate is None:
@@ -96,6 +101,8 @@ def timecode_to_frames(timecode: Any, fps: Any, *, drop_frame: Optional[bool] = 
     use_drop = (sep == ";") if drop_frame is None else bool(drop_frame)
     if use_drop and nominal in (30, 60):
         drop_frames = 2 if nominal == 30 else 4
+        if ss == 0 and ff < drop_frames and mm % 10 != 0:
+            return None
         total_minutes = hh * 60 + mm
         total -= drop_frames * (total_minutes - total_minutes // 10)
     return total
