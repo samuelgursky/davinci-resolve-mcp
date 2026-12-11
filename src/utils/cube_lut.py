@@ -86,7 +86,9 @@ def read_cube(path: str) -> Dict[str, Any]:
     domain_max = [1.0, 1.0, 1.0]
     rows = []
 
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+    # utf-8-sig: a .cube saved by Notepad and many Windows tools starts with a
+    # byte-order mark, which would otherwise glue itself to the first keyword.
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
         for line_number, raw in enumerate(handle, 1):
             line = raw.strip()
             if not line or line.startswith("#"):
