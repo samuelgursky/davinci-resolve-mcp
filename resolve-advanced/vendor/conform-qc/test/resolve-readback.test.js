@@ -3,7 +3,8 @@
 /**
  * P2 — Resolve-in-the-loop, verified against the REAL tool (non-negotiable #1).
  *
- * Gated on a reachable headless Resolve AND the raw turnover.xml (git-ignored).
+ * Gated on RESOLVE_VERIFY=1, a reachable headless Resolve AND the raw turnover.xml
+ * (git-ignored). It loads and creates projects in that Resolve, so save your work first.
  * Imports the SAMPLE turnover headless (media OFFLINE), reads back each clip's
  * conformed source_start via GetLeftOffset, and asserts it equals the Oracle for
  * all 327 — the calibration that PROVES the Oracle ruleset. Then exports a DRP
@@ -30,7 +31,7 @@ const CTX = { ticksPerFrame: GOLDEN.ticksPerFrame, sequenceWidth: GOLDEN.sequenc
 const driver = new HeadlessResolveDriver();
 const resolveUp = !!driver.ping();
 const haveXml = fs.existsSync(XML);
-const SKIP = resolveUp && haveXml ? false : `Resolve ${resolveUp ? 'up' : 'unreachable'} / turnover ${haveXml ? 'present' : 'absent'} — skipping P2`;
+const SKIP = resolveUp && haveXml ? false : `Resolve ${resolveUp ? 'up' : 'not connected (needs RESOLVE_VERIFY=1)'} / turnover ${haveXml ? 'present' : 'absent'} — skipping P2`;
 
 test('P2: HeadlessResolveDriver satisfies the ResolveDriver interface', () => {
   assert.equal(isResolveDriver(driver), true);

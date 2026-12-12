@@ -30,6 +30,17 @@ function resolveEnv(extra) {
   return env;
 }
 
+/**
+ * A test may connect to Resolve only when the person running it says so. Without this, the
+ * suite imported into and switched projects in whatever Resolve was open.
+ */
+function assertMayConnect() {
+  const allowed = ['1', 'true', 'yes'].includes(String(process.env.RESOLVE_VERIFY || '').toLowerCase());
+  if (process.env.NODE_TEST_CONTEXT && !allowed) {
+    throw new Error('tests do not connect to Resolve unless RESOLVE_VERIFY=1 is set');
+  }
+}
+
 class HeadlessResolveDriver extends ResolveDriver {
   constructor(opts = {}) {
     super();
@@ -40,6 +51,7 @@ class HeadlessResolveDriver extends ResolveDriver {
   }
 
   _run(args, timeoutMs = 120000) {
+    assertMayConnect();
     const r = spawnSync(this.python, [DRIVER_PY, ...args], { env: this.env, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
     if (r.status !== 0 && !r.stdout) {
       throw new Error(`resolve driver failed: ${(r.stderr || '').slice(-400)}`);
