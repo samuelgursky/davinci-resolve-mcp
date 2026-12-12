@@ -96,6 +96,7 @@ from src.utils.proc import OPTION_LIKE_PATH_REFUSED, launch_detached, option_lik
 from src.utils.readback import verify_by_readback, verification_stats as _verification_stats
 from src.utils import operation_result as _operation_result
 from src.utils import operation_log as _operation_log
+from src.utils.property_values import coerce_property_value
 from src.utils.bool_params import (
     coerce_bool as _coerce_bool,
     explicit_bool_param as _explicit_bool_param,
@@ -31002,7 +31003,7 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
             return _err(err)
         if "value" not in p:
             return _err("'value' is required")
-        return {"success": bool(item.SetProperty(p["key"], p["value"]))}
+        return {"success": bool(item.SetProperty(p["key"], coerce_property_value(p["value"])))}
     elif action == "get_duration":
         return {"duration": item.GetDuration()}
     elif action == "get_start":

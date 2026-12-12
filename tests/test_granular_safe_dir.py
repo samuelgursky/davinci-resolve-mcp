@@ -3,7 +3,7 @@
 On macOS /tmp is a symlink to /private/tmp, and Resolve's exporters fail
 silently into both, so src/server.py redirects them. The granular copy of
 _resolve_safe_dir only knew /var/ and /private/var/, which left its
-save_project export fallback (tempfile.gettempdir() is "/tmp" when TMPDIR is
+save_project export fallback (since removed; tempfile.gettempdir() is "/tmp" when TMPDIR is
 unset) and encrypt_dctl (which resolves the output folder, /tmp -> /private/tmp)
 staging into a directory Resolve cannot write.
 """
