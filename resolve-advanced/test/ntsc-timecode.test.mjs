@@ -66,3 +66,36 @@ test('media-inventory tc<->frames round trip is the identity at NTSC rates', () 
     }
   }
 });
+
+test('FCM: DROP FRAME makes colon-separated timecode count drop-frame', () => {
+  const edl = [
+    'TITLE: DF_FIXTURE',
+    'FCM: DROP FRAME',
+    '* LOC: 01:00:00:00 BLUE hour mark',
+    '001  TAPE1 V     C        00:10:00:00 00:10:10:00 01:00:00:00 01:00:10:00',
+    '',
+  ].join('\n');
+  const [marker, clip] = parseEDL(edl, { fps: FPS });
+  assert.equal(marker.recIn, 107892);
+  assert.equal(clip.srcIn, 17982);
+  assert.equal(clip.recIn, 107892);
+  assert.equal(clip.recOut, tcToFrames('01:00:10;00', FPS));
+});
+
+test('a mid-list FCM changes how source timecode counts, not the record side', () => {
+  const edl = [
+    'FCM: DROP FRAME',
+    '001  TAPE1 V     C        01:00:00:00 01:00:10:00 01:00:00:00 01:00:10:00',
+    'FCM: NON-DROP FRAME',
+    '002  TAPE2 V     C        01:00:00:00 01:00:10:00 01:00:10:00 01:00:20:00',
+    '',
+  ].join('\n');
+  const [first, second] = parseEDL(edl, { fps: FPS });
+  assert.equal(second.srcIn, 108000);
+  assert.equal(second.recIn, first.recOut);
+});
+
+test('FCM: DROP FRAME is ignored at a rate that has no drop-frame count', () => {
+  const edl = ['FCM: DROP FRAME', '001  TAPE1 V     C        01:00:00:00 01:00:10:00 01:00:00:00 01:00:10:00', ''].join('\n');
+  assert.equal(parseEDL(edl, { fps: 24 })[0].recIn, 86400);
+});
