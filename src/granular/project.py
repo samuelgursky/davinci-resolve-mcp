@@ -3,6 +3,7 @@
 from src.granular.common import *  # noqa: F401,F403
 from src.utils.bool_params import recognised_bool
 from src.utils.page_lock import restoring_page
+from src.utils.project_cleanup import stop_render_before_close
 from src.utils.render_target import missing_target_dir, missing_target_dir_message
 
 resolve = ResolveProxy()
@@ -1143,7 +1144,10 @@ def stop_rendering() -> Dict[str, Any]:
     project = resolve.GetProjectManager().GetCurrentProject()
     if not project:
         return {"error": "No project currently open"}
-    project.StopRendering()
+    stopped = stop_render_before_close(project)
+    if not stopped["safe"]:
+        return {"error": "Resolve still reports a render after StopRendering. It may still be finishing: "
+                         "check is_rendering_in_progress again, then look for a dialog in Resolve."}
     return {"success": True}
 
 

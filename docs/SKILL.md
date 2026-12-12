@@ -1073,7 +1073,9 @@ Key actions: `get_name`, `set_name(name)`, `get_setting(name?)`,
 `set_setting(name, value)`, `get_color_groups`, `add_color_group(name)`,
 `delete_color_group(name)`, `export_frame_as_still(path)`,
 `load_burnin_preset(name)`, `insert_audio(media_path, ...)`,
-`apply_fairlight_preset(preset_name)`,
+`apply_fairlight_preset(preset_name)` (Resolve 20.2.2+; nothing here can insert or
+set bus and track effects such as a limiter, so build the mix once in Fairlight,
+save it as a preset, and apply that),
 `project_summary(include_clips?, clip_limit?)` — live structural readout
 (current page, timeline count, media-pool inventory by type)
 
@@ -2398,6 +2400,18 @@ Key actions: `add_job`, `list_jobs`, `delete_job(job_id)`, `delete_all_jobs`,
 `get_resolutions(format, codec)`, `set_settings(settings)`,
 `list_presets`, `load_preset(name)`, `save_preset(name)`,
 `quick_export_presets`, `quick_export(preset, params?)`
+
+Before rendering graded clips on Resolve 21+, `find_magic_masks(mark_in?, mark_out?)`
+lists the nodes that use Magic Mask. An untracked mask can fail the render with
+"Unable to load project", and the API cannot say which masks are tracked.
+
+During a long render, poll `check_progress(job_id?, wait_seconds?, stall_seconds?)`
+instead of `is_rendering`, which stays true when a render hangs behind a dialog.
+`state` is `progressing`, `quiet` (no change yet), `stalled`, `completed`, `failed`
+or `not_rendering`. `stalled` means no job's percentage moved and no output file
+grew for `stall_seconds` (default 120). One very slow frame can look the same, so
+check Resolve's window before acting. Do not switch timelines during a render.
+`stop` returns `RENDER_STILL_RUNNING` if the render did not end within 8 seconds.
 
 Render / Deliver kernel actions (v2.9.0+) add planning and safety layers:
 `render_capabilities`, `probe_render_matrix`, `probe_render_settings`,

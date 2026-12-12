@@ -856,6 +856,8 @@ class RiskClassificationHook(LifecycleHook):
         # project_settings
         ("project_settings", "project_summary"),
         # render
+        ("render", "check_progress"),
+        ("render", "find_magic_masks"),
         ("render", "is_rendering"),
         ("render", "quick_export_capabilities"),
         ("render", "quick_export_presets"),

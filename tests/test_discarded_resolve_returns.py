@@ -107,12 +107,6 @@ ALLOWED: dict[tuple[str, str, str], str] = {
     # --- teardown ----------------------------------------------------------
     ("server.py", "_playhead_frame_render", "DeleteRenderJob"): TEARDOWN,
     ("server.py", "_playhead_frame_full", "DeleteStills"): TEARDOWN,
-    ("server.py", "render", "StopRendering"): (
-        "the API returns None; the caller polls IsRenderingInProgress"
-    ),
-    ("project.py", "stop_rendering", "StopRendering"): (
-        "the API returns None; the granular twin of the compound render path"
-    ),
     ("graph.py", "graph_set_lut", "RefreshLUTList"): (
         TEARDOWN + "; the granular twin of the compound path, which logs it"
     ),

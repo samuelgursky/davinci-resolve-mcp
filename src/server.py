@@ -11,7 +11,7 @@ Usage:
     python src/server.py --full       # Start the 390-tool granular server instead
 """
 
-VERSION = "5.14.47"
+VERSION = "5.14.48"
 
 import base64
 import os
@@ -65,6 +65,8 @@ from src.utils.film_cues import export_cue_sheet as _export_film_cue_sheet
 from src.utils.cdl import canonicalize_cdl_keys, normalize_cdl_payload
 from src.utils.media_paths import media_exists as _media_exists
 from src.utils.preset_files import preset_export_file as _preset_export_file
+from src.utils import magic_mask_scan as _magic_mask_scan
+from src.utils import render_progress as _render_progress
 from src.utils.render_target import missing_target_dir_error as _missing_target_dir_error
 from src.utils import clip_info_tracks as _clip_info_tracks
 from src.utils import archive_guard
@@ -17374,6 +17376,67 @@ def _render_job_completed(status: Optional[Dict[str, Any]]) -> bool:
         return False
 
 
+def _render_find_magic_masks(proj, p: Dict[str, Any]) -> Dict[str, Any]:
+    """render find_magic_masks: which clips in the range use Magic Mask?"""
+    marks = {}
+    for name in ("mark_in", "mark_out"):
+        try:
+            marks[name] = None if p.get(name) is None else int(p[name])
+        except (TypeError, ValueError):
+            return _err(f"{name} must be an absolute record frame", code="INVALID_PARAMETER", category="invalid_input")
+    if None not in marks.values() and marks["mark_in"] > marks["mark_out"]:
+        return _err("mark_in is after mark_out", code="INVALID_PARAMETER", category="invalid_input")
+    version = (get_resolve().GetVersion() or [0])[0]
+    if version < 21 and not _coerce_bool(p.get("allow_node_scan")):
+        # Graph.GetToolsInNode crashed Resolve 19.1.3 on some graphs.
+        return _err(
+            f"Reading node tools can crash Resolve {version}",
+            code="NODE_SCAN_CAN_CRASH", category="precondition",
+            remediation="Save the project, then pass allow_node_scan=true to scan anyway.",
+        )
+    tl = proj.GetCurrentTimeline()
+    if not tl:
+        return _err("No current timeline", code="NO_TIMELINE", category="precondition")
+    result = _magic_mask_scan.scan(tl, **marks)
+    if result["magic_masks"]:
+        result["note"] = (
+            "Resolve does not report whether a mask has been tracked, so these are clips to check, not known "
+            "failures. Track each mask on the Color page, or switch its node off in a new grade version, before rendering."
+        )
+    return _ser(result)
+
+
+_RENDER_WATCH = _render_progress.RenderWatch()
+
+
+def _render_check_progress(proj, p: Dict[str, Any]) -> Dict[str, Any]:
+    """render check_progress: is the current render moving, or has it hung?"""
+    limits = {
+        "wait_seconds": (_render_progress.DEFAULT_WAIT_SECONDS, 0.0, _render_progress.MAX_WAIT_SECONDS),
+        "stall_seconds": (_render_progress.DEFAULT_STALL_SECONDS, _render_progress.MIN_STALL_SECONDS, 86400.0),
+    }
+    values = {}
+    for name, (default, low, high) in limits.items():
+        raw = p.get(name)
+        try:
+            values[name] = default if raw is None else float(raw)
+        except (TypeError, ValueError):
+            values[name] = float("nan")
+        if not low <= values[name] <= high:
+            return _err(f"{name} must be a number from {low:g} to {high:g}", code="INVALID_PARAMETER",
+                        category="invalid_input")
+    job_id = p.get("job_id")
+    result = _RENDER_WATCH.check(proj, proj.GetUniqueId(), _render_job_completed,
+                                 job_id=job_id, **values)
+    if result["state"] == "job_not_found":
+        return _err(f"Render job {job_id!r} is not in the render queue", code="JOB_NOT_FOUND",
+                    category="invalid_input")
+    if result["state"] == "stalled":
+        result["code"] = "RENDER_STALLED"
+        result["guidance"] = _render_progress.STALL_GUIDANCE
+    return _ser(result)
+
+
 def _render_target_dir(proj, teardown: List[str]) -> Optional[str]:
     """The project's current render TargetDir, read off a throwaway render job.
 
@@ -24121,7 +24184,22 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         'Project.StartRendering'): a freshly configured job can return False
         and stay Ready while an identical later job completes. Read the job
         status and the output; this action does not retry.
+      find_magic_masks(mark_in?, mark_out?, allow_node_scan?) -> {items_scanned, magic_masks, unreadable}
+        Run before rendering graded clips: an untracked Magic Mask can fail the
+        render with 'Unable to load project' (issue #430). Lists the clip, color
+        group and timeline nodes that use Magic Mask; the API cannot say which
+        are tracked. Marks are absolute record frames, both inclusive. Before
+        Resolve 21 it needs allow_node_scan=true, as the read can crash Resolve.
+      check_progress(job_id?, wait_seconds?=5, stall_seconds?=120) -> {state, seconds_without_progress, jobs}
+        Poll this during a long render: is_rendering stays true when a render
+        hangs behind a dialog (issue #431). state is progressing, quiet (no
+        change yet, still under stall_seconds), stalled (no percentage moved
+        and no output file grew for stall_seconds), completed, failed or
+        not_rendering; completed and failed need job_id. The quiet time is
+        remembered between calls, so call it again rather than waiting long
+        (wait_seconds is at most 30). Do not switch timelines during a render.
       stop() -> {success}
+        Waits up to 8 s for the render to end; RENDER_STILL_RUNNING if it did not.
       is_rendering() -> {rendering}
       get_formats() -> {formats}
       get_codecs(format) -> {codecs}
@@ -24378,8 +24456,22 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
             return {"success": bool(proj.StartRendering(job_ids, interactive))}
         return {"success": bool(proj.StartRendering(interactive))}
     elif action == "stop":
-        proj.StopRendering()
+        from src.utils.project_cleanup import stop_render_before_close
+        stopped = stop_render_before_close(proj)
+        if not stopped["safe"]:
+            # StopRendering returns nothing, and a hung render ignores it (issue #431).
+            return _err(
+                f"Resolve still reports a render {stopped['waited_seconds']:.0f}s after StopRendering",
+                code="RENDER_STILL_RUNNING", category="busy",
+                remediation="It may still be finishing: check render(action='is_rendering') again. If it "
+                            "stays true, look for a dialog in Resolve. Restarting Resolve was the only "
+                            "reported way out of a hung render; do not close or delete the project first.",
+            )
         return _ok()
+    elif action == "find_magic_masks":
+        return _render_find_magic_masks(proj, p)
+    elif action == "check_progress":
+        return _render_check_progress(proj, p)
     elif action == "is_rendering":
         return {"rendering": bool(proj.IsRenderingInProgress())}
     elif action == "get_audio_formats":
@@ -24529,7 +24621,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         return _safe_quick_export(proj, p)
     elif action == "export_render_boundary_report":
         return _export_render_boundary_report(proj, p)
-    return _unknown(action, ["get_audio_formats","get_audio_codecs","add_job","delete_job","delete_all_jobs","list_jobs","get_job_status","verify_output","start","stop","is_rendering","get_formats","get_codecs","get_format_and_codec","set_format_and_codec","get_mode","set_mode","get_resolutions","get_settings","set_settings","list_presets","load_preset","save_preset","delete_preset","quick_export_presets","quick_export",*_RENDER_KERNEL_ACTIONS])
+    return _unknown(action, ["get_audio_formats","get_audio_codecs","add_job","delete_job","delete_all_jobs","list_jobs","get_job_status","verify_output","check_progress","find_magic_masks","start","stop","is_rendering","get_formats","get_codecs","get_format_and_codec","set_format_and_codec","get_mode","set_mode","get_resolutions","get_settings","set_settings","list_presets","load_preset","save_preset","delete_preset","quick_export_presets","quick_export",*_RENDER_KERNEL_ACTIONS])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

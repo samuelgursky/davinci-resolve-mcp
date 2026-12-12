@@ -3293,6 +3293,49 @@ API_TRUTH: List[Dict[str, Any]] = [
         "submit": "bug",
     },
     {
+        "symbol": "Project.StartRendering (fails on a clip with an untracked Magic Mask)",
+        "object": "Project",
+        "signature": "(jobIds, isInteractiveMode) -> Bool",
+        "reality": "Rendering a range that holds a clip whose AI Magic Mask was "
+                   "never tracked can fail with 'Unable to load project'. "
+                   "Reported in issue #430 from Studio 21.2.1 on Linux (3 of "
+                   "116 renders); NOT reproduced here. The viewer computes the "
+                   "mask, so per-frame ExportCurrentFrameAsStill worked on the "
+                   "same clips. RegenerateMagicMask returned False and takes no "
+                   "node, and no API call reports whether a mask is tracked.",
+        "recommended": "Run render(action='find_magic_masks') on the range first "
+                       "and have someone track the listed masks on the Color "
+                       "page, or switch those nodes off in a new grade version.",
+        "tags": ["render", "magic-mask", "hitl", "reported"],
+        "issue": 430,
+        "mitigation": ["render.find_magic_masks", "find_magic_masks"],
+    },
+    {
+        "symbol": "Project.StopRendering (does not clear a hung render)",
+        "object": "Project",
+        "signature": "() -> None",
+        "reality": "A render can hang behind the modal 'Timeout when waiting "
+                   "for frame N for recording, frame dropped'. Reported in "
+                   "issue #431 from Studio 21.2.1 on Linux; NOT reproduced "
+                   "here. The output file stops growing, "
+                   "IsRenderingInProgress stays True, GetCurrentPage returns "
+                   "None, and StopRendering, Escape and the Deliver page's "
+                   "Stop button do not recover it. Seen when switching "
+                   "timelines during a render and when other work kept the "
+                   "CPU near saturation; 116 short renders and about 10 hours "
+                   "of long ones with nothing else running did not hang.",
+        "recommended": "Poll render(action='check_progress') during long "
+                       "renders: it reports stalled when no job's percentage "
+                       "moved and no output file grew for stall_seconds. "
+                       "render(action='stop') returns RENDER_STILL_RUNNING "
+                       "when the render did not end. Restarting Resolve was "
+                       "the only reported recovery. Do not switch timelines "
+                       "during a render, and leave the CPU some headroom.",
+        "tags": ["render", "modal", "hang", "silent-failure", "reported"],
+        "issue": 431,
+        "mitigation": ["render.check_progress", "check_progress"],
+    },
+    {
         "symbol": "TimelineItem.CreateMagicMask (needs operator clicks)",
         "object": "TimelineItem",
         "signature": "(mode) -> bool",
@@ -3311,6 +3354,26 @@ API_TRUTH: List[Dict[str, Any]] = [
         "tags": ["ai", "magic-mask", "hitl", "silent-failure"],
         "submit": "missing",
         "mitigation": ["_magic_mask_hitl_result"],
+    },
+    {
+        "symbol": "TimelineItem.SetCDL (grade reported missing on single frames, 21.2.1.7)",
+        "object": "TimelineItem",
+        "signature": "({NodeIndex, Slope, Offset, Power, Saturation}) -> bool",
+        "reality": "A static CDL set with SetCDL was missing from single frames "
+                   "in playback and in a ProRes 422 render: 37 frame-to-frame "
+                   "luma jumps in 917 frames, 0 after resetting the CDL to "
+                   "identity. Reported in issue #437 from Studio 21.2.1.7 on "
+                   "macOS (Apple Silicon); the cause is not known, and a grade "
+                   "set by hand was not compared. NOT reproduced on Studio "
+                   "19.1.3.7 (2026-12-12): the same CDL on three H.264 clips "
+                   "held on all 936 frames in three ProRes 422 renders. The "
+                   "same report saw 11 green frames in 1,094 from Resolve's "
+                   "H.264 encoder on 21.2.1.7, and none via ProRes.",
+        "recommended": "On 21.2.1.7, compare the rendered file's per-frame luma "
+                       "with an ungraded render before delivering a SetCDL "
+                       "grade. A True return says nothing about single frames.",
+        "tags": ["color", "cdl", "render", "reported"],
+        "issue": 437,
     },
     {
         "symbol": "TimelineItem.SetCDL (write-only, no GetCDL)",
