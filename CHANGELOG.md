@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.49 — panel search timecodes at fractional frame rates
+
+### Fixes
+
+- **Search results in the control panel showed the wrong timecode at 23.976, 29.97 and 59.94 fps.** Frames were counted at the nominal rate (24, 30, 60) but seconds at the exact rate, so a label could skip or repeat near a second boundary: at 23.976, 42.0 s read `00:00:42:23` instead of `00:00:41:23`. Both now use the nominal rate. The labels are non-drop timecode.
+- Thanks to @Dev-next-gen for finding and fixing it ([#440](https://github.com/samuelgursky/davinci-resolve-mcp/pull/440)).
+
+### Validation
+
+- Two new tests in `tests/test_dashboard_search_timecode.py`. The fractional-rate test fails without the fix; the other guards whole-number rates.
+- The old and new formulas were stepped through 200,000 frames at 23.976, 29.97, 59.94, 24, 25 and 30 fps. The new one advanced by exactly one frame every time, and the whole-number rates were already correct.
+- Display only: no Resolve call changed, so a live Resolve test is not required.
+
 ## What's New in v5.14.48 — spot a hung render, and Magic Masks before one
 
 ### Added
