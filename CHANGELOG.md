@@ -2,6 +2,28 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.48 — spot a hung render, and Magic Masks before one
+
+### Added
+
+- **`render` `check_progress`** tells a working render from a hung one. `is_rendering` stays true when a render hangs behind a dialog ([#431](https://github.com/samuelgursky/davinci-resolve-mcp/issues/431)). `check_progress` reports `stalled` when no job's percentage moved and no file in the output folder changed for `stall_seconds` (default 120). It remembers the last change between calls, so poll it. It cannot read Resolve's dialog or recover the render.
+- **`render` `find_magic_masks`** lists the clip, color group and timeline nodes that use Magic Mask in a range. An untracked mask can fail the render with "Unable to load project" ([#430](https://github.com/samuelgursky/davinci-resolve-mcp/issues/430)). Resolve does not say which masks are tracked, so these are clips to check. Before Resolve 21 it needs `allow_node_scan=true`, because reading node tools has crashed 19.1.3.
+
+### Fixes
+
+- **`render` `stop` reported success without checking.** It now waits up to 8 seconds and returns `RENDER_STILL_RUNNING` if Resolve still reports a render. The granular `stop_rendering` does the same.
+
+### Known issues recorded
+
+- `api_truth` now lists the hung render (#431), the untracked Magic Mask failure (#430) and a `SetCDL` grade missing from single frames on Studio 21.2.1.7 ([#437](https://github.com/samuelgursky/davinci-resolve-mcp/issues/437)). All three are as reported, not reproduced here.
+
+### Validation
+
+- **Live on Studio 19.1.3.7**, in a disposable project: `check_progress` followed four ProRes renders and one DPX sequence to completion with no false stall, and `stop` confirmed the render ended in 0.6 s. `find_magic_masks` ran on three clips without a mask.
+  - Not tested live: a real hang, a clip that has a Magic Mask, and any Resolve 21 build.
+- The #437 CDL held on all 936 frames in each of three ProRes 422 renders on 19.1.3.7.
+- 15 new tests in `tests/test_render_progress.py` and `tests/test_magic_mask_scan.py`.
+
 ## What's New in v5.14.47 — `drx merge` keeps the grade it adds to
 
 ### Fixes
