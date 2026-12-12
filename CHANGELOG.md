@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.46 — EDLs marked drop-frame count as drop-frame
+
+### Fixes
+
+- **`editorial` `parse_interchange` ignored an EDL's `FCM: DROP FRAME` line.** Drop-frame was recognised only from a `;` in the timecode. A list that declares drop-frame but writes its labels with `:` was counted as non-drop, so at 29.97 `01:00:00:00` came back as frame 108000 instead of 107892.
+  - The last `FCM:` line before the first event sets how record timecode counts, including `* LOC:` markers. A later `FCM:` line changes only how source timecode counts from there on.
+  - It applies at 29.97/30 and 59.94/60 only. Labels written with `;` behave as before.
+  - As before, pass the timeline rate as `fps`. The default is 24, where `FCM:` has no effect.
+- Thanks to @SanderYaz for the diagnosis and fix ([#436](https://github.com/samuelgursky/davinci-resolve-mcp/pull/436)).
+
+### Validation
+
+- Three new tests in `resolve-advanced/test/ntsc-timecode.test.mjs`. The drop-frame test fails without the fix; the other two guard mid-list changes and rates with no drop-frame count.
+- Full `resolve-advanced` suite with a fresh `npm ci` on Node 20: 1300 passed, 0 failed, 64 skipped.
+- The EDLs in the tests are hand-written. No list exported by Resolve or another NLE was checked, and no Resolve call changed.
+
 ## What's New in v5.14.45 — rounded times carry into the minute
 
 ### Fixes
