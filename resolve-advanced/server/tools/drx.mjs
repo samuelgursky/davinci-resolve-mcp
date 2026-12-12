@@ -180,7 +180,7 @@ const lutApplySchema = z
     drxPath: z.string().optional(),
     content: z.string().optional(),
     lutPath: z.string().describe('The .cube name/path to attach (e.g. "Kodak_5219.cube")'),
-    nodeIndex: z.number().optional().describe('Node to attach the LUT to (default 0)'),
+    nodeIndex: z.number().optional().describe('Node to attach the LUT to (default 0). Refused when the node already has corrections'),
     slotMeta: z.number().optional().describe('LUT slot metadata (default 6)'),
     outPath: z.string().optional().describe('Write the LUT-attached .drx here'),
   })

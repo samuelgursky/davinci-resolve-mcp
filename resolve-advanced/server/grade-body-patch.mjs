@@ -168,6 +168,37 @@ function buildLutCorrector(lutPath, slotMeta) {
   return encodeLenDelimField(1, corrector); // the F9-inner F1 field bytes
 }
 
+// Parameter ids in an F9-inner F1 corrector, or null if its shape is not the one we know.
+function correctorParamIds(correctorContent) {
+  // Nested messages of one field number; null if any other nested message sits beside them.
+  const only = (buf, num) => {
+    const nested = parseContent(buf)._fields.filter((f) => f.wireType === 2);
+    return nested.every((f) => f.fieldNum === num) ? nested.map((f) => asBuf(f.rawValue)) : null;
+  };
+  let level = [correctorContent];
+  for (const num of [6, 2, 3]) {
+    const next = level.map((buf) => only(buf, num));
+    if (next.includes(null)) return null;
+    level = next.flat();
+  }
+  const ids = level.map((buf) => parseContent(buf)._fields.find((x) => x.fieldNum === 1 && x.wireType === 0));
+  return ids.includes(undefined) ? null : ids.map((id) => Number(id.value));
+}
+
+// Replacing F9.F1 removes every corrector on the node. Only a LUT-only (or empty) node is safe.
+function assertNodeHoldsOnlyLut(f9Parsed, nodeIndex) {
+  const lutIds = new Set([NODE_LUT_REF.SLOT_META, NODE_LUT_REF.LUT_PATH]);
+  for (const f of f9Parsed._fields) {
+    if (f.fieldNum !== 1 || f.wireType !== 2) continue;
+    const ids = correctorParamIds(asBuf(f.rawValue));
+    if (ids && ids.every((id) => lutIds.has(id))) continue;
+    throw new Error(
+      `lut_apply refused: node ${nodeIndex} already has corrections, and attaching a LUT here would remove them. `
+      + 'Nothing was written. Use an empty node for the LUT, or set it in Resolve (graph set_lut).',
+    );
+  }
+}
+
 const DEFAULT_F9_TAIL = Buffer.from('12050304050612', 'hex'); // the F2 common tail all nodes carry
 
 /**
@@ -198,6 +229,7 @@ export async function injectNodeLut(bodyHex, nodeIndex, { lutPath, slotMeta = 6 
   if (f9Entry) {
     const f9Content = asBuf(f9Entry.rawValue);
     const f9Parsed = parseContent(f9Content);
+    assertNodeHoldsOnlyLut(f9Parsed, nodeIndex);
     tail = rebuildContainer(f9Content, f9Parsed._fields, { removeFieldNums: new Set([1]) });
   }
   const newF9 = encodeLenDelimField(9, Buffer.concat([corrector, tail]));

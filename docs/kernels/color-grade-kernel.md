@@ -133,7 +133,7 @@ silent no-op):
 | `saturation_match` / `black_balance` | Saturation cohesion / neutralize a shadow cast. |
 | `cdl_io` | Import ASC CDL (`.cc`/`.ccc`/`.cdl`) → `.drx`. |
 | `grade_transfer` | Lossless Body copy — a `.drp` group / `.drx` look → apply-ready `.drx`. |
-| `lut_apply` | Attach a named `.cube` LUT to a node (round-trip asserted). |
+| `lut_apply` | Attach a named `.cube` LUT to a node (round-trip asserted). Refused on a node that already has corrections. |
 | `author_look` / `carry_look` | Version and carry an approved season/host look. |
 | `scope_read` / `intent_tags` / `gamut_legal` | Read frames: parade/vectorscope/clip%, shot-intent tags, broadcast-legal QC. |
 | `verify_grade` | Intended vs applied `.drx` → landed/drifted/missing/unverifiable. |

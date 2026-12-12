@@ -2675,6 +2675,36 @@ def _drop_brain_db_and_rmtree(project_root: str, cleanup_root: str) -> bool:
     return not os.path.isdir(cleanup_root)
 
 
+def _session_cleanup_root(params: Dict[str, Any], output_root: str) -> str:
+    """The folder a session-only run deletes when it ends."""
+    session_temp_base = params.get("_session_temp_base_root")
+    if session_temp_base:
+        candidate = normalize_path(session_temp_base)
+        if (
+            os.path.basename(candidate).startswith("davinci-resolve-mcp-analysis-session-")
+            and _is_relative_to(output_root, candidate)
+        ):
+            return candidate
+    return output_root
+
+
+def _refuse_session_run_over_saved_files(cleanup_root: str) -> Optional[Dict[str, Any]]:
+    """A session-only run deletes its folder at the end. Refuse one that already holds files."""
+    for _, _, files in os.walk(cleanup_root):
+        if files:
+            return {
+                "success": False,
+                "status": "session_root_in_use",
+                "error": (
+                    f"Session-only analysis deletes its output folder when it finishes, and {cleanup_root} "
+                    "already holds files. Nothing was run or changed. Pass persist=true (session_only=false) "
+                    "to add to the saved analysis, or use a new, empty analysis_root."
+                ),
+                "project_root": cleanup_root,
+            }
+    return None
+
+
 def _release_session_root(manifest: Dict[str, Any], project_root: str,
                           cleanup_root: str) -> bool:
     """Session-only artifact cleanup: same rule as `cleanup_artifacts`.
@@ -5784,6 +5814,11 @@ async def execute_plan_async(
             "install_guidance": plan.get("install_guidance"),
         }
     output_root = plan["output_root"]["project_root"]
+    cleanup_root = _session_cleanup_root(params, output_root)
+    if session_only and not keep_artifacts:
+        refusal = _refuse_session_run_over_saved_files(cleanup_root)
+        if refusal:
+            return refusal
     os.makedirs(output_root, exist_ok=True)
     options = {
         "transcription": params.get("transcription") or {},
@@ -5814,8 +5849,6 @@ async def execute_plan_async(
         "reuse_summary": plan.get("reuse_summary"),
         "clips": [],
     }
-    _write_json(os.path.join(output_root, "capabilities.json"), caps)
-
     # Phase B — deep depth is opt-in with an explicit cost estimate first.
     # The per-shot field-group pass multiplies vision spend, so the first call
     # returns the estimate; re-call with confirm_deep=true to run. Caps still
@@ -5842,6 +5875,10 @@ async def execute_plan_async(
                 "with confirm_deep=true to proceed, or drop depth to 'standard'."
             ),
         }
+
+    # After the estimate above: a first call that only asks must leave the folder empty, or a
+    # session-only run could not be confirmed.
+    _write_json(os.path.join(output_root, "capabilities.json"), caps)
 
     for clip_plan in plan.get("clips", []):
         record = clip_plan["record"]
@@ -6139,15 +6176,6 @@ async def execute_plan_async(
         manifest["project_summary"] = summarize_reports(output_root)
         manifest["artifacts_cleaned_up"] = False
         if not keep_artifacts:
-            cleanup_root = output_root
-            session_temp_base = params.get("_session_temp_base_root")
-            if session_temp_base:
-                candidate = normalize_path(session_temp_base)
-                if (
-                    os.path.basename(candidate).startswith("davinci-resolve-mcp-analysis-session-")
-                    and _is_relative_to(output_root, candidate)
-                ):
-                    cleanup_root = candidate
             manifest["artifacts_cleaned_up"] = _release_session_root(
                 manifest, output_root, cleanup_root
             )
@@ -7955,6 +7983,15 @@ def build_analysis_index(project_root: str, *, index_path: Optional[Any] = None)
     db_path, err = _analysis_index_path(root, index_path)
     if err or not db_path:
         return {"success": False, "error": err}
+    # Building replaces the file at db_path, so it may only ever be the index itself.
+    if db_path != os.path.join(root, ANALYSIS_INDEX_FILENAME):
+        return {
+            "success": False,
+            "error": (
+                "build_index does not accept a custom index_path: it replaces the file at that path, which "
+                f"could be the analysis database. Omit index_path to write {ANALYSIS_INDEX_FILENAME}."
+            ),
+        }
 
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     tmp_path = f"{db_path}.tmp"

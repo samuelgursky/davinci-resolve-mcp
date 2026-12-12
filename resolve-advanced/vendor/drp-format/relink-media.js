@@ -24,6 +24,11 @@
 const fs = require('node:fs');
 const nodePath = require('node:path');
 const JSZip = require('jszip');
+let _fzstd = null;
+try { _fzstd = require('fzstd'); } catch (e) { /* optional; zstd Clip blobs need it */ }
+const _zlib = require('node:zlib');
+const _crypto = require('node:crypto');
+const _fs = require('node:fs');
 
 function varintEncode(n) {
   const out = [];
@@ -69,6 +74,107 @@ function relinkBlob(blob, fromDir, fromName, toDir, toName) {
 }
 
 /**
+ * Directory and file name held in one media-identity <Clip> blob, or null if it cannot be read.
+ * Two framings exist: 0x81 + compressed protobuf after the 8-byte header, or the bare protobuf.
+ */
+function readClipIdentity(hex) {
+  try {
+    const raw = Buffer.from(hex, 'hex');
+    let plain;
+    if (raw[8] === 0x81) {
+      const payload = raw.subarray(9);
+      if (payload.length >= 4 && payload.readUInt32BE(0) === 0x28b52ffd) {
+        if (!_fzstd) return null;
+        plain = Buffer.from(_fzstd.decompress(new Uint8Array(payload)));
+      } else if (payload[0] === 0x78) plain = _zlib.inflateSync(payload);
+      else plain = _zlib.inflateRawSync(payload);
+    } else plain = raw.subarray(8);
+    const values = {};
+    let o = 0;
+    const varint = () => {
+      let v = 0;
+      let scale = 1;
+      for (;;) {
+        if (o >= plain.length) throw new Error('truncated');
+        const b = plain[o++];
+        v += (b & 0x7f) * scale;
+        if (!(b & 0x80)) return v;
+        scale *= 128;
+      }
+    };
+    while (o < plain.length && !(values[1] && values[2])) {
+      const tag = varint();
+      const wire = tag % 8;
+      if (wire === 0) varint();
+      else if (wire === 1) o += 8;
+      else if (wire === 5) o += 4;
+      else if (wire === 2) {
+        const len = varint();
+        if (o + len > plain.length) return null;
+        values[Math.floor(tag / 8)] = plain.toString('utf8', o, o + len);
+        o += len;
+      } else return null;
+    }
+    return values[1] && values[2] ? { dir: values[1], name: values[2] } : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Every distinct media file the Media Pool refers to, in all bins, and how many entries are unreadable. */
+async function listPoolMedia(zip) {
+  const media = new Map();
+  let unreadable = 0;
+  for (const name of Object.keys(zip.files)) {
+    if (!/(^|\/)MpFolder\.xml$/.test(name)) continue;
+    const xml = await zip.file(name).async('string');
+    for (const m of xml.matchAll(/<Clip>([0-9a-fA-F]+)<\/Clip>/g)) {
+      const id = readClipIdentity(m[1]);
+      if (id) media.set(`${id.dir}/${id.name}`, id);
+      else unreadable += 1;
+    }
+  }
+  return { media: [...media.values()], unreadable };
+}
+
+function refuseOthers(action, others, unreadable, why) {
+  const named = others.slice(0, 5).map((o) => `${o.dir}/${o.name}`).join(', ');
+  const more = others.length > 5 ? ` and ${others.length - 5} more` : '';
+  const unread = unreadable ? ` ${unreadable} media entr${unreadable === 1 ? 'y' : 'ies'} could not be read.` : '';
+  throw new Error(
+    `${action} refused: ${why}${named ? ` Affected: ${named}${more}.` : ''}${unread} Nothing was written. `
+    + 'Relink these clips in Resolve instead (media_pool safe_relink, or Relink Selected Clips in the Media Pool).',
+  );
+}
+
+/**
+ * The relink below replaces a folder or file name wherever it appears, so any other clip that shares
+ * one is moved too. Refuse rather than point a clip the caller did not name at the wrong file.
+ */
+async function assertRelinkTouchesOnlyNamed(zip, mappings) {
+  const { media, unreadable } = await listPoolMedia(zip);
+  for (const m of mappings) {
+    const dir = nodePath.dirname(m.from);
+    const name = nodePath.basename(m.from);
+    const others = media.filter((o) => (o.dir === dir || o.name === name) && !(o.dir === dir && o.name === name));
+    if (others.length || (unreadable && media.length + unreadable > 1)) {
+      refuseOthers('relinkMedia', others, unreadable,
+        `other clips share the folder or file name of ${m.from}, and they would be moved too.`);
+    }
+  }
+}
+
+/** repointClipBlobsInXml rewrites every identity in the pool, so it is only correct for a one-file project. */
+async function assertRepointHasOneMedia(zip, mappings) {
+  const { media, unreadable } = await listPoolMedia(zip);
+  const others = media.filter((o) => !mappings.some((m) => nodePath.basename(m.from) === o.name));
+  if (mappings.length > 1 || media.length > 1 || others.length || (unreadable && media.length + unreadable > 1)) {
+    refuseOthers('repointMedia', others.length ? others : media, unreadable,
+      'it only supports a project with a single media file, because it rewrites the identity of every clip.');
+  }
+}
+
+/**
  * Relink one or more media files to new paths across a .drp, offline.
  *
  * @param {Buffer|string} drpInput
@@ -89,6 +195,8 @@ async function relinkMedia(drpInput, opts = {}) {
 
   const buf = Buffer.isBuffer(drpInput) ? drpInput : await fs.promises.readFile(drpInput);
   const zip = await JSZip.loadAsync(buf);
+
+  await assertRelinkTouchesOnlyNamed(zip, mappings);
 
   const report = mappings.map((m) => ({ from: m.from, to: m.to, blobsEdited: 0, textRefs: 0 }));
 
@@ -189,13 +297,9 @@ function patchSpecBlobs(mpXml, toName, fromSpec, toSpec) {
  *   fromSpec/toSpec: { width, height, frameCount, fps } — fromSpec = the entry's CURRENT specs
  *   (what to find), toSpec = the target file's specs (e.g. from ffprobe). Same codec family.
  * @param {string} [opts.from] @param {string} [opts.to] @param {object} [opts.fromSpec] @param {object} [opts.toSpec]
+ * @param {boolean} [opts.ownTemplate] - internal: the input is our own one-clip template, so skip the single-file check.
  * @returns {Promise<{buffer:Buffer, relinked:Array, specPatched:Array<{to:string,patched:boolean}>}>}
  */
-let _fzstd = null;
-try { _fzstd = require('fzstd'); } catch (e) { /* optional; zstd Clip blobs need it */ }
-const _zlib = require('node:zlib');
-const _crypto = require('node:crypto');
-const _fs = require('node:fs');
 
 /**
  * Rewrite the media-identity <Clip> blobs in MpFolder.xml for a repoint.
@@ -304,8 +408,12 @@ async function repointMedia(drpInput, opts = {}) {
     || (opts.from && opts.to ? [{ from: opts.from, to: opts.to, fromSpec: opts.fromSpec, toSpec: opts.toSpec }] : []);
   if (mappings.length === 0) throw new TypeError('repointMedia: provide { from, to, fromSpec, toSpec } or { mappings }');
 
+  const input = Buffer.isBuffer(drpInput) ? drpInput : await fs.promises.readFile(drpInput);
+  // Our bundled one-clip template names a different file in its identity than in its timeline.
+  if (!opts.ownTemplate) await assertRepointHasOneMedia(await JSZip.loadAsync(input), mappings);
+
   // 1) relink the path (handles plain text + Clip-blob path with varint framing).
-  const relinked = await relinkMedia(drpInput, { mappings: mappings.map((m) => ({ from: m.from, to: m.to })) });
+  const relinked = await relinkMedia(input, { mappings: mappings.map((m) => ({ from: m.from, to: m.to })) });
 
   // 2) patch the cached specs per entry.
   const zip = await JSZip.loadAsync(relinked.buffer);

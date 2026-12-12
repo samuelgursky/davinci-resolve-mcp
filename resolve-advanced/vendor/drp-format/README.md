@@ -70,8 +70,8 @@ and `.../resolve-authoring-completion.md`.
 **Media (conform / relink)**
 | Action | What it does |
 |---|---|
-| `relink_media` | repoint media paths in the Media Pool blobs + plain text (`mappings:[{from,to}]`) |
-| `repoint_media` | relink **+ fix cached specs** (res/frames/fps) for a differently-formatted file (`{from,to,fromSpec,toSpec}`) |
+| `relink_media` | repoint media paths in the Media Pool blobs + plain text (`mappings:[{from,to}]`). Refused when another clip shares the folder or file name |
+| `repoint_media` | relink **+ fix cached specs** (res/frames/fps) for a differently-formatted file (`{from,to,fromSpec,toSpec}`). Only for a project with one media file |
 
 **Grades + analysis (server/local)**
 | Action | What it does |

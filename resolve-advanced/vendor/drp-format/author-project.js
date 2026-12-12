@@ -122,7 +122,7 @@ async function addMediaClip(opts = {}) {
   if (!fromPath) throw new Error('addMediaClip: could not read template media path');
 
   let { buffer } = await repointMedia(tmpl, {
-    from: fromPath, to: mediaFile, fromSpec: templateFor(templateVersion).mediaSpec, toSpec: spec,
+    from: fromPath, to: mediaFile, fromSpec: templateFor(templateVersion).mediaSpec, toSpec: spec, ownTemplate: true,
   });
 
   // Rename the timeline (lives in the Media Pool).

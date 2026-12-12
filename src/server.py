@@ -15001,7 +15001,11 @@ async def _publish_clip_metadata_from_analysis(
             capabilities=caps,
         )
         if not manifest.get("success"):
-            return {"success": False, "manifest": manifest, "plan": plan}
+            failed = {"success": False, "manifest": manifest, "plan": plan}
+            for key in ("status", "error"):
+                if manifest.get(key):
+                    failed[key] = manifest[key]
+            return failed
         if manifest.get("vision_pending"):
             return {
                 "success": True,

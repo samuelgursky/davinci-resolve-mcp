@@ -108,8 +108,8 @@ const S = {
   trim_clip_head: z.object({ ...io, track: z.number().int().positive(), frames: z.number().int().positive(), ripple: z.boolean().optional(), ...sel }),
   split_clip: z.object({ ...io, track: z.number().int().positive(), at: z.number().int(), timelineUuid: sel.timelineUuid, trackType: sel.trackType }),
   ripple_timeline: z.object({ ...io, at: z.number().int(), delta: z.number().int(), timelineUuid: sel.timelineUuid }),
-  relink_media: z.object({ ...io, mappings: z.array(z.object({ from: z.string(), to: z.string() })) }),
-  repoint_media: z.object({ ...io, mappings: z.array(z.object({}).passthrough()).describe('[{from,to,fromSpec,toSpec}] spec={width,height,frameCount,fps}') }),
+  relink_media: z.object({ ...io, mappings: z.array(z.object({ from: z.string(), to: z.string() })).describe('[{from,to}] absolute paths. Refused when another clip shares the folder or file name') }),
+  repoint_media: z.object({ ...io, mappings: z.array(z.object({}).passthrough()).describe('[{from,to,fromSpec,toSpec}] spec={width,height,frameCount,fps}. Refused unless the project has a single media file') }),
   inject_grades: z.object({ ...io, grades: z.array(z.object({}).passthrough()).describe('[{ clipId|resolveId, drxContent }]') }),
   extract_node_graphs: z.object({ drpPath: io.drpPath, includeBodyHex: z.boolean().optional() }),
   list_nested: z.object({
