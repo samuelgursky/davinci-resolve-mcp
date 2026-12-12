@@ -218,14 +218,14 @@ def build_blocks(
 
 
 def _timestamp(seconds: float, *, comma: bool) -> str:
-    seconds = max(0.0, float(seconds))
-    hours, rest = divmod(seconds, 3600.0)
-    minutes, secs = divmod(rest, 60.0)
-    millis = int(round((secs - int(secs)) * 1000))
-    if millis == 1000:  # rounding carried into the next second
-        secs, millis = int(secs) + 1, 0
+    # Round to whole milliseconds first so a carry (59.9996 s -> 60.000 s) lands in
+    # the minute and hour fields instead of printing "00:00:60,000".
+    total_ms = int(round(max(0.0, float(seconds)) * 1000))
+    hours, rest = divmod(total_ms, 3_600_000)
+    minutes, rest = divmod(rest, 60_000)
+    secs, millis = divmod(rest, 1000)
     sep = "," if comma else "."
-    return f"{int(hours):02d}:{int(minutes):02d}:{int(secs):02d}{sep}{millis:03d}"
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{millis:03d}"
 
 
 def to_srt(blocks: Sequence[Dict[str, Any]]) -> str:

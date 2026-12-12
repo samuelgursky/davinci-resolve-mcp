@@ -179,6 +179,13 @@ class SerialisationTests(unittest.TestCase):
     def test_timestamp_rounding_does_not_emit_1000_millis(self) -> None:
         self.assertEqual(captions._timestamp(1.9999, comma=True), "00:00:02,000")
 
+    def test_rounding_carries_into_the_minute_and_hour_fields(self) -> None:
+        # 59.9996 s rounds to 60.000 s, which is 00:01:00 and never "00:00:60".
+        self.assertEqual(captions._timestamp(59.9996, comma=True), "00:01:00,000")
+        self.assertEqual(captions._timestamp(59.9996, comma=False), "00:01:00.000")
+        self.assertEqual(captions._timestamp(3599.9996, comma=True), "01:00:00,000")
+        self.assertEqual(captions._timestamp(59.9994, comma=True), "00:00:59,999")
+
     def test_negative_time_clamps_to_zero(self) -> None:
         self.assertEqual(captions._timestamp(-5.0, comma=True), "00:00:00,000")
 
