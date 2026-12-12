@@ -62,10 +62,13 @@ def _fmt_seconds(value: Any) -> str:
         total = float(value)
     except (TypeError, ValueError):
         return "?"
-    if total < 60:
-        return f"{total:.1f}s"
-    minutes, seconds = divmod(total, 60)
-    return f"{int(minutes)}m {seconds:04.1f}s"
+    # Work in whole tenths so a value that rounds up to a minute reads "1m 00.0s",
+    # not "60.0s" or "1m 60.0s".
+    tenths = round(total * 10)
+    if tenths < 600:
+        return f"{tenths / 10:.1f}s"
+    minutes, rest = divmod(tenths, 600)
+    return f"{minutes}m {rest / 10:04.1f}s"
 
 
 def _fmt_tc(frame: Any, fps: float) -> str:
