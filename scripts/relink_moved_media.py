@@ -42,7 +42,9 @@ from typing import Any, Dict, List
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import resolve_runtime as rr  # noqa: E402
-from src.utils.project_cleanup import delete_project_safely, save_project_if_safe  # noqa: E402
+from src.utils.disposable_project import (  # noqa: E402
+    DisposableProject, make_disposable_dir, remove_disposable_dir,
+)
 
 FIXTURE = Path.home() / "Movies" / "resolve_roundtrip_fixture"
 STAGE_FROM = Path.home() / "Movies" / "relink_origin"
@@ -82,9 +84,10 @@ def connect(timeout: float = 420.0) -> Any:
 
 def stage() -> List[Path]:
     """Fresh copies in their own directory, so the fixture is never moved."""
+    # Both are refused when a folder of that name exists and this script did not make it.
     for path in (STAGE_FROM, STAGE_TO):
-        shutil.rmtree(path, ignore_errors=True)
-    STAGE_FROM.mkdir(parents=True, exist_ok=True)
+        make_disposable_dir(path)
+    remove_disposable_dir(STAGE_TO)   # the media is moved there later
     out = []
     for index in (1, 2):
         source = FIXTURE / f"rt_source_{index}.mov"
@@ -130,15 +133,12 @@ def run(mode: str, out_path: Path) -> int:
     if resolve is None:
         print("REFUSE: no healthy Resolve.", file=sys.stderr)
         return 2
-    pm = resolve.GetProjectManager()
-    save_project_if_safe(pm)
-    incumbent = pm.GetCurrentProject()
-    incumbent_name = incumbent.GetName() if incumbent else None
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    build_name, import_name = f"RELINK_SRC_{stamp}", f"RELINK_DST_{stamp}"
+    build = DisposableProject(resolve, "RELINK_SRC")
+    target = DisposableProject(resolve, "RELINK_DST")
     exports = Path.home() / "Movies" / f"relink_exports_{stamp}"
-    exports.mkdir(parents=True, exist_ok=True)
+    make_disposable_dir(exports)
     report: Dict[str, Any] = {"metadata": {
         "mode": mode, "headless": observed["headless"],
         "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -147,9 +147,7 @@ def run(mode: str, out_path: Path) -> int:
     try:
         # ── build the cut from STAGE_FROM ────────────────────────────────────
         media = stage()
-        pm.CreateProject(build_name)
-        pm.LoadProject(build_name)
-        project = pm.GetCurrentProject()
+        project = build.start()
         pool = project.GetMediaPool()
         clips = resolve.GetMediaStorage().AddItemListToMediaPool([str(p) for p in media]) or []
         if len(clips) < 2:
@@ -179,15 +177,14 @@ def run(mode: str, out_path: Path) -> int:
             report["formats"][label] = {"exported": bool(ok), "import_path": str(import_path)}
 
         # ── move the media, and close the project that still references it ───
-        pm.SaveProject()
-        pm.CloseProject(pm.GetCurrentProject())
+        closed = build.close()
+        if not closed["success"]:
+            raise RuntimeError(f"the build project did not close: {closed}")
         shutil.move(str(STAGE_FROM), str(STAGE_TO))
         print(f"moved media: {STAGE_FROM} -> {STAGE_TO}", flush=True)
 
         # ── import each cut into a fresh project, pointed at the NEW path ────
-        pm.CreateProject(import_name)
-        pm.LoadProject(import_name)
-        project = pm.GetCurrentProject()
+        project = target.start()
         pool = project.GetMediaPool()
         for label, *_ in FORMATS:
             entry = report["formats"][label]
@@ -233,18 +230,9 @@ def run(mode: str, out_path: Path) -> int:
             except Exception:
                 pass
     finally:
-        try:
-            pm.SaveProject()
-            pm.CloseProject(pm.GetCurrentProject())
-            if incumbent_name:
-                pm.LoadProject(incumbent_name)
-            for name in (build_name, import_name):
-                delete_project_safely(pm, name, switch_to=incumbent_name)
-        except Exception as exc:
-            report["teardown_error"] = repr(exc)
-        shutil.rmtree(STAGE_TO, ignore_errors=True)
-        shutil.rmtree(STAGE_FROM, ignore_errors=True)
-        shutil.rmtree(exports, ignore_errors=True)
+        report["teardown"] = [target.close(), build.close()]
+        for path in (STAGE_TO, STAGE_FROM, exports):
+            remove_disposable_dir(path)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")

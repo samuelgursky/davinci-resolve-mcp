@@ -72,6 +72,7 @@ def main():
     from src.granular import media_pool as gmp
     from src.granular import timeline as gtl
     from src.granular import project as gprj
+    from src.utils.disposable_project import DisposableProject
 
     print("=" * 70)
     print("v2.3.3 live validation harness")
@@ -84,11 +85,9 @@ def main():
     print(f"Connected to Resolve {'.'.join(str(x) for x in r.GetVersion()[:4])}")
 
     pm = r.GetProjectManager()
-    project_name = f"v233_validation_{int(time.time())}"
-    if not pm.CreateProject(project_name):
-        print(f"FATAL: failed to create disposable project '{project_name}'")
-        return 2
-    print(f"Created disposable project: {project_name}")
+    scratch = DisposableProject(r, "v233_validation")
+    scratch.start()
+    print(f"Created disposable project: {scratch.name}")
 
     work_dir = tempfile.mkdtemp(prefix="v233_validation_")
     print(f"Synthetic media in: {work_dir}")
@@ -259,16 +258,7 @@ def main():
         return 0 if passed == total else 1
 
     finally:
-        # Cleanup: switch to a different project, then delete the disposable
-        try:
-            projects = pm.GetProjectListInCurrentFolder() or []
-            other = next((p for p in projects if p != project_name), None)
-            if other:
-                pm.LoadProject(other)
-            pm.DeleteProject(project_name)
-            print(f"Cleaned up disposable project: {project_name}")
-        except Exception as exc:
-            print(f"WARN: cleanup failed (delete '{project_name}' manually): {exc}")
+        print(f"cleanup: {scratch.close()}")
         # Cleanup temp media
         try:
             import shutil

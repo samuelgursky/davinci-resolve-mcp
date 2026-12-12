@@ -73,23 +73,9 @@ def main() -> int:
     print("Resolve", resolve.GetVersionString())
     pm = resolve.GetProjectManager()
     start = pm.GetCurrentProject()
-    start_name = start.GetName() if start else None
     if start and start.IsRenderingInProgress():
         print("CANNOT RUN: a render is in progress")
         return 2
-    # A never-saved Untitled project cannot be saved or loaded again; leaving it is safe only when empty.
-    if start and start_name == "Untitled Project":
-        root = start.GetMediaPool().GetRootFolder()
-        if start.GetTimelineCount() or root.GetClipList() or root.GetSubFolderList():
-            print("CANNOT RUN: the open Untitled Project has content and was never saved")
-            return 2
-        start = start_name = None
-    if start:
-        saved = server.project_manager("save")
-        if not saved.get("success"):
-            print("CANNOT RUN: the open project did not save:", saved)
-            return 2
-
     tmp = tempfile.TemporaryDirectory(prefix="drx_merge_")
     work = Path(tmp.name)
     media = work / "synthetic.mov"
@@ -97,10 +83,14 @@ def main() -> int:
                     "-c:v", "prores_ks", "-pix_fmt", "yuv422p10le", str(media)],
                    check=True, stdin=subprocess.DEVNULL, timeout=120)
 
-    name = f"_mcp_drx_merge_{int(time.time())}"
-    proj = pm.CreateProject(name)
-    if not proj:
-        print("CANNOT RUN: CreateProject failed")
+    from src.utils.disposable_project import DisposableProject, DisposableProjectRefused
+
+    scratch = DisposableProject(resolve, "_mcp_drx_merge")
+    try:
+        proj = scratch.start()
+    except DisposableProjectRefused as exc:
+        print("CANNOT RUN:", exc)
+        tmp.cleanup()
         return 2
     failures = []
 
@@ -187,13 +177,10 @@ def main() -> int:
         check("harness", False, f"{type(exc).__name__}: {exc}")
     finally:
         resolve.OpenPage("edit")
-        pm.SaveProject()
-        if start_name:  # DeleteProject refuses the current project
-            loaded = pm.LoadProject(start_name)
-            print("loaded again:", start_name, bool(loaded))
-        else:
-            pm.CloseProject(proj)
-        print("deleted disposable project:", bool(pm.DeleteProject(name)))
+        closed = scratch.close()
+        print("deleted disposable project:", closed)
+        if not closed["success"]:
+            failures.append("clean-up")
         tmp.cleanup()
 
     print(f"\n{len(failures)} failure(s)" + (": " + "; ".join(failures) if failures else ""))

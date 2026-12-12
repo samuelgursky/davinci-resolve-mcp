@@ -212,17 +212,14 @@ def run(server, keep_open: bool) -> int:
     if not resolve:
         raise AssertionError("could not connect to Resolve")
     print(f"Connected to {resolve.GetProductName()} {resolve.GetVersionString()}")
-    pm = resolve.GetProjectManager()
-    current = pm.GetCurrentProject()
-    previous_project = current.GetName() if current else None
 
     work_dir = Path(tempfile.mkdtemp(prefix="fusion_valuewrite_"))
     media = _make_media(work_dir)
-    project_name = f"_mcp_fusion_valuewrite_{int(time.time())}"
-    if not pm.CreateProject(project_name):
-        raise AssertionError(f"CreateProject failed: {project_name}")
-    project = pm.GetCurrentProject()
-    print(f"Created disposable project: {project_name}")
+    from src.utils.disposable_project import DisposableProject
+
+    scratch = DisposableProject(resolve, "_mcp_fusion_valuewrite")
+    project = scratch.start()
+    print(f"Created disposable project: {scratch.name}")
 
     failures = []
     measurements = {}
@@ -484,14 +481,7 @@ def run(server, keep_open: bool) -> int:
               f"({measurements})")
         return 0
     finally:
-        if not keep_open:
-            try:
-                if previous_project:
-                    pm.LoadProject(previous_project)
-                pm.DeleteProject(project_name)
-                print(f"Deleted disposable project: {project_name}")
-            except Exception as exc:
-                print(f"cleanup warning: {exc}", file=sys.stderr)
+        print(f"cleanup: {scratch.close(keep=keep_open)}")
 
 
 def main() -> int:

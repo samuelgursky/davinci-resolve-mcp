@@ -53,7 +53,7 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import resolve_runtime as rr  # noqa: E402
-from src.utils.project_cleanup import delete_project_safely, save_project_if_safe  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 
 #: Stable, outside any per-run temp dir, so both modes import byte-identical
 #: media from the same absolute paths. A path that differs between modes would
@@ -167,20 +167,14 @@ class RoundTrip:
         self.resolve = resolve
         self.pm = resolve.GetProjectManager()
         self.work = work
-        self.project_name = f"ROUNDTRIP_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        self.scratch = DisposableProject(resolve, "ROUNDTRIP")
+        self.project_name = self.scratch.name
         self.project: Any = None
         self.pool: Any = None
         self.reference: Any = None
-        self.incumbent: Optional[str] = None
 
     def setup(self) -> Dict[str, Any]:
-        incumbent = self.pm.GetCurrentProject()
-        self.incumbent = incumbent.GetName() if incumbent else None
-        save_project_if_safe(self.pm)
-        if not self.pm.CreateProject(self.project_name):
-            raise RuntimeError("could not create the round-trip project")
-        self.pm.LoadProject(self.project_name)
-        self.project = self.pm.GetCurrentProject()
+        self.project = self.scratch.start()
         self.pool = self.project.GetMediaPool()
 
         media = build_media()
@@ -287,16 +281,7 @@ class RoundTrip:
         return result
 
     def teardown(self) -> Dict[str, Any]:
-        notes: Dict[str, Any] = {}
-        try:
-            save_project_if_safe(self.pm)
-            notes["closed"] = bool(self.pm.CloseProject(self.pm.GetCurrentProject()))
-            if self.incumbent and self.incumbent != self.project_name:
-                notes["restored"] = bool(self.pm.LoadProject(self.incumbent))
-            notes["deleted"] = delete_project_safely(
-                self.pm, self.project_name, switch_to=self.incumbent)["success"]
-        except Exception as exc:
-            notes["error"] = repr(exc)
+        notes = self.scratch.close()
         return notes
 
 

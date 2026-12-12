@@ -40,7 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import bridge_differential as bd  # noqa: E402
 from src.utils import headless_differential as hd  # noqa: E402
-from src.utils.project_cleanup import save_project_if_safe  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 
 PAGES = ("media", "cut", "edit", "fusion", "color", "fairlight", "deliver")
 
@@ -120,39 +120,23 @@ class Fixture:
     def __init__(self, resolve: Any, work_dir: Path, stamp: str) -> None:
         self.resolve = resolve
         self.work_dir = work_dir
-        self.name = f"HEADLESS_PROBE_{stamp}"
+        self.scratch = DisposableProject(resolve, f"HEADLESS_PROBE_{stamp}")
+        self.name = self.scratch.name
         self.pm = wait_for_project_manager(resolve)
         self.project: Any = None
         self.timeline: Any = None
         self.item: Any = None
         self.clip: Any = None
-        self.incumbent: Optional[str] = None
 
     def build(self) -> Dict[str, Any]:
         notes: Dict[str, Any] = {}
-        # Loading the scratch project closes whatever is open, and closing an
-        # unsaved project in the GUI raises a modal that no script can dismiss —
-        # which wedges the run *and* the application. Saving first is not
-        # politeness, it is the only way this harness can be safe to point at a
-        # live session.
-        incumbent = self.pm.GetCurrentProject()
-        if incumbent is not None:
-            # SaveProject lives on ProjectManager, not Project — one of the
-            # "methods live on objects you wouldn't expect" cases the api_truth
-            # ledger exists for.
-            self.incumbent = incumbent.GetName()
-            notes["incumbent_name"] = self.incumbent
-            notes["saved_incumbent"] = save_project_if_safe(self.pm)
-        self.project = self.pm.CreateProject(self.name)
-        notes["created_project"] = bool(self.project)
-        if not self.project:
-            raise RuntimeError(f"could not create scratch project {self.name}")
-        # CreateProject does not load what it created — verified previously, and
-        # every import after it would otherwise land in whatever project was
-        # already open. That is a destructive harness bug, not a probe result.
-        self.pm.LoadProject(self.name)
-        self.project = self.pm.GetCurrentProject()
-        notes["loaded_project"] = self.project.GetName() == self.name
+        # start() saves the incumbent first, because switching away from an unsaved project
+        # in the GUI raises a modal no script can dismiss. It also makes the new project
+        # current, so nothing below can land in whatever was open.
+        self.project = self.scratch.start()
+        notes["incumbent_name"] = self.scratch.incumbent
+        notes["created_project"] = True
+        notes["loaded_project"] = True
 
         media_path = make_media(self.work_dir)
         pool = self.project.GetMediaPool()
@@ -173,36 +157,8 @@ class Fixture:
         return notes
 
     def teardown(self) -> Dict[str, Any]:
-        """Hand the session back on a *named* project, never on the fallback.
-
-        Closing the scratch project drops Resolve onto a fresh, never-saved
-        `Untitled Project`. That project cannot be saved — `SaveProject()`
-        returns False for it — so the next close or switch raises a modal the
-        user has to dismiss by hand. This harness did that to a live GUI session:
-        it finished cleanly and left the application prompting.
-
-        Loading the incumbent *first* closes the scratch project (just saved, so
-        silent) and never rests on the fallback at all. Delete afterwards, when
-        nothing is holding it.
-        """
-        notes: Dict[str, Any] = {}
-        try:
-            save_project_if_safe(self.pm)
-            # CloseProject first: it releases the session lock, and switching
-            # away with LoadProject does not — measured, DeleteProject then
-            # returns False no matter how often it is retried.
-            notes["closed"] = bool(self.pm.CloseProject(self.project))
-            # Then land on a named project, so the session is not left on the
-            # unsaveable `Untitled Project` fallback.
-            if self.incumbent and self.incumbent != self.name:
-                notes["restored_incumbent"] = bool(self.pm.LoadProject(self.incumbent))
-        except Exception as exc:
-            notes["close_error"] = repr(exc)
-        try:
-            notes["deleted"] = bool(self.pm.DeleteProject(self.name))
-        except Exception as exc:
-            notes["delete_error"] = repr(exc)
-        return notes
+        """Delete the scratch project and reopen the user's, never the unsaveable fallback."""
+        return self.scratch.close()
 
 
 # ── scenarios ────────────────────────────────────────────────────────────────

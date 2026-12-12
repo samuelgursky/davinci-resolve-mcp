@@ -39,7 +39,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -50,7 +49,9 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import resolve_runtime as rr  # noqa: E402
-from src.utils.project_cleanup import delete_project_safely, save_project_if_safe  # noqa: E402
+from src.utils.disposable_project import (  # noqa: E402
+    DisposableProject, make_disposable_dir, remove_disposable_dir,
+)
 from src.utils.lut_paths import ensure_lut_in_master  # noqa: E402
 
 WORK = Path.home() / "Movies" / "pixel_equality"
@@ -223,19 +224,13 @@ class PixelRun:
     def __init__(self, resolve: Any) -> None:
         self.resolve = resolve
         self.pm = resolve.GetProjectManager()
-        self.name = f"PIXEQ_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        self.scratch = DisposableProject(resolve, "PIXEQ")
+        self.name = self.scratch.name
         self.project = self.pool = None
-        self.incumbent: Optional[str] = None
         self.renders = WORK / "renders"
 
     def setup(self) -> Dict[str, Any]:
-        incumbent = self.pm.GetCurrentProject()
-        self.incumbent = incumbent.GetName() if incumbent else None
-        save_project_if_safe(self.pm)
-        if not self.pm.CreateProject(self.name):
-            raise RuntimeError("could not create project")
-        self.pm.LoadProject(self.name)
-        self.project = self.pm.GetCurrentProject()
+        self.project = self.scratch.start()
         self.pool = self.project.GetMediaPool()
         build_assets()
         clips = self.resolve.GetMediaStorage().AddItemListToMediaPool([str(MEDIA)]) or []
@@ -247,8 +242,7 @@ class PixelRun:
         if RENDER_CODEC not in codecs.values():
             raise RuntimeError(f"{RENDER_CODEC} not offered for {RENDER_FORMAT}")
         self.project.SetCurrentRenderFormatAndCodec(RENDER_FORMAT, RENDER_CODEC)
-        shutil.rmtree(self.renders, ignore_errors=True)
-        self.renders.mkdir(parents=True, exist_ok=True)
+        make_disposable_dir(self.renders)
         return {"project": self.name, "frames": self.frames, "media": str(MEDIA)}
 
     def render_effect(self, label: str, apply_effect) -> Dict[str, Any]:
@@ -283,17 +277,8 @@ class PixelRun:
                 "frame_hashes": hashes}
 
     def teardown(self) -> Dict[str, Any]:
-        notes: Dict[str, Any] = {}
-        try:
-            save_project_if_safe(self.pm)
-            notes["closed"] = bool(self.pm.CloseProject(self.pm.GetCurrentProject()))
-            if self.incumbent and self.incumbent != self.name:
-                notes["restored"] = bool(self.pm.LoadProject(self.incumbent))
-            notes["deleted"] = delete_project_safely(self.pm, self.name,
-                                                     switch_to=self.incumbent)["success"]
-        except Exception as exc:
-            notes["error"] = repr(exc)
-        shutil.rmtree(self.renders, ignore_errors=True)
+        notes = self.scratch.close()
+        remove_disposable_dir(self.renders)
         return notes
 
 

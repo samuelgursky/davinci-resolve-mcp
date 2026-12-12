@@ -105,7 +105,7 @@ def main():
         return 0
 
     import DaVinciResolveScript as dvr
-    from src.utils.project_cleanup import delete_project_safely
+    from src.utils.disposable_project import DisposableProject, DisposableProjectRefused
 
     resolve = dvr.scriptapp("Resolve")
     if not resolve:
@@ -124,14 +124,12 @@ def main():
         print(f"CANNOT RUN: this harness authors Resolve 21 projects and Resolve {version} "
               "cannot import them. Run it against a Resolve 21.x host. Nothing was changed.")
         return 2
-    pm = resolve.GetProjectManager()
-    original = pm.GetCurrentProject()
-    original_name = original.GetName() if original else None
 
     tmp = tempfile.mkdtemp(prefix="drp_roundtrip_")
     stills = os.path.join(tmp, "stills")
     os.makedirs(stills, exist_ok=True)
-    imported = []
+    scratch = None
+    leftover = []
     try:
         media = gen_media(tmp)
         spec = '{width:640,height:360,frameCount:144,fps:24}'
@@ -174,25 +172,14 @@ def main():
             print(f"\n--- {name}")
             author(js, tmp)
             drp_path = os.path.join(tmp, "out.drp")
-            # DeleteProject is documented-flaky, so a previous run can leave the
-            # name taken and ImportProject then fails with a bare False. Never
-            # collide: try the clean name, and fall back to a run-unique one.
-            # Also step off the current project first — project operations are
-            # blocked while certain projects are current (see the CreateProject
-            # api_truth entry).
-            existing = pm.GetProjectListInCurrentFolder() or []
-            proj_name = f"ZZ_RT_{name}"
-            if proj_name in existing:
-                if original_name and original_name != proj_name:
-                    pm.LoadProject(original_name)
-                pm.DeleteProject(proj_name)
-                if proj_name in (pm.GetProjectListInCurrentFolder() or []):
-                    proj_name = f"ZZ_RT_{name}_{os.getpid()}"
-            if not pm.ImportProject(drp_path, proj_name):
+            # One project per case, deleted before the next one is imported.
+            scratch = DisposableProject(resolve, f"ZZ_RT_{name}", import_from=drp_path)
+            try:
+                proj = scratch.start()
+            except DisposableProjectRefused as exc:
+                print(f"    not imported: {exc}")
                 check(name, "ImportProject", False, True)
                 continue
-            imported.append(proj_name)
-            proj = pm.LoadProject(proj_name)
             tl = proj.GetTimelineByIndex(1)
             proj.SetCurrentTimeline(tl)
             tl = proj.GetCurrentTimeline()
@@ -224,6 +211,10 @@ def main():
                 check(name, "renders something on screen", visible, True,
                       known_broken=mode.endswith("known_broken"))
 
+            closed = scratch.close()
+            if not closed["success"]:
+                leftover.append(closed["leftover"])
+
         print("\n" + "=" * 70)
         print(json.dumps(results, indent=2))
         print("=" * 70)
@@ -239,22 +230,10 @@ def main():
               f"{len(bad)} need attention — on {version}")
         return 1 if bad else 0
     finally:
-        # Step off whatever we imported BEFORE deleting — DeleteProject cannot
-        # remove the current project, and silently leaving litter is how the
-        # next run collides on the name.
-        try:
-            if original_name:
-                pm.LoadProject(original_name)
-        except Exception:  # noqa: BLE001
-            pass
-        leftover = []
-        for n in imported:
-            try:
-                res = delete_project_safely(pm, n, switch_to=original_name, retries=3)
-                if not res.get("success"):
-                    leftover.append(n)
-            except Exception:  # noqa: BLE001
-                leftover.append(n)
+        if scratch is not None and scratch.created and scratch.name not in leftover:
+            closed = scratch.close()
+            if not closed["success"]:
+                leftover.append(closed["leftover"])
         if leftover:
             print(f"\nWARNING: could not delete {len(leftover)} disposable "
                   f"project(s): {leftover}. DeleteProject is flaky; remove them "

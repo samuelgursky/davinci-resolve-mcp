@@ -168,11 +168,15 @@ def start(timeout: float) -> int:
     return 0
 
 
-def stop(timeout: float, force: bool = False) -> int:
+def stop(timeout: float, force: bool = False, gui: bool = False) -> int:
     mode = rr.runtime_mode()
     if not mode["running"]:
         print("nothing to stop")
         return 0
+    if mode.get("headless") is not True and not gui:
+        print("REFUSE: the running Resolve has a UI, or its mode cannot be read. Someone may be "
+              "working in it. Rerun with --gui to stop it anyway.", file=sys.stderr)
+        return 8
     resolve = _connect()
     if resolve is None:
         if not force:
@@ -281,6 +285,8 @@ def main() -> int:
     stop_p.add_argument("--force", action="store_true",
                         help="escalate to TERM/KILL when Resolve is running but not "
                              "answering, or survives Quit() (unclean shutdown)")
+    stop_p.add_argument("--gui", action="store_true",
+                        help="also stop a Resolve that has a UI (refused by default)")
     run = sub.add_parser("run")
     run.add_argument("argv", nargs=argparse.REMAINDER,
                      help="command to run; put it after a bare --")
@@ -293,7 +299,7 @@ def main() -> int:
     if args.command == "start":
         return start(args.timeout)
     if args.command == "stop":
-        return stop(args.timeout, force=getattr(args, "force", False))
+        return stop(args.timeout, force=args.force, gui=args.gui)
     argv = [a for a in args.argv if a != "--"]
     if not argv:
         print("run: nothing to run (put the command after `--`)", file=sys.stderr)

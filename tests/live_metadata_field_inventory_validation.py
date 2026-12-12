@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -135,20 +134,6 @@ def _write_synthetic_video(path: Path) -> None:
         str(path),
     ]
     subprocess.run(cmd, check=True)
-
-
-def _cleanup_project(server, project_name: str) -> Dict[str, Any]:
-    resolve = server.get_resolve()
-    if not resolve:
-        return {"success": False, "error": "Resolve unavailable during cleanup"}
-    pm = resolve.GetProjectManager()
-    project = pm.GetCurrentProject()
-    if project:
-        try:
-            pm.CloseProject(project)
-        except Exception:
-            pass
-    return {"success": bool(pm.DeleteProject(project_name))}
 
 
 def _read_csv_header(path: Path) -> List[str]:
@@ -269,7 +254,10 @@ def main() -> int:
     created_project = False
 
     try:
-        _require_success("project_manager.create", server.project_manager("create", {"name": project_name}))
+        from src.utils.disposable_project import DisposableProject
+
+        scratch = DisposableProject(server.get_resolve(), name=project_name)
+        scratch.start()
         created_project = True
 
         source = source_dir / "metadata_field_inventory_fixture.mp4"
@@ -363,16 +351,14 @@ def main() -> int:
         return 2
     finally:
         if created_project and not args.keep_open:
-            cleanup = _cleanup_project(server, project_name)
+            cleanup = scratch.close()
             print(f"Cleanup project: {cleanup!r}")
-        elif args.keep_open:
+        elif created_project:
+            scratch.close(keep=True)
             print(f"Kept disposable project open: {project_name}")
-        if not args.output_dir:
-            shutil.rmtree(work_dir, ignore_errors=True)
-            print(f"Removed synthetic media/report directory: {work_dir}")
-        else:
-            shutil.rmtree(source_dir, ignore_errors=True)
-            print(f"Removed synthetic source directory: {source_dir}")
+        # A report asked for with --output-dir is elsewhere, so this only removes our own files.
+        shutil.rmtree(work_dir, ignore_errors=True)
+        print(f"Removed synthetic media directory: {work_dir}")
 
 
 if __name__ == "__main__":

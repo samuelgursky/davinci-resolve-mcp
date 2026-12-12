@@ -58,7 +58,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.utils.project_cleanup import delete_project_safely, save_project_if_safe  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 
 PREFIX = "ZZ_r2104_"
 UNSAVED_PROJECT = "Untitled Project"
@@ -371,15 +371,12 @@ def selected_is(item, clip):
 
 def probe_project(resolve, pm, original_name, tmp, select_wait):
     print("\n== disposable project ==")
-    save_project_if_safe(pm)
-    scratch_name = f"{PREFIX}{int(time.time())}"
+    disposable = DisposableProject(resolve, PREFIX.rstrip("_"), media_location=tmp)
+    scratch_name = disposable.name
     try:
-        scratch = pm.CreateProject(scratch_name, tmp)
-    except TypeError:
-        scratch = None
-    scratch = scratch or pm.CreateProject(scratch_name)
-    if not scratch:
-        record("disposable project", "error", "CreateProject returned nothing")
+        scratch = disposable.start()
+    except Exception as exc:
+        record("disposable project", "error", f"not opened: {exc}")
         return None
     print(f"  created {scratch_name}")
     surface = None
@@ -438,14 +435,14 @@ def probe_project(resolve, pm, original_name, tmp, select_wait):
         record("disposable project", "error", f"raised {exc!r}")
         return surface
     finally:
-        result = delete_project_safely(pm, scratch_name, switch_to=original_name)
+        result = disposable.close()
         current = pm.GetCurrentProject()
         current_name = current.GetName() if current else None
         still_listed = scratch_name in project_names(pm)
         print(f"  open project now {current_name!r}; {scratch_name} deleted: {not still_listed}")
         if not result.get("success") or still_listed:
             record("disposable project cleanup", "error",
-                   f"{scratch_name} was not deleted: {result.get('detail')}")
+                   f"{scratch_name} was not deleted: {result.get('error')}")
         if current_name != original_name:
             record("disposable project cleanup", "error",
                    f"open project is {current_name!r}, expected {original_name!r}")

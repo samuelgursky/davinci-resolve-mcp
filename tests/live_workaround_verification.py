@@ -32,9 +32,8 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import DaVinciResolveScript as dvr  # noqa: E402
-from src.utils.project_cleanup import delete_project_safely  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 
-PROJECT_NAME = "ZZ_workaround_verify"
 results = []
 
 
@@ -275,31 +274,12 @@ def main():
         print("FATAL: cannot connect to Resolve")
         return 1
     print(f"Resolve: {resolve.GetVersionString()} / {resolve.GetProductName()}")
-    pm = resolve.GetProjectManager()
-    original = pm.GetCurrentProject()
-    original_name = original.GetName() if original else None
-    print(f"Original project: {original_name}")
+    scratch = DisposableProject(resolve, "ZZ_mcp_verify")
 
     tmp = tempfile.mkdtemp(prefix="resolve_workaround_")
     try:
         media = gen_media(tmp)
-        proj = pm.LoadProject(PROJECT_NAME) or pm.CreateProject(PROJECT_NAME)
-        if not proj:
-            # CreateProject returns None while certain projects are current —
-            # documented for a dirty Untitled project, but observed on a named
-            # one too (Studio 21.0.4.5). Switching to ANY clean project clears
-            # it. Do NOT use the ledger's CloseProject workaround here: that
-            # discards unsaved changes, which is unacceptable when the current
-            # project belongs to someone else's session.
-            for fallback in (pm.GetProjectListInCurrentFolder() or []):
-                if fallback.startswith("ZZ_") and fallback != PROJECT_NAME:
-                    if pm.LoadProject(fallback):
-                        print(f"unblocked CreateProject by loading {fallback!r}")
-                        break
-            proj = pm.LoadProject(PROJECT_NAME) or pm.CreateProject(PROJECT_NAME)
-        if not proj:
-            print("FATAL: could not load or create disposable project")
-            return 1
+        proj = scratch.start()
         mp = proj.GetMediaPool()
         clips = mp.ImportMedia(media) or []
         if len(clips) < 2:
@@ -320,16 +300,7 @@ def main():
               f"{resolve.GetVersionString()}")
         return 0
     finally:
-        try:
-            print("\ncleanup:", delete_project_safely(
-                pm, PROJECT_NAME, switch_to=original_name, retries=2))
-        except Exception as e:  # noqa: BLE001
-            print(f"cleanup delete error: {e}")
-        try:
-            if original_name:
-                pm.LoadProject(original_name)
-        except Exception as e:  # noqa: BLE001
-            print(f"restore error: {e}")
+        print(f"\ncleanup: {scratch.close()}")
         shutil.rmtree(tmp, ignore_errors=True)
 
 

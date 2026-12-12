@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.utils.disposable_project import DisposableProject
 from src.utils.timeline_kernel_probe import ProbeRecorder, render_markdown_report, utc_timestamp
 
 
@@ -84,6 +85,7 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
     folder_name = f"_mcp_project_folder_{timestamp}"
     layout_name = f"_mcp_layout_probe_{timestamp}"
     layout_import_name = f"_mcp_layout_import_{timestamp}"
+    scratch: Optional[DisposableProject] = None
     cleanup_projects: list[str] = []
     cleanup_layouts: list[str] = []
     delete_results: Dict[str, Any] = {}
@@ -124,9 +126,15 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
                 server.project_manager("safe_set_current_database", {"db_info": db_caps["current"]}),
             )
 
-        create_result = server.project_manager("safe_project_create", {"name": project_name})
-        _require_success("project_manager.safe_project_create", create_result)
-        cleanup_projects.append(project_name)
+        # The create tool is what this probe tests; DisposableProject checks around it.
+        create_result: Dict[str, Any] = {}
+
+        def create_with_tool(name: str) -> bool:
+            create_result.update(server.project_manager("safe_project_create", {"name": name}))
+            return create_result.get("success") is True
+
+        scratch = DisposableProject(server.get_resolve(), name=project_name, create=create_with_tool)
+        scratch.start()
         print(f"Created disposable project: {project_name}")
 
         _record_tool_result(recorder, "lifecycle", "safe_project_create", create_result)
@@ -338,8 +346,8 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
         _record_tool_result(recorder, "report", "project_boundary_report", server.project_manager("project_boundary_report"))
 
         if keep_open:
-            server.project_manager("save")
-            print(f"LEFT PROJECTS OPEN FOR INSPECTION: {cleanup_projects}")
+            scratch.close(keep=True)
+            print(f"LEFT PROJECTS OPEN FOR INSPECTION: {[project_name, *cleanup_projects]}")
             cleanup_projects = []
 
     finally:
@@ -350,6 +358,9 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
             for disposable_project in reversed(cleanup_projects):
                 delete_results[f"project:{disposable_project}"] = _delete_disposable_project(server, disposable_project)
                 print(f"Deleted disposable project {disposable_project}: {delete_results[f'project:{disposable_project}']}")
+            if scratch is not None:
+                delete_results[f"project:{project_name}"] = scratch.close()
+                print(f"Deleted disposable project {project_name}: {delete_results[f'project:{project_name}']}")
 
     metadata["cleanup"] = delete_results
     report = recorder.to_report(

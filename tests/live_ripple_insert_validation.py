@@ -139,24 +139,16 @@ def run(server, media_path: Path, keep_open: bool) -> int:
     resolve = server.get_resolve()
     if not resolve:
         raise AssertionError("could not connect to Resolve")
-    pm = resolve.GetProjectManager()
-    previous_project = None
-    current = pm.GetCurrentProject()
-    if current:
-        previous_project = current.GetName()
-        print(f"current project before run: {previous_project}")
+    from src.utils.disposable_project import DisposableProject
 
-    created = False
+    scratch = DisposableProject(resolve, name=project_name)
     failures = []
     fusion_results = {}
     try:
         version = _require("resolve_control.get_version", server.resolve_control("get_version"))
         print(f"Connected to {version['product']} {version['version_string']}")
 
-        if not pm.CreateProject(project_name):
-            raise AssertionError(f"CreateProject failed: {project_name}")
-        created = True
-        project = pm.GetCurrentProject()
+        project = scratch.start()
         print(f"Created disposable project: {project_name}")
         _require("open_page.edit", server.resolve_control("open_page", {"page": "edit"}))
 
@@ -296,21 +288,7 @@ def run(server, media_path: Path, keep_open: bool) -> int:
     finally:
         if fusion_results:
             print(f"fusion_results={fusion_results}")
-        if created and not keep_open:
-            try:
-                if previous_project:
-                    pm.LoadProject(previous_project)
-                pm.DeleteProject(project_name)
-                print(f"Deleted disposable project: {project_name}")
-            except Exception as exc:
-                print(f"cleanup warning: {exc}", file=sys.stderr)
-        elif previous_project and not keep_open:
-            try:
-                pm.LoadProject(previous_project)
-            except Exception as exc:
-                print(f"project restore warning: {exc}", file=sys.stderr)
-        if previous_project:
-            print(f"current project restored to: {previous_project}")
+        print(f"cleanup: {scratch.close(keep=keep_open)}")
 
 
 def main() -> int:

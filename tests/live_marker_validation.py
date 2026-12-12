@@ -96,7 +96,10 @@ def main() -> int:
         _require_success("resolve_control.get_version", version)
         print(f"Connected to {version['product']} {version['version_string']}")
 
-        _require_success("project_manager.create", server.project_manager("create", {"name": project_name}))
+        from src.utils.disposable_project import DisposableProject
+
+        scratch = DisposableProject(server.get_resolve(), name=project_name)
+        scratch.start()
         created_project = True
         print(f"Created disposable project: {project_name}")
 
@@ -367,7 +370,7 @@ def main() -> int:
 
         if args.keep_open:
             _require_success("resolve_control.open_page", server.resolve_control("open_page", {"page": "edit"}))
-            _require_success("project_manager.save", server.project_manager("save"))
+            scratch.close(keep=True)
             print(f"LEFT PROJECT OPEN FOR INSPECTION: {project_name}")
             created_project = False
         else:
@@ -380,9 +383,7 @@ def main() -> int:
 
     finally:
         if created_project:
-            server.project_manager("save")
-            server.project_manager("close")
-            delete_result = server.project_manager("delete", {"name": project_name})
+            delete_result = scratch.close()
             print(f"Deleted disposable project: {delete_result}")
 
     if delete_result and delete_result.get("success") is not True:

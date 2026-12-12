@@ -26,14 +26,14 @@ _spec.loader.exec_module(rh)
 
 class StopEscalation(unittest.TestCase):
     def test_stop_without_force_refuses_unanswering_instance(self):
-        with mock.patch.object(rh.rr, "runtime_mode", return_value={"running": True}), \
+        with mock.patch.object(rh.rr, "runtime_mode", return_value={"running": True, "headless": True}), \
              mock.patch.object(rh, "_connect", return_value=None), \
              mock.patch.object(rh, "_force_stop") as force:
             self.assertEqual(rh.stop(1.0), 5)
         force.assert_not_called()
 
     def test_stop_force_escalates_when_unanswering(self):
-        with mock.patch.object(rh.rr, "runtime_mode", return_value={"running": True}), \
+        with mock.patch.object(rh.rr, "runtime_mode", return_value={"running": True, "headless": True}), \
              mock.patch.object(rh, "_connect", return_value=None), \
              mock.patch.object(rh, "_force_stop", return_value=0) as force:
             self.assertEqual(rh.stop(1.0, force=True), 0)
@@ -41,7 +41,7 @@ class StopEscalation(unittest.TestCase):
 
     def test_stop_force_escalates_when_quit_hangs(self):
         resolve = mock.Mock()
-        with mock.patch.object(rh.rr, "runtime_mode", return_value={"running": True}), \
+        with mock.patch.object(rh.rr, "runtime_mode", return_value={"running": True, "headless": True}), \
              mock.patch.object(rh, "_connect", return_value=resolve), \
              mock.patch.object(rh.rr, "resolve_processes", return_value=["Resolve -nogui"]), \
              mock.patch.object(rh, "_force_stop", return_value=0) as force, \
@@ -49,6 +49,27 @@ class StopEscalation(unittest.TestCase):
             self.assertEqual(rh.stop(0.1, force=True), 0)
         resolve.Quit.assert_called_once()
         force.assert_called_once()
+
+
+    def test_stop_refuses_a_resolve_with_a_ui(self):
+        for headless in (False, None):
+            for force in (False, True):
+                with self.subTest(headless=headless, force=force), \
+                     mock.patch.object(rh.rr, "runtime_mode", return_value={"running": True, "headless": headless}), \
+                     mock.patch.object(rh, "_connect") as connect, \
+                     mock.patch.object(rh, "_force_stop") as killer:
+                    self.assertEqual(rh.stop(1.0, force=force), 8)
+                    connect.assert_not_called()
+                    killer.assert_not_called()
+
+    def test_stop_with_gui_flag_stops_a_resolve_with_a_ui(self):
+        resolve = mock.Mock()
+        with mock.patch.object(rh.rr, "runtime_mode", return_value={"running": True, "headless": False}), \
+             mock.patch.object(rh, "_connect", return_value=resolve), \
+             mock.patch.object(rh.rr, "resolve_processes", return_value=[]), \
+             mock.patch.object(rh.time, "sleep"):
+            self.assertEqual(rh.stop(1.0, gui=True), 0)
+        resolve.Quit.assert_called_once()
 
 
 class StartCleanup(unittest.TestCase):

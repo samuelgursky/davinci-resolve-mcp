@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import os
 import shutil
 import struct
 import sys
@@ -68,20 +67,6 @@ def _write_sync_fixture(path: Path, sample_rate: int = 16000) -> None:
         handle.writeframes(bytes(frames))
 
 
-def _cleanup_project(server, project_name: str) -> Dict[str, Any]:
-    resolve = server.get_resolve()
-    if not resolve:
-        return {"success": False, "error": "Resolve unavailable during cleanup"}
-    pm = resolve.GetProjectManager()
-    project = pm.GetCurrentProject()
-    if project:
-        try:
-            pm.CloseProject(project)
-        except Exception:
-            pass
-    return {"success": bool(pm.DeleteProject(project_name))}
-
-
 async def main_async() -> int:
     import src.server as server
 
@@ -99,7 +84,10 @@ async def main_async() -> int:
     work_dir = Path(tempfile.mkdtemp(prefix="mcp_sync_event_validation_"))
     created_project = False
     try:
-        _require_success("project_manager.create", server.project_manager("create", {"name": project_name}))
+        from src.utils.disposable_project import DisposableProject
+
+        scratch = DisposableProject(server.get_resolve(), name=project_name)
+        scratch.start()
         created_project = True
         print(f"Created disposable project: {project_name}")
 
@@ -155,7 +143,7 @@ async def main_async() -> int:
     finally:
         cleaned = True
         if created_project:
-            cleanup = _cleanup_project(server, project_name)
+            cleanup = scratch.close()
             print(f"Cleanup project: {cleanup!r}")
             cleaned = bool(cleanup.get("success"))
         shutil.rmtree(work_dir, ignore_errors=True)

@@ -59,7 +59,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import DaVinciResolveScript as dvr  # noqa: E402
-from src.utils.project_cleanup import delete_project_safely, save_project_if_safe  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 
 PROJECT_PREFIX = "ZZ_r21_delta_"
 EXTRAS_DIR = ("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Extras")
@@ -430,8 +430,8 @@ def main():
         return 0
 
     tmp = tempfile.mkdtemp(prefix="resolve_r21_")
-    scratch_name = f"{PROJECT_PREFIX}{int(time.time())}"
-    scratch = None
+    disposable = DisposableProject(resolve, PROJECT_PREFIX.rstrip("_"), media_location=tmp)
+    scratch_name = disposable.name
     disk_before = free_bytes()
     try:
         print(f"\n== scratch project {scratch_name} ==")
@@ -441,12 +441,7 @@ def main():
         # mediaLocationPath pins anything Resolve authors (notably
         # RemoveMotionBlur output, whose FileName semantics are undocumented)
         # into the temp dir instead of next to real media.
-        scratch = pm.CreateProject(scratch_name, tmp)
-        if not scratch:
-            scratch = pm.CreateProject(scratch_name)
-        if not scratch:
-            print("FATAL: could not create the scratch project")
-            return 1
+        scratch = disposable.start()
 
         mp = scratch.GetMediaPool()
         folder = mp.GetRootFolder()
@@ -475,10 +470,7 @@ def main():
 
     finally:
         print("\n== teardown ==")
-        save_project_if_safe(pm)
-        if scratch is not None:
-            outcome = delete_project_safely(pm, scratch_name, switch_to=original_name)
-            print(f"  delete scratch: {outcome}")
+        print(f"  delete scratch: {disposable.close()}")
         shutil.rmtree(tmp, ignore_errors=True)
         print(f"  removed temp media: {tmp}")
 

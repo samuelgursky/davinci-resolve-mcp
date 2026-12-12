@@ -49,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -56,7 +57,7 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import resolve_runtime as rr  # noqa: E402
-from src.utils.project_cleanup import save_project_if_safe  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 
 CRASH_ARCHIVE = Path(
     os.path.expanduser(
@@ -210,13 +211,15 @@ class StressRun:
         self.work = Path(tempfile.mkdtemp(prefix="render_stress_"))
         self.out_dir = Path(args.out) if args.out else (self.work / "renders")
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.project_name = f"RENDER_STRESS_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        # Render names carry this, so clean-up never matches a file that was already in --out.
+        self.run_id = uuid.uuid4().hex[:8]
+        self.scratch: Optional[DisposableProject] = None
+        self.project_name = ""
         self.crash = CrashWatch()
         self.iterations: List[Dict[str, Any]] = []
         self.resolve: Any = None
         self.pid: Optional[int] = None
         self.source: Optional[Path] = None
-        self.incumbent: Optional[str] = None
 
     # -- setup ---------------------------------------------------------------
 
@@ -226,18 +229,9 @@ class StressRun:
         return self.resolve is not None
 
     def build_project(self) -> Dict[str, Any]:
-        pm = self.resolve.GetProjectManager()
-        incumbent = pm.GetCurrentProject()
-        self.incumbent = incumbent.GetName() if incumbent else None
-        # Guarded: SaveProject BLOCKS FOREVER headless on the never-saved
-        # 'Untitled Project', which is exactly the project a fresh headless
-        # boot is sitting on. This call hung two stress runs before it was
-        # traced.
-        save_project_if_safe(pm)
-        if not pm.CreateProject(self.project_name):
-            raise RuntimeError(f"could not create {self.project_name}")
-        pm.LoadProject(self.project_name)
-        project = pm.GetCurrentProject()
+        self.scratch = DisposableProject(self.resolve, "RENDER_STRESS")
+        self.project_name = self.scratch.name
+        project = self.scratch.start()
 
         if self.args.source:
             self.source = Path(self.args.source).expanduser()
@@ -315,7 +309,7 @@ class StressRun:
     def render_once(self, index: int) -> Dict[str, Any]:
         record: Dict[str, Any] = {"iteration": index}
         project = self.resolve.GetProjectManager().GetCurrentProject()
-        name = f"stress_{index:03d}"
+        name = f"stress_{self.run_id}_{index:03d}"
         project.SetRenderSettings({
             "TargetDir": str(self.out_dir),
             "CustomName": name,
@@ -407,37 +401,12 @@ class StressRun:
     # -- teardown ------------------------------------------------------------
 
     def teardown(self) -> Dict[str, Any]:
-        """Hand the session back on a *named* project, never on the fallback.
-
-        Closing the stress project drops Resolve onto a fresh, never-saved
-        `Untitled Project`, which cannot be saved — so the next close or switch
-        raises a modal a human has to clear. This harness did exactly that to a
-        live GUI session: it finished cleanly and left the application prompting
-        with no way to cancel.
-
-        Loading the incumbent first closes the stress project silently (it was
-        just saved) and never rests on the fallback. Delete afterwards.
-        """
+        """Delete the stress project and reopen the user's, never the unsaveable fallback."""
         notes: Dict[str, Any] = {}
-        try:
-            pm = self.resolve.GetProjectManager()
-            save_project_if_safe(pm)
-            # Order matters, and both steps are load-bearing:
-            #   1. CloseProject releases the session's lock. Switching away with
-            #      LoadProject does NOT — measured: DeleteProject then returns
-            #      False forever, and retrying never helps. After a CloseProject
-            #      the same delete succeeds on the first attempt.
-            #   2. LoadProject(incumbent) immediately afterwards, so the session
-            #      does not rest on the never-saved `Untitled Project` fallback
-            #      that CloseProject drops it onto — that fallback cannot be
-            #      saved, so the next close or switch raises a modal a human has
-            #      to clear. This harness did that to a live GUI session.
-            notes["closed"] = bool(pm.CloseProject(pm.GetCurrentProject()))
-            if self.incumbent and self.incumbent != self.project_name:
-                notes["restored_incumbent"] = bool(pm.LoadProject(self.incumbent))
-            notes["deleted"] = bool(pm.DeleteProject(self.project_name))
-        except Exception as exc:
-            notes["teardown_error"] = repr(exc)
+        if self.scratch is not None:
+            # After a crash and relaunch the handle from setup is dead.
+            self.scratch.pm = self.resolve.GetProjectManager()
+            notes = self.scratch.close()
         shutil.rmtree(self.work, ignore_errors=True)
         return notes
 

@@ -141,7 +141,6 @@ def main() -> int:
     timeline_name = "capture_page_restore_validation"
     created_project = False
     delete_result = None
-    previous_project = None
     failures = []
     rows = []
     user_root = tempfile.mkdtemp(prefix="mcp-capture-live-")
@@ -152,21 +151,10 @@ def main() -> int:
         version = _require_success("resolve_control.get_version", server.resolve_control("get_version"))
         print(f"Connected to {version['product']} {version['version_string']}")
 
-        previous_project = (server.project_manager("get_current") or {}).get("name")
-        if previous_project:
-            # With a UI, switching away from a project with unsaved changes
-            # raises a dialog no script can dismiss. Save first, and stop here
-            # when that is refused (the never-saved "Untitled Project" is) —
-            # a harness must not be the thing that loses someone's work.
-            saved = server.project_manager("save")
-            if saved.get("success") is not True:
-                raise AssertionError(
-                    f"could not save the open project {previous_project!r} before switching "
-                    "away from it; save or close it by hand, then re-run"
-                )
-            print(f"Saved the open project before switching: {previous_project}")
+        from src.utils.disposable_project import DisposableProject
 
-        _require_success("project_manager.create", server.project_manager("create", {"name": project_name}))
+        scratch = DisposableProject(server.get_resolve(), name=project_name)
+        scratch.start()
         created_project = True
         print(f"Created disposable project: {project_name}")
 
@@ -405,20 +393,15 @@ def main() -> int:
             failures.append("no capture ran")
 
         if args.keep_open:
-            _require_success("project_manager.save", server.project_manager("save"))
+            scratch.close(keep=True)
             print(f"LEFT PROJECT OPEN FOR INSPECTION: {project_name}")
             created_project = False
 
     finally:
         if created_project:
             server.resolve_control("open_page", {"page": "edit"})
-            server.project_manager("save")
-            server.project_manager("close")
-            delete_result = server.project_manager("delete", {"name": project_name})
+            delete_result = scratch.close()
             print(f"Deleted disposable project: {delete_result}")
-            if previous_project and previous_project != project_name:
-                reloaded = server.project_manager("load", {"name": previous_project})
-                print(f"Reloaded the project that was open before: {reloaded.get('success')}")
         shutil.rmtree(user_root, ignore_errors=True)
 
     if delete_result and delete_result.get("success") is not True:

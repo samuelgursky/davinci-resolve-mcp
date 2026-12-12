@@ -41,7 +41,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -50,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import mode_matrix as mm  # noqa: E402
 from src.utils import resolve_runtime as rr  # noqa: E402
+from src.utils.launched_resolve import LaunchedResolve, NotOurResolve  # noqa: E402
 from src.utils.probe_catalogue import CATALOGUE, fingerprint  # noqa: E402
 
 WORKER = Path(__file__).resolve().parent / "mode_matrix_worker.py"
@@ -114,8 +114,8 @@ def health(timeout: float = 420.0) -> Optional[Dict[str, Any]]:
         return None
 
 
-def stop_resolve(force_after: float = 30.0) -> str:
-    """Quit, escalating to a kill. Returns how it went."""
+def stop_resolve(ours: LaunchedResolve, force_after: float = 30.0) -> str:
+    """Quit the Resolve this run started, escalating to a kill of that process only."""
     code = (
         "import DaVinciResolveScript as d, signal\n"
         "signal.signal(signal.SIGALRM, lambda *a: (_ for _ in ()).throw(SystemExit(7)))\n"
@@ -123,36 +123,37 @@ def stop_resolve(force_after: float = 30.0) -> str:
         "r = d.scriptapp('Resolve')\n"
         "r and r.Quit()\n"
     )
-    subprocess.run([sys.executable, "-c", code], env=scripting_env(),
-                   capture_output=True, text=True, timeout=60, check=False)
-    deadline = time.monotonic() + force_after
-    while time.monotonic() < deadline:
-        if not (rr.resolve_processes() or []):
-            return "clean"
-        time.sleep(1)
-    subprocess.run(["pkill", "-9", "-f", "MacOS/Resolve"], check=False)
-    time.sleep(8)
-    return "forced"
+    return ours.stop(
+        lambda: subprocess.run([sys.executable, "-c", code], env=scripting_env(),
+                               capture_output=True, text=True, timeout=60, check=False),
+        wait=force_after, force=True)
 
 
-def start_resolve(headless: bool) -> bool:
-    command = rr.launch_command(headless=headless)
-    if command is None:
-        return False
-    subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return True
-
-
-def restart(headless: bool) -> Optional[Dict[str, Any]]:
-    how = stop_resolve()
-    print(f"    resolve stopped ({how}); restarting {'headless' if headless else 'gui'}", flush=True)
-    if not start_resolve(headless):
+def start_resolve(headless: bool) -> Optional[LaunchedResolve]:
+    try:
+        return LaunchedResolve.start(headless)
+    except NotOurResolve as exc:
+        print(f"REFUSE: {exc}", file=sys.stderr)
         return None
+
+
+def restart(headless: bool, ours: Optional[LaunchedResolve]) -> Optional[LaunchedResolve]:
+    """A healthy new instance, or None. Never stops a Resolve this run did not start."""
+    if ours is None:
+        print("REFUSE: the hung Resolve was already running when this started, so it is not "
+              "ours to stop. Quit it by hand, then run the same command to continue.", file=sys.stderr)
+        return None
+    try:
+        how = stop_resolve(ours)
+    except NotOurResolve as exc:
+        print(f"REFUSE: {exc}", file=sys.stderr)
+        return None
+    print(f"    resolve stopped ({how}); restarting {'headless' if headless else 'gui'}", flush=True)
+    started = start_resolve(headless) if how != "still running" else None
     # Generous: a boot after an unclean shutdown was measured at 2m05s to a
     # usable script server, against under 3s clean. Giving up early here would
     # abort the run for a Resolve that was merely slow.
-    return health(420.0)
+    return started if started and health(420.0) is not None else None
 
 
 # ── the run ──────────────────────────────────────────────────────────────────
@@ -208,8 +209,14 @@ def run(mode: str, out: Path, only: Optional[List[str]], batch_timeout: float) -
         print(f"REFUSE: a Resolve is running in the other mode: {observed['command_lines']}",
               file=sys.stderr)
         return 1
+    if observed["running"] is None:
+        print("REFUSE: the process list cannot be read.", file=sys.stderr)
+        return 1
+    ours = None
     if not observed["running"]:
-        start_resolve(headless)
+        ours = start_resolve(headless)
+        if ours is None:
+            return 2
     db = health()
     if db is None:
         print("REFUSE: no healthy Resolve (no database attached).", file=sys.stderr)
@@ -275,8 +282,9 @@ def run(mode: str, out: Path, only: Optional[List[str]], batch_timeout: float) -
                        if phase == "state" else
                        "worker died or overran with this probe's call in flight"),
         })
-        if restart(headless) is None:
-            print("REFUSE: Resolve did not come back healthy after a hang.", file=sys.stderr)
+        ours = restart(headless, ours)
+        if ours is None:
+            print("STOPPED: no healthy Resolve after a hang.", file=sys.stderr)
             return 3
 
     results = completed_probes(out)

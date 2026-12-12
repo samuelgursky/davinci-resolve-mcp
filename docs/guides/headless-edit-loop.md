@@ -24,7 +24,8 @@ seconds before committing a loop to `-nogui`:
 `python scripts/resolve_headless.py run -- python -c "print('ok')"` — a clean
 `ok` proves boot-to-scriptable; a `FAILED: no scripting response` now cleans up
 the instance it started, and `stop --force` TERM/KILLs a wedged one (unclean:
-expect project locks and a slow next boot).
+expect project locks and a slow next boot). `stop` refuses a Resolve that has a
+UI, or whose mode cannot be read, unless you add `--gui`.
 
 **There is no single best format.** Three measurements pull in different
 directions, and the right choice depends on which one you are up against:

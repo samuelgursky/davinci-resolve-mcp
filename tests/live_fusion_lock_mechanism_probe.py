@@ -35,6 +35,7 @@ from tests.live_fusion_value_write_validation import _install_mcp_stubs
 
 _install_mcp_stubs()
 import src.server as server
+from src.utils.disposable_project import DisposableProject
 import DaVinciResolveScript as bmd
 
 def sh(c): return subprocess.run(c,capture_output=True,text=True)
@@ -56,13 +57,12 @@ def render(project,mi,mo,d,name):
     project.DeleteRenderJob(job)
     return sorted(Path(d).glob(f"{name}*.mov"))[-1]
 
-r=bmd.scriptapp("Resolve"); pm=r.GetProjectManager()
-prev=pm.GetCurrentProject(); prev_name=prev.GetName() if prev else None
+r=bmd.scriptapp("Resolve")
 work=Path(tempfile.mkdtemp(prefix="mod_"))
 sh(["ffmpeg","-hide_banner","-loglevel","error","-f","lavfi",
     "-i","testsrc2=size=1280x720:rate=24:duration=4","-pix_fmt","yuv420p",
     "-c:v","libx264","-g","12","-y",str(work/"s.mov")])
-pname=f"_mod_{int(time.time())}"; pm.CreateProject(pname); project=pm.GetCurrentProject()
+scratch=DisposableProject(r,"_mod"); project=scratch.start()
 res={}
 try:
     r.OpenPage("edit"); mp=project.GetMediaPool()
@@ -103,7 +103,4 @@ try:
     for k,v in res.items():
         print(f"  {k:24} {'SUPPRESSED' if v==float('inf') else f'RENDERED {v:.2f}dB'}")
 finally:
-    try:
-        if prev_name: pm.LoadProject(prev_name)
-        pm.DeleteProject(pname); print("\ncleaned up:",pname)
-    except Exception as e: print("cleanup warning:",e)
+    print("\ncleanup:", scratch.close())

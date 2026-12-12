@@ -45,7 +45,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import live_resolve2104_validation as base  # noqa: E402  (also puts the repo root on sys.path)
-from src.utils.project_cleanup import delete_project_safely, save_project_if_safe  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 
 PREFIX = base.PREFIX
 record = base.record
@@ -277,19 +277,12 @@ def make_sync_media(noise, video):
 
 def probe_project(resolve, pm, original_name, tmp):
     print("\n== disposable project: relink, auto sync, render presets ==")
-    saved = save_project_if_safe(pm)
-    if not (saved.get("saved") or saved.get("skipped")):
-        record("disposable project", "error",
-               f"the open project could not be saved first ({saved.get('reason')}); nothing was changed")
-        return
-    scratch_name = f"{PREFIX}fixtures_{int(time.time())}"
+    disposable = DisposableProject(resolve, f"{PREFIX}fixtures")
+    scratch_name = disposable.name
     try:
-        scratch = pm.CreateProject(scratch_name)
+        scratch = disposable.start()
     except Exception as exc:
-        record("disposable project", "error", f"CreateProject raised {exc!r}")
-        return
-    if not scratch:
-        record("disposable project", "error", "CreateProject returned nothing")
+        record("disposable project", "error", f"not opened: {exc}")
         return
     print(f"  created {scratch_name}")
     try:
@@ -306,14 +299,14 @@ def probe_project(resolve, pm, original_name, tmp):
     except Exception as exc:
         record("disposable project", "error", f"raised {exc!r}")
     finally:
-        result = delete_project_safely(pm, scratch_name, switch_to=original_name)
+        result = disposable.close()
         current = pm.GetCurrentProject()
         current_name = current.GetName() if current else None
         still_listed = scratch_name in base.project_names(pm)
         print(f"  open project now {current_name!r}; {scratch_name} deleted: {not still_listed}")
         if not result.get("success") or still_listed:
             record("disposable project cleanup", "error",
-                   f"{scratch_name} was not deleted: {result.get('detail')}")
+                   f"{scratch_name} was not deleted: {result.get('error')}")
         if current_name != original_name:
             record("disposable project cleanup", "error",
                    f"open project is {current_name!r}, expected {original_name!r}")

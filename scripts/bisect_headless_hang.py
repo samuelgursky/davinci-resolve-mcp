@@ -15,6 +15,7 @@ import json
 import signal
 import sys
 import time
+import uuid
 from pathlib import Path
 
 sys.path.append(
@@ -97,13 +98,16 @@ def main():
     # False for exactly this project.
     step("SaveProject (incumbent)", pm.SaveProject, pm=pm)
 
-    name = "COLD_HEADLESS_PROBE"
-    step("CreateProject", lambda: bool(pm.CreateProject(name)), pm=pm)
+    # These calls stay separate, not behind DisposableProject: each one is a suspect.
+    name = f"COLD_HEADLESS_PROBE_{uuid.uuid4().hex[:8]}"
+    if not step("CreateProject", lambda: bool(pm.CreateProject(name)), pm=pm):
+        dump()
+        raise SystemExit("no project was created")
     step("LoadProject", lambda: bool(pm.LoadProject(name)), pm=pm)
     project = step("GetCurrentProject", pm.GetCurrentProject, pm=pm)
-    if project is None:
+    if project is None or project.GetName() != name:
         dump()
-        raise SystemExit("no project after LoadProject")
+        raise SystemExit("the open project is not ours after LoadProject; nothing was closed")
 
     step("GetMediaStorage", resolve.GetMediaStorage, pm=pm)
     step("project.GetMediaPool", project.GetMediaPool, pm=pm)
@@ -112,6 +116,9 @@ def main():
 
     # Teardown, itself instrumented — the harness's teardown is as likely a
     # suspect as its setup, and it runs on every iteration boundary.
+    if pm.GetCurrentProject().GetName() != name:
+        dump()
+        raise SystemExit("the open project is no longer ours; nothing was closed")
     step("SaveProject (scratch)", pm.SaveProject, pm=pm)
     step("CloseProject", lambda: bool(pm.CloseProject(pm.GetCurrentProject())), pm=pm)
     if incumbent:

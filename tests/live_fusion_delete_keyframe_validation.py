@@ -34,8 +34,8 @@ os.environ["RESOLVE_SCRIPT_LIB"] = paths["lib_path"]
 sys.path.insert(0, paths["modules_path"])
 
 import DaVinciResolveScript as dvr_script  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 
-SCRATCH_PROJECT = "MCP_ISSUE155_SCRATCH"
 TOOL_NAME = "MCPDeleteKeyTest"
 
 
@@ -52,16 +52,12 @@ def main():
 
     print(f"product = {resolve.GetProductName()!r}  version = {resolve.GetVersionString()!r}")
 
-    pm = resolve.GetProjectManager()
-    project = pm.LoadProject(SCRATCH_PROJECT) or pm.CreateProject(SCRATCH_PROJECT)
-    if project is None:
-        print(f"FATAL: could not open or create {SCRATCH_PROJECT!r}")
-        return 1
-    print(f"project = {project.GetName()!r}")
+    with DisposableProject(resolve, "ZZ_issue155") as scratch:
+        return check_delete(resolve, scratch.project)
 
-    timeline = project.GetCurrentTimeline()
-    if timeline is None:
-        timeline = project.GetMediaPool().CreateEmptyTimeline("issue155")
+
+def check_delete(resolve, project):
+    timeline = project.GetMediaPool().CreateEmptyTimeline("issue155")
     if timeline is None:
         print("FATAL: could not create a timeline")
         return 1

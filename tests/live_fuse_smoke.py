@@ -10,7 +10,6 @@ Cleans up regardless of pass/fail. Quits Resolve afterward unless --keep-open.
 
 import argparse
 import os
-import subprocess
 import sys
 import time
 
@@ -26,6 +25,8 @@ sys.path.insert(0, paths["modules_path"])
 
 import DaVinciResolveScript as dvr_script  # noqa: E402
 from src.utils import fuse_templates  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
+from src.utils.launched_resolve import LaunchedResolve  # noqa: E402
 
 
 # Curated subset spanning the highest-risk surfaces.
@@ -94,15 +95,14 @@ def main():
         sys.exit(1)
 
     results = []
-    project_created = False
-    pm = None
+    ours = scratch = None
 
     try:
         print("\n=== Launching Resolve ===")
         if sys.platform != "darwin":
             print("This harness only supports macOS launch.")
             sys.exit(1)
-        subprocess.Popen(["open", "/Applications/DaVinci Resolve/DaVinci Resolve.app"])
+        ours = LaunchedResolve.start(headless=False)
 
         handle = None
         for i in range(60):
@@ -125,19 +125,9 @@ def main():
         # A Fusion-composition timeline item has a real per-clip comp that
         # accepts AddTool. No source media is required.
         print("\n=== Setting up disposable project ===")
-        pm = handle.GetProjectManager()
-        project_name = "McpLiveSmoke_v25"
-        # Delete any leftover project from a prior failed run
-        try:
-            pm.DeleteProject(project_name)
-        except Exception:
-            pass
-        project = pm.CreateProject(project_name)
-        if project is None:
-            print("ABORT: CreateProject returned None")
-            sys.exit(1)
-        project_created = True
-        print(f"  Project: {project.GetName()}")
+        scratch = DisposableProject(handle, "McpLiveSmoke")
+        project = scratch.start()
+        print(f"  Project: {scratch.name}")
 
         mp = project.GetMediaPool()
         timeline = mp.CreateEmptyTimeline("McpSmokeTimeline")
@@ -221,17 +211,10 @@ def main():
                 pass
 
         # Cleanup disposable project
-        if project_created and pm is not None and not args.keep_open:
-            try:
-                pm.CloseProject(pm.GetCurrentProject())
-                pm.DeleteProject("McpLiveSmoke_v25")
-                print("  removed: disposable project")
-            except Exception:
-                pass
-
-        if not args.keep_open:
-            print("  Quitting Resolve...")
-            _quit_resolve()
+        if scratch is not None:
+            print(f"  project: {scratch.close(keep=args.keep_open)}")
+        if ours is not None and not args.keep_open:
+            print(f"  Resolve: {ours.stop(_quit_resolve)}")
 
     failed = [r for r in results if r[2] in ("FAIL", "ERR")]
     if failed:

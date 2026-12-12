@@ -24,11 +24,9 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-PILOT = f"edit_engine_pilot_{time.strftime('%H%M%S')}"
 MEDIA_DIR = tempfile.mkdtemp(prefix="drm-edit-engine-media-")
 
 CHECKS: list[tuple[str, bool, str]] = []
@@ -72,14 +70,11 @@ def main() -> int:
     if r is None:
         print("Resolve not available — aborting")
         return 2
-    pm = r.GetProjectManager()
-    previous_project = pm.GetCurrentProject().GetName() if pm.GetCurrentProject() else None
-    print(f"previous project: {previous_project}")
+    from src.utils.disposable_project import DisposableProject
 
-    proj = pm.CreateProject(PILOT)
-    check("disposable project created", proj is not None, PILOT)
-    if proj is None:
-        return 2
+    scratch = DisposableProject(r, "_mcp_edit_engine")
+    proj = scratch.start()
+    check("disposable project created", proj is not None, scratch.name)
     mp = proj.GetMediaPool()
     imported = mp.ImportMedia([clip_talk, clip_alt])
     check("media imported", bool(imported) and len(imported) == 2)
@@ -99,7 +94,7 @@ def main() -> int:
             })
         pilot_project_id = proj.GetUniqueId() if hasattr(proj, "GetUniqueId") else None
         plan = ma.build_plan(
-            project_name=PILOT,
+            project_name=scratch.name,
             project_id=pilot_project_id,
             records=records,
             target={"type": "paths", "paths": [r["file_path"] for r in records]},
@@ -318,17 +313,7 @@ def main() -> int:
         check("timeline versions archived", archived >= 1, f"versions={archived}")
 
     finally:
-        try:
-            from src.utils.project_cleanup import delete_project_safely
-            outcome = delete_project_safely(pm, PILOT, switch_to=previous_project)
-            if outcome["success"]:
-                print(f"cleanup: previous project restored; pilot deleted "
-                      f"(attempts={outcome['attempts']})")
-            else:
-                print(f"cleanup warning: disposable project '{outcome['leftover']}' "
-                      f"left in library ({outcome['detail']}) — delete it manually")
-        except Exception as exc:
-            print(f"cleanup warning: {exc}")
+        print(f"cleanup: {scratch.close()}")
 
     failures = [c for c in CHECKS if not c[1]]
     print(f"\n{len(CHECKS) - len(failures)}/{len(CHECKS)} checks passed")

@@ -25,7 +25,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -33,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils.mode_matrix import classify_outcome  # noqa: E402
 from src.utils.probe_catalogue import CATALOGUE, fingerprint  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 from src.utils.project_cleanup import UNSAVED_DEFAULT_PROJECT, save_project_if_safe  # noqa: E402
 from src.utils import resolve_runtime as rr  # noqa: E402
 
@@ -49,6 +49,7 @@ class Context:
         self.clip: Any = None
         self.work: Path = Path(tempfile.mkdtemp(prefix="mode_matrix_"))
         self.project_name = ""
+        self.scratch: Optional[DisposableProject] = None
 
 
 def connect() -> Any:
@@ -90,15 +91,9 @@ def make_media(work: Path) -> Path:
 def build_fixture(ctx: Context) -> None:
     """A disposable project with one clip on one timeline."""
     ctx.pm = ctx.resolve.GetProjectManager()
-    # Guarded: on the never-saved default project this call hangs forever
-    # headless. The worker reaching it here would take down setup for every
-    # probe rather than for the one probe that is meant to measure it.
-    save_project_if_safe(ctx.pm)
-    ctx.project_name = f"MODE_MATRIX_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    if not ctx.pm.CreateProject(ctx.project_name):
-        raise RuntimeError(f"could not create {ctx.project_name}")
-    ctx.pm.LoadProject(ctx.project_name)
-    ctx.project = ctx.pm.GetCurrentProject()
+    ctx.scratch = DisposableProject(ctx.resolve, "MODE_MATRIX")
+    ctx.project_name = ctx.scratch.name
+    ctx.project = ctx.scratch.start()
 
     media = make_media(ctx.work)
     clips = ctx.resolve.GetMediaStorage().AddItemListToMediaPool([str(media)]) or []
@@ -126,6 +121,9 @@ def ensure_state(ctx: Context, state: str) -> Optional[str]:
     if state == "untitled":
         if name == UNSAVED_DEFAULT_PROJECT:
             return None
+        # Only our own project may be closed here: the user can switch to theirs mid-run.
+        if not ctx.scratch.is_current():
+            return f"the open project is not the scratch project (on {name!r})"
         # SAVE BEFORE CLOSING. The scratch project has unsaved changes by this
         # point (media imported, timeline built), and CloseProject on a modified
         # project raises the GUI's "save changes?" dialog — which blocked the
@@ -138,6 +136,9 @@ def ensure_state(ctx: Context, state: str) -> Optional[str]:
         name = current.GetName() if current else None
         return None if name == UNSAVED_DEFAULT_PROJECT else f"could not reach the default project (on {name!r})"
     if name != ctx.project_name:
+        # A lifecycle probe can leave its own PROBE_ project open. Anything else is the user's.
+        if name not in (None, UNSAVED_DEFAULT_PROJECT) and not name.startswith("PROBE_"):
+            return f"the open project is not the scratch project (on {name!r})"
         if not ctx.pm.LoadProject(ctx.project_name):
             return f"could not return to the scratch project (on {name!r})"
         ctx.project = ctx.pm.GetCurrentProject()
@@ -218,12 +219,9 @@ def main() -> int:
 
         # Teardown: close (releases the session lock) before deleting, and never
         # leave the session on the unsaveable default project.
-        try:
-            ctx.pm.LoadProject(ctx.project_name)
-            ctx.pm.CloseProject(ctx.pm.GetCurrentProject())
-            ctx.pm.DeleteProject(ctx.project_name)
-        except Exception:
-            pass
+        closed = ctx.scratch.close()
+        if not closed["success"]:
+            print(f"worker: clean-up did not finish: {closed}", file=sys.stderr)
     shutil.rmtree(ctx.work, ignore_errors=True)
     return 0
 

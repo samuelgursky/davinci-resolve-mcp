@@ -7,7 +7,6 @@ Tests three hypotheses:
 """
 
 import os
-import subprocess
 import sys
 import time
 
@@ -22,6 +21,8 @@ os.environ["RESOLVE_SCRIPT_LIB"] = paths["lib_path"]
 sys.path.insert(0, paths["modules_path"])
 
 import DaVinciResolveScript as dvr_script  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
+from src.utils.launched_resolve import LaunchedResolve  # noqa: E402
 from src.utils import fuse_templates  # noqa: E402
 
 
@@ -88,10 +89,10 @@ def main():
                 break
             print(f"  {i+1:3d}| {line.rstrip()}")
 
-    handle = None
+    handle = ours = scratch = None
     try:
         print("\n=== Launching Resolve ===")
-        subprocess.Popen(["open", "/Applications/DaVinci Resolve/DaVinci Resolve.app"])
+        ours = LaunchedResolve.start(headless=False)
 
         for i in range(60):
             time.sleep(2)
@@ -110,15 +111,8 @@ def main():
 
         # Build a project + timeline + Fusion-composition clip so we have a
         # real per-clip Fusion comp that accepts AddTool.
-        pm = handle.GetProjectManager()
-        try:
-            pm.DeleteProject("McpDiag")
-        except Exception:
-            pass
-        project = pm.CreateProject("McpDiag")
-        if project is None:
-            print("ABORT: CreateProject failed")
-            sys.exit(1)
+        scratch = DisposableProject(handle, "McpDiag")
+        project = scratch.start()
         mp = project.GetMediaPool()
         timeline = mp.CreateEmptyTimeline("McpDiagTimeline")
         if timeline is None:
@@ -208,22 +202,10 @@ def main():
                 print(f"  removed: {os.path.basename(path)}")
             except OSError:
                 pass
-        try:
-            if 'pm' in locals() and pm is not None:
-                cur = pm.GetCurrentProject()
-                if cur is not None:
-                    pm.CloseProject(cur)
-                pm.DeleteProject("McpDiag")
-                print("  removed: McpDiag project")
-        except Exception:
-            pass
-        try:
-            h = dvr_script.scriptapp("Resolve")
-            if h is not None:
-                print("  Quitting Resolve...")
-                h.Quit()
-        except Exception:
-            pass
+        if scratch is not None:
+            print(f"  project: {scratch.close()}")
+        if ours is not None:
+            print(f"  Resolve: {ours.stop(handle.Quit if handle else None)}")
 
 
 if __name__ == "__main__":

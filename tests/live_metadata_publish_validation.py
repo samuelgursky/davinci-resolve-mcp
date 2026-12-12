@@ -11,7 +11,6 @@ Run with:
 from __future__ import annotations
 
 import asyncio
-import os
 import shutil
 import subprocess
 import sys
@@ -66,20 +65,6 @@ def _write_synthetic_video(path: Path) -> None:
     subprocess.run(cmd, check=True)
 
 
-def _cleanup_project(server, project_name: str) -> Dict[str, Any]:
-    resolve = server.get_resolve()
-    if not resolve:
-        return {"success": False, "error": "Resolve unavailable during cleanup"}
-    pm = resolve.GetProjectManager()
-    project = pm.GetCurrentProject()
-    if project:
-        try:
-            pm.CloseProject(project)
-        except Exception:
-            pass
-    return {"success": bool(pm.DeleteProject(project_name))}
-
-
 async def main_async() -> int:
     import src.server as server
 
@@ -104,7 +89,10 @@ async def main_async() -> int:
     analysis_root = work_dir / "analysis"
     created_project = False
     try:
-        _require_success("project_manager.create", server.project_manager("create", {"name": project_name}))
+        from src.utils.disposable_project import DisposableProject
+
+        scratch = DisposableProject(server.get_resolve(), name=project_name)
+        scratch.start()
         created_project = True
         print(f"Created disposable project: {project_name}")
 
@@ -182,7 +170,7 @@ async def main_async() -> int:
         return 2
     finally:
         if created_project:
-            cleanup = _cleanup_project(server, project_name)
+            cleanup = scratch.close()
             print(f"Cleanup project: {cleanup!r}")
         shutil.rmtree(work_dir, ignore_errors=True)
         print(f"Removed synthetic media directory: {work_dir}")

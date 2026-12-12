@@ -81,7 +81,6 @@ def main() -> int:
     if resolve is None:
         print("CANNOT RUN: no Resolve connection")
         return 2
-    pm = resolve.GetProjectManager()
     print("Resolve", resolve.GetVersionString())
 
     work = Path(tempfile.mkdtemp(prefix="drx_readback_"))
@@ -91,14 +90,13 @@ def main() -> int:
     track = work / "with_track_grade.drx"
     track.write_text(_with_track_grade(native_text), encoding="utf-8")
 
-    start = pm.GetCurrentProject()
-    start_name = start.GetName() if start else None
-    if start is not None:
-        pm.SaveProject()
-    name = f"MCP_DRX_Readback_{int(time.time())}"
-    proj = pm.CreateProject(name)
-    if not proj:
-        print("CANNOT RUN: CreateProject failed")
+    from src.utils.disposable_project import DisposableProject, DisposableProjectRefused
+
+    scratch = DisposableProject(resolve, "MCP_DRX_Readback")
+    try:
+        proj = scratch.start()
+    except DisposableProjectRefused as exc:
+        print("CANNOT RUN:", exc)
         return 2
     results, failures = {}, []
 
@@ -177,15 +175,8 @@ def main() -> int:
         check("grouped clip apply readback covers group graphs",
               {"color_group_pre", "color_group_post"} <= set(out.get("graphs") or {}), out.get("graphs"))
     finally:
-        if args.keep_open:
-            print(f"kept open: {name}")
-        else:
-            # DeleteProject refuses the current project, so load another first.
-            if start_name and start_name != name:
-                pm.LoadProject(start_name)
-            else:
-                pm.CloseProject(proj)
-            print("deleted disposable project:", bool(pm.DeleteProject(name)))
+        closed = scratch.close(keep=args.keep_open)
+        print("kept open:" if args.keep_open else "deleted disposable project:", closed)
 
     print(f"\n{len(failures)} failure(s)" + (": " + ", ".join(failures) if failures else ""))
     return 1 if failures else 0

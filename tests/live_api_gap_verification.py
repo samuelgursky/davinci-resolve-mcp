@@ -29,9 +29,8 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import DaVinciResolveScript as dvr  # noqa: E402
-from src.utils.project_cleanup import delete_project_safely  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
 
-PROJECT_NAME = "ZZ_api_gap_verify"
 results = []
 
 
@@ -78,10 +77,7 @@ def main():
     if not resolve:
         print("FATAL: cannot connect to Resolve")
         return 1
-    pm = resolve.GetProjectManager()
-    original = pm.GetCurrentProject()
-    original_name = original.GetName() if original else None
-    print(f"Original project: {original_name}")
+    scratch = DisposableProject(resolve, "ZZ_mcp_verify")
 
     tmp = tempfile.mkdtemp(prefix="resolve_api_gap_")
     proj = None
@@ -89,13 +85,7 @@ def main():
         media_paths = gen_media(tmp)
         print(f"Generated synthetic media: {media_paths}")
 
-        # Disposable project: reuse an existing one if present (DeleteProject is
-        # severely flaky, so we avoid spawning a fresh undeletable project on
-        # every run), else create it.
-        proj = pm.LoadProject(PROJECT_NAME) or pm.CreateProject(PROJECT_NAME)
-        if not proj:
-            print("FATAL: could not load or create disposable project")
-            return 1
+        proj = scratch.start()
         mp = proj.GetMediaPool()
         clips = mp.ImportMedia(media_paths) or []
         print(f"Imported {len(clips)} clips")
@@ -358,19 +348,7 @@ def main():
         print(f"\n{confirmed}/{len(results)} gaps CONFIRMED MISSING via live mutating attempts")
         return 0
     finally:
-        # Restore session + delete disposable project + temp media
-        try:
-            cleanup = delete_project_safely(pm, PROJECT_NAME,
-                                            switch_to=original_name, retries=2)
-            print(f"\ncleanup delete_project: {cleanup}")
-        except Exception as e:
-            print(f"cleanup delete error: {e}")
-        try:
-            if original_name:
-                pm.LoadProject(original_name)
-                print(f"restored project: {original_name}")
-        except Exception as e:
-            print(f"restore error: {e}")
+        print(f"\ncleanup: {scratch.close()}")
         shutil.rmtree(tmp, ignore_errors=True)
         print(f"removed temp media dir: {tmp}")
 

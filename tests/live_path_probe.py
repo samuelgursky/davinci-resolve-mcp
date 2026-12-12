@@ -1,11 +1,10 @@
 """Probe which Fuses install directory Resolve actually scans.
 
-Stages Blackmagic's known-working Example1 Fuse in BOTH candidate paths,
-launches Resolve, and reports which class names register.
+Copy Blackmagic's Example1 Fuse into both candidate paths first. This launches
+Resolve and reports whether the class registers. It leaves your copies in place.
 """
 
 import os
-import subprocess
 import sys
 import time
 
@@ -20,6 +19,8 @@ os.environ["RESOLVE_SCRIPT_LIB"] = paths["lib_path"]
 sys.path.insert(0, paths["modules_path"])
 
 import DaVinciResolveScript as dvr_script  # noqa: E402
+from src.utils.disposable_project import DisposableProject  # noqa: E402
+from src.utils.launched_resolve import LaunchedResolve  # noqa: E402
 
 
 def _add(comp, name):
@@ -40,7 +41,7 @@ def main():
         except Exception:
             pass
 
-    subprocess.Popen(["open", "/Applications/DaVinci Resolve/DaVinci Resolve.app"])
+    ours = LaunchedResolve.start(headless=False)
     handle = None
     for i in range(60):
         time.sleep(2)
@@ -57,12 +58,8 @@ def main():
         sys.exit(1)
     print(f"Connected: {handle.GetVersionString()}")
 
-    pm = handle.GetProjectManager()
-    try:
-        pm.DeleteProject("McpPathProbe")
-    except Exception:
-        pass
-    project = pm.CreateProject("McpPathProbe")
+    scratch = DisposableProject(handle, "McpPathProbe")
+    project = scratch.start()
     mp = project.GetMediaPool()
     timeline = mp.CreateEmptyTimeline("PathProbe")
     timeline.InsertFusionCompositionIntoTimeline()
@@ -91,28 +88,10 @@ def main():
     except Exception as e:
         print(f"  [ERR] {e}")
 
-    # Cleanup
+    # The staged .fuse copies are left alone: this script did not create them.
     print("\n=== Cleanup ===")
-    home = os.path.expanduser("~")
-    for p in [
-        os.path.join(home, "Library/Application Support/Blackmagic Design/"
-                            "DaVinci Resolve/Fusion/Fuses/Example1.fuse"),
-        os.path.join(home, "Library/Application Support/Blackmagic Design/"
-                            "DaVinci Resolve/Support/Fusion/Fuses/Example1WithSupport.fuse"),
-    ]:
-        try:
-            os.unlink(p)
-            print(f"  removed: {os.path.basename(p)}")
-        except OSError:
-            pass
-
-    try:
-        pm.CloseProject(pm.GetCurrentProject())
-        pm.DeleteProject("McpPathProbe")
-    except Exception:
-        pass
-
-    handle.Quit()
+    print(f"  project: {scratch.close()}")
+    print(f"  Resolve: {ours.stop(handle.Quit)}")
 
 
 if __name__ == "__main__":

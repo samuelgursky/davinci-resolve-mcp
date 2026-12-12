@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.utils.disposable_project import DisposableProject
 from src.utils.timeline_kernel_probe import ProbeRecorder, render_markdown_report, utc_timestamp
 
 
@@ -117,12 +118,11 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
         )
         print(f"Connected to {metadata['product']} {metadata['version_string']}")
 
-        create = server.project_manager("safe_project_create", {"name": project_name})
-        _require_success("project_manager.safe_project_create", create)
+        scratch = DisposableProject(server.get_resolve(), name=project_name)
+        scratch.start()
         cleanup_project = True
         print(f"Created disposable project: {project_name}")
 
-        _record_tool_result(recorder, "project", "safe_project_create", create)
         _record_tool_result(recorder, "capabilities", "extension_capabilities", server.script_plugin("extension_capabilities"))
         for extension_type, category in [
             ("fuse", None),
@@ -243,15 +243,13 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
         )
 
         if keep_open:
-            server.project_manager("save")
+            scratch.close(keep=True)
             cleanup_project = False
             print(f"LEFT PROJECT OPEN FOR INSPECTION: {project_name}")
 
     finally:
         if cleanup_project:
-            server.project_manager("save")
-            server.project_manager("close")
-            delete_result = server.project_manager("safe_project_delete", {"name": project_name})
+            delete_result = scratch.close()
             print(f"Deleted disposable project: {delete_result}")
 
     metadata["cleanup"] = {"project": delete_result}

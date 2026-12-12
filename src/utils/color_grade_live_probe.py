@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.utils.disposable_project import DisposableProject
 from src.utils.timeline_kernel_probe import ProbeRecorder, render_markdown_report, utc_timestamp
 from .resolve_writes import set_current_timeline, describe_switch_failure
 
@@ -443,7 +444,8 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
         )
         print(f"Connected to {metadata['product']} {metadata['version_string']}")
 
-        _require_success("project_manager.create", server.project_manager("create", {"name": project_name}))
+        scratch = DisposableProject(server.get_resolve(), name=project_name)
+        scratch.start()
         created_project = True
         print(f"Created disposable project: {project_name}")
 
@@ -699,16 +701,14 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
         _verify_applygradefromstill_absent(recorder, items)
 
         if keep_open:
-            server.project_manager("save")
+            scratch.close(keep=True)
             print(f"LEFT PROJECT OPEN FOR INSPECTION: {project_name}")
             created_project = False
 
     finally:
         _cleanup_exported_files(exported_gallery_files)
         if created_project:
-            server.project_manager("save")
-            server.project_manager("close")
-            delete_result = server.project_manager("delete", {"name": project_name})
+            delete_result = scratch.close()
             print(f"Deleted disposable project: {delete_result}")
 
     report = recorder.to_report(
