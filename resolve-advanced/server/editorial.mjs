@@ -22,7 +22,7 @@ const require = createRequire(import.meta.url);
 
 // ── timecode ───────────────────────────────────────────────────────────
 const TC_RE = /^(\d{2}):(\d{2}):(\d{2})[:;](\d{2,3})$/;
-export function tcToFrames(tc, fps) {
+export function tcToFrames(tc, fps, dropFrame = false) {
   const raw = String(tc).trim();
   const m = TC_RE.exec(raw);
   if (!m || !fps) return null;
@@ -32,7 +32,9 @@ export function tcToFrames(tc, fps) {
   // previous exact-rate product undercounted NTSC by 0.1% (108 frames/hour).
   const nominal = Math.round(fps);
   let frames = (h * 3600 + mm * 60 + s) * nominal + f;
-  if (raw.includes(';')) {
+  // `;` marks a drop-frame label on its own; `dropFrame` carries an EDL's FCM
+  // line for colon-separated labels, and only 29.97/59.94 bases can drop.
+  if (raw.includes(';') || (dropFrame && (nominal === 30 || nominal === 60))) {
     const dropped = Math.round(nominal * 0.0666666667);
     const totalMinutes = h * 60 + mm;
     frames -= dropped * (totalMinutes - Math.floor(totalMinutes / 10));
@@ -73,9 +75,19 @@ export function parseEDL(text, opts = {}) {
   const fps = opts.fps ?? 24;
   const events = [];
   let pendingSpeed = null; // from an M2 motion line preceding/following the event
+  // FCM (frame code mode). The header line describes the record side as well;
+  // a later one only changes how the following events' SOURCE labels count.
+  let recDrop = false;
+  let srcDrop = false;
   for (const raw of String(text).split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
+    const fcm = /^FCM:\s*(NON[- ]?)?DROP[- ]FRAME/i.exec(line);
+    if (fcm) {
+      srcDrop = !fcm[1];
+      if (!events.length) recDrop = srcDrop;
+      continue;
+    }
     // Motion (speed) line: M2 <reel> <fps-signed> <srcTC>
     const m2 = /^M2\s+(\S+)\s+(-?\d+(?:\.\d+)?)/.exec(line);
     if (m2) {
@@ -120,7 +132,7 @@ export function parseEDL(text, opts = {}) {
     if (loc) {
       events.push(evt({
         index: events.length + 1, track: 'MARKER', source: '',
-        recIn: tcToFrames(loc[1], fps), recOut: null,
+        recIn: tcToFrames(loc[1], fps, recDrop), recOut: null,
         name: loc[3].trim() || undefined, color: loc[2], fps,
       }));
       continue;
@@ -141,10 +153,10 @@ export function parseEDL(text, opts = {}) {
         index: Number(eventNum),
         track,
         source: reel,
-        srcIn: tcToFrames(srcIn, fps),
-        srcOut: tcToFrames(srcOut, fps),
-        recIn: tcToFrames(recIn, fps),
-        recOut: tcToFrames(recOut, fps),
+        srcIn: tcToFrames(srcIn, fps, srcDrop),
+        srcOut: tcToFrames(srcOut, fps, srcDrop),
+        recIn: tcToFrames(recIn, fps, recDrop),
+        recOut: tcToFrames(recOut, fps, recDrop),
         // CMX convention: the dissolve/wipe span STARTS at the cut (occupies
         // the first `dur` frames of the incoming event) — matching what
         // Resolve's own EDL importer authors (E61 harvest: Start == the cut).
