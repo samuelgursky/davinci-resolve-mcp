@@ -63,8 +63,9 @@ def _fmt_seconds(value: Any) -> str:
     except (TypeError, ValueError):
         return "?"
     # Work in whole tenths so a value that rounds up to a minute reads "1m 00.0s",
-    # not "60.0s" or "1m 60.0s".
-    tenths = round(total * 10)
+    # not "60.0s" or "1m 60.0s". round(total, 1) picks the same tenth as ".1f";
+    # round(total * 10) does not (0.05 would print "0.0s" instead of "0.1s").
+    tenths = round(round(total, 1) * 10)
     if tenths < 600:
         return f"{tenths / 10:.1f}s"
     minutes, rest = divmod(tenths, 600)

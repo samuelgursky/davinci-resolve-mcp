@@ -400,12 +400,12 @@ def _extract_duration_seconds(record: Dict[str, Any]) -> float:
 def _fmt_duration(seconds: float) -> str:
     if seconds <= 0:
         return "0s"
-    # Round to the printed tenth first: 59.96 prints as "60.0s" below a minute,
-    # so it has to roll over into the minute branch instead.
-    seconds = round(seconds, 1)
-    if seconds < 60:
+    # 59.96 would print as "60.0s", so a value whose printed tenth reaches 60
+    # belongs to the minute branch. That branch counts whole elapsed seconds and
+    # does not round: 60.95 stays "1m00s".
+    if round(seconds, 1) < 60:
         return f"{seconds:.1f}s"
-    minutes, sec = divmod(int(seconds), 60)
+    minutes, sec = divmod(int(max(seconds, 60)), 60)
     if minutes < 60:
         return f"{minutes}m{sec:02d}s"
     hours, minutes = divmod(minutes, 60)

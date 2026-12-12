@@ -22,6 +22,11 @@ class FmtDurationTests(unittest.TestCase):
         self.assertEqual(_fmt_duration(125.9), "2m05s")
         self.assertEqual(_fmt_duration(3600), "1h00m")
 
+    def test_past_a_minute_counts_whole_elapsed_seconds(self):
+        self.assertEqual(_fmt_duration(60.95), "1m00s")
+        self.assertEqual(_fmt_duration(119.97), "1m59s")
+        self.assertEqual(_fmt_duration(3599.97), "59m59s")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -206,6 +206,11 @@ class DurationLabelTests(unittest.TestCase):
         self.assertEqual(er._fmt_seconds(59.96), "1m 00.0s")
         self.assertEqual(er._fmt_seconds(119.97), "2m 00.0s")
 
+    def test_tenths_round_the_way_one_decimal_formatting_does(self) -> None:
+        for hundredths in range(0, 5995):
+            value = hundredths / 100
+            self.assertEqual(er._fmt_seconds(value), f"{value:.1f}s")
+
 
 if __name__ == "__main__":
     unittest.main()
