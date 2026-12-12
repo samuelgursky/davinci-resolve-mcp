@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.45 — rounded times carry into the minute
+
+### Fixes
+
+- **SRT and VTT files could contain an invalid time such as `00:00:60,000`.** The caption writer rounded the milliseconds after splitting off the minutes, so a cue a fraction of a millisecond under a whole minute got a `:60` seconds field. It now rounds to whole milliseconds first: 59.9996 s is `00:01:00,000`, and 3599.9996 s is `01:00:00,000` ([#433](https://github.com/samuelgursky/davinci-resolve-mcp/pull/433)).
+- **Edit plan reports could print a duration as `60.0s` or `1m 60.0s`.** These now read `1m 00.0s` and `2m 00.0s` ([#434](https://github.com/samuelgursky/davinci-resolve-mcp/pull/434)).
+- **The analysis memory summary could print `60.0s`.** It now reads `1m00s` ([#435](https://github.com/samuelgursky/davinci-resolve-mcp/pull/435)).
+- On landing, the two duration labels were narrowed so that only the `60.0s` cases change. Every other label prints as it did in v5.14.44.
+- Thanks to @sarankumar1325 for finding and fixing all three.
+
+### Validation
+
+- New tests for each formatter; the carry tests fail without the fixes.
+- The two duration formatters were compared with v5.14.44 at 10 ms steps up to 4000 s and 1 ms steps up to 130 s: only labels that contained `60.0s` changed.
+- Text formatting only: no Resolve call changed, so a live Resolve test is not required.
+
 ## What's New in v5.14.44 — a launched Resolve no longer stays tied to the server
 
 ### Fixes
