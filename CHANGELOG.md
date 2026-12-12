@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.44 — a launched Resolve no longer stays tied to the server
+
+### Fixes
+
+- **A Resolve started by the server shared the server's stderr pipe and process session.** Resolve keeps running after the MCP client restarts and replaces the server. The launches redirected stdin and stdout only, so that Resolve still held the old server's stderr pipe (whose reader was gone) and stayed in its session. On Linux Studio 21.2.1 ([#432](https://github.com/samuelgursky/davinci-resolve-mcp/issues/432)), a Resolve launched this way kept rendering after an MCP restart but refused every new scripting connection until it was relaunched.
+  - Every Resolve launch (auto-launch in both servers and `restart_resolve_app`) now goes through one helper, `launch_detached`. It sends all three streams to `/dev/null` and gives Resolve its own session (or, on Windows, its own process group and no console). The control panel and HTTP server launches already worked this way.
+  - `restart_resolve_app` also inherited the server's stdout, so a directly started Resolve could write into the JSON-RPC stream. That is fixed by the same change.
+- **A Resolve already running from an older server is not changed by upgrading.** If it refuses connections after an MCP restart, quit and relaunch it once.
+
+### Validation
+
+- New `tests/test_resolve_launch_detached.py`: it checks the helper's options, starts a real child from a parent whose stderr is a pipe and confirms the child is in its own session with no inherited streams, and requires every Resolve launcher to use the helper. The launcher guard and the extended launch test both fail without the fix.
+- The cause is a report, not a measurement: the Linux setup was not reproduced here, and Resolve was not relaunched live because a working session was open. Only the spawn options changed.
+
 ## What's New in v5.14.43 — .cube files with a byte-order mark load
 
 ### Fixes
