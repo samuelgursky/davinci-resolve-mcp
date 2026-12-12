@@ -90,7 +90,7 @@ from src.utils.page_lock import (
     restoring_page as _restoring_page,
     page_lock as _page_lock,
 )
-from src.utils.proc import OPTION_LIKE_PATH_REFUSED, option_like_path_error, safe_run, windows_pid_alive
+from src.utils.proc import OPTION_LIKE_PATH_REFUSED, launch_detached, option_like_path_error, safe_run, windows_pid_alive
 from src.utils.readback import verify_by_readback, verification_stats as _verification_stats
 from src.utils import operation_result as _operation_result
 from src.utils import operation_log as _operation_log
@@ -1059,11 +1059,12 @@ def _launch_resolve(headless: Optional[bool] = None):
     if command is None:
         logger.error("DaVinci Resolve not found on this platform's known install paths")
         return False
-    # stdout as well as stdin: this process's stdout is the JSON-RPC channel,
-    # and a child that inherits it can write into the protocol stream. On macOS
-    # the UI launch goes through `open`, but a headless launch (and every launch
-    # on Windows and Linux) runs the Resolve binary directly, and it logs.
-    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    # Fully detached: no stdin, stdout or stderr of ours, and its own session.
+    # Over stdio, stdin/stdout are the JSON-RPC channel and the client holds
+    # our stderr pipe. On macOS the UI launch goes through `open`, but a
+    # headless launch (and every launch on Windows and Linux) runs the Resolve
+    # binary directly, and that Resolve outlives this server (#432).
+    launch_detached(command)
     logger.info(
         "Launched DaVinci Resolve (%s), waiting for it to respond...",
         "headless" if headless else "with UI",

@@ -17,6 +17,7 @@ import subprocess
 from typing import Dict, Any, Optional, Union, List
 
 from src.utils.resolve_probe import has_method
+from src.utils.proc import launch_detached
 
 # Configure logging
 logger = logging.getLogger("davinci-resolve-mcp.app_control")
@@ -261,12 +262,13 @@ def restart_resolve_app(resolve_obj, wait_seconds: int = 5) -> bool:
         # Start Resolve again
         logger.info("Attempting to start Resolve")
         
+        # Detached like the server's own launcher (#432): the restarted Resolve
+        # must not write into this server's stdout (the JSON-RPC stream) or
+        # hold its stderr pipe and session.
         if platform.system().lower() == 'darwin':
-            subprocess.Popen(['open', resolve_path], stdin=subprocess.DEVNULL)
-        elif platform.system().lower() == 'windows':
-            subprocess.Popen([resolve_path], stdin=subprocess.DEVNULL)
-        elif platform.system().lower() == 'linux':
-            subprocess.Popen([resolve_path], stdin=subprocess.DEVNULL)
+            launch_detached(['open', resolve_path])
+        else:
+            launch_detached([resolve_path])
         
         return True
     except Exception as e:

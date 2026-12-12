@@ -13,6 +13,7 @@ keeps reachable, with the connection, the detector and the launcher mocked.
 
 import contextlib
 import importlib
+import os
 import subprocess
 import sys
 import unittest
@@ -246,6 +247,13 @@ class ConnectAndLaunchParityTest(_BothServers):
             self.assertEqual(command, ["/x/Resolve", "-nogui"])
             self.assertIs(options.get("stdin"), subprocess.DEVNULL)
             self.assertIs(options.get("stdout"), subprocess.DEVNULL)
+            # #432: the client holds our stderr pipe too, and the launched
+            # Resolve outlives this server, so it shares neither.
+            self.assertIs(options.get("stderr"), subprocess.DEVNULL)
+            if os.name == "nt":
+                self.assertTrue(options.get("creationflags"))
+            else:
+                self.assertTrue(options.get("start_new_session"))
 
         self.each_step("_launch_resolve", body)
 

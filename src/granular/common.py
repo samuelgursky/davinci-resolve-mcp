@@ -59,6 +59,7 @@ from src.utils.render_ids import (
 from src.utils.resolve_connection import connect_resolve
 from src.utils import resolve_acquire as _resolve_acquire
 from src.utils import resolve_runtime as _resolve_runtime
+from src.utils.proc import launch_detached
 from src.utils.resolve_probe import api_constant as _api_constant, has_method
 from src.utils.resolve_versions import availability, gates_unavailable_on
 from src.utils.project_properties import (
@@ -476,9 +477,9 @@ def _launch_resolve(headless: Optional[bool] = None):
     if command is None:
         logger.error("DaVinci Resolve not found on this platform's known install paths")
         return False
-    # stdout as well as stdin: it is the JSON-RPC channel, and the Resolve
-    # binary logs to it when run directly (see the compound server's launcher).
-    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    # Fully detached, as on the compound server: the Resolve it starts outlives
+    # this process and must not hold its stdio or share its session (#432).
+    launch_detached(command)
     logger.info(
         "Launched DaVinci Resolve (%s), waiting for it to respond...",
         "headless" if headless else "with UI",

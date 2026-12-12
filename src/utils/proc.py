@@ -15,8 +15,9 @@ positional argv slot and starts with ``-`` is read by the child as an option:
 ffprobe given ``-report`` writes a log into its working directory (#350).
 Check it wherever a caller path is the bare operand of a spawned program.
 """
+import os
 import subprocess
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 #: Error code shared with the advanced server's ``assertNotOption``.
 OPTION_LIKE_PATH_REFUSED = "OPTION_LIKE_PATH_REFUSED"
@@ -51,6 +52,37 @@ def safe_popen(*args: Any, **kwargs: Any) -> "subprocess.Popen":
     """subprocess.Popen with stdin defaulted to DEVNULL (override by passing stdin)."""
     kwargs.setdefault("stdin", subprocess.DEVNULL)
     return subprocess.Popen(*args, **kwargs)
+
+
+def launch_detached(command: Sequence[str]) -> "subprocess.Popen":
+    """Start a program that must outlive this server, sharing nothing with it.
+
+    For DaVinci Resolve: the user keeps working in it after the MCP client
+    restarts and replaces this process. All three standard streams go to
+    DEVNULL, and the child gets its own session (POSIX) or process group and
+    no console (Windows).
+
+    Over stdio, the server's stdin and stdout are the JSON-RPC stream, and the
+    client usually holds the other end of its stderr pipe too. A long-lived
+    child that inherits any of them stays tied to a pipe whose reader is gone
+    once the client restarts (#432). Sharing the server's session also exposes
+    it to signals meant for the server's process group. The dashboard and HTTP
+    server launches already detach this way; Resolve's did not.
+    """
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x8)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(list(command), **kwargs)
 
 
 #: OpenProcess access rights and status codes used by `windows_pid_alive`.
