@@ -1758,6 +1758,12 @@ function generateProtobuf(gradeParams, options = {}) {
   return topLevel;
 }
 
+/** Decompressed grade protobuf -> Body bytes (0x81 + zstd). */
+async function compressBody(raw) {
+  const zstd = await getZstdCompressor();
+  return Buffer.concat([Buffer.from([0x81]), Buffer.from(zstd.compress(raw))]);
+}
+
 /**
  * Generate a multi-node DRX with custom node graph
  *
@@ -1890,10 +1896,7 @@ async function generateMultiNodeDRX(nodes, connections, metadata = {}) {
   const topLevel = Buffer.concat([mainContent, rootF3]);
 
   // Compress and generate DRX
-  const zstd = await getZstdCompressor();
-  const compressed = zstd.compress(topLevel);
-  const body = Buffer.concat([Buffer.from([0x81]), Buffer.from(compressed)]);
-  const bodyHex = body.toString('hex');
+  const bodyHex = (await compressBody(topLevel)).toString('hex');
 
   // Generate UUIDs
   const { randomUUID: uuidv4 } = require('node:crypto');
@@ -4239,6 +4242,7 @@ module.exports = {
   computeDrxHash,
   parseAdjustments,
   parseAdjustmentsToNodes,
+  compressBody,
   createNode,
   createConnection,
   createResolution,

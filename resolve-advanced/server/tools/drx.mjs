@@ -7,7 +7,7 @@
  * generate — grade params → .drx content (optionally written to outputPath)
  * generate_from_request — higher-level request object → .drx (resolved generator)
  * export_cdl — .drx → ASC CDL or CCC
- * merge — graft new nodes onto an existing .drx
+ * merge — append new nodes in series after the node feeding the output; the existing graph stays byte-exact
  *
  * NOTE: structural write paths were live-verified against Resolve 2026-07-01/02 (Phase 2
  * calibration): power windows (circle/linear/gradient + polygon/curve vertex shapes),
@@ -295,7 +295,8 @@ const mergeSchema = z
     newNodes: z
       .array(z.object({}).passthrough())
       .describe(
-        'Nodes to graft on. Each: { label?, params: {lift,gamma,gain,offset,saturation,...} } — or put grade ' +
+        'Nodes to append in series after the node that feeds the output. The existing nodes, connections, OFX, ' +
+          'windows, qualifiers, curves and keyframes are kept byte-exact. Pass [{ label }] for an empty node. Each: { label?, params: {lift,gamma,gain,offset,saturation,...} } — or put grade ' +
           "keys at the top level. Supports space:'ui'|'drx' (same scaling AND same default as generate: " +
           "'ui' — Resolve panel units; pass space:'drx' explicitly when grafting raw decoded values)."
       ),

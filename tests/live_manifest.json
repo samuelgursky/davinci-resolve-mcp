@@ -33,6 +33,10 @@
       "touches": "unreviewed",
       "why": "Not yet read with this question in mind. Read it, then classify it here."
     },
+    "drx_merge_validation": {
+      "touches": "own-project",
+      "why": "Saves the open project and stops if that fails; builds a disposable project from one synthetic clip, renders single frames to a temp directory, deletes the project and loads the original again."
+    },
     "duplicate_clips_validation": {
       "touches": "unreviewed",
       "why": "Not yet read with this question in mind. Read it, then classify it here."

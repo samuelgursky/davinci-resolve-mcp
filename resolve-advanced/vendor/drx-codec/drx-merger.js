@@ -1,320 +1,180 @@
 /**
- * DRX Merger - Combine existing grade with new adjustments
+ * DRX Merger - append nodes to an existing grade without touching it
  *
- * Takes parsed nodes from an existing DRX and new adjustment nodes,
- * combines them into a single DRX with proper node IDs and connections.
+ * The existing graph is never regenerated. The decompressed grade Body is edited on the
+ * wire: the new node messages are added, one serial connection per new node is added, and
+ * the output marker is moved to the last new node. Every other byte of the Body (OFX,
+ * qualifiers, windows, curves, keyframes, masks, LUT references, parallel and layer
+ * branches) and the rest of the .drx are carried over as they were.
  *
- * Used for "Refine" workflow: preserves existing grade while appending new nodes.
+ * Before 5.14.47 this module rebuilt every node from its decoded primary params, which
+ * dropped everything the generator does not write back and rewired any graph into a single
+ * serial chain (#429).
+ *
+ * Wire layout (see node-layout.js for the topology notes). Root F1 is the graph container:
+ *   F7  node        { F1 id, F2 index, F4 x, F5 y, F6 label, ... }
+ *   F8  connection  { F1 from id, F3 to id, F5/F6 ports (64 = RGB), F7 link id }
+ *   F10 output mark { F1, F2, F3 { F1 link id, F2, F3, F4 id of the node feeding the output } }
+ * Connections and the F9/F10 markers draw their link ids from one shared sequence.
  *
  * @module drx/drx-merger
  */
 
-const { generateMultiNodeDRX } = require('./drx-generator');
-const drxParams = require('../drx-parameters');
+const fs = require('node:fs');
+const { decodeProtobuf, encodeProtobuf } = require('../drp-format/protobuf-wire');
+const { decodeBody } = require('./grade-body-wire');
+const { createNode, createConnection, compressBody } = require('./drx-generator');
 
-/**
- * Build default node parameters using the shared DRX parameter library
- * @returns {Object} - Default parameter structure for a DRX node
- */
-function buildDefaultNodeParams() {
-  return {
-    lift: {
-      r: drxParams.getDefault('lift', 'r'),
-      g: drxParams.getDefault('lift', 'g'),
-      b: drxParams.getDefault('lift', 'b'),
-      master: drxParams.getDefault('lift', 'master'),
-    },
-    gamma: {
-      r: drxParams.getDefault('gamma', 'r'),
-      g: drxParams.getDefault('gamma', 'g'),
-      b: drxParams.getDefault('gamma', 'b'),
-      master: drxParams.getDefault('gamma', 'master'),
-    },
-    gain: {
-      r: drxParams.getDefault('gain', 'r'),
-      g: drxParams.getDefault('gain', 'g'),
-      b: drxParams.getDefault('gain', 'b'),
-      master: drxParams.getDefault('gain', 'master'),
-    },
-    offset: {
-      r: drxParams.getDefault('offset', 'r'),
-      g: drxParams.getDefault('offset', 'g'),
-      b: drxParams.getDefault('offset', 'b'),
-    },
-    saturation: drxParams.getDefault('saturation', 'master'),
-    contrast: drxParams.getDefault('contrast', 'master'),
-    pivot: drxParams.getDefault('pivotFine', 'master'),
-  };
-}
+const GRAPH = 1;
+const NODE = 7;
+const CONNECTION = 8;
+const INPUT_MARKER = 9;
+const OUTPUT_MARKER = 10;
+const NODE_SPACING = 270;
 
-/**
- * Convert parsed node structure to generator format
- *
- * @param {Object} parsedNode - Node from drx-parser
- * @param {number} newId - New node ID to assign
- * @param {number} xOffset - X position offset
- * @returns {Object} - Node in generator format
- */
-function convertParsedNode(parsedNode, newId, xOffset = 0) {
-  // Ensure label is a string (handle Buffer, object, or string)
-  let label = parsedNode.label;
-  if (Buffer.isBuffer(label)) {
-    label = label.toString('utf8');
-  } else if (typeof label === 'object' && label !== null) {
-    // Handle case where parser returned an object instead of string
-    label = `Node ${newId}`;
-  } else if (typeof label !== 'string') {
-    label = `Node ${newId}`;
-  }
-  // Check for "[object Object]" string which indicates a conversion issue
-  if (!label || label.trim() === '' || label === '[object Object]') {
-    label = `Existing Node ${newId}`;
-  }
-
-  // Get params, ensuring proper structure - use shared library for defaults
-  const defaultParams = buildDefaultNodeParams();
-
-  // Deep merge parsed params with defaults
-  const params = parsedNode.params ? {
-    lift: { ...defaultParams.lift, ...(parsedNode.params.lift || {}) },
-    gamma: { ...defaultParams.gamma, ...(parsedNode.params.gamma || {}) },
-    gain: { ...defaultParams.gain, ...(parsedNode.params.gain || {}) },
-    offset: { ...defaultParams.offset, ...(parsedNode.params.offset || {}) },
-    saturation: parsedNode.params.saturation ?? defaultParams.saturation,
-    contrast: parsedNode.params.contrast ?? defaultParams.contrast,
-    pivot: parsedNode.params.pivot ?? defaultParams.pivot,
-  } : defaultParams;
-
-  console.log(`[DRX Merger] Converting node: id=${parsedNode.id}, label="${label}", has params:`, !!parsedNode.params);
-
-  return {
-    id: newId,
-    label,
-    xPos: (parsedNode.xPos || 190) + xOffset,
-    yPos: parsedNode.yPos || 180,
-    enabled: parsedNode.enabled !== false,
-    params,
-  };
-}
-
-/**
- * Merge existing nodes with new adjustment nodes
- *
- * @param {Array} existingNodes - Nodes from parsed DRX
- * @param {Array} newNodes - New nodes from adjustment generation
- * @param {Object} options - Merge options
- * @returns {Object} - Combined nodes and connections
- */
-function mergeNodes(existingNodes, newNodes, options = {}) {
-  const {
-    nodeSpacing = 270,
-    baseX = 190,
-    baseY = 180,
-  } = options;
-
-  const combinedNodes = [];
-  const connections = [];
-
-  console.log(`[DRX Merger] Merging ${existingNodes.length} existing + ${newNodes.length} new nodes`);
-
-  // PRESERVE original node IDs - find the range
-  let minId = Infinity;
-  let maxId = 0;
-  let currentX = baseX;
-
-  // First pass: add existing nodes PRESERVING their original IDs
-  for (const existingNode of existingNodes) {
-    const originalId = existingNode.id;
-    if (originalId < minId) minId = originalId;
-    if (originalId > maxId) maxId = originalId;
-
-    // Ensure label is a string (handle Buffer, object, or string)
-    let label = existingNode.label;
-    if (Buffer.isBuffer(label)) {
-      label = label.toString('utf8');
-    } else if (typeof label === 'object' && label !== null) {
-      // Handle case where parser returned an object instead of string
-      label = `Node ${originalId}`;
-    } else if (typeof label !== 'string') {
-      label = `Node ${originalId}`;
-    }
-    // Check for "[object Object]" string which indicates a conversion issue
-    if (!label || label.trim() === '' || label === '[object Object]') {
-      label = `Existing Node ${originalId}`;
-    }
-
-    const node = {
-      id: originalId,  // PRESERVE original ID
-      label,
-      xPos: existingNode.xPos || currentX,
-      yPos: existingNode.yPos || baseY,
-      enabled: existingNode.enabled !== false,
-      params: existingNode.params || buildDefaultNodeParams(),
-    };
-    combinedNodes.push(node);
-
-    console.log(`[DRX Merger] Existing node id=${originalId}: "${node.label}"`);
-    currentX = Math.max(currentX, (existingNode.xPos || baseX) + nodeSpacing);
-  }
-
-  // Then add new adjustment nodes, continuing from maxId+1
-  let nextId = maxId + 1;
-  for (const newNode of newNodes) {
-    const node = {
-      id: nextId,
-      label: newNode.label || `Adjustment ${nextId}`,
-      xPos: currentX,
-      yPos: newNode.yPos || baseY,
-      enabled: newNode.enabled !== false,
-      params: newNode.params,
-    };
-    combinedNodes.push(node);
-
-    console.log(`[DRX Merger] New node id=${nextId}: "${node.label}"`);
-    nextId++;
-    currentX += nodeSpacing;
-  }
-
-  // Sort by ID to ensure proper order
-  combinedNodes.sort((a, b) => a.id - b.id);
-
-  // Create connections based on ACTUAL node IDs (not indices)
-  const nodeIds = combinedNodes.map(n => n.id);
-  for (let i = 0; i < nodeIds.length - 1; i++) {
-    connections.push({
-      from: nodeIds[i],
-      to: nodeIds[i + 1],
-    });
-  }
-
-  console.log(`[DRX Merger] Created ${connections.length} connections: ${nodeIds.join(' → ')}`);
-
-  // Calculate baseNodeId for generator (minId - 1, so generator's baseNodeId + 1 = minId)
-  const baseNodeId = minId - 1;
-  const lastNodeId = nextId - 1;
-
-  return {
-    nodes: combinedNodes,
-    connections,
-    firstNodeId: minId,
-    lastNodeId: lastNodeId,
-    baseNodeId: baseNodeId,  // Pass to generator
-  };
-}
-
-/**
- * Generate a merged DRX file from existing and new nodes
- *
- * @param {Object} existingDRX - Parsed DRX structure from drx-parser
- * @param {Array} newNodes - New adjustment nodes (from parseAdjustmentsToNodes)
- * @param {Object} metadata - Optional metadata overrides
- * @returns {Promise<string>} - Complete DRX XML content
- */
-async function generateMergedDRX(existingDRX, newNodes, metadata = {}) {
-  // Merge the node lists
-  const merged = mergeNodes(existingDRX.nodes, newNodes);
-
-  // PRESERVE ORIGINAL IDs MODE: Keep existing node IDs, assign new ones sequentially
-  // Analysis shows Resolve calculates F9/F10 markers based on actual node IDs:
-  //   - F9.F1 = firstNodeId + 6
-  //   - F10.F1 = lastNodeId + 7
-  //   - F9.F3.F1 = firstNodeId + 22
-  //   - F10.F3.F1 = lastNodeId + 23
-  // Using fresh IDs breaks this relationship
-
-  // Find the max ID from existing nodes to continue from
-  const existingMaxId = Math.max(...existingDRX.nodes.map(n => n.id));
-  let nextId = existingMaxId + 1;
-
-  // Assign IDs: preserve existing, assign new sequential IDs to new nodes
-  const nodesWithIds = merged.nodes.map((node, index) => {
-    if (index < existingDRX.nodes.length) {
-      // Existing node - preserve its ID
-      return { ...node, id: existingDRX.nodes[index].id };
-    } else {
-      // New node - assign next sequential ID
-      return { ...node, id: nextId++ };
-    }
-  });
-
-  const firstNodeId = nodesWithIds[0].id;
-  const lastNodeId = nodesWithIds[nodesWithIds.length - 1].id;
-
-  // Create connections with actual node IDs
-  const connections = [];
-  for (let i = 0; i < nodesWithIds.length - 1; i++) {
-    connections.push({
-      from: nodesWithIds[i].id,
-      to: nodesWithIds[i + 1].id,
-    });
-  }
-
-  // Use metadata from existing DRX, with overrides
-  const drxMetadata = {
-    label: metadata.label || `${existingDRX.label || 'Grade'} (Refined)`,
-    width: metadata.width || existingDRX.width || 1920,
-    height: metadata.height || existingDRX.height || 1080,
-    sourceTimeline: metadata.sourceTimeline || existingDRX.sourceTimeline || 'Timeline 1',
-    sourceTC: metadata.sourceTC || existingDRX.sourceTC || '00:00:00:00',
-    recordTC: metadata.recordTC || existingDRX.recordTC || '01:00:00:00',
-    // Preserve pTrackVer from original if available
-    pTrackVerXml: existingDRX.pTrackVerXml || null,
-    // PRESERVE MODE: use actual node IDs
-    preserveNodeIds: true,
-    baseNodeId: lastNodeId,  // version = lastNodeId
-    firstNodeId: firstNodeId,
-    lastNodeId: lastNodeId,
-  };
-
-  console.log(`[DRX Merger] Generating merged DRX with ${nodesWithIds.length} nodes (PRESERVED IDs ${firstNodeId}-${lastNodeId})`);
-
-  // Generate the combined DRX with preserved node IDs
-  return generateMultiNodeDRX(nodesWithIds, connections, drxMetadata);
-}
-
-/**
- * Quick merge: parse existing DRX file and merge with new nodes
- *
- * @param {string} existingDRXPath - Path to existing DRX file
- * @param {Array} newNodes - New adjustment nodes
- * @param {Object} metadata - Optional metadata overrides
- * @returns {Promise<string>} - Complete DRX XML content
- */
-async function quickMerge(existingDRXPath, newNodes, metadata = {}) {
-  const { parseDRX } = require('./drx-parser');
-
-  console.log(`[DRX Merger] Quick merge: parsing ${existingDRXPath}`);
-  const existingDRX = await parseDRX(existingDRXPath);
-
-  console.log(`[DRX Merger] Existing DRX has ${existingDRX.nodes.length} nodes`);
-  return generateMergedDRX(existingDRX, newNodes, metadata);
-}
-
-/**
- * Merge from DRX content string (not file)
- *
- * @param {string} existingDRXContent - DRX XML content
- * @param {Array} newNodes - New adjustment nodes
- * @param {Object} metadata - Optional metadata overrides
- * @returns {Promise<string>} - Complete DRX XML content
- */
-async function mergeFromContent(existingDRXContent, newNodes, metadata = {}) {
-  const { parseDRXContent } = require('./drx-parser');
-
-  console.log(`[DRX Merger] Merging from content`);
-  const existingDRX = await parseDRXContent(existingDRXContent);
-
-  console.log(`[DRX Merger] Existing DRX has ${existingDRX.nodes.length} nodes`);
-  return generateMergedDRX(existingDRX, newNodes, metadata);
-}
-
-module.exports = {
-  mergeNodes,
-  generateMergedDRX,
-  quickMerge,
-  mergeFromContent,
-  convertParsedNode,
-  buildDefaultNodeParams,
-  // Re-export shared library for convenience
-  drxParams,
+// XML elements the caller may override through `metadata`.
+const METADATA_TAGS = {
+  label: 'Label',
+  width: 'Width',
+  height: 'Height',
+  sourceTimeline: 'SrcHint',
+  sourceTC: 'SrcTC',
+  recordTC: 'RecTC',
 };
+
+const varint = (fields, n) => {
+  const f = fields.find((x) => x.field === n && x.wire === 0);
+  return f ? Number(f.value) : undefined;
+};
+const message = (fields, n) => fields.find((x) => x.field === n && x.wire === 2);
+const maxOf = (values) => values.reduce((m, v) => (v !== undefined && v > m ? v : m), 0);
+const escapeXml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/**
+ * Append nodes in series after the node that feeds the output.
+ *
+ * @param {Buffer} raw - decompressed grade Body
+ * @param {Array} newNodes - { label?, params?, enabled?, xPos?, yPos? }
+ * @param {Object} [options] - { clipVersionId, resolveVersion } passed to the node encoder
+ * @returns {Buffer} - decompressed grade Body with the nodes appended
+ */
+function appendNodes(raw, newNodes, { clipVersionId, resolveVersion } = {}) {
+  const root = decodeProtobuf(raw);
+  if (!encodeProtobuf(root).equals(raw)) throw new Error('drx merge: the grade Body does not round-trip; refusing to edit it');
+  const container = message(root, GRAPH);
+  if (!container) throw new Error('drx merge: the grade Body has no node graph');
+  const graph = decodeProtobuf(container.value);
+  if (!encodeProtobuf(graph).equals(container.value)) throw new Error('drx merge: the node graph does not round-trip; refusing to edit it');
+
+  const inGraph = (field) => graph.filter((x) => x.field === field && x.wire === 2);
+  const nodes = inGraph(NODE).map((x) => decodeProtobuf(x.value));
+  const links = inGraph(CONNECTION).map((x) => decodeProtobuf(x.value));
+  const outputs = inGraph(OUTPUT_MARKER);
+  if (!nodes.length) throw new Error('drx merge: the grade has no nodes to append to');
+  if (outputs.length !== 1) throw new Error(`drx merge: expected one output marker, found ${outputs.length}; refusing to guess which node to append after`);
+
+  const output = decodeProtobuf(outputs[0].value);
+  const outputInner = message(output, 3);
+  const target = outputInner && decodeProtobuf(outputInner.value);
+  const feeds = target && target.find((x) => x.field === 4 && x.wire === 0);
+  const last = feeds && nodes.find((n) => varint(n, 1) === Number(feeds.value));
+  if (!last) throw new Error('drx merge: no node is connected to the output; connect one before appending');
+
+  let fromId = varint(last, 1);
+  let nodeId = maxOf([...nodes.map((n) => varint(n, 1)), ...links.flatMap((l) => [varint(l, 1), varint(l, 3)])]);
+  let nodeIndex = maxOf([nodes.length, ...nodes.map((n) => varint(n, 2))]);
+  let linkId = maxOf([
+    ...links.map((l) => varint(l, 7)),
+    ...[...inGraph(INPUT_MARKER), ...outputs].flatMap((m) => {
+      const fields = decodeProtobuf(m.value);
+      const inner = message(fields, 3);
+      return [varint(fields, 1), ...(inner ? [1, 3].map((n) => varint(decodeProtobuf(inner.value), n)) : [])];
+    }),
+  ]);
+  let x = maxOf(nodes.map((n) => varint(n, 4)));
+  const y = varint(last, 5) ?? 180;
+
+  const addedNodes = [];
+  const addedLinks = [];
+  for (const node of newNodes) {
+    nodeId += 1;
+    nodeIndex += 1;
+    linkId += 1;
+    x = node.xPos ?? x + NODE_SPACING;
+    addedNodes.push(
+      ...decodeProtobuf(
+        createNode(nodeId, x, node.yPos ?? y, node.params || null, {
+          label: node.label || `Adjustment ${nodeIndex}`,
+          enabled: node.enabled !== false,
+          nodeIndex,
+          clipVersionId,
+          resolveVersion,
+        }),
+      ),
+    );
+    addedLinks.push(...decodeProtobuf(createConnection(fromId, nodeId, linkId)));
+    fromId = nodeId;
+  }
+
+  feeds.value = BigInt(fromId);
+  outputInner.value = encodeProtobuf(target);
+  outputs[0].value = encodeProtobuf(output);
+
+  // Keep Resolve's field order: nodes, then connections, then the markers.
+  const lastNodeAt = graph.reduce((at, f, i) => (f.field === NODE ? i : at), -1);
+  graph.splice(lastNodeAt + 1, 0, ...addedNodes);
+  const lastLinkAt = graph.reduce((at, f, i) => (f.field === NODE || f.field === CONNECTION ? i : at), -1);
+  graph.splice(lastLinkAt + 1, 0, ...addedLinks);
+
+  container.value = encodeProtobuf(graph);
+  return encodeProtobuf(root);
+}
+
+function applyMetadata(xml, metadata) {
+  let out = xml;
+  for (const [key, tag] of Object.entries(METADATA_TAGS)) {
+    if (metadata[key] === undefined || metadata[key] === null) continue;
+    const re = new RegExp(`<${tag}>[^<]*</${tag}>|<${tag}/>`);
+    if (!re.test(out)) throw new Error(`drx merge: this .drx has no <${tag}> element, so metadata.${key} cannot be set`);
+    out = out.replace(re, () => `<${tag}>${escapeXml(metadata[key])}</${tag}>`);
+  }
+  return out;
+}
+
+/**
+ * Append nodes to .drx content. The clip grade (pClipFullVer) is edited; a track grade in
+ * the same file is left alone.
+ *
+ * @param {string} content - existing .drx XML
+ * @param {Array} newNodes - nodes to append, in order
+ * @param {Object} [metadata] - label / width / height / sourceTimeline / sourceTC / recordTC overrides
+ * @returns {Promise<string>} - .drx XML
+ */
+async function mergeFromContent(content, newNodes, metadata = {}) {
+  const xml = String(content);
+  const clipAt = Math.max(0, xml.search(/<pClipFullVer>/));
+  const body = /<Body>([^<]+)<\/Body>/.exec(xml.slice(clipAt));
+  if (!body) throw new Error('drx merge: no grade Body found in the .drx');
+  const bodyAt = clipAt + body.index;
+  const clip = xml.slice(clipAt, bodyAt);
+  const version = [...clip.matchAll(/<ListMgt::LmVersion DbId="([^"]+)"/g)].pop();
+
+  const raw = appendNodes(decodeBody(body[1]), newNodes || [], {
+    clipVersionId: version && version[1],
+    resolveVersion: metadata.resolveVersion,
+  });
+  const hex = (await compressBody(raw)).toString('hex');
+  const merged =
+    xml.slice(0, clipAt) +
+    clip.replace('<HasCorrection>false</HasCorrection>', '<HasCorrection>true</HasCorrection>') +
+    `<Body>${hex}</Body>` +
+    xml.slice(bodyAt + body[0].length);
+  return applyMetadata(merged, metadata);
+}
+
+/** Append nodes to a .drx file; returns the new content and does not write. */
+async function quickMerge(drxPath, newNodes, metadata = {}) {
+  return mergeFromContent(fs.readFileSync(drxPath, 'utf-8'), newNodes, metadata);
+}
+
+module.exports = { appendNodes, mergeFromContent, quickMerge };
