@@ -139,14 +139,75 @@ class BuildEmbeddingsTests(EmbeddingsBase):
         with mock.patch.object(embeddings, "embed_images", side_effect=fake_embed_images):
             result = embeddings.build_embeddings(self.root, kinds=("visual",))
         self.assertTrue(result["success"], result)
-        # 3 frames + 3 per-shot mean vectors (each shot has one frame).
-        self.assertEqual(result["visual"]["embedded"], 6)
+        # 3 frames + 3 per-shot mean vectors (each shot has one frame) + 1 clip mean.
+        self.assertEqual(result["visual"]["embedded"], 7)
+        self.assertEqual(self._visual_counts(), {"frame": 3, "shot": 3, "clip": 1})
+
+    def _visual_counts(self) -> dict:
         conn = timeline_brain_db.connect(self.root)
         kinds = conn.execute(
             "SELECT entity_type, COUNT(*) AS n FROM embeddings WHERE embedding_kind='visual' GROUP BY entity_type"
         ).fetchall()
-        counts = {r["entity_type"]: r["n"] for r in kinds}
-        self.assertEqual(counts, {"frame": 3, "shot": 3})
+        return {r["entity_type"]: r["n"] for r in kinds}
+
+    def _ingest_with_frames(self, *, with_shots: bool = True) -> None:
+        frames_dir = os.path.join(self.root, "clips", "sample-clip-mp4-abcdef123456", "frames")
+        os.makedirs(frames_dir, exist_ok=True)
+        report = make_report()
+        for kf in report["motion"]["analysis_keyframes"]:
+            path = os.path.join(frames_dir, f"sampled_{kf['index']:04d}.jpg")
+            with open(path, "wb") as handle:
+                handle.write(b"fake")
+            kf["frame_path"] = path
+        analysis_store.ingest_report(self.root, report, clip_dir="sample-clip-mp4-abcdef123456")
+        if not with_shots:
+            # The state before commit_vision: frames exist, no shot is assigned yet.
+            with timeline_brain_db.transaction(self.root) as conn:
+                conn.execute("UPDATE frames SET shot_uuid = NULL")
+
+    @staticmethod
+    def _fake_embed_images(paths):
+        return {
+            "success": True,
+            "vectors": [[1.0, float(i)] for i, _ in enumerate(paths)],
+            "model": "fake:clip",
+        }
+
+    def test_shot_vectors_appear_when_shots_are_added_after_frames(self) -> None:
+        # Regression: frames embedded before commit_vision created the shots
+        # never got shot vectors, because later builds skipped the unchanged
+        # frames and only rolled up shots from freshly embedded ones.
+        self._ingest_with_frames(with_shots=False)
+        with mock.patch.object(embeddings, "embed_images", side_effect=self._fake_embed_images):
+            embeddings.build_embeddings(self.root, kinds=("visual",))
+        self.assertEqual(self._visual_counts(), {"frame": 3, "clip": 1})
+
+        self._ingest_with_frames(with_shots=True)  # commit_vision assigns shots
+        with mock.patch.object(embeddings, "embed_images") as embed_images:
+            result = embeddings.build_embeddings(self.root, kinds=("visual",))
+        embed_images.assert_not_called()  # no image is embedded again
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["visual"]["embedded"], 3)
+        self.assertEqual(self._visual_counts(), {"frame": 3, "shot": 3, "clip": 1})
+
+        found = embeddings.find_similar(self.root, clip_ref=self.clip_uuid, shot_index=1, kind="visual")
+        self.assertTrue(found["success"], found)
+
+    def test_visual_rollup_is_idempotent(self) -> None:
+        self._ingest_with_frames()
+        with mock.patch.object(embeddings, "embed_images", side_effect=self._fake_embed_images):
+            embeddings.build_embeddings(self.root, kinds=("visual",))
+            again = embeddings.build_embeddings(self.root, kinds=("visual",))
+        self.assertEqual(again["visual"]["embedded"], 0)
+        self.assertEqual(again["visual"].get("note"), "all up to date")
+
+    def test_visual_clip_query_has_a_clip_vector(self) -> None:
+        self._ingest_with_frames()
+        with mock.patch.object(embeddings, "embed_images", side_effect=self._fake_embed_images):
+            embeddings.build_embeddings(self.root, kinds=("visual",))
+        found = embeddings.find_similar(self.root, clip_ref=self.clip_uuid, kind="visual")
+        self.assertTrue(found["success"], found)
+        self.assertNotIn(("clip", self.clip_uuid), {(r["entity_type"], r["entity_uuid"]) for r in found["results"]})
 
 
 class FindSimilarTests(EmbeddingsBase):

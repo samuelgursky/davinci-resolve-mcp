@@ -620,6 +620,65 @@ def _store_vectors(
     return len(items)
 
 
+def _rollup_visual_vectors(
+    project_root: str,
+    conn: sqlite3.Connection,
+    where: str,
+    args: Tuple[Any, ...],
+    existing: Dict[Tuple[str, str], str],
+) -> Tuple[int, Optional[str]]:
+    """Store per-shot and per-clip visual vectors as the mean of stored frame vectors.
+
+    A row is rewritten only when its set of frame vectors changed (tracked via
+    content_hash), so repeated builds stay idempotent.
+    """
+    frame_rows = conn.execute(
+        f"SELECT clip_uuid, frame_index, shot_uuid FROM frames{where}", args
+    ).fetchall()
+    frame_owner: Dict[str, Tuple[str, Optional[str]]] = {
+        f"{r['clip_uuid']}:{r['frame_index']}": (
+            str(r["clip_uuid"]),
+            str(r["shot_uuid"]) if r["shot_uuid"] else None,
+        )
+        for r in frame_rows
+    }
+    if not frame_owner:
+        return 0, None
+    stored_frames = conn.execute(
+        "SELECT entity_uuid, model_name, vector, content_hash FROM embeddings "
+        "WHERE embedding_kind = 'visual' AND entity_type = 'frame'"
+    ).fetchall()
+    # (model, entity_type, uuid) -> [(frame_uuid, frame_hash, vector)]
+    groups: Dict[Tuple[str, str, str], List[Tuple[str, str, List[float]]]] = {}
+    for row in stored_frames:
+        owner = frame_owner.get(str(row["entity_uuid"]))
+        if owner is None:
+            continue
+        clip_uuid, shot_uuid = owner
+        entry = (str(row["entity_uuid"]), str(row["content_hash"] or ""), unpack_vector(row["vector"]))
+        model = str(row["model_name"])
+        groups.setdefault((model, "clip", clip_uuid), []).append(entry)
+        if shot_uuid:
+            groups.setdefault((model, "shot", shot_uuid), []).append(entry)
+    by_model: Dict[str, List[Tuple[str, str, str, List[float]]]] = {}
+    for (model, entity_type, uuid), entries in groups.items():
+        h = _content_hash(
+            json.dumps(sorted([e[0], e[1]] for e in entries)) + f"|{entity_type}|{uuid}"
+        )
+        if existing.get((entity_type, uuid)) == h:
+            continue
+        vectors = [e[2] for e in entries]
+        dim = len(vectors[0])
+        mean = [sum(v[i] for v in vectors) / len(vectors) for i in range(dim)]
+        by_model.setdefault(model, []).append((entity_type, uuid, h, mean))
+    stored = 0
+    last_model: Optional[str] = None
+    for model, items in by_model.items():
+        stored += _store_vectors(project_root, "visual", model, items)
+        last_model = model
+    return stored, last_model
+
+
 def build_embeddings(
     project_root: str,
     *,
@@ -705,7 +764,6 @@ def build_embeddings(
             by_clip.setdefault(str(row["clip_uuid"]), []).append(dict(row))
         paths: List[str] = []
         meta_v: List[Tuple[str, str, str]] = []
-        frame_shot: List[Optional[str]] = []
         for clip_uuid, rows in by_clip.items():
             on_disk = [r for r in rows if r.get("frame_path") and os.path.isfile(str(r["frame_path"]))]
             if len(on_disk) > max_frames_per_clip:
@@ -718,28 +776,30 @@ def build_embeddings(
                     continue
                 paths.append(str(r["frame_path"]))
                 meta_v.append(("frame", uuid, h))
-                frame_shot.append(str(r["shot_uuid"]) if r.get("shot_uuid") else None)
+        frames_embedded = 0
+        frame_model: Optional[str] = None
         if paths:
             embedded = embed_images(paths)
             if not embedded.get("success"):
                 result["visual"] = embedded
                 result["success"] = False
                 return result
-            items = []
-            shot_acc: Dict[str, List[List[float]]] = {}
-            for m, shot_uuid, vector in zip(meta_v, frame_shot, embedded["vectors"]):
-                if vector is None:
-                    continue
-                items.append((m[0], m[1], m[2], vector))
-                if shot_uuid:
-                    shot_acc.setdefault(shot_uuid, []).append(vector)
-            # Per-shot visual vector = mean of its frames'.
-            for shot_uuid, vectors in shot_acc.items():
-                dim = len(vectors[0])
-                mean = [sum(v[i] for v in vectors) / len(vectors) for i in range(dim)]
-                items.append(("shot", shot_uuid, _content_hash(json.dumps(sorted(len(v) for v in vectors)) + shot_uuid), mean))
-            stored = _store_vectors(project_root, "visual", str(embedded["model"]), items)
-            result["visual"] = {"success": True, "embedded": stored, "model": embedded["model"]}
+            frame_model = str(embedded["model"])
+            items = [
+                (m[0], m[1], m[2], vector)
+                for m, vector in zip(meta_v, embedded["vectors"])
+                if vector is not None
+            ]
+            frames_embedded = _store_vectors(project_root, "visual", frame_model, items)
+        # Shot and clip vectors are rolled up from the *stored* frame vectors
+        # on every build, not only from frames embedded in this run. Frames are
+        # usually embedded before commit_vision creates the shots; rolling up
+        # only fresh frames left those shots without a visual vector forever,
+        # since later builds skip the unchanged frames.
+        rolled_up, rollup_model = _rollup_visual_vectors(project_root, conn, where, args, existing)
+        stored = frames_embedded + rolled_up
+        if stored:
+            result["visual"] = {"success": True, "embedded": stored, "model": frame_model or rollup_model}
         else:
             result["visual"] = {"success": True, "embedded": 0, "note": "all up to date"}
 
