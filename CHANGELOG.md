@@ -2,6 +2,23 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.47 — `drx merge` keeps the grade it adds to
+
+### Fixes
+
+- **`drx` `merge` threw away most of the grade in the file it was given.** It decoded the few controls it could read, then rebuilt every node from those. Power windows, qualifiers, curves, OFX, HDR zones, keyframes and tracking were lost, and parallel or layer graphs became a plain serial chain, with no warning. Appending one empty node to the 28 captured grades in this repository left 24 of them with no corrections at all.
+  - `merge` now leaves the existing graph as it is and adds the new nodes in series after the node that feeds the output. Every original node, connection and tool is kept byte for byte.
+  - To add an empty node, pass `newNodes: [{ "label": "TRIM" }]`.
+  - A graph that cannot be extended safely is refused with an error: more than one output, nothing connected to the output, or a grade body that does not survive a decode and re-encode.
+- **Changed output.** The still keeps its label; `merge` no longer adds "(Refined)". A timeline grade stored in the same file is left alone.
+
+### Validation
+
+- **Live on Studio 19.1.3.7** with the new `tests/live_drx_merge_validation.py`: 13 captured grades on a synthetic clip in a disposable project. With an empty node appended, Resolve reported one more node and the rendered frame was pixel-identical. With a saturation-0 node appended, the frame lost its colour, so the new node is wired into the output.
+  - Not tested live: parallel and layer graphs, and OFX and Magic Mask grades.
+- New `resolve-advanced/test/drx-merge-lossless.test.mjs`: 43 tests; 40 of them fail against the old code.
+- Full `resolve-advanced` suite with a fresh `npm ci` on Node 20: 1343 passed, 0 failed, 64 skipped.
+
 ## What's New in v5.14.46 — EDLs marked drop-frame count as drop-frame
 
 ### Fixes
