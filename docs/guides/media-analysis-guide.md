@@ -283,7 +283,12 @@ Analyze selected Media Pool clips:
 
 For multicam prep, use `alignment.suggestions[].suggested_record_offset_frames`
 as per-angle `record_offset` values with
-`media_pool(action="setup_multicam_timeline", sync_mode="record_frame")`, then
+`media_pool(action="setup_multicam_timeline", sync_mode="record_frame")`. When
+`alignment.mixed_frame_rates` is true, pass `suggested_record_offset_seconds` as
+`record_offset_seconds` instead: the frame value is counted at each clip's own
+`frame_rate`, and `record_offset` is counted in timeline frames. Read
+`alignment.notes` too: it says when the requested reference had no event, or a
+clip was matched on a different kind of event. Then
 verify sync in Resolve before converting the setup timeline to a native multicam
 clip.
 

@@ -35,6 +35,30 @@ export function tcToFrames(tc, fps) {
   return frames;
 }
 
+const dropsFrames = (tc, fps) => String(tc).includes(';') && [30, 60, 120].includes(Math.round(fps));
+
+/**
+ * The frame count another clock shows at the timecode `tc`. "Same timecode, same moment" holds
+ * across clocks that number frames differently: 14:30 is 1566000 frames at 29.97 and 1564434 at
+ * 29.97 drop-frame.
+ */
+function tcOnClock(tc, fps, clockFps, clockDrops) {
+  const own = tcToFrames(tc, fps);
+  const nominal = Math.round(fps);
+  const clockNominal = Math.round(clockFps);
+  if (own == null || (nominal === clockNominal && dropsFrames(tc, fps) === clockDrops)) return own;
+  const [h, m, s, f] = tc.trim().split(/[:;]/).map(Number);
+  const minutes = h * 60 + m;
+  let count = (f * clockNominal) / nominal;
+  let skipped = 0;
+  if (clockDrops) {
+    const perMinute = clockNominal / 15;
+    if (s === 0 && minutes % 10) count = Math.max(count, perMinute); // that minute's first label
+    skipped = perMinute * (minutes - Math.floor(minutes / 10));
+  }
+  return Math.round((minutes * 60 + s) * clockNominal + count - skipped);
+}
+
 export function framesToTc(frames, fps) {
   if (!fps) return null;
   const fpsI = Math.round(fps);
@@ -135,13 +159,14 @@ export function syncByTC(clips, opts = {}) {
   const sounds = clips.filter((c) => c.type === 'sound');
   // Spans are in timecode frames of `baseFps` (the picture's rate), so a sound clip at another
   // rate is compared at the same timecode, not at the same frame count.
-  const spanOf = (c, baseFps = c.fps) => {
+  const spanOf = (c, base = c) => {
     const start = tcToFrames(c.tcStart, c.fps);
     if (start == null) return null;
     const len = c.durationFrames ?? (c.tcEnd ? tcToFrames(c.tcEnd, c.fps) - start : null);
-    const k = Math.round(baseFps) / Math.round(c.fps);
+    const k = Math.round(base.fps) / Math.round(c.fps);
     const at = (n) => (k === 1 ? n : Math.round(n * k));
-    return { start: at(start), end: len != null ? at(start + len) : null, len: len != null ? at(len) : null };
+    const onBase = tcOnClock(c.tcStart, c.fps, base.fps, dropsFrames(base.tcStart, base.fps));
+    return { start: onBase, end: len != null ? onBase + at(len) : null, len: len != null ? at(len) : null };
   };
   const pairs = [];
   const mos = [];
@@ -156,7 +181,7 @@ export function syncByTC(clips, opts = {}) {
       bestOverlap = -1;
     for (const snd of sounds) {
       if (usedSound.has(snd.id)) continue;
-      const ss = spanOf(snd, pic.fps);
+      const ss = spanOf(snd, pic);
       if (!ps || !ss || ps.end == null || ss.end == null) continue;
       const overlap = Math.min(ps.end, ss.end) - Math.max(ps.start, ss.start);
       if (overlap > bestOverlap) {

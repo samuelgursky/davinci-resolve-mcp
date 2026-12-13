@@ -365,12 +365,14 @@ def _speech_intervals(conn, clip_uuid: str) -> List[Tuple[float, float]]:
     rows = conn.execute(
         """
         SELECT start_seconds, end_seconds FROM transcript_segments
-        WHERE clip_uuid = ? AND start_seconds IS NOT NULL AND end_seconds IS NOT NULL
-        ORDER BY start_seconds
+        WHERE clip_uuid = ?
+          AND (start_seconds IS NOT NULL OR TRIM(COALESCE(text, '')) != '')
+        ORDER BY segment_index
         """,
         (clip_uuid,),
     ).fetchall()
-    return [(float(r["start_seconds"]), float(r["end_seconds"])) for r in rows]
+    # A segment with no times was still spoken: it holds the gap it sits in.
+    return _transcript_edit_mod.kept_spans([dict(r) for r in rows])
 
 
 def _gaps_in_range(
@@ -1707,7 +1709,11 @@ def rank_takes(
                 "reason": "no transcript words — NOT ranked (run transcription first)",
             })
             continue
-        takes.append({"label": clip.get("clip_name") or str(ref), "words": words})
+        takes.append({
+            "id": clip["clip_uuid"],
+            "label": clip.get("clip_name") or str(ref),
+            "words": words,
+        })
 
     if not takes:
         return {
@@ -1764,8 +1770,12 @@ def plan_transcript_tighten(
             ),
             "clip": {"clip_uuid": clip["clip_uuid"], "clip_name": clip.get("clip_name")},
         }
+    duration = clip.get("duration_seconds")
+    duration = float(duration) if isinstance(duration, (int, float)) and duration else None
     plan = _transcript_edit_mod.plan_transcript_cuts(
         words,
+        # A last word with no end time would otherwise be cut off where it starts.
+        range_end=None if _transcript_edit_mod.end_is_known(words[-1]) else duration,
         remove_fillers=remove_fillers,
         remove_false_starts=remove_false_starts,
         collapse_pauses=collapse_pauses,
@@ -1782,10 +1792,9 @@ def plan_transcript_tighten(
     # I3: a word-level tighten breaks a turnover exactly like a waveform-driven
     # one does. Deciding the cut from a transcript rather than a waveform does
     # not give sound anything to crossfade with.
-    duration = clip.get("duration_seconds")
     plan["handle_report"] = _edit_handles_mod.check_seconds_ranges(
         plan.get("keep_ranges") or [],
-        source_duration_seconds=float(duration) if isinstance(duration, (int, float)) and duration else None,
+        source_duration_seconds=duration,
     )
     # The class this planner is structurally blind to. Its false-start heuristic
     # only sees restarts the transcript actually reports; an immediate re-read is

@@ -243,6 +243,22 @@ test('sync compares timecode across clips of different frame rates', () => {
   assert.deepEqual(r.mos, []);
 });
 
+test('sync compares drop-frame and non-drop timecode by the time they name', () => {
+  const pairOf = (picture, sound) =>
+    syncByTC([
+      { id: 'P', type: 'picture', durationFrames: 10 * Math.round(picture.fps), ...picture },
+      { id: 'S', type: 'sound', durationFrames: 10 * Math.round(sound.fps), ...sound },
+    ]).pairs[0]?.offsetFrames;
+  const drop = { tcStart: '14:30:00;00', fps: 29.97 };
+  for (const fps of [23.976, 24, 25, 29.97, 59.94]) {
+    const nonDrop = { tcStart: '14:30:00:00', fps };
+    assert.equal(pairOf(nonDrop, drop), 0, `drop-frame sound, ${fps} picture`);
+    assert.equal(pairOf(drop, nonDrop), 0, `drop-frame picture, ${fps} sound`);
+  }
+  // Same clock on both sides still counts real frames across the skipped labels.
+  assert.equal(pairOf({ tcStart: '14:30:59;28', fps: 29.97 }, { tcStart: '14:31:00;02', fps: 29.97 }), 2);
+});
+
 // ── media_inventory (gated) ───────────────────────────────────────────
 test('media_inventory probes cards and flags mixed fps', { skip: !FF }, async () => {
   const dir = tmp();

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import unittest
 
 from src.utils import transcript_edit as te
@@ -158,6 +159,97 @@ class CutPlanTests(unittest.TestCase):
 
     def test_nothing_is_executed(self) -> None:
         self.assertIn("Proposal only", te.plan_transcript_cuts(self.STREAM)["note"])
+
+
+def kept_in_full(plan, start, end):
+    return any(r["start"] <= start and end <= r["end"] for r in plan["keep_ranges"])
+
+
+class KeptWordTests(unittest.TestCase):
+    """A removal never reaches into a word the plan keeps."""
+
+    def test_a_filler_cut_stops_at_the_neighbouring_words(self) -> None:
+        stream = words(("we", 0, .40), ("um", .42, .60), ("went", .62, .95), ("home", .97, 1.4))
+        plan = te.plan_transcript_cuts(stream)
+        self.assertEqual(plan["keep_ranges"], [{"start": 0.0, "end": .40}, {"start": .62, "end": 1.4}])
+
+    def test_a_short_word_between_two_fillers_survives(self) -> None:
+        stream = words(("we", 0, .40), ("um", .42, .60), ("a", .62, .70), ("um", .72, .90), ("home", .92, 1.4))
+        plan = te.plan_transcript_cuts(stream)
+        self.assertTrue(kept_in_full(plan, .62, .70), plan["keep_ranges"])
+        self.assertEqual(len(plan["removals"]), 2)
+
+    def test_a_restart_cut_does_not_clip_the_word_it_restarts_into(self) -> None:
+        stream = words(("I", 0, .30), ("I", .32, .50), ("went", .52, .9))
+        plan = te.plan_transcript_cuts(stream)
+        self.assertEqual(plan["keep_ranges"], [{"start": .32, "end": .9}])
+
+    def test_a_filler_overlapping_a_kept_word_leaves_the_word_whole(self) -> None:
+        stream = words(("so", 0, .5), ("um", .4, .9), ("yes", .8, 1.2))
+        plan = te.plan_transcript_cuts(stream)
+        self.assertTrue(kept_in_full(plan, 0, .5), plan)
+        self.assertTrue(kept_in_full(plan, .8, 1.2), plan)
+
+    def test_a_filler_with_no_room_to_cut_is_left_and_not_counted(self) -> None:
+        stream = words(("so", 0, .5), ("um", .5, .6), ("yes", .6, 1.2))
+        plan = te.plan_transcript_cuts(stream)
+        self.assertEqual((plan["removals"], plan["counts"]["filler"]), ([], 0))
+
+    def test_a_word_without_times_protects_the_gap_it_sits_in(self) -> None:
+        stream = words(("one", 0, .5), ("two", .6, .9), ("three", 4.0, 4.5), ("four", 8.0, 8.5))
+        for missing in ({"start_seconds": None, "end_seconds": None}, {"end_seconds": None}, {"end_seconds": .6}):
+            with self.subTest(missing=missing):
+                broken = [dict(w) for w in stream]
+                broken[1].update(missing)
+                plan = te.plan_transcript_cuts(broken)
+                self.assertTrue(kept_in_full(plan, .6, 4.5), plan["keep_ranges"])
+                self.assertEqual(plan["counts"]["pause"], 1, "the other pause is still cut")
+
+    def test_a_filler_or_restart_without_an_end_is_not_cut(self) -> None:
+        filler = words(("so", 0, .3), ("um", .5, .8), ("yes", 1.2, 1.5))
+        filler[1]["end_seconds"] = None
+        self.assertEqual(te.plan_transcript_cuts(filler)["removals"], [])
+        restart = words(("I", 0, .2), ("think", .2, .4), ("I", .5, .6), ("think", .6, .9))
+        for key in ("start_seconds", "end_seconds"):
+            for index in (0, 1):
+                with self.subTest(index=index, key=key):
+                    broken = [dict(w) for w in restart]
+                    broken[index][key] = None
+                    self.assertEqual(te.detect_false_starts(broken), [])
+
+    def test_no_stream_of_words_ever_loses_part_of_a_kept_word(self) -> None:
+        rng = random.Random(59)
+        vocabulary = ["um", "uh", "I", "I", "a", "went", "home.", "then,", "we"]
+        for trial in range(600):
+            stream, cursor = [], 0.0
+            for _ in range(rng.randint(2, 14)):
+                cursor = max(0.0, cursor + rng.choice([-.15, 0, 0, .02, .1, .5, 2.0]))
+                length = rng.choice([.04, .1, .2, .45])
+                stream.append((rng.choice(vocabulary), round(cursor, 4), round(cursor + length, 4)))
+                cursor += length
+            rows = words(*stream)
+            handle, min_cut = rng.choice([0, .05, .15, .4]), rng.choice([.02, .15, .3])
+            plan = te.plan_transcript_cuts(rows, handle=handle, min_cut=min_cut)
+            dropped = {i for hit in te.detect_false_starts(rows) for i in hit["word_indexes"]}
+            for index, (word, start, end) in enumerate(stream):
+                if index in dropped or te.normalize_token(word) in te.FILLER_WORDS:
+                    continue
+                for cut in plan["removals"]:
+                    overlap = min(end, cut["end_seconds"]) - max(start, cut["start_seconds"])
+                    self.assertLessEqual(overlap, 1e-9, (trial, word, start, end, cut))
+
+    def test_cuts_with_clear_air_around_them_keep_their_values(self) -> None:
+        # Values recorded before removals were held off the neighbouring words.
+        stream = words(
+            ("So", 0, .3), ("um", .5, .8), ("we", 1.0, 1.2), ("we", 1.4, 1.6), ("left", 1.8, 2.2), ("home", 5, 5.5)
+        )
+        plan = te.plan_transcript_cuts(stream)
+        self.assertEqual(
+            plan["keep_ranges"],
+            [{"start": 0.0, "end": .425}, {"start": 1.275, "end": 2.35}, {"start": 4.85, "end": 5.5}],
+        )
+        self.assertEqual([r["duration_seconds"] for r in plan["removals"]], [.85, 2.5])
+        self.assertEqual(plan["counts"], {"filler": 1, "false_start": 1, "pause": 1})
 
 
 class SearchTests(unittest.TestCase):

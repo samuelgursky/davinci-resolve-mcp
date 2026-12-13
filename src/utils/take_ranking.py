@@ -29,7 +29,7 @@ module has nothing useful to say about it.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from src.utils import transcript_edit as _te
 
@@ -174,32 +174,43 @@ def rank_takes(
 ) -> Dict[str, Any]:
     """Rank takes by measurable fluency, with the evidence and the caveat.
 
-    Each take: `{"label": str, "words": [transcript_words rows]}`.
+    Each take: `{"label": str, "words": [transcript_words rows], "id"?: str}`.
+    `id` tells apart takes that share a label; without one, the label serves.
     """
     if not takes:
         return {"success": False, "error": "No takes supplied"}
-
-    scored = [
-        score_take(t.get("words") or [], label=str(t.get("label") or f"take {i + 1}"), script=script)
-        for i, t in enumerate(takes)
-    ]
-    scored.sort(key=lambda s: (-s["fluency_score"], -s["longest_fluent_run_seconds"]))
-    for position, take in enumerate(scored, start=1):
-        take["rank"] = position
-
-    unreliable = [s["label"] for s in scored if not s["reliable"]]
 
     # Restarts WITHIN a take are precisely what whisper's timestamps hide: an
     # immediate re-read is emitted once, so the restart never reaches the filler
     # or false-start counts and the take scores as cleaner than it was. Flagging
     # the stretched words at least tells the caller which takes to distrust
     # rather than letting the ranking imply it saw everything (issue #125).
+    # Measured here, before the sort, so the warning is part of its take.
     from src.utils import swallowed_retakes as _swallowed
-    swallowed: Dict[str, Any] = {}
-    for take, source in zip(scored, takes):
-        report = _swallowed.swallowed_retake_report(source.get("words") or [])
+    scored: List[Dict[str, Any]] = []
+    used_ids: set[str] = set()
+    for i, t in enumerate(takes):
+        words = t.get("words") or []
+        take = score_take(words, label=str(t.get("label") or f"take {i + 1}"), script=script)
+        take_id = str(t.get("id") or take["label"])
+        while take_id in used_ids:
+            take_id = f"{take_id} #{i + 1}"
+        used_ids.add(take_id)
+        take["take_id"] = take_id
+        report = _swallowed.swallowed_retake_report(words)
         if report["count"]:
-            swallowed[take["label"]] = report
+            take["possible_swallowed_retakes"] = report
+        scored.append(take)
+    scored.sort(key=lambda s: (-s["fluency_score"], -s["longest_fluent_run_seconds"]))
+    for position, take in enumerate(scored, start=1):
+        take["rank"] = position
+
+    unreliable = [s["label"] for s in scored if not s["reliable"]]
+    swallowed = {
+        take["take_id"]: {"label": take["label"], **take["possible_swallowed_retakes"]}
+        for take in scored
+        if "possible_swallowed_retakes" in take
+    }
 
     return {
         "success": True,

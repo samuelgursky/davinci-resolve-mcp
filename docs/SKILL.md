@@ -1529,6 +1529,9 @@ Use `detect_sync_events` before multicam setup, deliverable QC, or single-camera
 sync review when the user needs likely 2-pop or slate-clap locations. It reads
 source audio through FFmpeg/FFprobe only, returns advisory frames/timecodes and
 per-file `record_offset` suggestions, and never installs FFmpeg automatically.
+When `alignment.mixed_frame_rates` is true, pass
+`suggested_record_offset_seconds` on as `record_offset_seconds`, not the frame
+value, which is counted at each clip's own rate.
 It also returns marker suggestions; `add_sync_event_markers` remains an explicit
 marker-write action for standalone sync detections.
 Use `publish_clip_metadata` when the user wants analysis to become searchable
@@ -1632,7 +1635,9 @@ first.
   acting. Use it to find the clean safety take or skip the warm-ups, never to
   choose the read. Clips without transcripts are listed in `unavailable`
   (**absent from the ranking, not last in it**), and takes too short to score
-  are flagged rather than dropped.
+  are flagged rather than dropped. A take that may hide a swallowed retake
+  carries `possible_swallowed_retakes` on its own row; the top-level map of the
+  same name is keyed by `take_id` (the clip UUID), since clip names can repeat.
 - `plan_beat_cuts(clip_ref | media_path, mode?, beats_per_bar?, bars_per_phrase?,
   beat_offset?, min_shot_seconds?, timeline_fps?)` — **cut points from the music's
   own pulse**, for footage with no speech. The speech tools find edit points in

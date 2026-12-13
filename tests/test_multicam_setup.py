@@ -161,6 +161,146 @@ class MulticamSetupTests(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual([row["record_frame"] for row in plan["append_rows"]], [120, 240])
 
+    def _records(self, clips, **params):
+        plan, err = build_multicam_setup_plan(
+            FolderStub(clips),
+            {"angles": [{"clip_id": clip.item_id} for clip in clips], "sync_mode": "source_timecode", **params},
+            find_clip,
+        )
+        self.assertIsNone(err)
+        return [row["record_frame"] for row in plan["append_rows"]]
+
+    @staticmethod
+    def _clip(item_id, fps, start_tc):
+        return MediaPoolItemStub(item_id, f"{item_id}.mov", {"Frames": "100", "FPS": fps, "Start TC": start_tc})
+
+    def test_same_rate_timecode_placement_keeps_its_values(self):
+        # Values recorded from the version that counted at each clip's rate.
+        expected = {
+            "23.976": ("01:00:05:12", "14:30:00:00", [132, 1166400]),
+            "24": ("01:00:05:12", "14:30:00:00", [132, 1166400]),
+            "25": ("01:00:05:12", "14:30:00:00", [137, 1215000]),
+            "29.97": ("01:00:05:12", "14:30:00:00", [162, 1458000]),
+            "59.94": ("01:00:05:12", "14:30:00:00", [312, 2916000]),
+        }
+        for fps, (tc_a, tc_b, frames) in expected.items():
+            with self.subTest(fps=fps):
+                clips = [self._clip("a", fps, tc_a), self._clip("b", fps, tc_b)]
+                self.assertEqual(self._records(clips), frames)
+                self.assertEqual(self._records(clips, timeline_frame_rate=fps), frames)
+        drop = [self._clip("a", "29.97", "01:00:05;12"), self._clip("b", "29.97", "02:00:00;00")]
+        self.assertEqual(self._records(drop, timeline_start_timecode="01:00:00;00"), [162, 107892])
+
+    def test_drop_frame_clips_start_from_the_label_not_108_frames_before_it(self):
+        for fps, frames in (("29.97", [150, 107892]), ("59.94", [300, 215784])):
+            with self.subTest(fps=fps):
+                clips = [self._clip("a", fps, "01:00:05;00"), self._clip("b", fps, "02:00:00;00")]
+                self.assertEqual(self._records(clips, timeline_start_timecode="01:00:00:00"), frames)
+
+    def test_a_timeline_start_drop_frame_skips_is_still_usable(self):
+        clips = [self._clip("a", "29.97", "01:05:10;00")]
+        self.assertEqual(self._records(clips, timeline_start_timecode="01:05:00:00"), [298])
+
+    def test_equal_timecode_lands_together_at_every_rate_pair(self):
+        rates = [("23.976", ":"), ("24", ":"), ("25", ":"), ("29.97", ":"), ("29.97", ";"), ("59.94", ":"), ("59.94", ";")]
+        for fps_a, sep_a in rates:
+            for fps_b, sep_b in rates:
+                for timeline_rate in ("23.976", "24", "25", "29.97", "59.94"):
+                    with self.subTest(a=fps_a + sep_a, b=fps_b + sep_b, timeline=timeline_rate):
+                        clips = [
+                            self._clip("a", fps_a, f"14:30:10{sep_a}00"),
+                            self._clip("b", fps_b, f"14:30:10{sep_b}00"),
+                        ]
+                        first, second = self._records(clips, timeline_frame_rate=timeline_rate)
+                        self.assertEqual(first, second)
+
+    def test_record_frames_are_counted_at_the_timeline_rate(self):
+        clips = [self._clip("a", "24", "01:00:05:00"), self._clip("b", "60", "01:00:10:30")]
+        self.assertEqual(self._records(clips, timeline_frame_rate="24"), [120, 252])
+        self.assertEqual(self._records(clips, timeline_frame_rate="25"), [125, 262])
+
+    def test_mixed_rates_without_a_timeline_rate_are_refused(self):
+        clips = [self._clip("a", "24", "01:00:05:00"), self._clip("b", "60", "01:00:10:00")]
+        plan, err = build_multicam_setup_plan(
+            FolderStub(clips), {"clip_ids": ["a", "b"], "sync_mode": "source_timecode"}, find_clip
+        )
+        self.assertIsNone(plan)
+        self.assertIn("frame rate", err["error"])
+
+    def test_a_trimmed_head_moves_the_angle_by_the_same_amount(self):
+        clips = [self._clip("a", "24", "01:00:05:00"), self._clip("b", "60", "01:00:05:00")]
+        plan, err = build_multicam_setup_plan(
+            FolderStub(clips),
+            {
+                "angles": [{"clip_id": "a", "start_frame": 24}, {"clip_id": "b", "start_frame": 60}],
+                "sync_mode": "source_timecode",
+                "timeline_frame_rate": "24",
+            },
+            find_clip,
+        )
+        self.assertIsNone(err)
+        self.assertEqual([row["record_frame"] for row in plan["append_rows"]], [144, 144])
+
+    def test_offset_in_seconds_is_placed_at_the_timeline_rate(self):
+        clips = [self._clip("a", "24", ""), self._clip("b", "60", "")]
+        params = {
+            "angles": [{"clip_id": "a"}, {"clip_id": "b", "record_offset_seconds": -2.0}],
+            "sync_mode": "record_frame",
+            "record_frame_start": 240,
+        }
+        plan, err = build_multicam_setup_plan(
+            FolderStub(clips), {**params, "timeline_frame_rate": "24"}, find_clip
+        )
+        self.assertIsNone(err)
+        self.assertEqual([row["record_frame"] for row in plan["append_rows"]], [240, 192])
+        params["angles"][1]["record_offset_seconds"] = "soon"
+        _, err = build_multicam_setup_plan(
+            FolderStub(clips), {**params, "timeline_frame_rate": "24"}, find_clip
+        )
+        self.assertIn("record_offset_seconds", err["error"])
+
+    def test_both_servers_place_angles_at_the_project_rate(self):
+        from unittest import mock
+
+        from src.granular import media_pool as granular
+
+        clips = [self._clip("a", "24", "01:00:05:00"), self._clip("b", "60", "01:00:10:00")]
+        project = ProjectStub()
+        project.GetSetting = lambda key="": "25" if key == "timelineFrameRate" else ""
+        pool = MediaPoolStub(FolderStub(clips))
+        params = {"clip_ids": ["a", "b"], "sync_mode": "source_timecode", "dry_run": True}
+        compound = _setup_multicam_timeline(project, pool, params)
+        with mock.patch.object(granular, "_get_mp", return_value=(project, pool, None)):
+            full = granular.setup_multicam_timeline(**params)
+        for result in (compound, full):
+            self.assertEqual([row["record_frame"] for row in result["append_rows"]], [125, 250])
+
+    def test_a_frame_number_is_never_the_first_digits_of_something_else(self):
+        for key in ("start_frame", "end_frame", "record_frame", "record_offset"):
+            for value in ("00:00:10:00", "12 to 40"):
+                with self.subTest(key=key, value=value):
+                    plan, err = build_multicam_setup_plan(
+                        self.root,
+                        {"angles": [{"clip_id": "a", key: value}], "sync_mode": "record_frame"},
+                        find_clip,
+                    )
+                    self.assertIsNone(plan)
+                    self.assertIn(key, err["error"])
+        plan, err = build_multicam_setup_plan(
+            self.root,
+            {"angles": [{"clip_id": "a", "record_frame": "1,000", "end_frame": "40 frames"}], "sync_mode": "record_frame"},
+            find_clip,
+        )
+        self.assertIsNone(err)
+        self.assertEqual((plan["angles"][0]["record_frame"], plan["angles"][0]["source_end"]), (1000, 40))
+
+    def test_a_duration_given_as_timecode_is_counted_not_truncated(self):
+        clip = MediaPoolItemStub("a", "a.mov", {"FPS": "24", "Duration": "00:00:10:00"})
+        clip.GetDuration = lambda: "01:00:00:00"
+        plan, err = build_multicam_setup_plan(FolderStub([clip]), {"clip_ids": ["a"]}, find_clip)
+        self.assertIsNone(err)
+        self.assertEqual(plan["angles"][0]["source_end"], 86400)
+
     def test_setup_multicam_timeline_creates_tracks_and_appends_audio_when_requested(self):
         project = ProjectStub()
         pool = MediaPoolStub(self.root)

@@ -11,6 +11,9 @@ So most of what is pinned below is the honesty, not the arithmetic.
 
 from __future__ import annotations
 
+import ast
+import itertools
+import pathlib
 import unittest
 
 from src.utils import take_ranking as tr
@@ -134,6 +137,113 @@ class EdgeCaseTests(unittest.TestCase):
             [{"label": "stub", "words": STUB}, {"label": "clean", "words": CLEAN}]
         )
         self.assertIn("1 take was", out["note"])
+
+
+class SwallowedRetakeWarningTests(unittest.TestCase):
+    """The warning names the take it was measured on, wherever that take ranks."""
+
+    SWALLOWED = words(
+        ("We", 0, .3), ("uh", .4, .7), ("went", .8, 1.2), ("um", 1.3, 1.6), ("home", 1.7, 5.0)
+    )
+
+    def test_the_warning_stays_with_its_take_in_every_input_order(self) -> None:
+        takes = {"swallowed": self.SWALLOWED, "clean": CLEAN, "messy": MESSY}
+        for order in itertools.permutations(takes):
+            with self.subTest(order=order):
+                out = tr.rank_takes([{"label": label, "words": takes[label]} for label in order])
+                self.assertEqual(list(out["possible_swallowed_retakes"]), ["swallowed"])
+                flagged = [t["label"] for t in out["takes"] if "possible_swallowed_retakes" in t]
+                self.assertEqual(flagged, ["swallowed"])
+
+    def test_takes_sharing_a_label_keep_separate_warnings(self) -> None:
+        longer = self.SWALLOWED + words(("again", 5.0, 9.0))
+        out = tr.rank_takes([
+            {"id": "u1", "label": "A001.mov", "words": self.SWALLOWED},
+            {"id": "u2", "label": "A001.mov", "words": CLEAN},
+            {"id": "u3", "label": "A001.mov", "words": longer},
+        ])
+        self.assertEqual(
+            {key: report["count"] for key, report in out["possible_swallowed_retakes"].items()},
+            {"u1": 1, "u3": 2},
+        )
+        unnamed = tr.rank_takes([{"label": "A", "words": self.SWALLOWED}, {"label": "A", "words": longer}])
+        self.assertEqual(len(unnamed["possible_swallowed_retakes"]), 2)
+
+    def test_clean_takes_carry_no_warning(self) -> None:
+        out = tr.rank_takes([{"label": "clean", "words": CLEAN}, {"label": "messy", "words": MESSY}])
+        self.assertEqual(out["possible_swallowed_retakes"], {})
+
+
+class SortedThenZippedGuard(unittest.TestCase):
+    """Sorting a list and then zipping it with one left in input order pairs strangers."""
+
+    @staticmethod
+    def _offenders(source: str) -> list:
+        found = []
+        for function in ast.walk(ast.parse(source)):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            reordered, assigned = {}, {}
+            for node in ast.walk(function):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    for target in getattr(node, "targets", None) or [node.target]:
+                        if isinstance(target, ast.Name):
+                            assigned[target.id] = max(node.lineno, assigned.get(target.id, 0))
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("sort", "reverse")
+                    and isinstance(node.func.value, ast.Name)
+                ):
+                    reordered[node.func.value.id] = node.lineno
+                elif (
+                    isinstance(node, ast.Assign)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "sorted"
+                ):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            reordered[target.id] = node.lineno
+            for node in ast.walk(function):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "zip"):
+                    continue
+                names = [
+                    {n.id for n in ast.walk(arg) if isinstance(n, ast.Name)} for arg in node.args
+                ]
+                for position, arg in enumerate(node.args):
+                    sorted_at = reordered.get(arg.id) if isinstance(arg, ast.Name) else None
+                    if sorted_at is None or sorted_at > node.lineno:
+                        continue
+                    # A partner built after the sort was built from the sorted order.
+                    if any(
+                        arg.id not in other
+                        and not any(sorted_at < assigned.get(name, 0) <= node.lineno for name in other)
+                        for i, other in enumerate(names)
+                        if i != position
+                    ):
+                        found.append(node.lineno)
+                        break
+        return found
+
+    def test_no_sorted_list_is_paired_by_position_with_another(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1] / "src"
+        offenders = {
+            str(path.relative_to(root)): lines
+            for path in sorted(root.rglob("*.py"))
+            if (lines := self._offenders(path.read_text(encoding="utf-8")))
+        }
+        self.assertEqual(offenders, {})
+
+    def test_the_guard_sees_the_pattern_and_spares_neighbour_pairs(self) -> None:
+        bad = "def f(a, b):\n    a.sort()\n    return list(zip(a, b))\n"
+        also_bad = "def f(x, b):\n    a = sorted(x)\n    return list(zip(b, a))\n"
+        fine = "def f(x):\n    a = sorted(x)\n    return list(zip(a, a[1:]))\n"
+        self.assertTrue(self._offenders(bad))
+        self.assertTrue(self._offenders(also_bad))
+        self.assertEqual(self._offenders(fine), [])
+        derived = "def f(a, g):\n    a.sort()\n    b = [g(x) for x in a]\n    return list(zip(a, b))\n"
+        self.assertEqual(self._offenders(derived), [])
 
 
 if __name__ == "__main__":

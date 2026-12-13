@@ -44,7 +44,10 @@ creates derivatives of source media.
 `source_timecode`
 : Reads each angle's `source_timecode` parameter or Resolve clip Start TC
   metadata and computes offsets from `timeline_start_timecode`. Use this for
-  jam-synced cameras or externally prepared timecode metadata.
+  jam-synced cameras or externally prepared timecode metadata. Equal timecodes
+  land together even when the cameras differ in frame rate or in drop-frame
+  counting. The timecode is that of the clip's first frame: a `start_frame`
+  trims the head and moves the angle later by the same amount.
 
 `record_frame`
 : Uses explicit per-angle `record_frame` values. Use this for manual sync,
@@ -96,7 +99,9 @@ Run the same call with `dry_run=false` or omit `dry_run` to create the timeline.
 
 The helper also accepts `start_frame`, `end_frame`, `duration_frames`,
 `record_offset`, `track_index`, and `audio_track_index` per angle for more
-explicit control.
+explicit control. `record_frame` and `record_offset` count timeline frames. Use
+`record_offset_seconds` for an offset measured as a time; it is converted once,
+at the timeline's frame rate.
 
 ## After The Timeline Is Created
 
@@ -126,7 +131,9 @@ For audio-derived alignment, first run a separate source-safe analysis pass
 against source paths with `media_analysis(action="detect_sync_events")`. Use
 the returned `alignment.suggestions[].suggested_record_offset_frames` values as
 per-angle `record_offset` values, then call this helper with
-`sync_mode="record_frame"`.
+`sync_mode="record_frame"`. For clips of different frame rates
+(`alignment.mixed_frame_rates`), pass `suggested_record_offset_seconds` as
+`record_offset_seconds` instead.
 
 If sync markers would help the user verify the setup, show the returned marker
 suggestions and ask first. Only after approval, call

@@ -7,6 +7,7 @@ converted to a native multicam clip in Resolve's UI.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -37,13 +38,17 @@ def _frame_int(value: Any) -> Optional[int]:
     if value is None or value == "":
         return None
     if isinstance(value, str):
-        match = re.search(r"-?\d+(?:\.\d+)?", value.strip())
+        # The whole text has to be one number: reading "01:00:05:00" or "1,000"
+        # as frame 1 puts the clip somewhere nobody asked for.
+        match = re.fullmatch(
+            r"([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:f|fr|frames?)?", value.strip(), re.IGNORECASE
+        )
         if not match:
             return None
-        value = match.group(0)
+        value = match.group(1).replace(",", "")
     try:
         return int(round(float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -69,6 +74,23 @@ def _nominal_timecode_rate(fps: float) -> int:
     if abs(fps - 59.94) < 0.05:
         return 60
     return int(round(fps))
+
+
+def exact_frame_rate(fps: float) -> float:
+    """The rate frames really run at: 23.976 is 24000/1001, not 23.976."""
+    for nominal in (24, 30, 48, 60, 120):
+        ntsc = nominal * 1000 / 1001
+        if abs(fps - ntsc) < 0.01:
+            return ntsc
+    return float(fps)
+
+
+def project_frame_rate(project: Any) -> Optional[float]:
+    """The rate a timeline created in `project` will have, or None if unreadable."""
+    try:
+        return parse_frame_rate(project.GetSetting("timelineFrameRate"))
+    except Exception:
+        return None
 
 
 def timecode_to_frames(timecode: Any, fps: Any, *, drop_frame: Optional[bool] = None) -> Optional[int]:
@@ -106,6 +128,35 @@ def timecode_to_frames(timecode: Any, fps: Any, *, drop_frame: Optional[bool] = 
         total_minutes = hh * 60 + mm
         total -= drop_frames * (total_minutes - total_minutes // 10)
     return total
+
+
+def _is_drop_frame(timecode: Any, fps: float) -> bool:
+    return ";" in str(timecode) and _nominal_timecode_rate(fps) in (30, 60)
+
+
+def _timecode_on_clock(timecode: Any, fps: float, clock_fps: float, clock_drop: bool) -> Optional[float]:
+    """Where another clock's frame count stands when it shows the same timecode.
+
+    Timecode sync means "the same label is the same moment", and clocks number
+    frames differently: an hour is 86400 frames at 24, 108000 at 29.97 and
+    107892 at 29.97 drop-frame.
+    """
+    own = timecode_to_frames(timecode, fps)
+    if own is None:
+        return None
+    nominal, clock_nominal = _nominal_timecode_rate(fps), _nominal_timecode_rate(clock_fps)
+    if nominal == clock_nominal and _is_drop_frame(timecode, fps) == clock_drop:
+        return own
+    hours, minutes, seconds, frames = (int(part) for part in re.split("[:;]", str(timecode).strip()))
+    minutes += hours * 60
+    count = frames * clock_nominal / nominal
+    skipped = 0
+    if clock_drop:
+        per_minute = 2 if clock_nominal == 30 else 4
+        if seconds == 0 and minutes % 10:
+            count = max(count, per_minute)  # the first label this clock has in that minute
+        skipped = per_minute * (minutes - minutes // 10)
+    return (minutes * 60 + seconds) * clock_nominal + count - skipped
 
 
 def frames_to_timecode(frame: Any, fps: Any, *, drop_frame: bool = False) -> Optional[str]:
@@ -223,6 +274,10 @@ def _clip_duration_frames(clip: Any, props: Dict[str, Any], fps: Optional[float]
 
 
 def _angle_source_range(angle: Dict[str, Any], clip: Any, props: Dict[str, Any], fps: Optional[float], index: int):
+    for key, alias in (("end_frame", "endFrame"), ("duration_frames", "durationFrames")):
+        given = angle.get(key, angle.get(alias))
+        if given not in (None, "") and _frame_int(given) is None:
+            return None, None, _err(f"angles[{index}] {key} must be a frame number")
     start = _frame_int(angle.get("start_frame", angle.get("startFrame", 0)))
     if start is None or start < 0:
         return None, None, _err(f"angles[{index}] start_frame must be a non-negative frame number")
@@ -284,14 +339,29 @@ def _selected_record_frame(
     clip: Any,
     props: Dict[str, Any],
     fps: Optional[float],
+    source_start: int,
     sync_mode: str,
+    timeline_fps: Optional[float],
     timeline_start_timecode: str,
     record_frame_start: int,
+    clock: Dict[str, Any],
     index: int,
 ):
     offset = _frame_int(angle.get("record_offset", angle.get("recordOffset", 0)))
     if offset is None:
         return None, _err(f"angles[{index}] record_offset must be numeric")
+    raw_seconds = angle.get("record_offset_seconds", angle.get("recordOffsetSeconds"))
+    try:
+        seconds = float(raw_seconds or 0.0)
+        if not math.isfinite(seconds):
+            raise ValueError
+    except (TypeError, ValueError):
+        return None, _err(f"angles[{index}] record_offset_seconds must be a number of seconds")
+    if timeline_fps is None and (seconds or (sync_mode == "source_timecode" and fps)):
+        return None, _err(
+            "The angles have different frame rates and the timeline frame rate is unknown, so they "
+            "cannot be placed. Check the project's timelineFrameRate setting."
+        )
     if sync_mode == "source_timecode":
         tc = (
             angle.get("source_timecode")
@@ -302,14 +372,27 @@ def _selected_record_frame(
         )
         if not tc:
             return None, _err(f"angles[{index}] has no source_timecode or readable clip Start TC")
-        tc_frames = timecode_to_frames(tc, fps)
-        start_frames = timecode_to_frames(timeline_start_timecode, fps)
+        if fps is None or timecode_to_frames(tc, fps) is None:
+            return None, _err(f"angles[{index}] could not parse source/timeline timecode at fps={fps!r}")
+        # Every label is read on the first angle's clock, so equal timecodes land
+        # together whatever each camera counts in.
+        clock.setdefault("fps", fps)
+        clock.setdefault("drop", _is_drop_frame(tc, clock["fps"]))
+        tc_frames = _timecode_on_clock(tc, fps, clock["fps"], clock["drop"])
+        start_frames = _timecode_on_clock(timeline_start_timecode, timeline_fps, clock["fps"], clock["drop"])
         if tc_frames is None or start_frames is None:
             return None, _err(f"angles[{index}] could not parse source/timeline timecode at fps={fps!r}")
-        return record_frame_start + (tc_frames - start_frames) + offset, None
+        seconds += (tc_frames - start_frames) / exact_frame_rate(clock["fps"])
+        # The timecode belongs to the clip's first frame, not to a trimmed in point.
+        seconds += source_start / exact_frame_rate(fps)
+    if seconds:
+        offset += int(round(seconds * exact_frame_rate(timeline_fps)))
     if sync_mode == "record_frame":
-        manual = _frame_int(angle.get("record_frame", angle.get("recordFrame")))
+        given = angle.get("record_frame", angle.get("recordFrame"))
+        manual = _frame_int(given)
         if manual is None:
+            if given not in (None, ""):
+                return None, _err(f"angles[{index}] record_frame must be a frame number")
             manual = record_frame_start
         return manual + offset, None
     return record_frame_start + offset, None
@@ -352,13 +435,9 @@ def build_multicam_setup_plan(root: Any, params: Dict[str, Any], find_clip: Find
     if record_frame_start is None:
         return None, _err("record_frame_start must be numeric")
 
-    rows: List[Dict[str, Any]] = []
-    angles: List[Dict[str, Any]] = []
-    max_video_track = 0
-    max_audio_track = 0
-    allow_negative = coerce_bool(params.get("allow_negative_record_frame", params.get("allowNegativeRecordFrame")), False)
-    record_frame_mode = params.get("record_frame_mode", params.get("recordFrameMode", "relative"))
-
+    # Record frames are counted at the rate of the timeline being built.
+    timeline_fps = parse_frame_rate(params.get("timeline_frame_rate", params.get("timelineFrameRate")))
+    sources: List[Tuple[Dict[str, Any], str, Any, Dict[str, Any], Optional[float]]] = []
     for index, raw in enumerate(raw_angles):
         if not isinstance(raw, dict):
             return None, _err(f"angles[{index}] must be an object")
@@ -372,6 +451,20 @@ def build_multicam_setup_plan(root: Any, params: Dict[str, Any], find_clip: Find
         fps = parse_frame_rate(raw.get("frame_rate", raw.get("frameRate"))) or parse_frame_rate(
             _clip_property(clip, props, _FPS_KEYS)
         ) or default_fps
+        sources.append((raw, str(clip_id), clip, props, fps))
+    if timeline_fps is None:
+        rates = {exact_frame_rate(fps) for *_, fps in sources if fps}
+        timeline_fps = rates.pop() if len(rates) == 1 else None
+
+    clock: Dict[str, Any] = {}
+    rows: List[Dict[str, Any]] = []
+    angles: List[Dict[str, Any]] = []
+    max_video_track = 0
+    max_audio_track = 0
+    allow_negative = coerce_bool(params.get("allow_negative_record_frame", params.get("allowNegativeRecordFrame")), False)
+    record_frame_mode = params.get("record_frame_mode", params.get("recordFrameMode", "relative"))
+
+    for index, (raw, clip_id, clip, props, fps) in enumerate(sources):
         source_start, source_end, range_err = _angle_source_range(raw, clip, props, fps, index)
         if range_err:
             return None, range_err
@@ -380,9 +473,12 @@ def build_multicam_setup_plan(root: Any, params: Dict[str, Any], find_clip: Find
             clip=clip,
             props=props,
             fps=fps,
+            source_start=source_start,
             sync_mode=sync_mode,
+            timeline_fps=timeline_fps,
             timeline_start_timecode=timeline_start_timecode,
             record_frame_start=record_frame_start,
+            clock=clock,
             index=index,
         )
         if record_err:
@@ -433,6 +529,7 @@ def build_multicam_setup_plan(root: Any, params: Dict[str, Any], find_clip: Find
         "sync_mode": sync_mode,
         "start_timecode": params.get("start_timecode") or params.get("startTimecode"),
         "timeline_start_timecode": timeline_start_timecode,
+        "timeline_frame_rate": timeline_fps,
         "include_video": include_video,
         "include_audio": include_audio,
         "audio_track_mode": audio_mode,

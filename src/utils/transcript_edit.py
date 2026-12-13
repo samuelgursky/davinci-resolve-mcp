@@ -40,8 +40,9 @@ it only proposes.
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
 
 #: Filler words. Shared with the strata analyzer's set so the two agree; kept as
 #: a local import to avoid a heavy module-level dependency.
@@ -86,6 +87,13 @@ def _word_span(word: Dict[str, Any]) -> Optional[Tuple[float, float]]:
     return float(start), float(end)
 
 
+def end_is_known(word: Dict[str, Any]) -> bool:
+    """Whether the transcriber gave this word a length, not just a position."""
+    start = word.get("start_seconds", word.get("start"))
+    end = word.get("end_seconds", word.get("end"))
+    return isinstance(start, (int, float)) and isinstance(end, (int, float)) and end > start
+
+
 # ── detection ────────────────────────────────────────────────────────────────
 
 
@@ -115,8 +123,8 @@ def detect_false_starts(words: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]
             if not all(first) or first != second:
                 continue
             span_a, span_b = spans[i], spans[i + size]
-            if span_a is None or span_b is None:
-                continue
+            if span_b is None or not all(end_is_known(words[j]) for j in idx_first):
+                continue  # untimed words cannot say where the restart sits
             gap = span_b[0] - spans[i + size - 1][1]
             if gap > FALSE_START_MAX_GAP_S:
                 continue  # evenly spaced — emphasis, not a stammer
@@ -128,6 +136,7 @@ def detect_false_starts(words: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]
                 "repeated_as": " ".join(words[j].get("word", "") for j in idx_second).strip(),
                 "gap_seconds": round(gap, 3),
                 "confidence": "low" if size == 1 else "medium",
+                "word_indexes": list(idx_first),
             })
             consumed.update(idx_first)
     found.sort(key=lambda item: item["start_seconds"])
@@ -137,7 +146,7 @@ def detect_false_starts(words: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]
 def detect_fillers(words: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Standalone filler words. Mirrors the strata analyzer's word set."""
     out: List[Dict[str, Any]] = []
-    for word in words:
+    for index, word in enumerate(words):
         span = _word_span(word)
         if span is None:
             continue
@@ -147,6 +156,7 @@ def detect_fillers(words: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "end_seconds": round(span[1], 3),
                 "words": str(word.get("word") or "").strip(),
                 "confidence": "high",
+                "word_indexes": [index],
             })
     return out
 
@@ -275,14 +285,62 @@ def detect_long_pauses(
 # ── plan assembly ────────────────────────────────────────────────────────────
 
 
-def _merge(removals: List[Dict[str, Any]], *, bridge_gap: float = 0.0) -> List[Dict[str, Any]]:
+def kept_spans(words: Sequence[Dict[str, Any]], removed: Collection[int] = ()) -> List[Tuple[float, float]]:
+    """The time no removal may touch: every word (or segment) that stays.
+
+    A word whose times are missing could be anywhere between its neighbours, so
+    all of that stays too. Keeping a pause costs a second pass; cutting a word
+    costs the line.
+    """
+    spans = [_word_span(w) for w in words]
+    starts = sorted(span[0] for span in spans if span)
+    kept: List[Tuple[float, float]] = []
+    for index, span in enumerate(spans):
+        if index in removed:
+            continue
+        if span is None:
+            start = max((s[1] for s in spans[:index] if s), default=-math.inf)
+            end = min((s[0] for s in spans[index + 1 :] if s), default=math.inf)
+        elif end_is_known(words[index]):
+            start, end = span
+        else:
+            start = span[0]
+            end = next((s for s in starts if s > start), math.inf)
+        if end > start:
+            kept.append((start, end))
+    return kept
+
+
+def _clear_of_words(removal: Dict[str, Any], kept: Sequence[Tuple[float, float]]) -> List[Dict[str, Any]]:
+    """`removal` with the kept words taken out of it — zero, one or more pieces."""
+    pieces = [(removal["start_seconds"], removal["end_seconds"])]
+    for start, end in kept:
+        # Rounded away from the word, so the millisecond grid cannot shave it.
+        before = start if math.isinf(start) else math.floor(start * 1000 + 1e-6) / 1000
+        after = end if math.isinf(end) else math.ceil(end * 1000 - 1e-6) / 1000
+        pieces = [
+            part
+            for lo, hi in pieces
+            for part in ([(lo, hi)] if hi <= start or lo >= end else [(lo, before), (after, hi)])
+            if part[1] > part[0]
+        ]
+    return [dict(removal, start_seconds=lo, end_seconds=hi) for lo, hi in pieces]
+
+
+def _merge(
+    removals: List[Dict[str, Any]],
+    *,
+    bridge_gap: float = 0.0,
+    kept: Sequence[Tuple[float, float]] = (),
+) -> List[Dict[str, Any]]:
     """Merge overlapping removals, keeping every contributing reason.
 
     `bridge_gap` also absorbs removals separated by less than one minimum cut.
     Two cuts either side of a 25 ms sliver do not produce an edit a human wants —
     they produce a 25 ms clip nobody can see and an extra pair of edit points.
     If the fragment that would survive is too short to be a shot, it is not
-    worth keeping, so the removals either side become one.
+    worth keeping, so the removals either side become one — unless the fragment
+    holds one of the `kept` words, which is worth keeping at any length.
     """
     if not removals:
         return []
@@ -290,7 +348,9 @@ def _merge(removals: List[Dict[str, Any]], *, bridge_gap: float = 0.0) -> List[D
     merged = [dict(ordered[0], reasons=[ordered[0]["reason"]])]
     for item in ordered[1:]:
         last = merged[-1]
-        if item["start_seconds"] <= last["end_seconds"] + bridge_gap:
+        gap_start, gap_end = last["end_seconds"], item["start_seconds"]
+        holds_word = any(start < gap_end and end > gap_start for start, end in kept)
+        if gap_end <= gap_start or (gap_end <= gap_start + bridge_gap and not holds_word):
             last["end_seconds"] = max(last["end_seconds"], item["end_seconds"])
             if item["reason"] not in last["reasons"]:
                 last["reasons"].append(item["reason"])
@@ -318,7 +378,8 @@ def plan_transcript_cuts(
 
     Returns `keep_ranges` in the same shape the variant assembler already takes,
     plus `removals` where every entry states *why* — see the module docstring.
-    Nothing here executes; it proposes.
+    No removal reaches into a word that stays, and `counts` covers only what is
+    actually cut. Nothing here executes; it proposes.
     """
     spans = [s for s in (_word_span(w) for w in words) if s is not None]
     if not spans:
@@ -334,36 +395,47 @@ def plan_transcript_cuts(
     removals: List[Dict[str, Any]] = []
     counts = {"filler": 0, "false_start": 0, "pause": 0}
 
-    if remove_fillers:
-        for hit in detect_fillers(words):
-            removals.append({
-                "start_seconds": max(range_start, hit["start_seconds"] - handle / 2),
-                "end_seconds": min(limit, hit["end_seconds"] + handle / 2),
-                "reason": f"filler word {hit['words']!r}",
-            })
-            counts["filler"] += 1
-    if remove_false_starts:
-        for hit in detect_false_starts(words):
-            removals.append({
-                "start_seconds": max(range_start, hit["start_seconds"]),
-                "end_seconds": min(limit, hit["end_seconds"] + handle / 2),
-                "reason": (
-                    f"false start: {hit['words']!r} restarted as {hit['repeated_as']!r} "
-                    f"after {hit['gap_seconds']}s ({hit['confidence']} confidence)"
-                ),
-            })
-            counts["false_start"] += 1
+    fillers = [
+        hit for hit in (detect_fillers(words) if remove_fillers else [])
+        if end_is_known(words[hit["word_indexes"][0]])
+    ]
+    false_starts = detect_false_starts(words) if remove_false_starts else []
+    kept = kept_spans(
+        words, {index for hit in (*fillers, *false_starts) for index in hit["word_indexes"]}
+    )
+
+    def propose(signal: str, removal: Dict[str, Any]) -> None:
+        pieces = [
+            piece for piece in _clear_of_words(removal, kept)
+            if piece["end_seconds"] - piece["start_seconds"] >= min_cut
+        ]
+        removals.extend(pieces)
+        counts[signal] += bool(pieces)
+
+    for hit in fillers:
+        propose("filler", {
+            "start_seconds": max(range_start, hit["start_seconds"] - handle / 2),
+            "end_seconds": min(limit, hit["end_seconds"] + handle / 2),
+            "reason": f"filler word {hit['words']!r}",
+        })
+    for hit in false_starts:
+        propose("false_start", {
+            "start_seconds": max(range_start, hit["start_seconds"]),
+            "end_seconds": min(limit, hit["end_seconds"] + handle / 2),
+            "reason": (
+                f"false start: {hit['words']!r} restarted as {hit['repeated_as']!r} "
+                f"after {hit['gap_seconds']}s ({hit['confidence']} confidence)"
+            ),
+        })
     if collapse_pauses:
         for hit in detect_long_pauses(words, max_pause=max_pause, handle=handle, min_cut=min_cut):
-            removals.append({
+            propose("pause", {
                 "start_seconds": max(range_start, hit["start_seconds"]),
                 "end_seconds": min(limit, hit["end_seconds"]),
                 "reason": f"pause of {hit['pause_seconds']}s collapsed to {max_pause}s",
             })
-            counts["pause"] += 1
 
-    removals = [r for r in removals if r["end_seconds"] - r["start_seconds"] >= min_cut]
-    merged = _merge(removals, bridge_gap=min_cut)
+    merged = _merge(removals, bridge_gap=min_cut, kept=kept)
 
     keep: List[Dict[str, float]] = []
     cursor = float(range_start)

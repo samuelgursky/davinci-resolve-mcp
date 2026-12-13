@@ -206,7 +206,7 @@ from src.utils.timeline_title_text import (
     plain_to_minimal_styled_xml as _plain_to_minimal_styled_xml,
     timeline_item_get_property_map as _timeline_item_get_property_map,
 )
-from src.utils.multicam import build_multicam_setup_plan
+from src.utils.multicam import build_multicam_setup_plan, project_frame_rate
 from src.utils.timeline_xml import analyze_timeline_xml, sanitize_timeline_xml
 from src.utils.fusion_group_settings import (
     FUSION_COMMIT_CHECKLIST,
@@ -11916,7 +11916,10 @@ def _set_multicam_track_names(tl, plan: Dict[str, Any]):
 
 def _setup_multicam_timeline(proj, mp, p: Dict[str, Any]):
     root = mp.GetRootFolder()
-    plan, plan_err = build_multicam_setup_plan(root, p, _find_clip)
+    # The new timeline takes the project's rate, so that outranks a supplied one.
+    project_rate = project_frame_rate(proj)
+    plan_params = {**p, "timeline_frame_rate": project_rate} if project_rate else p
+    plan, plan_err = build_multicam_setup_plan(root, plan_params, _find_clip)
     if plan_err:
         return plan_err
     if _coerce_bool(p.get("dry_run"), False):
@@ -25276,6 +25279,9 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
       setup_multicam_timeline(name, clip_ids|angles, sync_mode?, include_audio?, dry_run?) -> {success}
         — creates a stacked multicam prep timeline: one angle per video track, optional
           matching audio tracks. Native multicam clip conversion remains a Resolve UI step.
+          Clips may have different frame rates. Per angle, record_frame and record_offset
+          count TIMELINE frames; record_offset_seconds takes a time instead, such as
+          detect_sync_events' suggested_record_offset_seconds.
       import_timeline(path, options?, background?) -> {success, name | job_id}
         UNSAFE. No path sandboxing. Prefer timeline.import_timeline_checked.
       delete_timelines(timeline_ids) -> {success}

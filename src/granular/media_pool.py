@@ -1,7 +1,7 @@
 """Media pool operations and MediaPool API tools."""
 
 from src.granular.common import *  # noqa: F401,F403
-from src.utils.multicam import build_multicam_setup_plan
+from src.utils.multicam import build_multicam_setup_plan, project_frame_rate
 from src.utils.resolve_writes import set_current_timeline, describe_switch_failure
 
 resolve = ResolveProxy()
@@ -267,7 +267,9 @@ def setup_multicam_timeline(
         name: Name for the setup timeline.
         clip_ids: Simple list of MediaPoolItem unique IDs, one per angle.
         angles: Detailed angle rows with clip_id, optional angle_name,
-            start_frame/end_frame, record_frame, source_timecode, track_index.
+            start_frame/end_frame, record_frame, source_timecode, track_index,
+            record_offset (timeline frames) or record_offset_seconds (a time;
+            use this when the clips have different frame rates).
         sync_mode: 'stack_start', 'record_frame', or 'source_timecode'.
         include_audio: Also append audio-only rows.
         audio_track_mode: 'matching' for per-angle audio tracks, or 'first'.
@@ -293,6 +295,7 @@ def setup_multicam_timeline(
         "timeline_start_timecode": timeline_start_timecode,
         "record_frame_start": record_frame_start,
         "frame_rate": frame_rate,
+        "timeline_frame_rate": project_frame_rate(project),
         "audio_type": audio_type,
         "dry_run": dry_run,
     }

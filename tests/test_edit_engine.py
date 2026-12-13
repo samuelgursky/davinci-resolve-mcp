@@ -12,6 +12,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from src.utils import analysis_store, edit_engine, embeddings, timeline_brain_db
 
@@ -177,6 +178,52 @@ class PlanTightenTests(EditEngineBase):
         self.assertEqual(lift["timeline_end_frame"], 474)
         self.assertIn("No speech", lift["rationale"])
         self.assertEqual(lift["evidence"]["basis"], "transcript_segments")
+
+    def test_a_segment_without_times_is_speech_somewhere_not_silence(self) -> None:
+        conn = timeline_brain_db.connect(self.root)
+        for start, end in ((None, None), (12.0, None)):
+            with self.subTest(start=start, end=end):
+                conn.execute(
+                    "INSERT OR REPLACE INTO transcript_segments "
+                    "(clip_uuid, segment_index, start_seconds, end_seconds, text) VALUES (?, 98, ?, ?, 'and so')",
+                    (self.clip, start, end),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO transcript_segments "
+                    "(clip_uuid, segment_index, start_seconds, end_seconds, text) VALUES (?, 99, 15.0, 16.0, 'Right.')",
+                    (self.clip,),
+                )
+                plan = edit_engine.plan_tighten(
+                    self.root, items=[self._item()], timeline_name="TL", timeline_fps=24.0
+                )
+                lifted = sorted(tuple(lift["source_lift_seconds"]) for lift in plan["lifts"])
+                before = [] if start is None else [(9.75, 11.75)]
+                self.assertEqual(lifted, before + [(16.25, 19.75)])
+
+    def test_last_word_without_an_end_is_kept_to_the_end_of_the_clip(self) -> None:
+        words = [
+            {"word": "we", "start_seconds": 0.0, "end_seconds": 0.5},
+            {"word": "left", "start_seconds": 0.6, "end_seconds": None},
+        ]
+        with mock.patch("src.utils.strata.read_words", return_value=words):
+            plan = edit_engine.plan_transcript_tighten(self.root, clip_ref="resolve-clip-t")
+        self.assertEqual(plan["keep_ranges"], [{"start": 0.0, "end": 20.0}])
+
+    def test_ranked_takes_are_identified_by_clip_not_by_name(self) -> None:
+        other = self._ingest_deep_clip(
+            clip_id="resolve-clip-u", name="Talk.mp4", path="/media/b/talk.mp4", clip_dir="u-uuuuuuuuuuuu",
+            shots=[deep_shot(1, 0.0, 20.0, "medium", "Second take.")],
+        )
+        fluent = [
+            {"word": w, "start_seconds": float(i), "end_seconds": i + 0.5} for i, w in enumerate("we went home at last".split())
+        ]
+        swallowed = [{"word": "um", "start_seconds": 0.0, "end_seconds": 0.3}] + [dict(w) for w in fluent]
+        swallowed[-1]["end_seconds"] = 9.0
+        by_clip = {self.clip: swallowed, other: fluent}
+        with mock.patch("src.utils.strata.read_words", side_effect=lambda _conn, uuid_: by_clip[uuid_]):
+            ranked = edit_engine.rank_takes(self.root, clip_refs=["resolve-clip-t", "resolve-clip-u"])
+        self.assertEqual([take["take_id"] for take in ranked["takes"]], [other, self.clip])
+        self.assertEqual(list(ranked["possible_swallowed_retakes"]), [self.clip])
 
     def test_keep_ranges_are_half_open(self) -> None:
         # Issue #82: keep-range end_frame is fed to AppendToTimeline as an
