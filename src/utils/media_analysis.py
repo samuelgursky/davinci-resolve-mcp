@@ -3007,7 +3007,14 @@ def _parse_blackdetect(stderr: str) -> List[Dict[str, Any]]:
 
 
 def _parse_silencedetect(stderr: str) -> List[Dict[str, Any]]:
-    starts = [_parse_float(v) for v in re.findall(r"silence_start:\s*([0-9.]+)", stderr)]
+    # silencedetect reports a span that is silent from the first sample with a
+    # slightly negative start (e.g. "silence_start: -0.00133333"). Missing that
+    # line would pair every later silence_start with the previous silence_end,
+    # so read the sign and clamp the start to the head of the media.
+    starts = [
+        None if value is None else max(0.0, value)
+        for value in (_parse_float(v) for v in re.findall(r"silence_start:\s*(-?[0-9.]+)", stderr))
+    ]
     ends = [(_parse_float(end), _parse_float(duration)) for end, duration in re.findall(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)", stderr)]
     intervals = []
     for index, start in enumerate(starts):
