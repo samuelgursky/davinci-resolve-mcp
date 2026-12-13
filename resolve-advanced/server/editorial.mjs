@@ -57,6 +57,7 @@ function evt(o) {
     ...(o.fromCompound !== undefined ? { fromCompound: o.fromCompound } : {}),
     ...(o.compound !== undefined ? { compound: o.compound } : {}),
     source: o.source || 'UNKNOWN',
+    ...(o.sourcePath !== undefined ? { sourcePath: o.sourcePath } : {}),
     srcIn: o.srcIn ?? null,
     srcOut: o.srcOut ?? null,
     recIn: o.recIn ?? null,
@@ -166,6 +167,17 @@ export function parseEDL(text, opts = {}) {
     );
   }
   return events;
+}
+
+/** File name of a path or `file:` URL; only a URL is percent-decoded. */
+function fileNameOf(target) {
+  const name = String(target).split(/[\\/]/).pop();
+  if (!/^file:/i.test(String(target))) return name;
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
 }
 
 // ── OTIO (JSON) ────────────────────────────────────────────────────────
@@ -310,7 +322,10 @@ export function parseOTIO(otio, opts = {}) {
             reverse = false;
           }
         }
-        const mref = child.media_reference || null;
+        // Clip.2 (what Resolve writes) keeps its references in a
+        // `media_references` map with an active key; Clip.1 has one field.
+        const activeRef = child.media_references?.[child.active_media_reference_key || 'DEFAULT_MEDIA'] || null;
+        const mref = activeRef || child.media_reference || null;
         const mrefSchema = String((mref && mref.OTIO_SCHEMA) || '');
         const clipName = String(child.name || '');
         // GENERATOR clips (E118): Resolve's OTIO writer emits a Solid Color as
@@ -320,7 +335,11 @@ export function parseOTIO(otio, opts = {}) {
         // GeneratorReference carries one, rides along) so the bridge authors
         // a generator instead of refusing the turnover as an unmapped reel.
         const isGeneratorRef = /^GeneratorReference/.test(mrefSchema);
-        const isGeneratorClip = isGeneratorRef || ((!mref || /^MissingReference/.test(mrefSchema)) && /solid color|colou?r matte|^black$/i.test(clipName));
+        // Only a flat colour can stand in as black. Any other named generator
+        // keeps its name, so the bridge drops it with a reason (E145).
+        const genKind = (isGeneratorRef && mref.generator_kind) || '';
+        const isOtherGenerator = Boolean(genKind) && !/solid ?colou?r|colou?r matte|^black$/i.test(genKind);
+        const isGeneratorClip = (isGeneratorRef && !isOtherGenerator) || ((!mref || /^MissingReference/.test(mrefSchema)) && /solid color|colou?r matte|^black$/i.test(clipName));
         let genColor;
         if (isGeneratorRef && mref.parameters && typeof mref.parameters === 'object') {
           const pc = mref.parameters.color || mref.parameters.Color || mref.parameters.fillcolor || null;
@@ -328,7 +347,13 @@ export function parseOTIO(otio, opts = {}) {
           else if (Array.isArray(pc) && pc.length >= 3) genColor = { r: Number(pc[0]) || 0, g: Number(pc[1]) || 0, b: Number(pc[2]) || 0, a: pc.length > 3 ? Number(pc[3]) : 1 };
           if (genColor && genColor.r === 0 && genColor.g === 0 && genColor.b === 0) genColor = undefined;
         }
-        const src = isGeneratorClip ? 'BL' : ((mref && (mref.target_url || mref.name)) || clipName || 'UNKNOWN');
+        // A Clip.2 source is named by its file, as the DRT walk does, with the
+        // full path alongside: the clip name can be anything the editor typed.
+        const mediaPath = (activeRef && activeRef.target_url) || undefined;
+        const refSource = activeRef
+          ? mediaPath && fileNameOf(mediaPath)
+          : mref && (mref.target_url || mref.name);
+        const src = isGeneratorClip ? 'BL' : (refSource || clipName || 'UNKNOWN');
         // CLIP markers belong to the ITEM, not the sequence — carried as
         // itemMarkers (frames CLIP-relative) so the bridge authors them as
         // Sm2TiItemLockableBlobs (E80). Track-level markers above remain
@@ -343,6 +368,7 @@ export function parseOTIO(otio, opts = {}) {
             index: idx++,
             track: kind,
             source: src,
+            sourcePath: isGeneratorClip ? undefined : mediaPath,
             srcIn: startVal,
             srcOut: startVal + dur,
             recIn: rec,
@@ -352,7 +378,7 @@ export function parseOTIO(otio, opts = {}) {
             transition: pendingTransition,
             itemMarkers: itemMarkers.length ? itemMarkers : undefined,
             color: genColor,
-            generatorName: isGeneratorClip ? (clipName || (mref && mref.name) || 'Solid Color') : undefined,
+            generatorName: isGeneratorClip || isOtherGenerator ? (clipName || (mref && mref.name) || 'Solid Color') : undefined,
             fps: rate,
           }),
         );

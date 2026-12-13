@@ -590,3 +590,41 @@ test('turnover_changelist: two shifted cuts among fifty unchanged are trims, nev
   const t = diffChangelist(three, rebased);
   assert.deepEqual(t.sourceTcOffsets, [{ source: 'X.mov', offset: 500, cuts: 2, rebased: 2 }]);
 });
+
+test('parseOTIO reads the active Clip.2 media_references entry, not just the clip name', () => {
+  const rt = (v) => ({ OTIO_SCHEMA: 'RationalTime.1', rate: 24, value: v });
+  const source_range = { OTIO_SCHEMA: 'TimeRange.1', start_time: rt(0), duration: rt(24) };
+  const clip = (name, refs, key = 'DEFAULT_MEDIA') => ({ OTIO_SCHEMA: 'Clip.2', name, source_range, media_references: refs, active_media_reference_key: key });
+  const file = (url) => ({ OTIO_SCHEMA: 'ExternalReference.1', target_url: url });
+  const generator = (kind) => ({ OTIO_SCHEMA: 'GeneratorReference.1', generator_kind: kind });
+  const children = [
+    // A renamed clip: only the reference says which file it is.
+    clip('Interview wide', { DEFAULT_MEDIA: file('/media/A001.mov') }),
+    // The active key wins over DEFAULT_MEDIA; a Windows path splits too.
+    clip('B', { DEFAULT_MEDIA: file('/proxy/B_proxy.mov'), full: file('D:\\media\\B.mov') }, 'full'),
+    // A renamed solid colour is still a generator, not a source reel.
+    clip('White card', { DEFAULT_MEDIA: generator('Solid Color') }),
+    // Any other generator keeps its name instead of turning black.
+    clip('SMPTE Color Bar', { DEFAULT_MEDIA: generator('SMPTE Color Bar') }),
+    // A file: URL is percent-decoded; a literal % in a bare path is not.
+    clip('C', { DEFAULT_MEDIA: file('file:///media/My%20Clip.mov') }),
+    clip('D', { DEFAULT_MEDIA: file('/media/50%25.mov') }),
+  ];
+  const events = parseOTIO({ tracks: { children: [{ OTIO_SCHEMA: 'Track.1', kind: 'Video', children }] } }, { fps: 24 });
+  assert.deepEqual(events.map((e) => [e.source, e.sourcePath, e.generatorName]), [
+    ['A001.mov', '/media/A001.mov', undefined],
+    ['B.mov', 'D:\\media\\B.mov', undefined],
+    ['BL', undefined, 'White card'],
+    ['SMPTE Color Bar', undefined, 'SMPTE Color Bar'],
+    ['My Clip.mov', 'file:///media/My%20Clip.mov', undefined],
+    ['50%25.mov', '/media/50%25.mov', undefined],
+  ]);
+});
+
+test('parseOTIO keeps the media path of a verbatim Resolve export', () => {
+  const otio = fs.readFileSync(new URL('./fixtures/E120_resolve_nested_export.otio', import.meta.url), 'utf8');
+  for (const e of parseOTIO(otio, { fps: 24 })) {
+    assert.match(e.source, /^(cut|white)_src\.mp4$/);
+    assert.ok(e.sourcePath.startsWith('/Users/') && e.sourcePath.endsWith(`/${e.source}`), e.sourcePath);
+  }
+});
