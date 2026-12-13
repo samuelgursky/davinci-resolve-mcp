@@ -2,6 +2,29 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.63 — caller values cannot load code or add ffmpeg filters
+
+Security fix in the `resolve-advanced` tools. Update if an AI agent uses them.
+
+### Fixes
+
+- **`fusion` template names could load a file from outside the template folder.** A name written as a path ran any `.js` file it pointed to. Only the nine shipped template names work now.
+- **`conform` `qc` and `audio` `split` pasted caller values into ffmpeg filters.** A crafted size or duration could add a filter of its own and write a file anywhere the user can write. Numbers are now checked, and every filter is built in one place that escapes text.
+- **`conform` `qc` `tmpDir`** must be inside the output folder, like other outputs.
+- **LUT paths with a quote or other special character** now work in the image checks. Before, they broke the filter or could add to it.
+
+### Changes to know about
+
+- `audio` `split` and `trim` refuse unknown keys in `opts`, and numbers sent as text.
+- `silenceThreshold: 0` now means 0 dB. It used to fall back to -40.
+- `conform` `qc` refuses sizes or an `fps` that are zero, empty or not numbers, instead of using a default.
+
+### Validation
+
+- New `resolve-advanced/test/caller-text-in-filters.test.mjs` and `tests/test_ffmpeg_filter_values.py`. On the old code, the crafted values really wrote files through ffmpeg and loaded a planted script. Every shipped template and a normal run still work.
+- Guard tests fail on any new filter built from text by hand.
+- Checked with ffmpeg on macOS only. Windows drive-letter paths are not tested.
+
 ## What's New in v5.14.62 — relinking a project file changes only the clips you name
 
 ### Fixes
