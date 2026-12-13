@@ -6,17 +6,19 @@
  * the Media Pool's binary `BtVideoInfo`/`BtAudioInfo` "Clip" blobs, NOT by the timeline
  * clip's plain-text <MediaFilePath>. Editing only the plain text leaves the clip pointing
  * at the old file. And Resolve does NOT re-conform metadata on import — it keeps the
- * blob's cached resolution/duration/fps. So relink = rewrite the blob path (+ the plain
- * text), and the clip comes online (lint: 0 offline) carrying its existing metadata.
+ * blob's cached resolution/duration/fps.
  *
- * Blob layout: `[4-byte ?][4-byte BE payload-length][payload]`, where the payload holds
- * the directory and filename as protobuf-style length-delimited fields
- * (`0x0a <varint len> <dir>`, `0x12 <varint len> <filename>`). Rewriting a field updates
- * its varint length and the 4-byte payload-length header by the byte delta.
+ * Identity record ("Clip" blob): `[u32BE version][u32BE length of the rest][body]`, where
+ * the body is either a flat protobuf or `0x81` + that protobuf compressed (zstd or zlib).
+ * Fields: f1 folder, f2 file name, f3 mtime string, f6 file name again, f7 uuid,
+ * f13 mtime in microseconds, f14 frame count.
  *
- * Scope: repoints existing media (keeps the source's cached specs — intended for moved/
- * renamed files or same-spec swaps). It does NOT synthesize metadata for a differently-
- * formatted file; run Resolve's media "Update"/reconform for that.
+ * Only the clips the caller names change. A clip is matched by the full path its identity
+ * record holds, narrowed to one Media Pool item when `clipId` is given. Its record is decoded,
+ * changed and re-encoded; the timeline clips that use it get the new <MediaFilePath>. After
+ * the edit the result is read back and compared with the input: anything other than the
+ * planned values differing fails the call. Anything that cannot be decoded with certainty
+ * is refused, and nothing is returned to write.
  *
  * @module drp-format/relink-media
  */
@@ -28,161 +30,503 @@ let _fzstd = null;
 try { _fzstd = require('fzstd'); } catch (e) { /* optional; zstd Clip blobs need it */ }
 const _zlib = require('node:zlib');
 const _crypto = require('node:crypto');
-const _fs = require('node:fs');
+const { escapeXml } = require('./xml-builder');
+const { decodeKeyedDict, encodeKeyedDict } = require('./keyed-dict');
 
-function varintEncode(n) {
-  const out = [];
-  let v = n >>> 0;
-  while (v > 0x7f) { out.push((v & 0x7f) | 0x80); v >>>= 7; }
-  out.push(v);
-  return Buffer.from(out);
+// An identity record is a few hundred bytes; anything that inflates past this is not one.
+const MAX_RECORD_BYTES = 1 << 20;
+
+function unescapeXml(s) {
+  return s.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (whole, e) => {
+    const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[e];
+    if (named) return named;
+    const cp = e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+    return cp <= 0x10ffff ? String.fromCodePoint(cp) : whole;
+  });
 }
 
-// Replace a length-delimited field whose VALUE is `oldVal` with `newVal`, rewriting the
-// preceding minimal varint length. Returns { buf, delta, found }.
-function replaceLenField(buf, oldVal, newVal) {
-  const i = buf.indexOf(oldVal);
-  if (i < 0) return { buf, delta: 0, found: false };
-  const oldLen = varintEncode(oldVal.length);
-  const lenStart = i - oldLen.length;
-  if (lenStart < 0 || !buf.subarray(lenStart, i).equals(oldLen)) {
-    // Length prefix doesn't match the minimal varint we expect — refuse rather than corrupt.
-    return { buf, delta: 0, found: false };
-  }
-  const newLen = varintEncode(newVal.length);
-  const out = Buffer.concat([buf.subarray(0, lenStart), newLen, newVal, buf.subarray(i + oldVal.length)]);
-  return { buf: out, delta: out.length - buf.length, found: true };
+/** Folder and file name of a path in either separator style (a POSIX path splits on "/" only). */
+function splitPath(p) {
+  const i = p.startsWith('/') ? p.lastIndexOf('/') : Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+  if (i < 0) return { dir: '', name: p };
+  const keepSep = i === 0 || p[i - 1] === ':';
+  return { dir: p.slice(0, keepSep ? i + 1 : i), name: p.slice(i + 1) };
+}
+function joinPath(dir, name) {
+  if (/[\\/]$/.test(dir)) return dir + name;
+  return dir + (dir.includes('\\') && !dir.includes('/') ? '\\' : '/') + name;
 }
 
-// Rewrite dir + filename inside one media blob and fix its 4-byte BE payload-length header.
-function relinkBlob(blob, fromDir, fromName, toDir, toName) {
-  let buf = blob;
-  let delta = 0;
-  let touched = false;
-  for (const [oldV, newV] of [[fromDir, toDir], [fromName, toName]]) {
-    if (oldV.equals(newV)) continue;
-    const r = replaceLenField(buf, oldV, newV);
-    buf = r.buf; delta += r.delta; touched = touched || r.found;
-  }
-  if (!touched) return { blob, changed: false };
-  // Header payload length lives at bytes [4,8) big-endian.
-  if (buf.length >= 8) {
-    const hdr = buf.readUInt32BE(4);
-    buf.writeUInt32BE(hdr + delta, 4);
-  }
-  return { blob: buf, changed: true };
+function strictUtf8(buf) {
+  const s = buf.toString('utf8');
+  return Buffer.from(s, 'utf8').equals(buf) ? s : null;
 }
 
-/**
- * Directory and file name held in one media-identity <Clip> blob, or null if it cannot be read.
- * Two framings exist: 0x81 + compressed protobuf after the 8-byte header, or the bare protobuf.
- */
-function readClipIdentity(hex) {
-  try {
-    const raw = Buffer.from(hex, 'hex');
-    let plain;
-    if (raw[8] === 0x81) {
-      const payload = raw.subarray(9);
-      if (payload.length >= 4 && payload.readUInt32BE(0) === 0x28b52ffd) {
-        if (!_fzstd) return null;
-        plain = Buffer.from(_fzstd.decompress(new Uint8Array(payload)));
-      } else if (payload[0] === 0x78) plain = _zlib.inflateSync(payload);
-      else plain = _zlib.inflateRawSync(payload);
-    } else plain = raw.subarray(8);
-    const values = {};
-    let o = 0;
-    const varint = () => {
-      let v = 0;
-      let scale = 1;
-      for (;;) {
-        if (o >= plain.length) throw new Error('truncated');
-        const b = plain[o++];
-        v += (b & 0x7f) * scale;
-        if (!(b & 0x80)) return v;
-        scale *= 128;
-      }
-    };
-    while (o < plain.length && !(values[1] && values[2])) {
-      const tag = varint();
-      const wire = tag % 8;
-      if (wire === 0) varint();
-      else if (wire === 1) o += 8;
-      else if (wire === 5) o += 4;
-      else if (wire === 2) {
-        const len = varint();
-        if (o + len > plain.length) return null;
-        values[Math.floor(tag / 8)] = plain.toString('utf8', o, o + len);
-        o += len;
-      } else return null;
+/** Declared decompressed size of a zstd frame, or null when absent or uses a dictionary. */
+function zstdContentSize(p) {
+  if (p.length < 6) return null;
+  const fhd = p[4];
+  if (fhd & 0x08 || fhd & 0x03) return null;
+  const single = (fhd >> 5) & 1;
+  const flag = fhd >> 6;
+  const at = 5 + (single ? 0 : 1);
+  const n = flag ? (1 << flag) : single;
+  if (!n || p.length < at + n) return null;
+  let v = 0;
+  for (let i = n - 1; i >= 0; i -= 1) v = v * 256 + p[at + i];
+  return flag === 1 ? v + 256 : v;
+}
+
+function inflateBounded(payload) {
+  if (payload.length >= 4 && payload.readUInt32BE(0) === 0x28b52ffd) {
+    if (!_fzstd) return null;
+    const size = zstdContentSize(payload);
+    if (size == null || size > MAX_RECORD_BYTES) return null;
+    // A caller-sized output buffer bounds the work: fzstd throws rather than grow it.
+    const out = _fzstd.decompress(new Uint8Array(payload), new Uint8Array(size));
+    return Buffer.from(out.buffer, out.byteOffset, out.length);
+  }
+  const opts = { maxOutputLength: MAX_RECORD_BYTES };
+  return payload[0] === 0x78 ? _zlib.inflateSync(payload, opts) : _zlib.inflateRawSync(payload, opts);
+}
+
+function parseFields(plain) {
+  const fields = [];
+  let o = 0;
+  const varint = () => {
+    let v = 0;
+    let scale = 1;
+    for (let i = 0; i < 10; i += 1) {
+      if (o >= plain.length) throw new Error('truncated');
+      const b = plain[o++];
+      v += (b & 0x7f) * scale;
+      if (!(b & 0x80)) return v;
+      scale *= 128;
     }
-    return values[1] && values[2] ? { dir: values[1], name: values[2] } : null;
+    throw new Error('varint too long');
+  };
+  while (o < plain.length) {
+    const start = o;
+    const tag = varint();
+    const field = Math.floor(tag / 8);
+    const wire = tag % 8;
+    if (field < 1) throw new Error('field 0');
+    let value = null;
+    if (wire === 0) varint();
+    else if (wire === 1 || wire === 5) {
+      const n = wire === 1 ? 8 : 4;
+      if (n > plain.length - o) throw new Error('truncated');
+      o += n;
+    } else if (wire === 2) {
+      const len = varint();
+      if (len > plain.length - o) throw new Error('length past end');
+      value = plain.subarray(o, o + len);
+      o += len;
+    } else throw new Error(`wire type ${wire}`);
+    fields.push({ field, wire, value, bytes: plain.subarray(start, o) });
+  }
+  return fields;
+}
+
+/** Decoded identity record, or null when it cannot be read with certainty. */
+function decodeIdentity(hex) {
+  try {
+    if (hex.length % 2) return null;
+    const raw = Buffer.from(hex, 'hex');
+    if (raw.length < 9 || raw.readUInt32BE(4) !== raw.length - 8) return null;
+    const compressed = raw[8] === 0x81;
+    const plain = compressed ? inflateBounded(raw.subarray(9)) : raw.subarray(8);
+    if (!plain) return null;
+    const fields = parseFields(plain);
+    const text = (n) => {
+      const f = fields.filter((x) => x.field === n);
+      return f.length === 1 && f[0].wire === 2 ? strictUtf8(f[0].value) : null;
+    };
+    const dir = text(1);
+    const name = text(2);
+    if (dir == null || !name) return null;
+    return { version: raw.readUInt32BE(0), compressed, fields, dir, name, path: joinPath(dir, name) };
   } catch (e) {
     return null;
   }
 }
 
-/** Every distinct media file the Media Pool refers to, in all bins, and how many entries are unreadable. */
-async function listPoolMedia(zip) {
-  const media = new Map();
-  let unreadable = 0;
-  for (const name of Object.keys(zip.files)) {
-    if (!/(^|\/)MpFolder\.xml$/.test(name)) continue;
-    const xml = await zip.file(name).async('string');
-    for (const m of xml.matchAll(/<Clip>([0-9a-fA-F]+)<\/Clip>/g)) {
-      const id = readClipIdentity(m[1]);
-      if (id) media.set(`${id.dir}/${id.name}`, id);
-      else unreadable += 1;
-    }
-  }
-  return { media: [...media.values()], unreadable };
+const varintBytes = (v) => {
+  const bs = [];
+  let r = v;
+  while (r > 0x7f) { bs.push((r % 128) | 0x80); r = Math.floor(r / 128); }
+  bs.push(r);
+  return Buffer.from(bs);
+};
+const strField = (field, s) => {
+  const body = Buffer.from(s, 'utf8');
+  return Buffer.concat([varintBytes(field * 8 + 2), varintBytes(body.length), body]);
+};
+const intField = (field, v) => Buffer.concat([varintBytes(field * 8), varintBytes(v)]);
+
+// ctime() layout, matching Resolve's own stamps: 'Sun Aug 17 15:01:38 2025'
+function ctimeString(d) {
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${days[d.getDay()]} ${months[d.getMonth()]} ${String(d.getDate()).padStart(2, ' ')} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${d.getFullYear()}`;
 }
 
-function refuseOthers(action, others, unreadable, why) {
-  const named = others.slice(0, 5).map((o) => `${o.dir}/${o.name}`).join(', ');
-  const more = others.length > 5 ? ` and ${others.length - 5} more` : '';
-  const unread = unreadable ? ` ${unreadable} media entr${unreadable === 1 ? 'y' : 'ies'} could not be read.` : '';
-  throw new Error(
-    `${action} refused: ${why}${named ? ` Affected: ${named}${more}.` : ''}${unread} Nothing was written. `
-    + 'Relink these clips in Resolve instead (media_pool safe_relink, or Relink Selected Clips in the Media Pool).',
-  );
-}
+// Fields a repoint may also rewrite: f3/f13 mtime, f7 uuid, f14 frame count.
+const PATH_FIELDS = new Set([1, 2, 6]);
+const FILE_FIELDS = new Set([1, 2, 3, 6, 7, 13, 14]);
 
 /**
- * The relink below replaces a folder or file name wherever it appears, so any other clip that shares
- * one is moved too. Refuse rather than point a clip the caller did not name at the wrong file.
+ * New identity hex pointing at `to`. A repoint (refreshFile) also takes the target's mtime when
+ * it exists, a fresh uuid, and drops the stale frame count — measured live: f13 is the file's
+ * mtime in microseconds, and anything else there makes the render engine refuse with "Full
+ * resolution media not found" while every structural readback stays green.
  */
-async function assertRelinkTouchesOnlyNamed(zip, mappings) {
-  const { media, unreadable } = await listPoolMedia(zip);
-  for (const m of mappings) {
-    const dir = nodePath.dirname(m.from);
-    const name = nodePath.basename(m.from);
-    const others = media.filter((o) => (o.dir === dir || o.name === name) && !(o.dir === dir && o.name === name));
-    if (others.length || (unreadable && media.length + unreadable > 1)) {
-      refuseOthers('relinkMedia', others, unreadable,
-        `other clips share the folder or file name of ${m.from}, and they would be moved too.`);
-    }
+function retargetIdentity(id, to, refreshFile) {
+  const { dir, name } = splitPath(to);
+  let stat = null;
+  if (refreshFile) {
+    try { stat = fs.statSync(to); } catch (e) { /* offline authoring: file may not exist yet */ }
   }
+  const out = [];
+  for (const f of id.fields) {
+    if (f.field === 1) out.push(strField(1, dir));
+    else if (f.field === 2) out.push(strField(2, name));
+    else if (f.field === 6 && f.wire === 2 && f.value.toString('utf8') === id.name) out.push(strField(6, name));
+    else if (refreshFile && f.field === 7) out.push(strField(7, _crypto.randomUUID()));
+    else if (refreshFile && f.field === 13 && stat) out.push(intField(13, Math.floor(stat.mtimeMs * 1000)));
+    else if (refreshFile && f.field === 3 && stat) out.push(strField(3, ctimeString(stat.mtime)));
+    else if (!(refreshFile && f.field === 14)) out.push(f.bytes);
+  }
+  const plain = Buffer.concat(out);
+  // zstd is read but not written here; the framing accepts zlib after the 0x81 marker.
+  const body = id.compressed ? Buffer.concat([Buffer.from([0x81]), _zlib.deflateSync(plain)]) : plain;
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(id.version, 0);
+  head.writeUInt32BE(body.length, 4);
+  return Buffer.concat([head, body]).toString('hex');
 }
 
-/** repointClipBlobsInXml rewrites every identity in the pool, so it is only correct for a one-file project. */
-async function assertRepointHasOneMedia(zip, mappings) {
-  const { media, unreadable } = await listPoolMedia(zip);
-  const others = media.filter((o) => !mappings.some((m) => nodePath.basename(m.from) === o.name));
-  if (mappings.length > 1 || media.length > 1 || others.length || (unreadable && media.length + unreadable > 1)) {
-    refuseOthers('repointMedia', others.length ? others : media, unreadable,
-      'it only supports a project with a single media file, because it rewrites the identity of every clip.');
+function refused(action, why) {
+  return new Error(`${action} refused: ${why} Nothing was written. `
+    + 'Relink these clips in Resolve instead (media_pool safe_relink, or Relink Selected Clips in the Media Pool).');
+}
+
+/** Media Pool items (innermost Sm2Mp* element) with their identity records and spec blobs. */
+function scanPool(action, file, xml) {
+  const stack = [];
+  const items = [];
+  const records = [];
+  const re = /<(\/?)(Sm2Mp\w*)\b([^>]*)>|<(Clip|Name|UniqueMediaPoolItemId|Geometry|Time)>([^<]*)<\/\4>/g;
+  for (const m of xml.matchAll(re)) {
+    if (m[2]) {
+      if (m[3].endsWith('/')) continue;
+      if (m[1]) {
+        if (!stack.length || stack[stack.length - 1].tag !== m[2]) throw refused(action, `the Media Pool in ${file} could not be read.`);
+        stack.pop();
+        continue;
+      }
+      const id = /\bDbId="([^"]*)"/.exec(m[3]);
+      const item = { file, tag: m[2], dbId: id ? id[1] : null, uid: null, name: null, records: [], specs: [] };
+      stack.push(item);
+      items.push(item);
+      continue;
+    }
+    const top = stack.length ? stack[stack.length - 1] : null;
+    const tok = { file, start: m.index, end: m.index + m[0].length, tag: m[4], value: m[5], item: top };
+    if (m[4] === 'Clip') {
+      if (!m[5]) continue;
+      tok.id = decodeIdentity(m[5]);
+      records.push(tok);
+      if (top) top.records.push(tok);
+    } else if (!top) continue;
+    else if (m[4] === 'Name') { if (!top.name) top.name = tok; }
+    else if (m[4] === 'UniqueMediaPoolItemId') { if (top.uid == null) top.uid = m[5]; }
+    else top.specs.push(tok);
+  }
+  if (stack.length) throw refused(action, `the Media Pool in ${file} could not be read.`);
+  return { items, records };
+}
+
+/** Timeline clip elements (innermost Sm2Ti* element) with their media reference, name and paths. */
+function scanTimelineRefs(file, xml) {
+  const stack = [];
+  const paths = [];
+  const re = /<(\/?)(Sm2Ti\w*)\b([^>]*)>|<(MediaRef|MediaFilePath|Name)>([^<]*)<\/\4>/g;
+  for (const m of xml.matchAll(re)) {
+    if (m[2]) {
+      if (m[3].endsWith('/')) continue;
+      if (m[1]) { if (stack.length && stack[stack.length - 1].tag === m[2]) stack.pop(); continue; }
+      stack.push({ tag: m[2], ref: null, name: null });
+      continue;
+    }
+    const top = stack.length ? stack[stack.length - 1] : null;
+    const tok = { file, start: m.index, end: m.index + m[0].length, value: m[5], el: top };
+    if (m[4] === 'MediaFilePath') paths.push(tok);
+    else if (!top) continue;
+    else if (m[4] === 'MediaRef') { if (top.ref == null) top.ref = m[5]; }
+    else if (!top.name) top.name = tok;
+  }
+  return paths;
+}
+
+function strictKeyedDict(action, hex, dbType) {
+  let d = null;
+  try { d = decodeKeyedDict(hex); } catch (e) { /* refused below */ }
+  const ok = d && d.count === d.entries.length && encodeKeyedDict(d).toString('hex') === hex.toLowerCase()
+    && (d.entries.find((e) => e.key === 'DbType') || {}).value === dbType;
+  if (!ok) throw refused(action, `a ${dbType} record could not be read.`);
+  return d;
+}
+
+const SPEC_KEYS = { BtGeometry: ['Resolution'], BtVideoTime: ['NumFrames', 'FrameRate'] };
+
+/** Re-encoded Geometry/Time hex with the target spec, checking fromSpec against what is stored. */
+function patchSpec(action, tok, m) {
+  const dbType = tok.tag === 'Geometry' ? 'BtGeometry' : 'BtVideoTime';
+  const d = strictKeyedDict(action, tok.value, dbType);
+  const entry = (key, type, len) => {
+    const e = d.entries.find((x) => x.key === key);
+    if (!e || e.type !== type || (len && (e.value == null || e.value.length !== len * 2))) {
+      throw refused(action, `the ${key} of ${m.from} could not be read.`);
+    }
+    return e;
+  };
+  const check = (k, stored, close) => {
+    const want = m.fromSpec && m.fromSpec[k];
+    if (want != null && !close(stored, want)) {
+      throw refused(action, `fromSpec.${k} is ${want} but ${m.from} is stored with ${stored}.`);
+    }
+  };
+  const exact = (a, b) => a === b;
+  const spec = m.toSpec;
+  if (dbType === 'BtGeometry') {
+    if (spec.width == null && spec.height == null) return null;
+    const e = entry('Resolution', 0x0c, 16);
+    const b = Buffer.from(e.value, 'hex');
+    check('width', b.readUInt32BE(4), exact);
+    check('height', b.readUInt32BE(12), exact);
+    if (spec.width != null) b.writeUInt32BE(spec.width >>> 0, 4);
+    if (spec.height != null) b.writeUInt32BE(spec.height >>> 0, 12);
+    e.value = b.toString('hex');
+  } else {
+    if (spec.frameCount == null && spec.fps == null) return null;
+    if (spec.frameCount != null) {
+      const e = entry('NumFrames', 0x02);
+      check('frameCount', e.value, exact);
+      e.value = spec.frameCount;
+    }
+    if (spec.fps != null) {
+      const e = entry('FrameRate', 0x0c, 16);
+      const b = Buffer.from(e.value, 'hex');
+      check('fps', b.readDoubleLE(0), (a, w) => Math.abs(a - w) < 1e-6);
+      b.writeDoubleLE(spec.fps, 0);
+      e.value = b.toString('hex');
+    }
+  }
+  return encodeKeyedDict(d).toString('hex');
+}
+
+/**
+ * The result read back against the input: same entries, unplanned files byte-identical, and in
+ * edited files only the planned values differ — each one checked by decoding it again.
+ */
+async function verifyOnlyPlanned(action, inZip, outBuf, plan) {
+  const fail = (why) => { throw new Error(`${action} failed its read-back check: ${why} Nothing was written.`); };
+  const outZip = await JSZip.loadAsync(outBuf);
+  // Folder entries are not content (JSZip adds them on write), so only files are compared.
+  const files = (z) => Object.keys(z.files).filter((n) => !z.files[n].dir).sort();
+  const names = files(inZip);
+  if (names.join('\n') !== files(outZip).join('\n')) fail('the archive entries changed.');
+  const token = /<(Clip|MediaFilePath|Name|Geometry|Time)>([^<]*)<\/\1>/g;
+  for (const name of names) {
+    const before = await inZip.file(name).async('nodebuffer');
+    const after = await outZip.file(name).async('nodebuffer');
+    const checks = plan.get(name);
+    if (!checks) {
+      if (!before.equals(after)) fail(`${name} changed although nothing in it was named.`);
+      continue;
+    }
+    const sb = before.toString('utf8');
+    const sa = after.toString('utf8');
+    const tb = [...sb.matchAll(token)];
+    const ta = [...sa.matchAll(token)];
+    const skeleton = (s) => s.replace(token, '<$1></$1>');
+    if (tb.length !== ta.length || skeleton(sb) !== skeleton(sa)) fail(`${name} changed outside the named clips.`);
+    tb.forEach((t, i) => {
+      if (t[2] === ta[i][2]) return;
+      const c = checks.get(t.index);
+      if (!c || !c(ta[i][2])) fail(`${name}: a <${t[1]}> changed that was not named, or not as planned.`);
+    });
   }
 }
 
 /**
- * Relink one or more media files to new paths across a .drp, offline.
+ * Shared engine for relinkMedia and repointMedia.
+ * @returns {Promise<{buffer:Buffer, relinked:Array, specPatched:Array, clipBlobsPatched:number}>}
+ */
+async function rewriteMedia(action, drpInput, mappings, { refreshFile, ownTemplate, patchSpecs }) {
+  if (!Array.isArray(mappings) || mappings.length === 0) {
+    throw new TypeError(`${action}: provide { from, to } or { mappings: [...] }`);
+  }
+  for (const m of mappings) {
+    if (!m || typeof m.from !== 'string' || typeof m.to !== 'string' || !m.from || !splitPath(m.to).name) {
+      throw new TypeError(`${action}: each mapping needs string from and to paths`);
+    }
+    if (m.clipId != null && typeof m.clipId !== 'string') throw new TypeError(`${action}: clipId must be a string`);
+  }
+
+  const input = Buffer.isBuffer(drpInput) ? drpInput : await fs.promises.readFile(drpInput);
+  const zip = await JSZip.loadAsync(input);
+  const xmlNames = Object.keys(zip.files).filter((n) => !zip.files[n].dir && n.endsWith('.xml'));
+  const texts = new Map();
+  for (const n of xmlNames) texts.set(n, await zip.file(n).async('string'));
+
+  // 1) The Media Pool: every identity record must decode.
+  const items = [];
+  const records = [];
+  for (const n of xmlNames) {
+    if (!/(^|\/)MpFolder\.xml$/.test(n)) continue;
+    const s = scanPool(action, n, texts.get(n));
+    items.push(...s.items);
+    records.push(...s.records);
+  }
+  const unreadable = records.filter((r) => !r.id).length;
+  if (unreadable) {
+    throw refused(action, `${unreadable} media entr${unreadable === 1 ? 'y' : 'ies'} could not be read, so it cannot be told which clips a mapping names.`);
+  }
+
+  // 2) Match each mapping to identity records.
+  const report = mappings.map((m) => ({
+    from: m.from, to: m.to, ...(m.clipId ? { clipId: m.clipId } : {}), blobsEdited: 0, textRefs: 0, clips: [],
+  }));
+  const matchedItems = mappings.map(() => new Set());
+  mappings.forEach((m, mi) => {
+    let hits;
+    if (ownTemplate) {
+      const withMedia = items.filter((it) => it.records.length);
+      if (withMedia.length !== 1) throw refused(action, 'the template must hold exactly one media clip.');
+      hits = withMedia[0].records;
+    } else if (m.clipId) {
+      const owners = items.filter((it) => it.records.length && (it.dbId === m.clipId || it.uid === m.clipId));
+      if (!owners.length) throw refused(action, `no media clip with id ${m.clipId} is in the project.`);
+      hits = owners.flatMap((it) => it.records).filter((r) => r.id.path === m.from);
+      if (!hits.length) throw refused(action, `clip ${m.clipId} does not use ${m.from}.`);
+    } else {
+      hits = records.filter((r) => r.id.path === m.from);
+    }
+    for (const r of hits) {
+      if (r.mapping != null) throw refused(action, `more than one mapping names ${r.id.path}.`);
+      r.mapping = mi;
+      if (r.item) matchedItems[mi].add(r.item);
+    }
+  });
+
+  // 3) Plan the edits: { file -> [{start, end, text}] } plus a read-back check per edit.
+  const edits = new Map();
+  const plan = new Map();
+  const edit = (file, start, end, text, check) => {
+    if (!edits.has(file)) { edits.set(file, []); plan.set(file, new Map()); }
+    edits.get(file).push({ start, end, text });
+    plan.get(file).set(start, check);
+  };
+  const keep = refreshFile ? FILE_FIELDS : PATH_FIELDS;
+  for (const r of records) {
+    if (r.mapping == null) continue;
+    const m = mappings[r.mapping];
+    const hex = retargetIdentity(r.id, m.to, refreshFile);
+    const unchanged = r.id.fields.filter((f) => !keep.has(f.field)).map((f) => f.bytes.toString('hex')).join();
+    edit(r.file, r.start, r.end, `<Clip>${hex}</Clip>`, (v) => {
+      const id = decodeIdentity(v);
+      return Boolean(id) && id.path === joinPath(splitPath(m.to).dir, splitPath(m.to).name)
+        && id.fields.filter((f) => !keep.has(f.field)).map((f) => f.bytes.toString('hex')).join() === unchanged;
+    });
+    report[r.mapping].blobsEdited += 1;
+  }
+  const knownItems = new Set(items.filter((it) => it.records.length && it.dbId).map((it) => it.dbId));
+  const specPatched = mappings.map((m) => ({ to: m.to, patched: false }));
+  mappings.forEach((m, mi) => {
+    const fromName = splitPath(m.from).name;
+    const toName = splitPath(m.to).name;
+    for (const it of matchedItems[mi]) {
+      if (it.dbId) report[mi].clips.push(it.dbId);
+      if (it.name && fromName !== toName && unescapeXml(it.name.value) === fromName) {
+        edit(it.file, it.name.start, it.name.end, `<Name>${escapeXml(toName)}</Name>`, (v) => unescapeXml(v) === toName);
+      }
+      if (!patchSpecs || !m.toSpec) continue;
+      for (const tok of it.specs) {
+        const hex = patchSpec(action, tok, m);
+        if (hex == null) continue;
+        const dbType = tok.tag === 'Geometry' ? 'BtGeometry' : 'BtVideoTime';
+        edit(tok.file, tok.start, tok.end, `<${tok.tag}>${hex}</${tok.tag}>`, (v) => {
+          const a = strictKeyedDict(action, v, dbType);
+          const b = strictKeyedDict(action, tok.value, dbType);
+          return a.entries.length === b.entries.length && a.entries.every((e, i) => e.key === b.entries[i].key
+            && (SPEC_KEYS[dbType].includes(e.key) || encodeKeyedDict({ entries: [e] }).equals(encodeKeyedDict({ entries: [b.entries[i]] }))))
+            && v === hex;
+        });
+        specPatched[mi].patched = true;
+      }
+    }
+  });
+
+  // Timeline clips: the <MediaFilePath> of clips whose pool item was matched (or, for a path
+  // mapping, of clips with no known pool item), and their name when it was the file name.
+  for (const n of xmlNames) {
+    for (const tok of scanTimelineRefs(n, texts.get(n))) {
+      const value = unescapeXml(tok.value);
+      const ref = tok.el && tok.el.ref;
+      const takers = [];
+      mappings.forEach((m, mi) => {
+        if (m.from !== value) return;
+        const ok = ref && knownItems.has(ref)
+          ? [...matchedItems[mi]].some((it) => it.dbId === ref)
+          : !m.clipId;
+        if (ok) takers.push(mi);
+      });
+      if (!takers.length) continue;
+      if (takers.length > 1) throw refused(action, `more than one mapping names ${value}.`);
+      const mi = takers[0];
+      const m = mappings[mi];
+      edit(n, tok.start, tok.end, `<MediaFilePath>${escapeXml(m.to)}</MediaFilePath>`, (v) => unescapeXml(v) === m.to);
+      report[mi].textRefs += 1;
+      const nameTok = tok.el && tok.el.name;
+      const fromName = splitPath(m.from).name;
+      const toName = splitPath(m.to).name;
+      if (nameTok && fromName !== toName && unescapeXml(nameTok.value) === fromName
+        && !plan.get(n).has(nameTok.start)) {
+        edit(n, nameTok.start, nameTok.end, `<Name>${escapeXml(toName)}</Name>`, (v) => unescapeXml(v) === toName);
+      }
+    }
+  }
+
+  // 4) Apply, then read back.
+  for (const [file, list] of edits) {
+    const before = texts.get(file);
+    if (!Buffer.from(before, 'utf8').equals(await zip.file(file).async('nodebuffer'))) {
+      throw refused(action, `${file} is not valid UTF-8 text.`);
+    }
+    let out = before;
+    for (const e of list.sort((a, b) => b.start - a.start)) out = out.slice(0, e.start) + e.text + out.slice(e.end);
+    zip.file(file, out);
+  }
+  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  await verifyOnlyPlanned(action, await JSZip.loadAsync(input), buffer, plan);
+  const clipBlobsPatched = report.reduce((s, r) => s + r.blobsEdited, 0);
+  return { buffer, relinked: report, specPatched, clipBlobsPatched };
+}
+
+/**
+ * Relink media files to new paths across a .drp, offline. Changes only the clips whose stored
+ * path equals `from` (and, with `clipId`, only that Media Pool item: its DbId or
+ * UniqueMediaPoolItemId). Keeps the cached specs: for moved or renamed files.
  *
  * @param {Buffer|string} drpInput
  * @param {object} opts
- * @param {Array<{from:string,to:string}>} [opts.mappings] - absolute path remaps.
+ * @param {Array<{from:string,to:string,clipId?:string}>} [opts.mappings] - absolute path remaps.
  * @param {string} [opts.from] - single remap source (with opts.to).
  * @param {string} [opts.to]   - single remap destination.
- * @returns {Promise<{buffer:Buffer, relinked:Array<{from:string,to:string,blobsEdited:number,textRefs:number}>}>}
+ * @returns {Promise<{buffer:Buffer, relinked:Array<{from:string,to:string,blobsEdited:number,textRefs:number,clips:string[]}>, clipBlobsPatched:number}>}
  */
 async function relinkMedia(drpInput, opts = {}) {
   const mappings = opts.mappings || (opts.from && opts.to ? [{ from: opts.from, to: opts.to }] : []);
@@ -192,255 +536,33 @@ async function relinkMedia(drpInput, opts = {}) {
       throw new Error(`relinkMedia: paths must be absolute (got ${m.from} -> ${m.to})`);
     }
   }
-
-  const buf = Buffer.isBuffer(drpInput) ? drpInput : await fs.promises.readFile(drpInput);
-  const zip = await JSZip.loadAsync(buf);
-
-  await assertRelinkTouchesOnlyNamed(zip, mappings);
-
-  const report = mappings.map((m) => ({ from: m.from, to: m.to, blobsEdited: 0, textRefs: 0 }));
-
-  const names = Object.keys(zip.files).filter((n) => !zip.files[n].dir && n.endsWith('.xml'));
-  for (const name of names) {
-    let xml = await zip.file(name).async('string');
-    let dirty = false;
-
-    mappings.forEach((m, mi) => {
-      const fromDir = nodePath.dirname(m.from);
-      const fromName = nodePath.basename(m.from);
-      const toDir = nodePath.dirname(m.to);
-      const toName = nodePath.basename(m.to);
-
-      // 1) plain-text <MediaFilePath> (timeline clips) and <Name> (media pool).
-      const beforeText = xml;
-      xml = xml.split(`<MediaFilePath>${m.from}</MediaFilePath>`).join(`<MediaFilePath>${m.to}</MediaFilePath>`);
-      xml = xml.split(`<Name>${fromName}</Name>`).join(`<Name>${toName}</Name>`);
-      if (xml !== beforeText) { dirty = true; report[mi].textRefs += 1; }
-
-      // 2) binary media blobs (hex between > and <).
-      const fromDirB = Buffer.from(fromDir, 'utf8');
-      const fromNameB = Buffer.from(fromName, 'utf8');
-      const toDirB = Buffer.from(toDir, 'utf8');
-      const toNameB = Buffer.from(toName, 'utf8');
-      xml = xml.replace(/>([0-9a-fA-F]{40,})</g, (whole, hex) => {
-        const blob = Buffer.from(hex, 'hex');
-        if (blob.indexOf(fromNameB) < 0 && blob.indexOf(fromDirB) < 0) return whole;
-        const r = relinkBlob(blob, fromDirB, fromNameB, toDirB, toNameB);
-        if (!r.changed) return whole;
-        dirty = true;
-        report[mi].blobsEdited += 1;
-        return `>${r.blob.toString('hex')}<`;
-      });
-    });
-
-    if (dirty) zip.file(name, xml);
-  }
-
-  const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-  return { buffer: outBuf, relinked: report };
-}
-
-// In-place same-length value replacement inside a blob (no header bookkeeping needed).
-function bufReplaceU32BE(buf, oldV, newV) {
-  if (oldV == null || newV == null || oldV === newV) return buf;
-  const o = Buffer.alloc(4); o.writeUInt32BE(oldV >>> 0, 0);
-  const n = Buffer.alloc(4); n.writeUInt32BE(newV >>> 0, 0);
-  const out = Buffer.from(buf);
-  let i = 0; while ((i = out.indexOf(o, i)) >= 0) { n.copy(out, i); i += 4; }
-  return out;
-}
-function bufReplaceDoubleLE(buf, oldV, newV) {
-  if (oldV == null || newV == null || oldV === newV) return buf;
-  const o = Buffer.alloc(8); o.writeDoubleLE(oldV, 0);
-  const n = Buffer.alloc(8); n.writeDoubleLE(newV, 0);
-  const out = Buffer.from(buf);
-  let i = 0; while ((i = out.indexOf(o, i)) >= 0) { n.copy(out, i); i += 8; }
-  return out;
-}
-
-// Patch resolution (Geometry blob: width/height u32be) + frame count & fps (Time blob: u32be + LE
-// double) for the Media Pool entry whose <Name> matches `toName`. Verified mapping (Resolve 21):
-// see resolve21-schema-reconciliation.md / design note P8.
-function patchSpecBlobs(mpXml, toName, fromSpec, toSpec) {
-  let patched = false;
-  const out = mpXml.replace(/<Sm2MpVideoClip\b[\s\S]*?<\/Sm2MpVideoClip>/g, (entry) => {
-    const nm = entry.match(/<Name>([^<]*)<\/Name>/);
-    if (!nm || nm[1] !== toName) return entry;
-    let e = entry;
-    e = e.replace(/<Geometry>([0-9a-fA-F]+)<\/Geometry>/, (_m, hex) => {
-      let b = Buffer.from(hex, 'hex');
-      b = bufReplaceU32BE(b, fromSpec.width, toSpec.width);
-      b = bufReplaceU32BE(b, fromSpec.height, toSpec.height);
-      patched = true;
-      return `<Geometry>${b.toString('hex')}</Geometry>`;
-    });
-    e = e.replace(/<Time>([0-9a-fA-F]+)<\/Time>/, (_m, hex) => {
-      let b = Buffer.from(hex, 'hex');
-      b = bufReplaceU32BE(b, fromSpec.frameCount, toSpec.frameCount);
-      b = bufReplaceDoubleLE(b, fromSpec.fps, toSpec.fps);
-      patched = true;
-      return `<Time>${b.toString('hex')}</Time>`;
-    });
-    return e;
-  });
-  return { xml: out, patched };
+  const res = await rewriteMedia('relinkMedia', drpInput, mappings, { refreshFile: false });
+  return { buffer: res.buffer, relinked: res.relinked, clipBlobsPatched: res.clipBlobsPatched };
 }
 
 /**
  * Relink media to a new file AND fix its cached specs (resolution / frame count / fps) so the clip
  * is correct for a differently-formatted file. Resolve doesn't reconform on import, so the cached
- * Media Pool metadata must match the target file — patched here by same-length value replacement.
+ * Media Pool metadata must match the target file. Same matching rules as relinkMedia.
  *
  * @param {Buffer|string} drpInput
  * @param {object} opts
- * @param {Array<{from:string,to:string,fromSpec:object,toSpec:object}>} [opts.mappings]
- *   fromSpec/toSpec: { width, height, frameCount, fps } — fromSpec = the entry's CURRENT specs
- *   (what to find), toSpec = the target file's specs (e.g. from ffprobe). Same codec family.
+ * @param {Array<{from:string,to:string,clipId?:string,fromSpec?:object,toSpec?:object}>} [opts.mappings]
+ *   toSpec: { width, height, frameCount, fps } — the target file's specs (e.g. from ffprobe); only
+ *   the keys given are written. fromSpec (optional): what the clip holds now; a mismatch is refused.
  * @param {string} [opts.from] @param {string} [opts.to] @param {object} [opts.fromSpec] @param {object} [opts.toSpec]
- * @param {boolean} [opts.ownTemplate] - internal: the input is our own one-clip template, so skip the single-file check.
- * @returns {Promise<{buffer:Buffer, relinked:Array, specPatched:Array<{to:string,patched:boolean}>}>}
+ * @param {boolean} [opts.ownTemplate] - internal: the input is our own one-clip template whose
+ *   identity names a different file than its timeline, so its one media clip is matched whatever it holds.
+ * @returns {Promise<{buffer:Buffer, relinked:Array, specPatched:Array<{to:string,patched:boolean}>, clipBlobsPatched:number}>}
  */
-
-/**
- * Rewrite the media-identity <Clip> blobs in MpFolder.xml for a repoint.
- *
- * The blob is [u32BE version][u32BE len][0x81][compressed protobuf] where the
- * protobuf is FLAT: f1 dir, f2/f6 filename, f3 mtime string, f7 uuid,
- * f13 file size bytes, f14 media frame count. Resolve links media by THIS
- * identity in preference to the plain-text MediaFilePath — measured live
- * 2026-08-30: a template whose Clip blob still named its capture source made
- * ImportTimelineFromFile link that ORIGINAL file (a real client asset) while
- * every visible field said the new path, and the relinked render came out
- * black. relinkMedia's raw-bytes blob pass cannot see through the
- * compression, so this decompresses (zstd via optional fzstd, zlib, or raw
- * deflate), patches the fields, and re-emits as zlib — the decoder framing
- * accepts either codec.
- */
-function repointClipBlobsInXml(xml, { toDir, toName, toSpec }) {
-  let patched = 0;
-  const out = xml.replace(/<Clip>([0-9a-f]{40,})<\/Clip>/g, (whole, hex) => {
-    try {
-      const raw = Buffer.from(hex, 'hex');
-      if (raw.length < 10 || raw[8] !== 0x81) return whole;
-      const payload = raw.subarray(9);
-      let plain;
-      if (payload[0] === 0x28 && payload[1] === 0xb5 && payload[2] === 0x2f && payload[3] === 0xfd) {
-        if (!_fzstd) return whole;
-        plain = Buffer.from(_fzstd.decompress(new Uint8Array(payload)));
-      } else if (payload[0] === 0x78) {
-        plain = _zlib.inflateSync(payload);
-      } else {
-        plain = _zlib.inflateRawSync(payload);
-      }
-      // Parse flat top-level protobuf fields.
-      const fields = [];
-      let o = 0;
-      while (o < plain.length) {
-        const start = o;
-        let shift = 0; let tag = 0;
-        for (;;) { const b = plain[o++]; tag |= (b & 0x7f) << shift; if (!(b & 0x80)) break; shift += 7; }
-        const field = tag >>> 3; const wire = tag & 7;
-        if (wire === 0) { for (;;) { const b = plain[o++]; if (!(b & 0x80)) break; } }
-        else if (wire === 1) o += 8;
-        else if (wire === 5) o += 4;
-        else if (wire === 2) {
-          let len = 0; shift = 0;
-          for (;;) { const b = plain[o++]; len |= (b & 0x7f) << shift; if (!(b & 0x80)) break; shift += 7; }
-          o += len;
-        } else return whole; // unknown wire type: leave the blob alone
-        fields.push({ field, wire, bytes: plain.subarray(start, o) });
-      }
-      const varint = (v) => {
-        const bs = [];
-        let r = v;
-        while (r > 0x7f) { bs.push((r & 0x7f) | 0x80); r = Math.floor(r / 128); }
-        bs.push(r & 0x7f);
-        return Buffer.from(bs);
-      };
-      const strField = (field, str) => {
-        const body = Buffer.from(str, 'utf8');
-        return Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
-      };
-      const intField = (field, v) => Buffer.concat([varint(field << 3), varint(v)]);
-      let stat = null;
-      try { stat = _fs.statSync(`${toDir}/${toName}`); } catch (e) { /* offline authoring: file may not exist yet */ }
-      const rebuilt = fields.map((f) => {
-        if (f.field === 1) return strField(1, toDir);
-        if (f.field === 2) return strField(2, toName);
-        if (f.field === 6) return strField(6, toName);
-        if (f.field === 7) return strField(7, _crypto.randomUUID());
-        // f13 is the file's MTIME IN MICROSECONDS — verified by capturing the
-        // same file natively (Resolve wrote 1788121973071908 for an
-        // Aug-30-2026 mtime). Writing anything else here makes the render
-        // engine refuse with "Full resolution media not found" while every
-        // structural readback stays green. f14 is absent from native captures
-        // of plain mp4 media; a stale template value is dropped.
-        if (f.field === 13 && stat) return intField(13, Math.floor(stat.mtimeMs * 1000));
-        if (f.field === 14) return Buffer.alloc(0);
-        if (f.field === 3 && stat) {
-          // ctime() layout, matching Resolve's own stamps: 'Sun Aug 17 15:01:38 2025'
-          const d = stat.mtime;
-          const days = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-          const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-          const pad = (n) => String(n).padStart(2, '0');
-          const ctime = `${days[d.getDay()]} ${months[d.getMonth()]} ${String(d.getDate()).padStart(2, ' ')} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${d.getFullYear()}`;
-          return strField(3, ctime);
-        }
-        return f.bytes;
-      });
-      const fresh = Buffer.concat(rebuilt);
-      const compressed = _zlib.deflateSync(fresh);
-      const head = Buffer.alloc(9);
-      head.writeUInt32BE(raw.readUInt32BE(0), 0);
-      head.writeUInt32BE(1 + compressed.length, 4);
-      head[8] = 0x81;
-      patched += 1;
-      return `<Clip>${Buffer.concat([head, compressed]).toString('hex')}</Clip>`;
-    } catch (e) {
-      return whole; // never corrupt a blob we cannot fully parse
-    }
-  });
-  return { xml: out, patched };
-}
-
 async function repointMedia(drpInput, opts = {}) {
   const mappings = opts.mappings
     || (opts.from && opts.to ? [{ from: opts.from, to: opts.to, fromSpec: opts.fromSpec, toSpec: opts.toSpec }] : []);
   if (mappings.length === 0) throw new TypeError('repointMedia: provide { from, to, fromSpec, toSpec } or { mappings }');
-
-  const input = Buffer.isBuffer(drpInput) ? drpInput : await fs.promises.readFile(drpInput);
-  // Our bundled one-clip template names a different file in its identity than in its timeline.
-  if (!opts.ownTemplate) await assertRepointHasOneMedia(await JSZip.loadAsync(input), mappings);
-
-  // 1) relink the path (handles plain text + Clip-blob path with varint framing).
-  const relinked = await relinkMedia(input, { mappings: mappings.map((m) => ({ from: m.from, to: m.to })) });
-
-  // 2) patch the cached specs per entry.
-  const zip = await JSZip.loadAsync(relinked.buffer);
-  const mpPath = 'MediaPool/Master/MpFolder.xml';
-  let mp = await zip.file(mpPath).async('string');
-  const specPatched = [];
-  for (const m of mappings) {
-    if (!m.toSpec || !m.fromSpec) { specPatched.push({ to: m.to, patched: false }); continue; }
-    const res = patchSpecBlobs(mp, nodePath.basename(m.to), m.fromSpec, m.toSpec);
-    mp = res.xml;
-    specPatched.push({ to: m.to, patched: res.patched });
-  }
-  // 3) rewrite the compressed media-identity Clip blobs — the field Resolve
-  // actually links by (see repointClipBlobsInXml).
-  let clipBlobsPatched = 0;
-  for (const m of mappings) {
-    const res = repointClipBlobsInXml(mp, {
-      toDir: nodePath.dirname(m.to),
-      toName: nodePath.basename(m.to),
-      toSpec: m.toSpec,
-    });
-    mp = res.xml;
-    clipBlobsPatched += res.patched;
-  }
-  zip.file(mpPath, mp);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-  return { buffer, relinked: relinked.relinked, specPatched, clipBlobsPatched };
+  if (opts.ownTemplate && mappings.length !== 1) throw new TypeError('repointMedia: a template takes one mapping');
+  return rewriteMedia('repointMedia', drpInput, mappings, {
+    refreshFile: true, ownTemplate: Boolean(opts.ownTemplate), patchSpecs: true,
+  });
 }
 
 module.exports = { relinkMedia, repointMedia };

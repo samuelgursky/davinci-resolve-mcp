@@ -18,6 +18,28 @@ import { drp } from '../libs.mjs';
 import { decodeGroupGrades } from '../group-grade-read.mjs';
 import { relayoutDrpNodeGraphs, GRAPH_KINDS } from '../drp-node-graph-relayout.mjs';
 
+/** Say which mappings named no clip, so a mistyped path does not read as a relink. */
+function unmatchedMappings(relinked) {
+  const unmatched = relinked.filter((r) => !r.blobsEdited && !r.textRefs).map((r) => r.from);
+  return unmatched.length
+    ? { unmatched, warning: 'No clip is stored with these paths, so nothing was changed for them. Paths must match exactly, including upper and lower case.' }
+    : {};
+}
+
+/**
+ * Write a relinked project, then read the file back: if it is not the buffer the library
+ * checked, delete it and fail rather than leave an unchecked project behind.
+ */
+async function writeVerifiedMedia(outputPath, buffer, args) {
+  const out = await writeToolOutput(outputPath, buffer, { field: 'outputPath', args });
+  const written = await fs.readFile(out);
+  if (!written.equals(buffer)) {
+    await fs.rm(out, { force: true });
+    throw new Error(`The project written to ${out} did not read back as checked; it was deleted.`);
+  }
+  return out;
+}
+
 const xmlEscape = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 
 // Selector fields shared by the in-place edit ops.
@@ -108,8 +130,8 @@ const S = {
   trim_clip_head: z.object({ ...io, track: z.number().int().positive(), frames: z.number().int().positive(), ripple: z.boolean().optional(), ...sel }),
   split_clip: z.object({ ...io, track: z.number().int().positive(), at: z.number().int(), timelineUuid: sel.timelineUuid, trackType: sel.trackType }),
   ripple_timeline: z.object({ ...io, at: z.number().int(), delta: z.number().int(), timelineUuid: sel.timelineUuid }),
-  relink_media: z.object({ ...io, mappings: z.array(z.object({ from: z.string(), to: z.string() })).describe('[{from,to}] absolute paths. Refused when another clip shares the folder or file name') }),
-  repoint_media: z.object({ ...io, mappings: z.array(z.object({}).passthrough()).describe('[{from,to,fromSpec,toSpec}] spec={width,height,frameCount,fps}. Refused unless the project has a single media file') }),
+  relink_media: z.object({ ...io, mappings: z.array(z.object({ from: z.string(), to: z.string(), clipId: z.string().optional() })).describe('[{from,to,clipId?}] absolute paths. Changes only the clips whose stored path is exactly `from` (clipId = a Media Pool item DbId or UniqueMediaPoolItemId narrows it to that one item); other clips, including ones in the same folder, are left byte-identical. The written file is read back offline and must differ only there (readBackVerified); it has not been opened in Resolve. Refused when a stored media identity cannot be decoded') }),
+  repoint_media: z.object({ ...io, mappings: z.array(z.object({ from: z.string(), to: z.string(), clipId: z.string().optional(), fromSpec: z.object({}).passthrough().optional(), toSpec: z.object({}).passthrough().optional() })).describe('[{from,to,clipId?,fromSpec?,toSpec?}] spec={width,height,frameCount,fps}. Same matching as relink_media, plus writes toSpec into the matched clip\'s cached specs; a fromSpec that does not match what is stored is refused') }),
   inject_grades: z.object({ ...io, grades: z.array(z.object({}).passthrough()).describe('[{ clipId|resolveId, drxContent }]') }),
   extract_node_graphs: z.object({ drpPath: io.drpPath, includeBodyHex: z.boolean().optional() }),
   list_nested: z.object({
@@ -253,14 +275,14 @@ export const drpTool = {
     if (action === 'relink_media') {
       const p = S.relink_media.parse(args);
       const res = await gen.relinkMedia(p.drpPath, { mappings: p.mappings });
-      p.outputPath = await writeToolOutput(p.outputPath, res.buffer, { field: 'outputPath', args });
-      return { outputPath: p.outputPath, bytes: res.buffer.length, relinked: res.relinked };
+      p.outputPath = await writeVerifiedMedia(p.outputPath, res.buffer, args);
+      return { outputPath: p.outputPath, bytes: res.buffer.length, relinked: res.relinked, clipBlobsPatched: res.clipBlobsPatched, readBackVerified: true, ...unmatchedMappings(res.relinked) };
     }
     if (action === 'repoint_media') {
       const p = S.repoint_media.parse(args);
       const res = await gen.repointMedia(p.drpPath, { mappings: p.mappings });
-      p.outputPath = await writeToolOutput(p.outputPath, res.buffer, { field: 'outputPath', args });
-      return { outputPath: p.outputPath, bytes: res.buffer.length, relinked: res.relinked, specPatched: res.specPatched };
+      p.outputPath = await writeVerifiedMedia(p.outputPath, res.buffer, args);
+      return { outputPath: p.outputPath, bytes: res.buffer.length, relinked: res.relinked, specPatched: res.specPatched, clipBlobsPatched: res.clipBlobsPatched, readBackVerified: true, ...unmatchedMappings(res.relinked) };
     }
 
     if (action === 'inject_grades') {

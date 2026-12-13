@@ -70,8 +70,8 @@ and `.../resolve-authoring-completion.md`.
 **Media (conform / relink)**
 | Action | What it does |
 |---|---|
-| `relink_media` | repoint media paths in the Media Pool blobs + plain text (`mappings:[{from,to}]`). Refused when another clip shares the folder or file name |
-| `repoint_media` | relink **+ fix cached specs** (res/frames/fps) for a differently-formatted file (`{from,to,fromSpec,toSpec}`). Only for a project with one media file |
+| `relink_media` | repoint media paths in the Media Pool identity records + the timeline clips that use them (`mappings:[{from,to,clipId?}]`). Only clips whose stored path is exactly `from` change (`clipId` narrows to one Media Pool item); the result is read back and must differ only there. Refused when an identity record cannot be decoded. Opening the result in Resolve is not tested |
+| `repoint_media` | relink **+ fix cached specs** (res/frames/fps) for a differently-formatted file (`{from,to,clipId?,fromSpec?,toSpec}`). Same matching; specs are written by decoded field, and a `fromSpec` that does not match what is stored is refused |
 
 **Grades + analysis (server/local)**
 | Action | What it does |
