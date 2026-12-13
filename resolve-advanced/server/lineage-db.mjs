@@ -44,8 +44,44 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_reel ON snapshots(reel);
 CREATE INDEX IF NOT EXISTS idx_snapshots_hash ON snapshots(content_hash);
 `;
 
+function refuseForeign(dbPath, missing) {
+  if (missing.length) {
+    throw new Error(`${dbPath} is not a lineage database (missing ${missing.join(', ')}); it was not changed`);
+  }
+}
+
+/** Open a sidecar to read it. Never creates, migrates or otherwise changes a file. */
+function openForRead(dbPath) {
+  const Database = loadSqlite();
+  if (!fs.existsSync(dbPath)) throw new Error(`lineage database not found: ${dbPath}`);
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const have = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
+    refuseForeign(dbPath, ['snapshots', 'cuts', 'qc_verdicts'].filter((t) => !have.has(t)));
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** Refuse to add tables to a SQLite file that already holds something else. */
+function assertOwnStore(Database, dbPath) {
+  if (!fs.existsSync(dbPath)) return; // a new sidecar is created
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table'").get()) return;
+    const cuts = db.prepare('PRAGMA table_info(cuts)').all().map((c) => c.name);
+    refuseForeign(dbPath, cuts.includes('cut_hash') ? [] : ['cuts.cut_hash']);
+  } finally {
+    db.close();
+  }
+}
+
+/** Open a sidecar to write it, creating or migrating it. Reads use openForRead. */
 export function openStore(dbPath) {
   const Database = loadSqlite();
+  assertOwnStore(Database, dbPath);
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
   db.exec(SCHEMA);
@@ -321,7 +357,7 @@ export function writeVerdict(dbPath, v) {
 }
 
 export function getVerdict(dbPath, snapshotId, cutIndex, referenceRef) {
-  const db = openStore(dbPath);
+  const db = openForRead(dbPath);
   try {
     return db.prepare('SELECT * FROM qc_verdicts WHERE snapshot_id=? AND cut_index=? AND reference_ref=?').get(snapshotId, cutIndex, referenceRef) || null;
   } finally {
@@ -330,7 +366,7 @@ export function getVerdict(dbPath, snapshotId, cutIndex, referenceRef) {
 }
 
 export function listVerdicts(dbPath, snapshotId, referenceRef) {
-  const db = openStore(dbPath);
+  const db = openForRead(dbPath);
   try {
     return referenceRef
       ? db.prepare('SELECT * FROM qc_verdicts WHERE snapshot_id=? AND reference_ref=? ORDER BY cut_index').all(snapshotId, referenceRef)
@@ -341,7 +377,7 @@ export function listVerdicts(dbPath, snapshotId, referenceRef) {
 }
 
 export function listSnapshots(dbPath, { reel } = {}) {
-  const db = openStore(dbPath);
+  const db = openForRead(dbPath);
   try {
     const rows = reel
       ? db.prepare('SELECT * FROM snapshots WHERE reel = ? ORDER BY created_at, label').all(reel)
@@ -353,7 +389,7 @@ export function listSnapshots(dbPath, { reel } = {}) {
 }
 
 export function getSnapshot(dbPath, snapshotId) {
-  const db = openStore(dbPath);
+  const db = openForRead(dbPath);
   try {
     const snap = db.prepare('SELECT * FROM snapshots WHERE snapshot_id = ?').get(snapshotId);
     if (!snap) return null;

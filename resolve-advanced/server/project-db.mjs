@@ -91,6 +91,16 @@ function assertPipelineSchema(Database, dbPath) {
   }
 }
 
+/** Open an existing pipeline DB to read it; creates and changes nothing. */
+export function openProjectDbForRead(dbPath) {
+  const Database = loadSqlite();
+  assertPipelineSchema(Database, dbPath);
+  if (!fs.existsSync(dbPath) || fs.statSync(dbPath).size === 0) {
+    throw new Error(`no pipeline DB at ${dbPath}; create it with the compile action`);
+  }
+  return new Database(dbPath, { readonly: true });
+}
+
 export function openProjectDb(dbPath) {
   const Database = loadSqlite();
   assertPipelineSchema(Database, dbPath);

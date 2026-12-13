@@ -18,10 +18,10 @@
  */
 
 import { z } from 'zod';
-import { subtitleDbAction, subtitleSchemas } from '../subtitle-db.mjs';
+import { subtitleDbAction, subtitleSchemas, tracks as subtitleTracks } from '../subtitle-db.mjs';
 import { retimeDbAction, retimeSchemas } from '../retime-db.mjs';
 import { createRequire } from 'node:module';
-import { resolveDbPath as _resolveDbPathRaw, responsiveRoots, openGuarded, openProjectDbForWrite, withProjectDbWrite, requireClosed } from '../db-patch.mjs';
+import { resolveDbPath as _resolveDbPathRaw, responsiveRoots, openGuarded, updateOne, withProjectDbWrite, requireClosed } from '../db-patch.mjs';
 
 // projectName discovery walks library roots that macOS can render UNRESPONSIVE
 // (measured: a hung Lite sandbox container froze every lookup). Probe the
@@ -64,16 +64,19 @@ const clipMarksSchema = z.object({
 
 const DRY_RUN_NOTE = 'Dry run — nothing written. Re-run with dryRun:false + iConfirmProjectClosed:true (project CLOSED in Resolve).';
 
-/** A writer's dry run: read the target row on a read-only, schema-guarded open. */
-function previewRow(dbPath, guard, table, name, describe) {
+/** A writer's dry run: the same `fn(db, backup)` on a read-only, schema-guarded open. */
+async function readOnly(dbPath, guard, fn) {
   const db = openGuarded(dbPath, guard);
   try {
-    const row = selectOne(db, table, 'Name', name);
-    return { dryRun: true, backup: null, ...describe(db, row), note: DRY_RUN_NOTE };
+    return await fn(db, null);
   } finally {
     db.close();
   }
 }
+const previewRow = (dbPath, guard, table, name, describe) => readOnly(dbPath, guard, (db) => {
+  const row = selectOne(db, table, 'Name', name);
+  return { dryRun: true, backup: null, ...describe(db, row), note: DRY_RUN_NOTE };
+});
 
 const relayoutSchema = z.object({
   ...dbTarget,
@@ -102,16 +105,7 @@ const setSubtitleStyleSchema = z.object({
   iConfirmProjectClosed: confirm,
 }).strict();
 
-// Subtitle tracks are Sm2TiTrack rows with Type = 2, linked to their timeline via
-// Sm2TiTrack.Sequence -> Sm2Sequence.Sm2Sequence_id -> Sm2Timeline. (Note the join
-// column is `Sequence`, NOT the same-table `Sm2Sequence_id`, which is null here.)
-const SUBTITLE_TRACK_QUERY = `
-  SELECT tl.Name AS timeline, tr.Sm2TiTrack_id AS id, tr.FieldsBlob AS blob
-  FROM Sm2TiTrack tr
-  JOIN Sm2Sequence sq ON tr.Sequence = sq.Sm2Sequence_id
-  JOIN Sm2Timeline tl ON sq.Sm2Timeline_id = tl.Sm2Timeline_id
-  WHERE tr.Type = 2
-  ORDER BY tl.Name, tr.rowid`;
+const trackBlob = (db, id) => Buffer.from(db.prepare('SELECT FieldsBlob AS blob FROM Sm2TiTrack WHERE Sm2TiTrack_id = ?').get(id).blob);
 
 function selectOne(db, table, col, value) {
   const rows = db.prepare(`SELECT rowid AS rid, Name FROM ${table} WHERE Name = ?`).all(value);
@@ -139,10 +133,10 @@ export const projectDbTool = {
     'list_captions(projectName|projectDb, timeline, track?) returns text, start/end and words plus originalWords; ' +
     'write_captions(same selectors, add:[{text,start,end,words:[{text,start,end}]}]?, replace:[{id,text,start,end,words}]?, delete:[id]?, templateCaptionId?) edits/adds/deletes in one transaction; all times are absolute timeline frames, end exclusive, caption frames integers, word frames may be fractional; ' +
     'check_captions(same selectors, maxCharacters?:24) flags timing gaps/zero lengths/overflow heuristics. Subtitle track defaults to 1. ' +
-    'Speed ramps: list_video_items(projectName|projectDb, timeline?) lists video items with their decoded retime; '+
+    'Speed ramps: list_video_items(projectName|projectDb, timeline?) lists video items with their decoded retime; trackOrderKnown:false means the track number is only creation order, so select by itemId; '+
     'set_speed_ramp(projectName|projectDb, itemId | timeline+track?+index?, segments:[{durationFrames, speed, easeFrames?}], allowRetimed?, dryRun?) writes a variable-speed ramp from the clip head (Studio 21 protobuf Sm2TimeMap + Duration; render-verified on 21.0.4.5); easeFrames (frames, or auto) eases the speed point where that segment starts, like Ease In and Out. ' +
     'rename_folder, set_folder_color and set_clip_marks also take dryRun:true to preview the change without writing. Writes refuse keys they do not know rather than ignoring them. ' +
-    'New subtitle and speed-ramp writes require Resolve fully QUIT (checked through the process list) and iConfirmProjectClosed:true; dryRun:true previews without writing. Unique SQLite snapshot backup, schema guards, atomic transaction and readback. Readback is not render verification. Uses better-sqlite3 or node:sqlite (Node 22.16+ / 23.8+); automatic Windows/macOS/Linux library discovery.',
+    'Every write requires Resolve fully QUIT (checked through the process list before and after the backup) and iConfirmProjectClosed:true; dryRun:true previews without writing. Unique SQLite snapshot backup, schema guards, one transaction and readback: a failed write changes nothing. A timeline, folder or clip name that fits more than one is refused; set_speed_ramp needs itemId or timeline. Readback is not render verification. Uses better-sqlite3 or node:sqlite (Node 22.16+ / 23.8+); automatic Windows/macOS/Linux library discovery.',
   async handler({ action, args }) {
     if (Object.hasOwn(subtitleSchemas, action)) return subtitleDbAction(action, args, resolveDbPath);
     if (Object.hasOwn(retimeSchemas, action)) return retimeDbAction(action, args, resolveDbPath);
@@ -165,7 +159,7 @@ export const projectDbTool = {
       const dbPath = await resolveDbPath(p);
       return withProjectDbWrite(dbPath, p, guard, (db) => {
         const row = selectOne(db, 'Sm2MpFolder', 'Name', p.folder);
-        db.prepare('UPDATE Sm2MpFolder SET Name = ? WHERE rowid = ?').run(p.newName, row.rid);
+        updateOne(db, 'UPDATE Sm2MpFolder SET Name = ? WHERE rowid = ?', p.newName, row.rid);
         const after = db.prepare('SELECT Name FROM Sm2MpFolder WHERE rowid = ?').get(row.rid);
         return { from: p.folder, to: p.newName, verified: after.Name === p.newName };
       });
@@ -184,7 +178,7 @@ export const projectDbTool = {
       const dbPath = await resolveDbPath(p);
       return withProjectDbWrite(dbPath, p, guard, (db) => {
         const row = selectOne(db, 'Sm2MpFolder', 'Name', p.folder);
-        db.prepare('UPDATE Sm2MpFolder SET ColorTag = ? WHERE rowid = ?').run(p.color, row.rid);
+        updateOne(db, 'UPDATE Sm2MpFolder SET ColorTag = ? WHERE rowid = ?', p.color, row.rid);
         const after = db.prepare('SELECT ColorTag FROM Sm2MpFolder WHERE rowid = ?').get(row.rid);
         return { folder: p.folder, color: p.color, verified: after.ColorTag === p.color };
       });
@@ -216,8 +210,8 @@ export const projectDbTool = {
       const dbPath = await resolveDbPath(p);
       return withProjectDbWrite(dbPath, p, guard, (db) => {
         const row = selectOne(db, 'Sm2MpMedia', 'Name', p.clip);
-        if (p.markIn != null) db.prepare('UPDATE Sm2MpMedia SET MarkIn = ? WHERE rowid = ?').run(p.markIn, row.rid);
-        if (p.markOut != null) db.prepare('UPDATE Sm2MpMedia SET MarkOut = ? WHERE rowid = ?').run(p.markOut, row.rid);
+        if (p.markIn != null) updateOne(db, 'UPDATE Sm2MpMedia SET MarkIn = ? WHERE rowid = ?', p.markIn, row.rid);
+        if (p.markOut != null) updateOne(db, 'UPDATE Sm2MpMedia SET MarkOut = ? WHERE rowid = ?', p.markOut, row.rid);
         const after = db.prepare('SELECT MarkIn, MarkOut FROM Sm2MpMedia WHERE rowid = ?').get(row.rid);
         const verified = (p.markIn == null || after.MarkIn === p.markIn) && (p.markOut == null || after.MarkOut === p.markOut);
         return { clip: p.clip, markIn: after.MarkIn, markOut: after.MarkOut, verified };
@@ -231,14 +225,10 @@ export const projectDbTool = {
       const write = !p.dryRun;
       if (write) requireClosed(p);
       const guard = { table: 'ListMgt::LmVersion', column: 'HasCorrection', label: 'relayout' };
-      const { db, backup: bak } = write
-        ? await openProjectDbForWrite(dbPath, p, guard)
-        : { db: openGuarded(dbPath, guard), backup: null };
-      try {
+      const sweep = async (db, bak) => {
         const rows = db
           .prepare('SELECT "ListMgt::LmVersion_id" AS id, Body FROM "ListMgt::LmVersion" WHERE HasCorrection = 1 AND Body IS NOT NULL')
           .all();
-        const update = write ? db.prepare('UPDATE "ListMgt::LmVersion" SET Body = ? WHERE "ListMgt::LmVersion_id" = ?') : null;
         let relaid = 0;
         let alreadyClean = 0;
         const changed = [];
@@ -264,12 +254,12 @@ export const projectDbTool = {
             continue;
           }
           if (write) {
-            update.run(r.body, row.id);
+            updateOne(db, 'UPDATE "ListMgt::LmVersion" SET Body = ? WHERE "ListMgt::LmVersion_id" = ?', r.body, row.id);
             // Read-back verify: the stored blob must decode to the new positions.
             const back = db.prepare('SELECT Body FROM "ListMgt::LmVersion" WHERE "ListMgt::LmVersion_id" = ?').get(row.id);
             const verify = await layout.readNodePositions(Buffer.from(back.Body));
             if (JSON.stringify(verify) !== JSON.stringify(r.positions)) {
-              throw new Error(`read-back verify failed on row ${row.id} — restore from backup ${bak}`);
+              throw new Error(`read-back verify failed on row ${row.id}; nothing was changed`);
             }
           }
           relaid++;
@@ -285,25 +275,21 @@ export const projectDbTool = {
           changed,
           note: write
             ? 'Resolve caches open projects IN MEMORY: fully QUIT Resolve and relaunch before reopening this project, or the patched layout will not be visible (and an oversave could revert it).'
-            : 'Dry run — nothing written. Re-run with dryRun:false + iConfirmProjectClosed:true (project CLOSED in Resolve).',
+            : DRY_RUN_NOTE,
         };
-      } finally {
-        db.close();
-      }
+      };
+      return write ? withProjectDbWrite(dbPath, p, guard, sweep) : readOnly(dbPath, guard, sweep);
     }
     if (action === 'list_subtitle_styles') {
       const p = listSubtitleStylesSchema.parse(args);
       const style = require('../../vendor/drp-format/subtitle-style.js');
       const db = openGuarded(await resolveDbPath(p), { table: 'Sm2TiTrack', column: 'FieldsBlob' });
       try {
-        const counts = new Map();
         const tracks = [];
-        for (const row of db.prepare(SUBTITLE_TRACK_QUERY).all()) {
-          const n = (counts.get(row.timeline) || 0) + 1;
-          counts.set(row.timeline, n);
-          const entry = { timeline: row.timeline, track: n };
+        for (const row of subtitleTracks(db)) {
+          const entry = { timeline: row.timeline, track: row.track };
           try {
-            const dec = style.decodeSubtitleStyle(Buffer.from(row.blob));
+            const dec = style.decodeSubtitleStyle(trackBlob(db, row.id));
             entry.styled = dec.styled;
             if (dec.styled) {
               entry.font = dec.font && {
@@ -349,30 +335,23 @@ export const projectDbTool = {
       if (write) requireClosed(p);
       const dbPath = await resolveDbPath(p);
       const guard = { table: 'Sm2TiTrack', column: 'FieldsBlob', label: 'subtitle-style' };
-      const { db, backup: bak } = write
-        ? await openProjectDbForWrite(dbPath, p, guard)
-        : { db: openGuarded(dbPath, guard), backup: null };
-      try {
+      const restyle = (db, bak) => {
         const wanted = p.track || 1;
-        let seen = 0;
-        let target = null;
-        for (const row of db.prepare(SUBTITLE_TRACK_QUERY).all()) {
-          if (row.timeline !== p.timeline) continue;
-          seen += 1;
-          if (seen === wanted) { target = row; break; }
-        }
+        const all = subtitleTracks(db, p.timeline);
+        const target = all.find((tr) => tr.track === wanted);
         if (!target) {
-          throw new Error(`timeline "${p.timeline}" has no subtitle track ${wanted} (found ${seen}) — run list_subtitle_styles`);
+          throw new Error(`timeline "${p.timeline}" has no subtitle track ${wanted} (found ${all.length}) — run list_subtitle_styles`);
         }
-        const before = style.decodeSubtitleStyle(Buffer.from(target.blob));
-        const patched = style.encodeSubtitleStyle(Buffer.from(target.blob), changes);
+        const blob = trackBlob(db, target.id);
+        const before = style.decodeSubtitleStyle(blob);
+        const patched = style.encodeSubtitleStyle(blob, changes);
         const after = style.decodeSubtitleStyle(patched);
         if (write) {
-          db.prepare('UPDATE Sm2TiTrack SET FieldsBlob = ? WHERE Sm2TiTrack_id = ?').run(patched, target.id);
-          const back = db.prepare('SELECT FieldsBlob FROM Sm2TiTrack WHERE Sm2TiTrack_id = ?').get(target.id);
-          const verify = style.decodeSubtitleStyle(Buffer.from(back.FieldsBlob));
-          if (verify.font.raw !== after.font.raw || JSON.stringify(verify.position) !== JSON.stringify(after.position)) {
-            throw new Error(`read-back verify failed on track ${target.id} — restore from backup ${bak}`);
+          updateOne(db, 'UPDATE Sm2TiTrack SET FieldsBlob = ? WHERE Sm2TiTrack_id = ?', patched, target.id);
+          const verify = style.decodeSubtitleStyle(trackBlob(db, target.id));
+          // A track with only a position set has no font.
+          if (verify.font?.raw !== after.font?.raw || JSON.stringify(verify.position) !== JSON.stringify(after.position)) {
+            throw new Error(`read-back verify failed on track ${target.id}; nothing was changed`);
           }
         }
         return {
@@ -385,11 +364,10 @@ export const projectDbTool = {
           opaqueParamsPreserved: JSON.stringify(before.opaque) === JSON.stringify(after.opaque),
           note: write
             ? 'Resolve caches open projects IN MEMORY: fully QUIT Resolve and relaunch before reopening this project, or the patched style will not be visible (and an oversave could revert it). This is a whole-TRACK style, not per-caption.'
-            : 'Dry run — nothing written. Re-run with dryRun:false + iConfirmProjectClosed:true (project CLOSED in Resolve).',
+            : DRY_RUN_NOTE,
         };
-      } finally {
-        db.close();
-      }
+      };
+      return write ? withProjectDbWrite(dbPath, p, guard, restyle) : readOnly(dbPath, guard, restyle);
     }
     throw new Error(`Unknown project_db action: ${action}`);
   },

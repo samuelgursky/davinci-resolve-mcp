@@ -18,11 +18,13 @@
  * Sm2Timeline.Sequence → Sm2TiTrack.Sequence → Sm2TiItem.Sm2TiTrack_id.
  * The generic reverse blob source can be ANY clip of that media (blob is generic).
  *
- * ⚠️ SAFETY: patch ONLY with the project CLOSED (Resolve oversaves on save); the
- * row is backed up first (In + MediaTimemapBA hex); caller passes iConfirmProjectClosed.
+ * ⚠️ SAFETY: patch ONLY with the project CLOSED (Resolve oversaves on save); caller
+ * passes iConfirmProjectClosed. On SQLite the write goes through withProjectDbWrite:
+ * Resolve quit, whole-database snapshot, one transaction. On PostgreSQL the row is
+ * backed up first (In + MediaTimemapBA hex).
  *
- * Two backends (mirrors offline-ref-db.mjs): SQLite disk DB (better-sqlite3) and
- * PostgreSQL studio DB (pg) — pass a `postgres` connection object for the latter.
+ * Two backends (mirrors offline-ref-db.mjs): SQLite disk DB and PostgreSQL studio
+ * DB (pg) — pass a `postgres` connection object for the latter.
  */
 
 import fs from 'node:fs';
@@ -31,11 +33,9 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-import { requireBetterSqlite3, optionalDepMessage } from './capabilities.mjs';
+import { optionalDepMessage } from './capabilities.mjs';
+import { openGuarded, requireClosed, selectTimeline, updateOne, withProjectDbWrite } from './db-patch.mjs';
 
-function loadSqlite() {
-  return requireBetterSqlite3('Reversed-clip DB repair');
-}
 function loadPg() {
   try {
     return require('pg');
@@ -45,35 +45,25 @@ function loadPg() {
 }
 
 // ---- SQLite backend ----
-function openSqlite(dbPath, writable) {
-  const Database = loadSqlite();
-  if (!fs.existsSync(dbPath)) throw new Error(`Project.db not found: ${dbPath}`);
-  const db = new Database(dbPath, { readonly: !writable });
-  const cols = db
-    .prepare('PRAGMA table_info(Sm2TiItem)')
-    .all()
-    .map((c) => c.name);
-  for (const need of ['In', 'MediaTimemapBA', 'Sm2TiTrack_id', 'MediaFilePath']) {
-    if (!cols.includes(need)) {
-      db.close();
-      throw new Error(`Sm2TiItem.${need} not found — unsupported schema; refusing to patch.`);
-    }
+const SQLITE_GUARD = { table: 'Sm2TiItem', column: 'MediaTimemapBA', label: 'reverse-clip' };
+function assertColumns(db) {
+  const cols = db.prepare('PRAGMA table_info(Sm2TiItem)').all().map((c) => c.name);
+  for (const need of ['In', 'Sm2TiTrack_id', 'MediaFilePath']) {
+    if (!cols.includes(need)) throw new Error(`Sm2TiItem.${need} not found — unsupported schema; refusing to patch.`);
   }
-  return db;
 }
 
 function sqliteLocate(db, { timelineId, timelineName, mediaPathContains }) {
-  const where = timelineId ? 'tl."Sm2Timeline_id" = ?' : 'tl."Name" = ?';
-  const arg = timelineId || timelineName;
+  const timeline = selectTimeline(db, { timelineId, timelineName });
   const rows = db
     .prepare(
       `SELECT i."Sm2TiItem_id" AS id, i."In" AS inv, i."Start" AS start, LENGTH(i."MediaTimemapBA") AS tmlen, i."MediaFilePath" AS path
  FROM "Sm2TiItem" i
  JOIN "Sm2TiTrack" tr ON i."Sm2TiTrack_id" = tr."Sm2TiTrack_id"
  JOIN "Sm2Timeline" tl ON tr."Sequence" = tl."Sequence"
- WHERE ${where} AND i."MediaFilePath" LIKE ?`,
+ WHERE tl."Sm2Timeline_id" = ? AND i."MediaFilePath" LIKE ?`,
     )
-    .all(arg, `%${mediaPathContains}%`);
+    .all(timeline.id, `%${mediaPathContains}%`);
   return rows;
 }
 function sqliteBlobSource(db, { mediaPathContains, minBlobLen }) {
@@ -165,8 +155,9 @@ export async function locateReverseClip(opts = {}) {
     }
   }
   const dbPath = sqliteDbPath(opts);
-  const db = openSqlite(dbPath, false);
+  const db = openGuarded(dbPath, SQLITE_GUARD);
   try {
+    assertColumns(db);
     return {
       backend: 'sqlite',
       projectDb: dbPath,
@@ -180,15 +171,13 @@ export async function locateReverseClip(opts = {}) {
 
 /**
  * Write the fix to one reversed Sm2TiItem (project must be CLOSED):
- * - back up the row (In + MediaTimemapBA hex) to a temp file
+ * - take a backup (SQLite: a snapshot of the whole Project.db; Postgres: the row, in a temp file)
  * - optionally copy MediaTimemapBA from `restoreBlobFromItemId` (restore reverse)
  * - set "In" = `setIn`
  * Returns { backup, before, after }. Caller reopens + reads get_source_start to verify.
  */
 export async function writeReverseClip(opts = {}) {
-  if (!opts.iConfirmProjectClosed) {
-    throw new Error('Refusing to write: close the project in Resolve first (it oversaves on save), then pass iConfirmProjectClosed: true.');
-  }
+  requireClosed(opts);
   if (!opts.itemId) throw new Error('provide itemId (from locateReverseClip)');
   if (opts.setIn == null) throw new Error('provide setIn (the "In" value to write)');
   const setIn = String(opts.setIn);
@@ -216,23 +205,23 @@ export async function writeReverseClip(opts = {}) {
     }
   }
   const dbPath = sqliteDbPath(opts);
-  const db = openSqlite(dbPath, true);
-  try {
-    const before = db.prepare('SELECT "In" AS inv, LENGTH("MediaTimemapBA") AS tmlen FROM "Sm2TiItem" WHERE "Sm2TiItem_id"=?').get(opts.itemId);
+  return withProjectDbWrite(dbPath, opts, SQLITE_GUARD, (db) => {
+    assertColumns(db);
+    const read = db.prepare('SELECT "In" AS inv, "MediaTimemapBA" AS blob FROM "Sm2TiItem" WHERE "Sm2TiItem_id"=?');
+    const describe = (row) => ({ inv: row.inv, tmlen: row.blob ? row.blob.length : null });
+    const before = read.get(opts.itemId);
     if (!before) throw new Error(`no Sm2TiItem with id ${opts.itemId}`);
-    const bak = sqliteBackupRow(db, dbPath, opts.itemId);
+    let blob = before.blob;
     if (opts.restoreBlobFromItemId) {
-      db.prepare('UPDATE "Sm2TiItem" SET "MediaTimemapBA"=(SELECT "MediaTimemapBA" FROM "Sm2TiItem" WHERE "Sm2TiItem_id"=?) WHERE "Sm2TiItem_id"=?').run(
-        opts.restoreBlobFromItemId,
-        opts.itemId,
-      );
+      blob = read.get(opts.restoreBlobFromItemId)?.blob;
+      if (!blob) throw new Error(`no reverse blob to copy: item ${opts.restoreBlobFromItemId} is missing or has no MediaTimemapBA`);
+      updateOne(db, 'UPDATE "Sm2TiItem" SET "MediaTimemapBA"=? WHERE "Sm2TiItem_id"=?', blob, opts.itemId);
     }
-    db.prepare('UPDATE "Sm2TiItem" SET "In"=? WHERE "Sm2TiItem_id"=?').run(setIn, opts.itemId);
-    const after = db.prepare('SELECT "In" AS inv, LENGTH("MediaTimemapBA") AS tmlen FROM "Sm2TiItem" WHERE "Sm2TiItem_id"=?').get(opts.itemId);
-    return { backend: 'sqlite', projectDb: dbPath, backup: bak, before, after };
-  } finally {
-    db.close();
-  }
+    updateOne(db, 'UPDATE "Sm2TiItem" SET "In"=? WHERE "Sm2TiItem_id"=?', setIn, opts.itemId);
+    const after = read.get(opts.itemId);
+    const verified = String(after.inv) === setIn && (blob ? Buffer.from(blob).equals(after.blob) : !after.blob);
+    return { backend: 'sqlite', projectDb: dbPath, before: describe(before), after: describe(after), verified };
+  });
 }
 
 /** displayed = K - In ⟹ K = probeIn + displayed (calibrate from one readback). */
@@ -255,13 +244,6 @@ function backupFile(itemId) {
 function sqliteDbPath(opts) {
   if (opts.projectDb) return opts.projectDb;
   throw new Error('provide projectDb (path) for the SQLite backend, or a postgres connection object');
-}
-function sqliteBackupRow(db, dbPath, itemId) {
-  const row = db.prepare('SELECT "In" AS inv, "MediaTimemapBA" AS blob FROM "Sm2TiItem" WHERE "Sm2TiItem_id"=?').get(itemId);
-  const hex = row && row.blob ? Buffer.from(row.blob).toString('hex') : '';
-  const out = backupFile(itemId);
-  fs.writeFileSync(out, `${row ? row.inv : ''}~~${hex}`, { flag: 'wx' });
-  return out;
 }
 async function pgBackupRow(pg, client, itemId) {
   const { rows } = await client.query('SELECT "In" AS inv, COALESCE(encode("MediaTimemapBA",\'hex\'),\'\') AS hex FROM "Sm2TiItem" WHERE "Sm2TiItem_id"=$1', [

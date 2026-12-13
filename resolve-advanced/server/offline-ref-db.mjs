@@ -31,19 +31,18 @@ import os from 'node:os';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-import { requireBetterSqlite3, optionalDepMessage } from './capabilities.mjs';
+import { optionalDepMessage } from './capabilities.mjs';
 import { binaryFromEnv } from './spawn-guard.mjs';
 import { hostBasename } from './host-path.mjs';
-import { requireClosed, withProjectDbWrite } from './db-patch.mjs';
+import { openGuarded, requireClosed, selectTimeline, updateOne, withProjectDbWrite } from './db-patch.mjs';
 
 const DISK_DB_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Disk Database/Resolve Projects');
 // Modern Studio installs keep the local library under "Resolve Project
 // Library" instead (issue #169) — same shape, different root name.
 const PROJECT_LIBRARY_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Project Library/Resolve Projects');
 
-function loadSqlite() {
-  return requireBetterSqlite3('The live offline-reference DB path');
-}
+// Refuse unless Sm2Timeline.OfflineClip exists (version safety).
+const OFFLINE_REF_GUARD = { table: 'Sm2Timeline', column: 'OfflineClip' };
 
 /** Recursively locate <projectName>/Project.db under the Resolve Disk Database. */
 export function findProjectDb(projectName, root = DISK_DB_ROOT) {
@@ -70,22 +69,6 @@ export function findProjectDb(projectName, root = DISK_DB_ROOT) {
   return hits;
 }
 
-function openDb(dbPath, writable) {
-  const Database = loadSqlite();
-  if (!fs.existsSync(dbPath)) throw new Error(`Project.db not found: ${dbPath}`);
-  const db = new Database(dbPath, { readonly: !writable });
-  // schema guard — refuse unless Sm2Timeline.OfflineClip exists (version safety)
-  const cols = db
-    .prepare('PRAGMA table_info(Sm2Timeline)')
-    .all()
-    .map((c) => c.name);
-  if (!cols.includes('OfflineClip')) {
-    db.close();
-    throw new Error('Sm2Timeline.OfflineClip column not found — unsupported Project.db schema/version; refusing to patch.');
-  }
-  return db;
-}
-
 function resolveDbPath({ projectDb, projectName }) {
   if (projectDb) return projectDb;
   if (!projectName) throw new Error('provide projectDb (path) or projectName');
@@ -101,7 +84,7 @@ function resolveDbPath({ projectDb, projectName }) {
 /** List timelines + their current offline-ref state (read-only) — SQLite disk DB. */
 function listInProjectSqlite(opts = {}) {
   const dbPath = resolveDbPath(opts);
-  const db = openDb(dbPath, false);
+  const db = openGuarded(dbPath, OFFLINE_REF_GUARD);
   try {
     const rows = db.prepare('SELECT Sm2Timeline_id AS id, Name, OfflineClip, OfflineFrameOffset FROM Sm2Timeline ORDER BY Name').all();
     return { backend: 'sqlite', projectDb: dbPath, count: rows.length, linked: rows.filter((r) => r.OfflineClip).length, timelines: rows };
@@ -112,30 +95,16 @@ function listInProjectSqlite(opts = {}) {
 
 // Resolve a reference clip to its Sm2MpMedia uuid (explicit id, or by name/basename).
 function resolveRefId(db, { referenceDbId, referenceName }) {
-  if (referenceDbId) return referenceDbId;
-  if (!referenceName) throw new Error('provide referenceDbId or referenceName');
-  const base = hostBasename(referenceName);
-  const row = db.prepare('SELECT Sm2MpMedia_id AS id, Name FROM Sm2MpMedia WHERE Name = ? OR Name = ?').get(referenceName, base);
-  if (!row) throw new Error(`reference clip not found in media pool by name: ${referenceName}`);
-  return row.id;
-}
-
-function selectTimeline(db, { timelineId, timelineName }) {
-  if (timelineId) {
-    const r = db.prepare('SELECT Sm2Timeline_id AS id, Name, OfflineClip FROM Sm2Timeline WHERE Sm2Timeline_id = ?').get(timelineId);
-    if (!r) throw new Error(`no timeline with id ${timelineId}`);
-    return r;
+  if (!referenceDbId && !referenceName) throw new Error('provide referenceDbId or referenceName');
+  const rows = referenceDbId
+    ? db.prepare('SELECT Sm2MpMedia_id AS id FROM Sm2MpMedia WHERE Sm2MpMedia_id = ?').all(referenceDbId)
+    : db.prepare('SELECT Sm2MpMedia_id AS id FROM Sm2MpMedia WHERE Name = ? OR Name = ?').all(referenceName, hostBasename(referenceName));
+  if (!rows.length) throw new Error(`reference clip not found in media pool: ${referenceDbId || referenceName}`);
+  if (rows.length > 1) {
+    throw new Error(`multiple clips named "${referenceName}" (${rows.map((r) => r.id).join(', ')}) — pass referenceDbId`);
   }
-  if (timelineName) {
-    const rs = db.prepare('SELECT Sm2Timeline_id AS id, Name, OfflineClip FROM Sm2Timeline WHERE Name = ?').all(timelineName);
-    if (!rs.length) throw new Error(`no timeline named "${timelineName}"`);
-    if (rs.length > 1) throw new Error(`multiple timelines named "${timelineName}" — pass timelineId`);
-    return rs[0];
-  }
-  throw new Error('provide timelineId or timelineName');
+  return rows[0].id;
 }
-
-const OFFLINE_REF_GUARD = { table: 'Sm2Timeline', column: 'OfflineClip' };
 
 /** Link an offline reference clip to a timeline — SQLite disk DB (project CLOSED, Resolve quit). */
 async function linkInProjectSqlite(opts = {}) {
@@ -145,7 +114,7 @@ async function linkInProjectSqlite(opts = {}) {
     const tl = selectTimeline(db, opts);
     const refId = resolveRefId(db, opts);
     const frameOffset = Number.isInteger(opts.frameOffset) ? opts.frameOffset : 0;
-    db.prepare('UPDATE Sm2Timeline SET OfflineClip = ?, OfflineFrameOffset = ? WHERE Sm2Timeline_id = ?').run(refId, frameOffset, tl.id);
+    updateOne(db, 'UPDATE Sm2Timeline SET OfflineClip = ?, OfflineFrameOffset = ? WHERE Sm2Timeline_id = ?', refId, frameOffset, tl.id);
     const after = db.prepare('SELECT OfflineClip, OfflineFrameOffset FROM Sm2Timeline WHERE Sm2Timeline_id = ?').get(tl.id);
     return {
       backend: 'sqlite',
@@ -164,7 +133,7 @@ async function unlinkInProjectSqlite(opts = {}) {
   const dbPath = resolveDbPath(opts);
   return withProjectDbWrite(dbPath, opts, { ...OFFLINE_REF_GUARD, label: 'offline-ref-unlink' }, (db) => {
     const tl = selectTimeline(db, opts);
-    db.prepare('UPDATE Sm2Timeline SET OfflineClip = NULL WHERE Sm2Timeline_id = ?').run(tl.id);
+    updateOne(db, 'UPDATE Sm2Timeline SET OfflineClip = NULL WHERE Sm2Timeline_id = ?', tl.id);
     const after = db.prepare('SELECT OfflineClip FROM Sm2Timeline WHERE Sm2Timeline_id = ?').get(tl.id);
     return { backend: 'sqlite', projectDb: dbPath, timeline: { id: tl.id, name: tl.Name }, verified: after.OfflineClip === null };
   });
@@ -315,10 +284,18 @@ async function pgSelectTimeline(client, { timelineId, timelineName }) {
   throw new Error('provide timelineId or timelineName');
 }
 
+// One small table; a server that has not answered by now is not going to.
+const PG_DUMP_TIMEOUT_MS = 120_000;
+
 /** Back up the Sm2Timeline table via pg_dump before a write (test hook: pg.__backupFn). */
 function pgBackup(pg) {
   if (pg && typeof pg.__backupFn === 'function') return pg.__backupFn();
   const cfg = pgConfig(pg);
+  // pg_dump reads a -d value of this shape as a whole connection string, which could name
+  // another server than the one being written to.
+  if (/=|^postgres(ql)?:\/\//i.test(String(cfg.database))) {
+    throw new Error('postgres: database must be a plain database name, not a connection string; pass host, port, user and password on their own');
+  }
   // The database name is caller data, so it never shapes the path: it is
   // reduced to a safe filename, and the file goes in a fresh private directory
   // rather than a predictable name in a shared tmp (GHSA-h2fm-rcfg-jch9).
@@ -333,11 +310,11 @@ function pgBackup(pg) {
   const r = require('node:child_process').spawnSync(
     dump,
     ['-h', String(cfg.host), '-p', String(cfg.port), '-U', String(cfg.user), '-d', String(cfg.database), '--data-only', '-t', '"Sm2Timeline"', '-w', '-f', out],
-    { env, encoding: 'utf8' },
+    { env, encoding: 'utf8', timeout: PG_DUMP_TIMEOUT_MS, killSignal: 'SIGKILL' },
   );
   if (r.status !== 0) {
     throw new Error(
-      `pg_dump backup failed (refusing to write without a backup): ${(r.stderr || r.error?.message || 'unknown').toString().slice(-300)}. If pg_dump isn't on PATH, set RESOLVE_ADVANCED_PG_DUMP to its absolute path in the server environment.`,
+      `pg_dump backup failed (refusing to write without a backup): ${[r.stderr, r.error?.message].filter(Boolean).join(' ').slice(-300) || 'unknown'}. If pg_dump isn't on PATH, set RESOLVE_ADVANCED_PG_DUMP to its absolute path in the server environment.`,
     );
   }
   return out;

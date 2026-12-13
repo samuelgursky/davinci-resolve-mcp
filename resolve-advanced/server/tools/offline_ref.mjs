@@ -76,7 +76,7 @@ const linkDbSchema = z.object({
     .string()
     .optional()
     .describe(
-      'Reference clip name/basename. On Postgres requires referenceFolderRoot (shared DB → cross-project name collisions); SQLite is single-project so name alone is fine',
+      'Reference clip name/basename. On Postgres requires referenceFolderRoot (shared DB → cross-project name collisions); SQLite is single-project, so a name only one clip has is enough',
     ),
   referenceFolderRoot: z
     .string()

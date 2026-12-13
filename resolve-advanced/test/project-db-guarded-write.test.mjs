@@ -1,6 +1,6 @@
 /**
  * Every Node writer of a Resolve Project.db goes through one guarded path
- * (db-patch.mjs withProjectDbWrite / openProjectDbForWrite):
+ * (db-patch.mjs withProjectDbWrite):
  *   project closed + Resolve process gone → schema guard on a read-only open →
  *   unique snapshot through SQLite's backup API (WAL included) → recheck → write.
  * Before, project_db and offline_ref took the caller's word that the project was closed

@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { z } from 'zod';
-import { openGuarded, requireResolveQuit, snapshotBackup } from './db-patch.mjs';
+import { openGuarded, withProjectDbWrite } from './db-patch.mjs';
 const require = createRequire(import.meta.url);
 const { decodeCaption, encodeCaption, checkCaptions } = require('../vendor/drp-format/subtitle-captions.js');
 const { decodePreset, setPresetInputs } = require('../vendor/drp-format/subtitle-preset.js');
@@ -75,7 +75,8 @@ function guard(db, table, columns) {
   for (const c of columns) if (!names.includes(c)) throw new Error(`unsupported schema: missing ${table}.${c}`);
   return names;
 }
-function tracks(db, timeline) {
+/** Subtitle tracks numbered in Resolve's visible order, for one timeline or all. */
+export function tracks(db, timeline) {
   guard(db, 'Sm2TiTrack', ['Sm2TiTrack_id', 'Sequence', 'Type']);
   guard(db, 'Sm2Sequence', ['Sm2Sequence_id', 'Sm2Timeline_id', 'FrameRate']);
   guard(db, 'Sm2Timeline', ['Sm2Timeline_id', 'Name']);
@@ -314,14 +315,8 @@ export async function subtitleDbAction(action, args, resolveDbPath) {
     const preview = action === 'write_captions' ? captionEdit(db, p, false) : presetEdit(db, p, false, source);
     if (p.dryRun) return { ...preview, dryRun: true, backup: null, verified: false };
   } finally { db.close(); }
-  requireResolveQuit(p);
-  const backup = await snapshotBackup(dbPath);
-  requireResolveQuit(p); // Recheck after the asynchronous snapshot.
-  const writable = openGuarded(dbPath, { writable: true });
-  try {
-    const result = writable.transaction(() => action === 'write_captions'
-      ? captionEdit(writable, p, true) : presetEdit(writable, p, true, source))();
-    return { ...result, dryRun: false, backup, verified: true, validation: 'database_readback_only',
-      reopenRequired: true };
-  } finally { writable.close(); }
+  return withProjectDbWrite(dbPath, p, { table: 'Sm2TiTrack', column: 'Sm2TiTrack_id', label: 'subtitle' }, (writable) => ({
+    ...(action === 'write_captions' ? captionEdit(writable, p, true) : presetEdit(writable, p, true, source)),
+    dryRun: false, verified: true, validation: 'database_readback_only', reopenRequired: true,
+  }));
 }

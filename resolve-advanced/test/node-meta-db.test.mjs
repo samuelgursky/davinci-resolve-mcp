@@ -21,20 +21,23 @@ try {
   /* better-sqlite3 absent */
 }
 
-function buildDb(p) {
+function buildDb(p, extra) {
   const db = new Database(p);
   db.exec(`
  CREATE TABLE Sm2Timeline (Sm2Timeline_id INTEGER, Name TEXT);
  CREATE TABLE Sm2Sequence (Sm2Sequence_id INTEGER, Sm2Timeline_id INTEGER);
  CREATE TABLE Sm2TiTrack (Sm2TiTrack_id INTEGER, Sequence INTEGER, Type INTEGER);
- CREATE TABLE Sm2TiItem (Name TEXT, Sm2TiTrack_id INTEGER, Start INTEGER, pLmVerTable INTEGER);
- CREATE TABLE "ListMgt::LmVersion" ("ListMgt::LmVersionTable_id" INTEGER, HasCorrection TEXT, Body BLOB);
+ CREATE TABLE Sm2TiItem (Sm2TiItem_id TEXT, Name TEXT, Sm2TiTrack_id INTEGER, Start INTEGER, pLmVerTable INTEGER);
+ CREATE TABLE "ListMgt::LmVersionTable" ("ListMgt::LmVersionTable_id" INTEGER, pActive TEXT);
+ CREATE TABLE "ListMgt::LmVersion" ("ListMgt::LmVersion_id" TEXT, "ListMgt::LmVersionTable_id" INTEGER, HasCorrection TEXT, Body BLOB);
  INSERT INTO Sm2Timeline VALUES (1,'T');
  INSERT INTO Sm2Sequence VALUES (10,1);
  INSERT INTO Sm2TiTrack VALUES (100,10,0);
- INSERT INTO Sm2TiItem VALUES ('Clip A',100,0,500);
- INSERT INTO "ListMgt::LmVersion" VALUES (500,'1', X'${HEX}');
+ INSERT INTO Sm2TiItem VALUES ('a','Clip A',100,0,500);
+ INSERT INTO "ListMgt::LmVersionTable" VALUES (500,'v1');
+ INSERT INTO "ListMgt::LmVersion" VALUES ('v1',500,'1', X'${HEX}');
  `);
+  if (extra) db.exec(extra);
   db.close();
 }
 
@@ -71,4 +74,39 @@ test('DB write: refuses when project-closed not confirmed', { skip: !Database &&
   buildDb(p);
   await assert.rejects(() => setNodeLabelColorInProject({ projectDb: p, timeline: 'T', color: 'Blue' }), /close the project/i);
   fs.rmSync(p, { force: true });
+});
+
+const SECOND_CLIP = `INSERT INTO Sm2TiItem VALUES ('b','Clip B',100,50,501);
+ INSERT INTO "ListMgt::LmVersionTable" VALUES (501,'v2');
+ INSERT INTO "ListMgt::LmVersion" VALUES ('v2',501,'1', X'${HEX}');`;
+
+test('DB write: several graded clips need a clip; the named one alone is edited', { skip: !Database && 'no better-sqlite3' }, async (t) => {
+  t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmdb-pick-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const p = path.join(dir, 'Project.db');
+  buildDb(p, SECOND_CLIP);
+  const bodies = () => {
+    const db = new Database(p, { readonly: true });
+    try { return db.prepare('SELECT lower(hex(Body)) b FROM "ListMgt::LmVersion" ORDER BY rowid').all().map((r) => r.b); } finally { db.close(); }
+  };
+  const before = bodies();
+  const set = (extra) => setNodeLabelColorInProject({ projectDb: p, timeline: 'T', label: 'X', iConfirmProjectClosed: true, ...extra });
+  await assert.rejects(set({}), /2 graded clips on timeline "T" — pass itemId: a \(Clip A\), b \(Clip B\)/);
+  await assert.rejects(set({ itemId: 'zz' }), /no graded clip.*zz/);
+  assert.deepEqual(bodies(), before);
+  assert.equal((await set({ itemId: 'b' })).clip, 'Clip B');
+  assert.equal(bodies()[0], before[0]);
+  assert.notEqual(bodies()[1], before[1]);
+  assert.equal((await set({ clip: 'Clip A' })).itemId, 'a');
+});
+
+test('DB write: a clip with several graded versions gets its active one edited', { skip: !Database && 'no better-sqlite3' }, async (t) => {
+  t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmdb-ver-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const p = path.join(dir, 'Project.db');
+  buildDb(p, `INSERT INTO "ListMgt::LmVersion" VALUES ('v9',500,'1', X'${HEX}'); UPDATE "ListMgt::LmVersionTable" SET pActive = 'v9';`);
+  const r = await setNodeLabelColorInProject({ projectDb: p, timeline: 'T', label: 'X', iConfirmProjectClosed: true });
+  assert.equal(r.version, 2);
 });

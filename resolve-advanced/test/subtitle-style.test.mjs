@@ -57,7 +57,7 @@ function intLeaf(v) { return varintField(1, v); }
 function buildProtobuf(descriptor, x, y) {
   const effect = Buffer.concat([
     varintField(1, style.TEXT_STYLE_EFFECT),
-    param(style.PARAM_FONT, fontLeaf(descriptor)),
+    ...(descriptor ? [param(style.PARAM_FONT, fontLeaf(descriptor))] : []),
     lenField(9, Buffer.alloc(0)), // positional placeholder — must survive round-trip
     param(19, intLeaf(96)), // opaque, unlabelled on purpose
     param(style.PARAM_POSITION, positionLeaf(x, y)),
@@ -192,19 +192,22 @@ test('zstd 0x81 payloads decode, and re-encode as uncompressed 0x80', async () =
 
 // ---- project_db actions ---------------------------------------------------
 
-function makeDb(dbPath, tracks) {
+function makeDb(dbPath, tracks, order) {
   let Database;
   try { Database = loadSqlite(); } catch { return null; }
   const db = new Database(dbPath);
   db.exec(`
     CREATE TABLE Sm2TiTrack (Sm2TiTrack_id TEXT PRIMARY KEY, Type INTEGER, Sequence TEXT, FieldsBlob BLOB);
-    CREATE TABLE Sm2Sequence (Sm2Sequence_id TEXT PRIMARY KEY, Sm2Timeline_id TEXT);
+    CREATE TABLE Sm2Sequence (Sm2Sequence_id TEXT PRIMARY KEY, Sm2Timeline_id TEXT, FrameRate BLOB);
+    CREATE TABLE Sm2SequenceContainer_Sm2TiTrack (DbOwner TEXT, DbAssociate TEXT, DbPropertyName TEXT, DbIndex INTEGER);
     CREATE TABLE Sm2Timeline (Sm2Timeline_id TEXT PRIMARY KEY, Name TEXT);
     INSERT INTO Sm2Timeline VALUES ('tl-1', 'SHORTS_V01');
-    INSERT INTO Sm2Sequence VALUES ('sq-1', 'tl-1');
+    INSERT INTO Sm2Sequence VALUES ('sq-1', 'tl-1', NULL);
   `);
   const ins = db.prepare('INSERT INTO Sm2TiTrack VALUES (?, ?, ?, ?)');
   tracks.forEach(([id, type, blob]) => ins.run(id, type, 'sq-1', blob));
+  const visible = db.prepare("INSERT INTO Sm2SequenceContainer_Sm2TiTrack VALUES ('c', ?, 'SubtitleTrackVec', ?)");
+  (order || tracks.filter(([, type]) => type === 2).map(([id]) => id)).forEach((id, i) => visible.run(id, i));
   db.close();
   return dbPath;
 }
@@ -278,7 +281,7 @@ test('project_db.set_subtitle_style: rejects unknown timeline, lone position axi
       action: 'set_subtitle_style',
       args: { projectDb: dbPath, timeline: 'NOPE', family: 'X', dryRun: true },
     }),
-    /no subtitle track/i,
+    /"NOPE" missing or ambiguous/i,
   );
   await assert.rejects(
     () => projectDbTool.handler({
@@ -296,4 +299,39 @@ test('project_db.set_subtitle_style: rejects unknown timeline, lone position axi
   );
 
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('project_db.set_subtitle_style: track 1 is the first visible track, and a shared timeline name is refused', async (t) => {
+  t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'subtitle-style-pick-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const blob = (family) => buildFieldsBlob(DESCRIPTOR.replace('Helvetica', family), 0.5, 0.109);
+  // Created second, shown first.
+  const dbPath = makeDb(path.join(dir, 'Project.db'), [['lower', 2, blob('Lower')], ['upper', 2, blob('Upper')]], ['upper', 'lower']);
+  if (!dbPath) { t.skip('better-sqlite3 not installed'); return; }
+  const set = (extra) => projectDbTool.handler({
+    action: 'set_subtitle_style', args: { projectDb: dbPath, timeline: 'SHORTS_V01', pointSize: 40, iConfirmProjectClosed: true, ...extra },
+  });
+  const written = await set({});
+  assert.match(written.before.font, /^Upper,/);
+  const listed = await projectDbTool.handler({ action: 'list_subtitle_styles', args: { projectDb: dbPath } });
+  assert.deepEqual(listed.tracks.map((tr) => [tr.track, tr.font.family, tr.font.pointSize]), [[1, 'Upper', 40], [2, 'Lower', 13]]);
+  const db = new (loadSqlite())(dbPath);
+  db.exec("INSERT INTO Sm2Timeline VALUES ('tl-2', 'SHORTS_V01')");
+  db.close();
+  await assert.rejects(set({ pointSize: 50 }), /missing or ambiguous/);
+});
+
+test('project_db.set_subtitle_style: a track with a position and no font can be moved', async (t) => {
+  t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'subtitle-style-pos-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = makeDb(path.join(dir, 'Project.db'), [['tr', 2, buildFieldsBlob(null, 0.5, 0.109)]]);
+  if (!dbPath) { t.skip('better-sqlite3 not installed'); return; }
+  const r = await projectDbTool.handler({
+    action: 'set_subtitle_style',
+    args: { projectDb: dbPath, timeline: 'SHORTS_V01', positionX: 0.5, positionY: 0.8, iConfirmProjectClosed: true },
+  });
+  assert.equal(r.after.font, null);
+  assert.ok(Math.abs(r.after.position.y - 0.8) < 1e-12);
 });

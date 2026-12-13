@@ -11,7 +11,7 @@
  * The agent ROUTES (which stage, what inputs, approve gates); the deterministic tools DO
  * the work locally. No Resolve here — Resolve-apply stages emit plans for the live agent.
  */
-import { openProjectDb, getEntity, listEntities, ancestry, getRun, listRuns, listProvenance, listDrift } from '../project-db.mjs';
+import { openProjectDb, openProjectDbForRead, getEntity, listEntities, ancestry, getRun, listRuns, listProvenance, listDrift } from '../project-db.mjs';
 import { compileSpecs, loadYamlDir } from '../spec-compile.mjs';
 import { reconcile, driftReport } from '../readback.mjs';
 import { CATALOG, listCatalog, getDescriptor } from '../tool-catalog.mjs';
@@ -52,14 +52,16 @@ export const pipelineTool = {
     // inside an output root; openProjectDb then refuses one without the
     // pipeline schema.
     const dbPath = () => resolveOutputPath(need(args.dbPath, 'dbPath'), { field: 'dbPath', overwrite: true });
-    const withDb = (fn) => {
-      const db = openProjectDb(dbPath());
+    const using = (open) => (fn) => {
+      const db = open(dbPath());
       try {
         return fn(db);
       } finally {
         db.close();
       }
     };
+    const withDb = using(openProjectDb);
+    const readDb = using(openProjectDbForRead);
 
     switch (action) {
       case 'catalog':
@@ -73,7 +75,7 @@ export const pipelineTool = {
         });
 
       case 'list_entities':
-        return withDb((db) => ({
+        return readDb((db) => ({
           entities: listEntities(db, { kind: args.kind, parentSlug: args.parentSlug }).map((e) => ({
             slug: e.slug,
             kind: e.kind,
@@ -83,10 +85,10 @@ export const pipelineTool = {
         }));
 
       case 'get_entity':
-        return withDb((db) => getEntity(db, need(args.slug, 'slug')) || { error: `no entity '${args.slug}'` });
+        return readDb((db) => getEntity(db, need(args.slug, 'slug')) || { error: `no entity '${args.slug}'` });
 
       case 'ancestry':
-        return withDb((db) => ({ chain: ancestry(db, need(args.slug, 'slug')).map((e) => e.slug) }));
+        return readDb((db) => ({ chain: ancestry(db, need(args.slug, 'slug')).map((e) => e.slug) }));
 
       case 'plan':
         return withDb((db) => planRun(db, need(args.episodeSlug, 'episodeSlug'), { profile: args.profile ?? null, now: args.now ?? null }));
@@ -130,16 +132,16 @@ export const pipelineTool = {
         );
 
       case 'drift':
-        return withDb((db) => (args.entitySlug ? driftReport(db, args.entitySlug) : { drift: listDrift(db, { status: args.status ?? 'open' }) }));
+        return readDb((db) => (args.entitySlug ? driftReport(db, args.entitySlug) : { drift: listDrift(db, { status: args.status ?? 'open' }) }));
 
       case 'get_run':
-        return withDb((db) => getRun(db, need(args.runId, 'runId')) || { error: `no run '${args.runId}'` });
+        return readDb((db) => getRun(db, need(args.runId, 'runId')) || { error: `no run '${args.runId}'` });
 
       case 'list_runs':
-        return withDb((db) => ({ runs: listRuns(db, need(args.episodeSlug, 'episodeSlug')) }));
+        return readDb((db) => ({ runs: listRuns(db, need(args.episodeSlug, 'episodeSlug')) }));
 
       case 'provenance':
-        return withDb((db) => ({ events: listProvenance(db, { episodeSlug: args.episodeSlug, runId: args.runId }) }));
+        return readDb((db) => ({ events: listProvenance(db, { episodeSlug: args.episodeSlug, runId: args.runId }) }));
 
       default:
         throw new Error(`Unknown pipeline action: ${action}`);

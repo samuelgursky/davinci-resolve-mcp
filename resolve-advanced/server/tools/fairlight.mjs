@@ -23,14 +23,14 @@ import { optionalDepMessage } from '../capabilities.mjs';
 const require = createRequire(import.meta.url);
 const patcher = require('../../vendor/fairlight/index.js');
 
-function openDb(dbPath, writable) {
+function openDb(dbPath) {
   let Database;
   try {
     Database = require('better-sqlite3');
   } catch {
     throw new Error(optionalDepMessage('better-sqlite3', 'Fairlight DB path'));
   }
-  return new Database(dbPath, { readonly: !writable });
+  return new Database(dbPath, { readonly: true });
 }
 
 // Every write goes through withProjectDbWrite: the project closed, Resolve quit, a
@@ -87,7 +87,7 @@ export const fairlightTool = {
     }
     if (action === 'read_buses_from_db') {
       const p = dbReadSchema.parse(args);
-      const db = openDb(p.dbPath, false);
+      const db = openDb(p.dbPath);
       try {
         // Summarize: the full readFromDatabase result carries the multi-
         // hundred-KB decompressed model + raw blobs — dumped into the tool
@@ -112,7 +112,7 @@ export const fairlightTool = {
     }
     if (action === 'export_template') {
       const p = dbReadSchema.parse(args);
-      const db = openDb(p.dbPath, false);
+      const db = openDb(p.dbPath);
       try {
         return patcher.exportTemplate(db);
       } finally {
@@ -126,7 +126,7 @@ export const fairlightTool = {
     }
     if (action === 'backup') {
       const p = z.object({ dbPath: z.string(), timeline: z.string() }).parse(args);
-      const db = openDb(p.dbPath, false);
+      const db = openDb(p.dbPath);
       try {
         return { backupPath: patcher.backupFieldsBlob(db, p.timeline) };
       } finally {

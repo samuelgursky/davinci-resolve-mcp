@@ -450,6 +450,22 @@ const fsSafety = require('fs');
 const pathSafety = require('path');
 
 /**
+ * The sequence row of the one timeline with this name; undefined when there is none.
+ * A name that fits several is refused: the first match could be another timeline.
+ */
+function timelineSequence(db, timelineName) {
+  const rows = db.prepare(`
+    SELECT s.Sm2Sequence_id, s.FieldsBlob
+    FROM Sm2Sequence s JOIN Sm2Timeline t ON s.Sm2Timeline_id = t.Sm2Timeline_id
+    WHERE t.Name = ?
+  `).all(timelineName);
+  if (rows.length > 1) {
+    throw new Error(`${rows.length} timelines match the name "${timelineName}"; rename one in Resolve, then retry`);
+  }
+  return rows[0];
+}
+
+/**
  * Backup the FieldsBlob for a timeline before any write operation.
  *
  * Writes the raw FieldsBlob bytes to a timestamped backup file in
@@ -460,11 +476,7 @@ const pathSafety = require('path');
  * @returns {string} Path to the backup file
  */
 function backupFieldsBlob(db, timelineName) {
-  const row = db.prepare(`
-    SELECT s.FieldsBlob, t.Name as tlName
-    FROM Sm2Sequence s LEFT JOIN Sm2Timeline t ON s.Sm2Timeline_id = t.Sm2Timeline_id
-    WHERE t.Name = ? LIMIT 1
-  `).get(timelineName);
+  const row = timelineSequence(db, timelineName);
 
   if (!row || !row.FieldsBlob) {
     throw new Error(`Cannot backup: timeline not found or no FieldsBlob: ${timelineName}`);
@@ -500,11 +512,7 @@ function restoreFieldsBlob(db, backupPath, timelineName) {
 
   const backupData = fsSafety.readFileSync(backupPath);
 
-  const targetRow = db.prepare(`
-    SELECT s.Sm2Sequence_id
-    FROM Sm2Sequence s LEFT JOIN Sm2Timeline t ON s.Sm2Timeline_id = t.Sm2Timeline_id
-    WHERE t.Name = ? LIMIT 1
-  `).get(timelineName);
+  const targetRow = timelineSequence(db, timelineName);
 
   if (!targetRow) {
     throw new Error(`Target timeline not found: ${timelineName}`);
@@ -760,11 +768,7 @@ function expandBuses(sourceData, targetBuses) {
  */
 function applyBusExpansion(db, sourceTimelineName, targetTimelineName, targetBuses) {
   // Read source blob
-  const sourceRow = db.prepare(`
-    SELECT s.Sm2Sequence_id, s.FieldsBlob, t.Name as tlName
-    FROM Sm2Sequence s LEFT JOIN Sm2Timeline t ON s.Sm2Timeline_id = t.Sm2Timeline_id
-    WHERE t.Name = ? LIMIT 1
-  `).get(sourceTimelineName);
+  const sourceRow = timelineSequence(db, sourceTimelineName);
   if (!sourceRow) throw new Error(`Source timeline not found: ${sourceTimelineName}`);
 
   // Back up the target FieldsBlob before any write (Phase 3C). A failed backup
@@ -772,11 +776,7 @@ function applyBusExpansion(db, sourceTimelineName, targetTimelineName, targetBus
   const backupPath = backupFieldsBlob(db, targetTimelineName);
 
   // Read target row
-  const targetRow = db.prepare(`
-    SELECT s.Sm2Sequence_id, s.FieldsBlob, t.Name as tlName
-    FROM Sm2Sequence s LEFT JOIN Sm2Timeline t ON s.Sm2Timeline_id = t.Sm2Timeline_id
-    WHERE t.Name = ? LIMIT 1
-  `).get(targetTimelineName);
+  const targetRow = timelineSequence(db, targetTimelineName);
   if (!targetRow) throw new Error(`Target timeline not found: ${targetTimelineName}`);
 
   // Extract source FLStudioModelBA

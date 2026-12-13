@@ -256,43 +256,87 @@ export function openGuarded(dbPath, { writable = false, table, column } = {}) {
   }
 }
 
+// One Project.db write at a time in this process: a second one waiting for SQLite's lock would
+// block the event loop that the first needs to finish.
+let lastWrite = Promise.resolve();
+
 /**
- * The one way to open a Resolve Project.db for writing.
+ * The one way to write a Resolve Project.db. All or nothing:
  *
  * 1. The caller confirms the project is closed and the Resolve process is gone
  *    (Resolve caches a loaded project and writes it back over a patch).
  * 2. The file must exist and carry `guard.table`.`guard.column`, checked on a read-only
  *    open, so a file that is not a Resolve Project.db is refused before anything is written.
- * 3. A snapshot with a unique name is taken through SQLite's backup API, so it includes
+ * 3. One transaction takes the write lock, so no other writer gets in from here on.
+ * 4. A snapshot with a unique name is taken through SQLite's backup API, so it includes
  *    committed WAL pages and never replaces an older snapshot.
- * 4. The process check runs again, since the snapshot is asynchronous.
- * 5. The database is opened writable with the same guard.
+ * 5. The process check runs again, since Resolve may have started during the snapshot.
+ * 6. `fn(db, backup)` finds its exact target, writes, and reads back. It may be async.
  *
- * Returns `{ db, backup }`; the caller closes `db`.
+ * An error, a kill, or a result with `verified: false` leaves the database as it was.
+ * Returns the result of `fn` with `backup` added.
  */
-export async function openProjectDbForWrite(dbPath, opts, guard) {
-  const { table, column, label } = guard || {};
-  if (!table || !column || !label) throw new Error('openProjectDbForWrite needs a guard { table, column, label }');
-  requireResolveQuit(opts || {});
-  openGuarded(dbPath, { table, column }).close();
-  const backup = await snapshotBackup(dbPath, label);
-  requireResolveQuit(opts || {});
-  const db = openGuarded(dbPath, { writable: true, table, column });
-  return { db, backup };
+export function withProjectDbWrite(dbPath, opts, guard, fn) {
+  const write = lastWrite.then(() => writeInTransaction(dbPath, opts || {}, guard || {}, fn));
+  lastWrite = write.catch(() => {});
+  return write;
 }
 
-/**
- * openProjectDbForWrite, then run `fn(db)` in one transaction (BEGIN IMMEDIATE) and close.
- * `fn` must be synchronous. Its result is returned with `backup` added.
- */
-export async function withProjectDbWrite(dbPath, opts, guard, fn) {
-  const { db, backup } = await openProjectDbForWrite(dbPath, opts, guard);
+async function writeInTransaction(dbPath, opts, { table, column, label }, fn) {
+  if (!table || !column || !label) throw new Error('withProjectDbWrite needs a guard { table, column, label }');
+  requireResolveQuit(opts);
+  openGuarded(dbPath, { table, column }).close();
+  const db = openGuarded(dbPath, { writable: true, table, column });
   try {
-    const result = db.transaction(() => fn(db, backup))();
-    return { ...result, backup };
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const backup = await snapshotBackup(dbPath, label);
+      requireResolveQuit(opts);
+      const result = await fn(db, backup);
+      if (result?.verified === false) throw new Error('the read-back did not match what was written; nothing was changed');
+      db.exec('COMMIT');
+      return { ...result, backup };
+    } catch (error) {
+      // SQLite rolls back by itself on some errors (a full disk); keep the first error.
+      try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+      throw error;
+    }
   } finally {
     db.close();
   }
+}
+
+/** Run an UPDATE that must change exactly one row. */
+export function updateOne(db, sql, ...args) {
+  const { changes } = db.prepare(sql).run(...args);
+  if (Number(changes) !== 1) throw new Error(`expected to update one row, matched ${changes}; nothing was changed`);
+}
+
+/** One timeline by id, or by a name that only one timeline has. */
+export function selectTimeline(db, { timelineId, timelineName }) {
+  if (!timelineId && !timelineName) throw new Error('provide timelineId or timelineName');
+  const rows = db.prepare(`SELECT Sm2Timeline_id AS id, Name FROM Sm2Timeline WHERE ${timelineId ? 'Sm2Timeline_id' : 'Name'} = ?`)
+    .all(timelineId || timelineName);
+  if (!rows.length) throw new Error(timelineId ? `no timeline with id ${timelineId}` : `no timeline named "${timelineName}"`);
+  if (rows.length > 1) {
+    throw new Error(`multiple timelines named "${timelineName}" (${rows.map((r) => r.id).join(', ')}): pass an id, or rename one in Resolve`);
+  }
+  return rows[0];
+}
+
+/**
+ * Resolve's own track order, {trackId: index}, from its track vector associations; null when
+ * the database has none. Row order is only the order the tracks were created in.
+ */
+export function trackVectorOrder(db, property) {
+  const links = ['Sm2Sequence_Sm2TiTrack', 'Sm2SequenceContainer_Sm2TiTrack'].flatMap((name) => {
+    const columns = db.prepare(`PRAGMA table_info(${name})`).all().map((c) => c.name);
+    if (!['DbAssociate', 'DbPropertyName', 'DbIndex'].every((c) => columns.includes(c))) return [];
+    return db.prepare(`SELECT DbAssociate id, DbIndex i FROM ${name} WHERE DbPropertyName = ?`).all(property);
+  });
+  // A track listed twice has no single position.
+  const order = new Map(links.filter((l) => links.filter((o) => o.id === l.id).length === 1).map((l) => [l.id, l.i]));
+  return order.size ? order : null;
 }
 
 /** Gate every write: the project must be closed (Resolve oversaves an open project). */

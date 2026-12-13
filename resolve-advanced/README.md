@@ -90,8 +90,9 @@ Inside the root:
 - `offline_ref` `set`/`clear` take a required `outputPath`. To rewrite the source in place,
   pass its own path with `overwrite: true`; the source is first copied to a new
   `<file>.bak` (or `.bak.1`, `.bak.2`, ...), never over an older backup.
-- `pipeline` `dbPath` names the pipeline's own SQLite database, which every action creates or
-  reuses. It must be inside the root. An existing file is opened only if it already holds the
+- `pipeline` `dbPath` names the pipeline's own SQLite database. `compile` and the other writing
+  actions create or reuse it; the reading actions (`list_entities`, `get_entity`, `ancestry`,
+  `drift`, `get_run`, `list_runs`, `provenance`) open it read-only and refuse a missing file. It must be inside the root. An existing file is opened only if it already holds the
   pipeline's tables, so a Resolve `Project.db` or any other SQLite file is refused unchanged.
 
 The rule applies to calls arriving through MCP, where the arguments may have been steered by
@@ -121,6 +122,8 @@ Each dispatches on an `action`. Highlights:
 - **`conform`** — offline conform/relink QC engine (frame-oracle math, not filename matching),
   reverse-clip DB repair, sequence lineage store + diff, per-cut frame QC (sampled clear of
   transition windows; ingests Resolve's own FCP7 export — `-1` edges → junctions, no ticks needed).
+  Reading the lineage store opens it read-only and creates nothing; ingest refuses a SQLite file
+  that is not a lineage store.
 - **`color_trace`** — a ColorTrace that works: matches a graded SOURCE timeline against a TARGET
   timeline (any two projects, from `Project.db`, read-only, no Resolve) on **media identity** —
   pool item id / file path / reel / file name plus source-range overlap, so a stringout cut into
@@ -133,11 +136,14 @@ Each dispatches on an `action`. Highlights:
   confirm_token for the batch, timeline archived first, full per-clip report to a file).
   Live-validated 2026-09-08: 878-clip conform, 254 grades carried, 0 failures.
 - **`project_read` / `project_db`** — read/patch the Resolve project DB (SQLite or Postgres).
-  Every SQLite write (`project_db`, `offline_ref` on a disk database, and the `fairlight`
-  writes) needs Resolve fully quit, which is checked in the process list, plus
+  Every SQLite write (`project_db`, `offline_ref` on a disk database, `conform`
+  `fix_reverse_clip`, and the `fairlight` writes) needs Resolve fully quit, which is checked in the process list, plus
   `iConfirmProjectClosed: true`. A file without the expected Resolve table is refused
   untouched. Each write first takes its own snapshot,
   `Project.db.<action>-<time>-<uuid>.bak`, through SQLite's backup API, WAL included.
+  The write is one transaction, with the process check repeated after the snapshot: if anything
+  fails, or the process is killed part-way, the database is unchanged. Targets are exact: an id,
+  or a name only one row has. A name that fits several is refused.
   For routine live subtitle preset changes use the Python server's
   `timeline_ai.set_subtitle_preset` instead: Resolve stays open and the original
   timeline is retained beside the selected revision. The full-quit requirement

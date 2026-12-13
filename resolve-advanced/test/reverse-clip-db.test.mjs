@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import childProcess from 'node:child_process';
 import { createRequire } from 'node:module';
 
 import { locateReverseClip, writeReverseClip, calibrateK, inForTarget } from '../server/reverse-clip-db.mjs';
@@ -23,6 +24,10 @@ test('calibration math: K = probeIn + displayed; In = K - target', () => {
   assert.equal(inForTarget(K, 35427), 12419);
   assert.equal(inForTarget(K, 35412), 12434);
 });
+
+// The write path checks that Resolve is quit; stub the process probe so a test does not
+// depend on whether Resolve happens to be running on this machine.
+const quit = (t) => t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));
 
 // ---- real temp SQLite project DB ----
 function makeSqliteDb() {
@@ -58,7 +63,8 @@ test('sqlite: locate scoping excludes other timelines/tracks', async () => {
   assert.ok(r.blobSource && r.blobSource.id === 'item2' && r.blobSource.tmlen === 660);
 });
 
-test('sqlite: fix restores the reverse blob + sets In, with backup', async () => {
+test('sqlite: fix restores the reverse blob + sets In, with backup', async (t) => {
+  quit(t);
   const projectDb = makeSqliteDb();
   const res = await writeReverseClip({
     projectDb,
@@ -71,8 +77,10 @@ test('sqlite: fix restores the reverse blob + sets In, with backup', async () =>
   assert.equal(res.after.tmlen, 660); // reverse blob restored
   assert.equal(res.after.inv, '12419'); // mirrored In set
   // backup captured the pre-state
-  const bak = fs.readFileSync(res.backup, 'utf8');
-  assert.match(bak, /^35414~~/);
+  const bak = new (require('better-sqlite3'))(res.backup, { readonly: true });
+  const old = bak.prepare('SELECT "In" AS inv, LENGTH(MediaTimemapBA) AS tmlen FROM Sm2TiItem WHERE Sm2TiItem_id = ?').get('item1');
+  bak.close();
+  assert.deepEqual(old, { inv: '35414', tmlen: 9 });
 });
 
 test('sqlite: write refuses without iConfirmProjectClosed', async () => {
@@ -80,7 +88,8 @@ test('sqlite: write refuses without iConfirmProjectClosed', async () => {
   await assert.rejects(() => writeReverseClip({ projectDb, itemId: 'item1', setIn: '12419' }), /close the project/i);
 });
 
-test('conform tool: locate then fix (probe → calibrate → apply) over SQLite', async () => {
+test('conform tool: locate then fix (probe → calibrate → apply) over SQLite', async (t) => {
+  quit(t);
   const projectDb = makeSqliteDb();
   // locate
   const loc = await conformTool.handler({ action: 'fix_reverse_clip', args: { projectDb, timelineId: 'tl1', mediaPathContains: 'A01-A03', mode: 'locate' } });

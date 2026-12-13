@@ -136,7 +136,7 @@ test('normaliseDryRun folds the spellings and leaves other calls alone', () => {
  * reaches one of the guarded write entry points, or a subtitle/retime table entry that takes
  * the closed-project confirmation. A new writer joins this list on its own.
  */
-const WRITE_CALLS = /\b(withProjectDbWrite|openProjectDbForWrite|requireClosed|requireResolveQuit|linkInProject|unlinkInProject)\(/;
+const WRITE_CALLS = /\b(withProjectDbWrite|requireClosed|requireResolveQuit|linkInProject|unlinkInProject)\(/;
 
 function projectDbWriters() {
   const found = new Set();

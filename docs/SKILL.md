@@ -536,13 +536,18 @@ Operating rules an agent must know:
   Layout is topology-aware (rank by RGB wiring, branches stacked into lanes at
   `spacingY`, key links untouched); the lane pitch is NOT measured against native
   Cleanup on a mixer graph yet — the x row is.
-- **Project.db patches** (`project_db`, `offline_ref` on a disk database, and the
-  `fairlight` writes `expand_buses`, `import_template`, `restore`) need Resolve
+- **Project.db patches** (`project_db`, `offline_ref` on a disk database, `conform`
+  `fix_reverse_clip` on a disk database, and the `fairlight` writes `expand_buses`, `import_template`, `restore`) need Resolve
   fully QUIT, which the server checks in the process list, plus
   `iConfirmProjectClosed:true`. A file without the expected Resolve table is
   refused untouched. Each write first takes its own snapshot,
   `Project.db.<action>-<time>-<uuid>.bak`, through SQLite's backup API (WAL
-  included, never over an older one), and read-back verifies. Fairlight
+  included, never over an older one), checks again that Resolve is quit, then
+  writes and reads back in one transaction: a failed or interrupted write leaves
+  the database unchanged. Name the target exactly: an id, or a name only one
+  timeline, clip or folder has; a name that fits several is refused, and
+  `set_speed_ramp` needs `itemId` or `timeline`. When `list_video_items` says
+  `trackOrderKnown:false`, select by `itemId`. Fairlight
   `restore` reads only a `.blob` that `backup` wrote. Resolve caches open
   projects in memory: relaunch Resolve after patching or the patch will not be
   visible.
@@ -587,6 +592,9 @@ Operating rules an agent must know:
   SQLite DB and verify transactionally. See
   [subtitle-track editing](guides/subtitle-track-editing.md) for selectors,
   Word Highlight controls, dry-run examples and live-validation limits.
+- **Reading the sidecar databases changes nothing**: `conform` `snapshot`
+  list/show/diff/rollback_plan and the `pipeline` reading actions open the file
+  read-only, and refuse a missing file or a SQLite file that is not theirs.
 - **Offline conform footage indexing**: `conform.relink_scalefix` accepts existing
   directories in `footageDir` / `footageDirs` (absolute or relative). Empty,
   missing, non-directory, and `-`-prefixed roots are refused. Indexing uses Node

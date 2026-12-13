@@ -85,12 +85,11 @@ test('pipeline dbPath that is a symlink is refused', () =>
     await assert.rejects(call('list_entities', { dbPath: link }), /symbolic link/);
   }));
 
-test('a new pipeline DB inside the root is created, then reopened', () =>
+test('a new pipeline DB inside the root is created by compile, then reopened', () =>
   withRoot(async ({ root }) => {
     const dbPath = path.join(root, 'sub', 'project.db');
     fs.mkdirSync(path.dirname(dbPath));
-    const first = await call('list_entities', { dbPath });
-    assert.deepEqual(first.entities, []);
+    assert.equal((await call('compile', { dbPath, specs: [] })).count, 0);
     const again = await call('list_entities', { dbPath });
     assert.deepEqual(again.entities, []);
   }));
