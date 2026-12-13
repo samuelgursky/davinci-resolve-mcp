@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.52 — the main server refuses audio pan too
+
+### Fixes
+
+- **`timeline_item` `set_audio` and `timeline` `safe_set_audio_properties` moved the picture when asked to pan audio.** On a timeline item, `Pan` is the video transform, so the write went to the image and came back as a success with only a `known_limitation` note. Both now return `AUDIO_PAN_UNSUPPORTED` before writing anything. v5.14.51 fixed the same problem in the granular server.
+  - A call that combines `Pan` with other keys is refused as a whole. Leave `Pan` out to write the rest.
+  - A `dry_run` with `Pan` is refused as well.
+  - To pan audio, use the Fairlight page or apply a saved Fairlight preset (Resolve 20.2.2+). To move the picture on purpose, use `timeline_item` `set_transform`.
+
+### Validation
+
+- Two new tests in `tests/test_audio_fairlight_probe.py`. The refusal test covers both actions, with `Pan` alone and combined, and fails if either check is removed. The other confirms that `AudioSyncOffset` is still written.
+- Not tested in a live Resolve. The refusal happens before any write reaches Resolve.
+
 ## What's New in v5.14.51 — granular audio pan, project save, and numbers sent as text
 
 ### Fixes
