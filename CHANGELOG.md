@@ -2,6 +2,65 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v6.4.0 — a safer control panel and setup, private secrets, and waiting for Resolve always ends
+
+### Fixes
+
+- **Text inside an analysis file could run as code in the control panel.** Every value is now shown as text, and the page's security policy blocks any script other than the panel's own.
+- **The panel's access token could be sent to another program on the same port.** A panel now has to prove it is the one you started before it is given anything. The token also leaves the address bar once the page has loaded.
+- **Busy pages could lose requests.** The panel accepted only five waiting connections; it now accepts 128.
+- **Spreadsheet exports:** a cell that starts like a formula gets a leading `'`, so it opens as text.
+- **Running setup again removed settings you had added to a client's config.** Environment variables, extra arguments and, for Codex, whole unrelated sections were lost. Setup now changes only its own values, saves in one step, and keeps the previous file as a backup.
+- **Setup said "Setup complete!" when a client had failed.** It now says "Setup incomplete", lists what failed, and exits with 1.
+- **`--dry-run` changed things.** It now writes nothing.
+- **The `npx` launcher could overwrite a folder that was not its own**, including a git clone. It now replaces only a folder it made, and never follows links out of it.
+- **Updating with local changes could leave them stashed.** They are put back whether or not the update works. If they no longer fit, the message names the stash.
+- **Update installed whatever was newest on the branch**, released or not. It now goes to the release it offered.
+- **Rollback could stay on the same build.** It now goes to the build that ran before, and refuses if you have commits of your own.
+- **Checking for updates erased saved reminder settings.**
+- **Issue drafts could include private details.** `report_issue` now removes more: account names, home folders, passwords, tokens and addresses.
+- **The database password could be sent to any server named in a call.** `PGPASSWORD` is now used only for the host in `PGHOST`, or this computer when `PGHOST` is not set.
+- **Token, lock and log files could be read or redirected by other users of the same computer.** They are now private to you, and links are not followed.
+- **Any file could be installed as a LUT.** `lut` `install` now checks that the file is a LUT.
+- **ffmpeg and ffprobe could be sent to a URL or another device.** They now open only the local file they were given. A playlist that points at other files is refused.
+- **An edited analysis report could give the assistant instructions or point it at other files.** Saved prompts and actions are never repeated, and saved paths are used only inside the analysis folder.
+- **A call could wait for Resolve for ever.** Waiting calls now run in the order they arrived. After 30 seconds a waiting call gets `RESOLVE_BUSY`, naming what is in front of it. It has not run, so it is safe to send again.
+- **A cancelled call could still run later.** It no longer does.
+- **Two long background jobs could start at once.** The second now ends with an error that names the first.
+- **Audio sync put clips in the wrong place when frame rates differed.** Positions are now worked out from exact rates.
+- **Cutting by transcript could cut into a word that was kept.** A filler shorter than 0.15 seconds is now left in.
+- **Warnings about a possible lost retake could be attached to the wrong take.** They now carry the `take_id`.
+
+### Upgrading
+
+- The Conform QC view opens only databases inside the analysis folder. To use one kept elsewhere, start the panel with `DAVINCI_PANEL_LINEAGE_DIRS` set to its folder.
+- `control_panel_status` says "not running" when it cannot confirm that the program on the port is your panel.
+- `npx davinci-resolve-mcp setup` writes `.mcp.json` and `.vscode/mcp.json` in the folder you run it from. `batch` and `cli` paths are relative to that folder too.
+- Comments in a JSON config are still lost from the new file. They stay in the backup.
+- A Postgres server on another computer needs `PGHOST` next to `PGPASSWORD`, or `postgres.password` in the call.
+- A `.cube` file needs its size line to be installed.
+- A report kept outside the analysis folder is reused only when you name its project folder in `reuse_project_roots`.
+- `commit_entities` lists entries it refused under `skipped`, and fails if none was valid.
+- Offering a pending clip again uses the standard vision prompt, not a custom one.
+- Set `RESOLVE_MCP_GATE_TIMEOUT` (seconds) to change the 30-second wait.
+- When clips have different frame rates, pass `suggested_record_offset_seconds` on as `record_offset_seconds`.
+- `possible_swallowed_retakes` is now keyed by `take_id`.
+
+### Releases
+
+- The package is built and tested once, and that exact file is published. Only the publishing step can publish, and it runs none of the package's code. Every GitHub action is pinned to an exact commit.
+
+### Validation
+
+- Opened in a real browser with stand-in data: 32 views, hostile and ordinary text, nothing ran and no panel script was blocked.
+- A test fails on any page template that does not escape a value.
+- Not yet used with a live Resolve project.
+- New tests for repeat setup, updates and rollback (with real temporary git repositories), and the launcher's folder checks.
+- Not run by hand on Windows or Linux.
+- New tests for hostile reports, links, network paths, URLs and playlists, with ordinary files as controls.
+- Not run on Windows by hand, and not yet with a live Resolve.
+- The waiting rules are tested with real separate processes. Sync and cuts are tested on generated audio and transcripts.
+
 ## What's New in v6.3.0 — safer project databases, generated files and Resolve loading
 
 ### Fixes
