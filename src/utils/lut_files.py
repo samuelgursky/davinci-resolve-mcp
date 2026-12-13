@@ -174,7 +174,7 @@ def install_lut(name: str, *, source: Optional[str] = None,
     if (source is None) == (source_path is None):
         raise LutPathError("provide exactly one of source (text) or source_path (a file to copy)")
     absolute, set_lut_path = resolve_writable(name)
-    existed = os.path.exists(absolute)
+    existed = os.path.lexists(absolute)  # a dangling link counts: Windows creates the file it points at
     if existed and not overwrite:
         raise LutPathError(
             f"{set_lut_path} already exists. Pass overwrite=true to replace it."
@@ -194,8 +194,7 @@ def install_lut(name: str, *, source: Optional[str] = None,
     if not payload.strip():
         raise LutPathError("refusing to install an empty LUT")
     os.makedirs(os.path.dirname(absolute), exist_ok=True)
-    # Claim the path first unless replacing: `exists` above is False for a dangling
-    # link, and a plain "w" would write through it to wherever it points.
+    # Claim the path first unless replacing: something may have appeared there since the check.
     if not overwrite:
         try:
             open(absolute, "xb").close()
@@ -296,7 +295,7 @@ def attenuate_lut(source: str, strength: float, name: str) -> Dict[str, Any]:
     if not os.path.isfile(source_absolute):
         raise LutPathError(f"source LUT not found under the master LUT dir: {source_relative}")
     absolute, set_lut_path = resolve_writable(name)
-    if os.path.exists(absolute):
+    if os.path.lexists(absolute):
         raise LutPathError(f"{set_lut_path} already exists. Choose another name.")
     os.makedirs(os.path.dirname(absolute), exist_ok=True)
     try:
