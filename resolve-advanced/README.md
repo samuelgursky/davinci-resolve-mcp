@@ -72,18 +72,26 @@ await call('readback', {
 
 Every tool argument that names an output (`outputPath`, `outPath`, `output`, and the
 `outDir`/`emitDir` of the batch emitters) must resolve inside an **output root**. By default
-that is the system temp directory. To allow other directories, set
-`RESOLVE_ADVANCED_OUTPUT_DIR` in the server's environment to one or more absolute paths,
-separated by `:` (`;` on Windows):
+those are your Documents, Movies, Videos, Desktop and Downloads, the system temp directory,
+`/tmp` and the `outputs` folder of the analysis root. To change the list, set
+`DAVINCI_RESOLVE_MCP_OUTPUT_DIR` in the server's environment to one or more absolute paths,
+separated by `:` (`;` on Windows). The Python server reads the same variable. It **replaces** the
+folders above; the word `default` keeps them:
 
 ```bash
-RESOLVE_ADVANCED_OUTPUT_DIR="$HOME/Projects/conform:$TMPDIR"
+DAVINCI_RESOLVE_MCP_OUTPUT_DIR="default:/Volumes/Renders"   # the folders above and this one
+DAVINCI_RESOLVE_MCP_OUTPUT_DIR="$HOME/Projects/conform"     # only this one
 ```
+
+`RESOLVE_ADVANCED_OUTPUT_DIR` does the same for this server only, and wins when it is set.
 
 Inside the root:
 
-- An existing file is not replaced unless the call passes `overwrite: true`. Batch emitters
-  (`outDir`, `emitDir`) name their own files and replace them on a re-run.
+- Hidden (dot) names, PowerShell profile folders and per-user application folders such as
+  `~/Library` are refused.
+- An existing file is not replaced unless the call passes `overwrite: true`, and never when
+  another argument of the call names it. Batch emitters (`outDir`, `emitDir`, `audio.split`)
+  name their own files; a re-run into the same folder needs `overwrite: true` too.
 - A symlink at the destination is refused, and so is a symlinked directory that leads out of
   the root. On macOS and Linux, a directory between the root and the destination must belong to
   the user running the server.

@@ -25,8 +25,8 @@ function isSafeArchiveEntryName(entryName) {
   if (typeof entryName !== 'string' || entryName.length === 0) return false;
   if (entryName.includes('\0')) return false;
   if (path.isAbsolute(entryName)) return false;
-  // Windows-style absolute or UNC
-  if (/^[A-Za-z]:[\\/]/.test(entryName) || entryName.startsWith('\\\\')) return false;
+  // Windows: absolute, drive-relative (`C:x` is wherever that drive last was) or UNC
+  if (/^[A-Za-z]:/.test(entryName) || entryName.startsWith('\\\\')) return false;
 
   const segments = entryName.split(/[\\/]/);
   for (const seg of segments) {

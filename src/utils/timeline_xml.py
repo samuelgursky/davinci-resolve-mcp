@@ -33,6 +33,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
 from .input_limits import read_text
+from src.utils.output_paths import write_text_atomically
 
 # NOTE: the fuzzy media matcher (formerly src.utils.media_conform) + the conform
 # oracle/verify helpers moved to the Node davinci-resolve-advanced MCP, where the
@@ -382,10 +383,7 @@ def sanitize_timeline_xml(path: str, out_dir: Optional[str] = None,
     base = os.path.splitext(os.path.basename(path))[0]
     out_path = os.path.join(out_dir, f"{base}.sanitized.xml")
     body = ET.tostring(root, encoding="unicode")
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n')
-        fh.write(body)
-        fh.write("\n")
+    write_text_atomically(out_path, f'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n{body}\n')
 
     def _clean(entries):
         return [{k: v for k, v in e.items() if not k.startswith("_")} for e in entries]

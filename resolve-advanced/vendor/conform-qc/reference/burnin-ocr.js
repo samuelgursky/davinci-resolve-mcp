@@ -58,12 +58,13 @@ async function ocrRegion(framePath, region, lift) {
   let img = sharp(framePath).extract({ left, top, width, height }).greyscale().normalise();
   if (lift && lift !== 1) img = img.linear(lift, 0).normalise();
   const buf = await img.resize({ width: width * 2 }).png().toBuffer();
-  const tmp = path.join(os.tmpdir(), `cqc-ocr-${process.pid}-${left}-${top}.png`);
-  fs.writeFileSync(tmp, buf);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cqc-ocr-'));
+  const tmp = path.join(dir, 'crop.png');
   try {
+    fs.writeFileSync(tmp, buf);
     return execFileSync('tesseract', [tmp, 'stdout', '--psm', '7'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } finally {
-    fs.rmSync(tmp, { force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 

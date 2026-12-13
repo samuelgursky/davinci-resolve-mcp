@@ -85,7 +85,7 @@ export async function computeBlackBalance(clips, opts = {}) {
     }
     const gain = { r: 1, g: 1, b: 1 };
     const offset = { r: clamp(target - bp.r, olo, ohi), g: clamp(target - bp.g, olo, ohi), b: clamp(target - bp.b, olo, ohi) };
-    const drxPath = outputFileIn(opts.outDir, { id: c.id }, '_blackbal.drx');
+    const drxPath = outputFileIn(opts.outDir, { id: c.id }, '_blackbal.drx', opts);
     await generateAssertedAffineDRX(gain, offset, provenanceLabel('black_balance', { source: 'shadow-neutral', gist: gist('offset', offset) }), drxPath, warnings);
     grades.push({ id: c.id, offset, castSpreadPct: +(100 * spread).toFixed(2), drxPath });
     report[c.id] = { castSpreadPct: +(100 * spread).toFixed(2) };

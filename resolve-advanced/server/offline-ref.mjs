@@ -13,8 +13,11 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { hostBasename } from './host-path.mjs';
 import boundedRead from '../vendor/bounded-read.js';
+
+const { sameFile, writeFileAtomic } = createRequire(import.meta.url)('../vendor/atomic-write.js');
 
 const UUID_RE = /^[0-9a-fA-F-]{36}$/;
 
@@ -111,17 +114,6 @@ function mpFolderEntries(zip) {
 // A backup is only taken when the source itself is rewritten. It never
 // replaces an earlier backup: the first free name of <file>.bak, <file>.bak.1,
 // ... is used, created exclusively (GHSA-8vh3-54gx-85jp).
-function isSameFile(a, b) {
-  const real = (p) => {
-    try {
-      return fsSync.realpathSync.native(p);
-    } catch {
-      return path.resolve(p);
-    }
-  };
-  return real(a) === real(b);
-}
-
 async function backupBeside(filePath) {
   for (let i = 0; i < 1000; i++) {
     const candidate = i === 0 ? `${filePath}.bak` : `${filePath}.bak.${i}`;
@@ -181,8 +173,8 @@ export async function setOfflineReference(filePath, opts = {}) {
   }
 
   const out = outputPath || filePath;
-  const backupPath = backup && isSameFile(out, filePath) ? await backupBeside(filePath) : null;
-  await fs.writeFile(out, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
+  const backupPath = backup && sameFile(out, filePath) ? await backupBeside(filePath) : null;
+  await writeFileAtomic(out, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
   // round-trip verify
   const verify = await getOfflineReferences(out);
   return { outputPath: out, backupPath, changes: allChanges, linksAfter: verify.links, verified: true };
@@ -203,7 +195,7 @@ export async function clearOfflineReference(filePath, opts = {}) {
     }
   }
   const out = outputPath || filePath;
-  const backupPath = backup && isSameFile(out, filePath) ? await backupBeside(filePath) : null;
-  await fs.writeFile(out, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
+  const backupPath = backup && sameFile(out, filePath) ? await backupBeside(filePath) : null;
+  await writeFileAtomic(out, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
   return { outputPath: out, backupPath, cleared: allChanges };
 }

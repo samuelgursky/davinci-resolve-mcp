@@ -33,10 +33,17 @@ says why.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
+import threading
 from typing import Any, Dict, List, Mapping, Optional
+
+from src.utils.output_paths import write_json_atomically
+
+#: Held across read-change-write: a reaction must not be lost, nor a sealed log reopened.
+_LOCK = threading.RLock()
 
 LOG_DIRNAME = "first_impressions"
 
@@ -58,6 +65,15 @@ def _log_path(project_root: str, log_id: str) -> str:
     return os.path.join(_log_dir(project_root), f"{_SAFE.sub('_', log_id)}.json")
 
 
+def _one_at_a_time(function):
+    @functools.wraps(function)
+    def locked(*args, **kwargs):
+        with _LOCK:
+            return function(*args, **kwargs)
+    return locked
+
+
+@_one_at_a_time
 def start_pass(project_root: str, *, timeline_name: str, log_id: str,
                viewer: Optional[str] = None) -> Dict[str, Any]:
     """Open a log for a first viewing. Fails rather than overwriting an existing one."""
@@ -82,6 +98,7 @@ def start_pass(project_root: str, *, timeline_name: str, log_id: str,
                     "Once locked it cannot be edited — that is the point."}
 
 
+@_one_at_a_time
 def record(project_root: str, *, log_id: str, time_seconds: float,
            text: str) -> Dict[str, Any]:
     """Append a reaction. Refuses on a locked log."""
@@ -106,6 +123,7 @@ def record(project_root: str, *, log_id: str, time_seconds: float,
     return {"success": True, "entry_count": len(log["entries"])}
 
 
+@_one_at_a_time
 def lock(project_root: str, *, log_id: str) -> Dict[str, Any]:
     """Seal a log. Irreversible by design; there is no unlock function."""
     path = _log_path(project_root, log_id)
@@ -206,7 +224,4 @@ def _read(path: str) -> Optional[Dict[str, Any]]:
 
 
 def _write(path: str, log: Mapping[str, Any]) -> None:
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(log, handle, indent=2)
-    os.replace(tmp, path)
+    write_json_atomically(path, log, indent=2)

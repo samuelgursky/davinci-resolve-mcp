@@ -17,6 +17,8 @@ class FakeProj:
 
     def ExportCurrentFrameAsStill(self, path):
         self.exported = path
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("still")
         return True
 
 
@@ -59,12 +61,11 @@ class ExportStillGuardTest(unittest.TestCase):
         self.assertIsNone(proj.exported)
 
     def test_valid_path_exports(self):
-        # The system temp dir, not a literal /tmp: on Windows "/tmp" names
-        # the drive-root tmp folder, which normally does not exist.
-        path = os.path.join(tempfile.gettempdir(), "frame.png")
-        out, proj = self._call({"path": path})
-        self.assertTrue(out.get("success"))
-        self.assertEqual(proj.exported, path)
+        with tempfile.TemporaryDirectory() as folder:
+            out, proj = self._call({"path": os.path.join(folder, "frame.png")})
+            self.assertTrue(out.get("success"))
+            self.assertEqual(os.listdir(folder), ["frame.png"])
+        self.assertEqual(os.path.basename(proj.exported), "frame.png")
 
 
 class ClipMarkGuardTest(unittest.TestCase):

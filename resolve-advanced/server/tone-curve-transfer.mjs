@@ -171,7 +171,7 @@ export async function computeToneCurveTransfer(clips, opts = {}) {
       skipped.push({ id: c.id, reason: 'tone already matches the reference (near-identity curve)', maxDeltaPct: +(100 * maxDelta).toFixed(2) });
       continue;
     }
-    const drxPath = outputFileIn(opts.outDir, { id: c.id }, '_tonecurve.drx');
+    const drxPath = outputFileIn(opts.outDir, { id: c.id }, '_tonecurve.drx', opts);
     await generateAssertedYCurveDRX(
       points,
       provenanceLabel('tone_curve_transfer', { source: `ref:${hostBasename(refPath)}`, gist: `Δ${(100 * maxDelta).toFixed(0)}%` }),

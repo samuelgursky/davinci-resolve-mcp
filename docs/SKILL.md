@@ -1026,17 +1026,33 @@ not-connected error carries an `offline_alternative` block naming it. Authoring 
 does not complete a failed live operation — the timeline is not in a project until it is
 imported. See `docs/kernels/timeline-conform-interchange-kernel.md`.
 
-**Where tools may write** — a caller-named output path on `timeline.author_offline`
-(`output_path`), `media_analysis.mix_plan` (`output_path`), `media_analysis.grade_loop`
-(`output_dir`), `media_pool_item.extract_frames` (`output_dir`),
-`resolve_control.export_execution_report` (`path`) and
-`fusion_comp.group_settings_splice_inputs` (`dest_path`) must be absolute and resolve
-inside an output root. By default the roots are the system temp directory, `/tmp`, and the `outputs`
-folder in the analysis root (not the analysis root itself). `DAVINCI_RESOLVE_MCP_OUTPUT_DIR`
-(path-separator delimited) replaces them. Symlink escapes are refused. An existing file
-is replaced only with `overwrite=true`, and never if it has a second hard link. Files are
-written beside the destination and moved into place. `grade_loop` and `extract_frames`
-write into a new subfolder of `output_dir`. The correction actions
+**Where tools may write** — every output a caller names (exports of projects, archives,
+timelines, bins, metadata, stills, LUTs, Fusion comps, presets and encrypted DCTLs, the
+render `TargetDir`, `output_path` / `output_dir` elsewhere, and `analysis_root`) must be
+absolute and resolve inside an output folder. By default these are the user's Documents,
+Movies, Videos, Desktop and Downloads, the system temp directory, `/tmp`, and the `outputs`
+folder of the analysis root. The home folder itself, external drives, hidden (dot) names,
+PowerShell profile folders and per-user application folders such as `~/Library` are refused.
+
+Only the person who runs the server can approve another folder, with
+`DAVINCI_RESOLVE_MCP_OUTPUT_DIR` in the server's environment (both servers read it) and a
+restart. It is a list separated by `:` (`;` on Windows) and it **replaces** the folders
+above. Put the word `default` in it to keep them: `default:/Volumes/Renders` adds one
+folder, `/Volumes/Renders` alone allows nothing else. Tell the user; do not work around it.
+
+- Rendering to an external drive: a `TargetDir` there is refused until its folder is
+  approved. A project whose render folder was already chosen in Resolve keeps rendering
+  there, as long as the call names no `TargetDir`.
+- An existing file is replaced only with `overwrite=true`, never if it has a second hard
+  link, and never if the same call reads it. A link at the destination is refused. Stills
+  exported to a folder never replace: a taken name becomes `name_1.ext`.
+- Files are written beside the destination and moved into place, so a failed export leaves
+  the old file whole. Project archives and AAF exports are written in place. An export
+  Resolve reports as done but that leaves no file is a failure.
+- In the analysis folder, files that are already there, and new ones named like its own
+  (`.json`, `.sqlite`, `.md`, ...), are not outputs. Use its `outputs` folder.
+
+`grade_loop` and `extract_frames` write into a new subfolder of `output_dir`. The correction actions
 (`update_shot_field`, `update_clip_field`, `get_field_history`, `revert_field`,
 `list_corrections`) take a `clip_dir` only if it is a directory directly inside the
 project's `clips/` folder, given as a path or by name. Leaving the path out keeps the default location. A refusal is

@@ -6,13 +6,14 @@ from src.utils import slate_analysis as _slate_analysis
 resolve = ResolveProxy()
 
 @mcp.tool()
-def export_folder(folder_name: str, export_path: str, export_type: str = "DRB") -> str:
+def export_folder(folder_name: str, export_path: str, export_type: str = "DRB", overwrite: bool = False) -> str:
     """Export a folder to a DRB file or other format.
     
     Args:
         folder_name: Name of the folder to export
         export_path: Path to save the exported file
         export_type: Export format (DRB is default and currently the only supported option)
+        overwrite: Replace an existing file. Default: False.
     """
     pm, current_project = get_current_project()
     if not current_project:
@@ -39,17 +40,11 @@ def export_folder(folder_name: str, export_path: str, export_type: str = "DRB") 
     if not target_folder:
         return f"Error: Folder '{folder_name}' not found in Media Pool"
     
-    # Check if directory exists, create if not
-    export_dir = os.path.dirname(export_path)
-    if not os.path.exists(export_dir) and export_dir:
-        try:
-            os.makedirs(export_dir)
-        except Exception as e:
-            return f"Error creating directory for export: {str(e)}"
-    
     # Export the folder
     try:
-        result = target_folder.Export(export_path)
+        result, refused = native_export(export_path, target_folder.Export, field="export_path", overwrite=overwrite)
+        if refused:
+            return f"Error: {refused['error']}"
         if result:
             return f"Successfully exported folder '{folder_name}' to '{export_path}'"
         else:
@@ -238,12 +233,13 @@ def get_folder_unique_id(folder_path: str = "") -> Dict[str, Any]:
 
 
 @mcp.tool()
-def folder_export(file_path: str, folder_path: str = "") -> Dict[str, Any]:
+def folder_export(file_path: str, folder_path: str = "", overwrite: bool = False) -> Dict[str, Any]:
     """Export a Media Pool folder to a file.
 
     Args:
         file_path: Absolute path for the export.
         folder_path: Path from root. Empty for current folder.
+        overwrite: Replace an existing file. Default: False.
     """
     _, mp, err = _get_mp()
     if err:
@@ -254,8 +250,8 @@ def folder_export(file_path: str, folder_path: str = "") -> Dict[str, Any]:
             return {"error": f"Folder '{folder_path}' not found"}
     else:
         folder = mp.GetCurrentFolder()
-    result = folder.Export(file_path)
-    return {"success": bool(result), "file_path": file_path}
+    result, refused = native_export(file_path, folder.Export, field="file_path", overwrite=overwrite)
+    return refused or {"success": result, "file_path": file_path}
 
 
 @mcp.tool()

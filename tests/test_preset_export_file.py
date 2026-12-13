@@ -43,6 +43,12 @@ class _WithTmp(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="preset_export_")
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+    def assertExported(self, method, name, folder):
+        """Resolve wrote into a new folder inside `folder`, which is gone again."""
+        called, called_name, staged = self.resolve.calls[-1]
+        self.assertEqual((called, called_name, os.path.dirname(staged)), (method, name, folder))
+        self.assertEqual(os.listdir(folder), [f"{name}.xml"])
+
 
 class PresetExportFileTest(unittest.TestCase):
     def test_the_file_is_inside_the_path(self):
@@ -87,7 +93,7 @@ class GranularExportTest(_WithTmp):
                 self.assertTrue(out["success"])
                 self.assertEqual(out["export_path"], folder)
                 self.assertTrue(os.path.isfile(out["export_file"]), out)
-                self.assertEqual(self.resolve.calls[-1], (method, "Dailies TC", folder))
+                self.assertExported(method, "Dailies TC", folder)
 
     def test_a_failed_export_names_no_file(self):
         self.resolve.succeed = False
@@ -113,7 +119,7 @@ class CompoundExportTest(_WithTmp):
                 out = compound.render_presets(action, {"name": "Dailies", "path": folder})
                 self.assertTrue(out["success"], out)
                 self.assertTrue(os.path.isfile(out["file"]), out)
-                self.assertEqual(self.resolve.calls[-1], (method, "Dailies", folder))
+                self.assertExported(method, "Dailies", folder)
 
     def test_a_failed_export_names_no_file(self):
         self.resolve.succeed = False

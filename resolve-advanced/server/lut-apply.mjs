@@ -19,6 +19,7 @@ import { drxParser } from './libs.mjs';
 
 const require = createRequire(import.meta.url);
 const { extractNodeLutRef } = require('../vendor/drx-codec/extract-lut-refs.js');
+const { writeFileAtomic } = require('../vendor/atomic-write.js');
 
 const BODY_RE = /<Body>([0-9a-fA-F\s]*)<\/Body>/;
 
@@ -54,7 +55,7 @@ export async function applyLut(ref, opts = {}) {
 
   const out = { content: newXml, lutPath: got.lutPath, slotMeta: got.slotMeta, nodeIndex, verified: true, liveConfirm: 'pending (live validation)' };
   if (opts.outPath) {
-    await fs.writeFile(opts.outPath, newXml);
+    await writeFileAtomic(opts.outPath, newXml);
     out.outPath = opts.outPath;
   }
   return out;

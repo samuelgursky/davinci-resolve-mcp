@@ -246,6 +246,20 @@ class ToolsRefuseOutsideTheRoot(unittest.TestCase):
             "dialogue": ["/nonexistent/dialogue.wav"], "dry_run": False, "output_path": target})
         self._assert_refused(result, target)
 
+    def test_mix_plan_never_replaces_a_stem_it_reads(self) -> None:
+        stems = {name: os.path.join(self.root, f"{name}.wav") for name in ("dialogue", "music", "sfx")}
+        for path in stems.values():
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("stem")
+        for name, path in stems.items():
+            with self.subTest(name):
+                result = self._media(action="mix_plan", params={
+                    "dialogue": [stems["dialogue"]], "music": [stems["music"]], "sfx": [stems["sfx"]],
+                    "dry_run": False, "overwrite": True, "output_path": path})
+                self._assert_refused(result, os.path.join(self.root, "nothing"))
+                with open(path, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "stem")
+
     def test_grade_loop(self) -> None:
         target = os.path.join(self.outside, "luts")
         result = self._media(action="grade_loop", params={

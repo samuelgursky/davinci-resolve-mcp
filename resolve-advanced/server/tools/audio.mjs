@@ -53,7 +53,7 @@ const trimOptsSchema = z.object({
   fadeOut: seconds(SPLIT_LIMITS.maxSeconds).optional(),
   preRoll: seconds(SPLIT_LIMITS.maxSeconds).optional(),
 }).strict();
-const splitSchema = z.object({ input: z.string(), output: z.string().describe('Directory for the segments'), mode: z.enum(['silence', 'timecodes', 'interval']).optional(), opts: splitOptsSchema.optional() }).strict();
+const splitSchema = z.object({ input: z.string(), output: z.string().describe('Directory for the segments'), overwrite: z.boolean().optional().describe('Allow replacing segments already in the directory (default false)'), mode: z.enum(['silence', 'timecodes', 'interval']).optional(), opts: splitOptsSchema.optional() }).strict();
 // durationFrames is REQUIRED: trim without a window is a no-op copy wearing
 // a trim's name. Use `convert` for windowless transcodes. fps converts it to
 // the vendored module's seconds vocabulary (default 24) — the module knows
@@ -83,20 +83,20 @@ export const audioTool = {
       if (p.opts && p.opts.prefix !== undefined && !isSafeFileComponent(p.opts.prefix)) {
         throw new Error(`opts.prefix ${JSON.stringify(String(p.opts.prefix))} is not a safe file name: use letters, digits, spaces, ".", "_" or "-"`);
       }
-      return fn(p.input, outDir, { ...(p.opts || {}), ...(p.mode !== undefined ? { mode: p.mode } : {}) });
+      return fn(p.input, outDir, { ...(p.opts || {}), overwrite: p.overwrite === true, ...(p.mode !== undefined ? { mode: p.mode } : {}) });
     }
     if (action === 'trim') {
       const p = trimSchema.parse(args);
       const m = load('trim');
       const fn = m.trimAudio || m.trim || m.default;
-      const output = resolveOutputPath(p.output, { field: 'output', overwrite: p.overwrite === true });
+      const output = resolveOutputPath(p.output, { field: 'output', overwrite: p.overwrite === true, args });
       return fn(p.input, output, { duration: p.durationFrames / (p.fps ?? 24), ...(p.opts || {}) });
     }
     if (action === 'convert') {
       const p = convertSchema.parse(args);
       const m = load('format-converter');
       const fn = m.convert || m.convertAudio || m.default;
-      const output = resolveOutputPath(p.output, { field: 'output', overwrite: p.overwrite === true });
+      const output = resolveOutputPath(p.output, { field: 'output', overwrite: p.overwrite === true, args });
       return fn(p.input, output, p.opts || {});
     }
     throw new Error(`Unknown audio action: ${action}`);

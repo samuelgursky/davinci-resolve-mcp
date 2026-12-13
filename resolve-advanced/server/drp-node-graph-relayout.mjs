@@ -29,6 +29,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { openArchive } = require('../vendor/bounded-read.js');
+const { sameFile, writeFileAtomic } = require('../vendor/atomic-write.js');
 const layout = () => require('../vendor/drx-codec/node-layout.js');
 const drxParser = () => require('../vendor/drx-codec/drx-parser.js');
 
@@ -369,7 +370,7 @@ function isClean(before, target, tol = 2) {
 export async function relayoutDrpNodeGraphs(drpPath, opts = {}) {
   const dryRun = opts.dryRun === undefined ? !opts.outputPath : Boolean(opts.dryRun);
   if (!dryRun && !opts.outputPath) throw new Error('outputPath is required unless dryRun');
-  if (!dryRun && path.resolve(opts.outputPath) === path.resolve(drpPath)) {
+  if (!dryRun && (path.resolve(opts.outputPath) === path.resolve(drpPath) || sameFile(opts.outputPath, drpPath))) {
     throw new Error('refusing to overwrite the source .drp — write to a new outputPath');
   }
   const scopes = asList(opts.scope).length ? asList(opts.scope) : [{}];
@@ -534,7 +535,7 @@ export async function relayoutDrpNodeGraphs(drpPath, opts = {}) {
   for (const [entry, xml] of touched) zip.file(entry, xml);
   const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
   await fs.mkdir(path.dirname(opts.outputPath), { recursive: true });
-  await fs.writeFile(opts.outputPath, outBuf);
+  await writeFileAtomic(opts.outputPath, outBuf);
 
   // ── read-back verify: the file on disk, re-indexed from scratch ───────────
   const back = await loadZip(opts.outputPath);

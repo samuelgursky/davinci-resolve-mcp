@@ -35,6 +35,7 @@ The fake MediaPool records every call that reaches Resolve, so "mutates nothing"
 is asserted as "Resolve was never asked", not inferred from the return value.
 """
 import os
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -137,6 +138,13 @@ class FakeTimeline:
         return []
 
 
+SCRATCH = tempfile.mkdtemp(prefix="clip-ids-")
+
+
+def tearDownModule():
+    shutil.rmtree(SCRATCH, ignore_errors=True)
+
+
 # ExportMetadata(path) and ExportMetadata(path, []) are different requests; the
 # fake records which one it got.
 ALL_CLIPS = "<ExportMetadata without a clip list>"
@@ -202,7 +210,10 @@ class FakeMP:
         return appended
 
     def ExportMetadata(self, path, clips=ALL_CLIPS):
-        self.calls.append(("ExportMetadata", clips if clips is ALL_CLIPS else list(clips), path))
+        self.calls.append(("ExportMetadata", clips if clips is ALL_CLIPS else list(clips),
+                           os.path.basename(path)))
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("Clip Name\n")
         return True
 
     def AutoSyncAudio(self, clips, settings):
@@ -312,7 +323,7 @@ ACTIONS = {
 BATCH_ACTIONS = {
     "create_timeline_from_clips": ({"name": "Selects"}, "CreateTimelineFromClips"),
     "append_to_timeline": ({}, "AppendToTimeline"),
-    "export_metadata": ({"path": "/scratch/clips.csv"}, "ExportMetadata"),
+    "export_metadata": ({"path": os.path.join(SCRATCH, "clips.csv"), "overwrite": True}, "ExportMetadata"),
     "auto_sync_audio": ({}, "AutoSyncAudio"),
 }
 
@@ -668,19 +679,19 @@ class BatchActionTest(unittest.TestCase):
         self.assertEqual(out["readback"]["item_count"], 2)
 
     def test_export_without_clip_ids_still_exports_every_clip(self):
-        for params in ({"path": "/scratch/all.csv"},
-                       {"path": "/scratch/all.csv", "clip_ids": None}):
+        for params in ({"path": os.path.join(SCRATCH, "all.csv"), "overwrite": True},
+                       {"path": os.path.join(SCRATCH, "all.csv"), "overwrite": True, "clip_ids": None}):
             with self.subTest(params=params):
                 mp, _, _, _ = _tree()
                 out = _call(mp, "export_metadata", params)
                 self.assertTrue(out["success"])
-                self.assertEqual(mp.calls, [("ExportMetadata", ALL_CLIPS, "/scratch/all.csv")])
+                self.assertEqual(mp.calls, [("ExportMetadata", ALL_CLIPS, "all.csv")])
 
     def test_export_with_an_empty_clip_list_is_refused_not_widened(self):
         # The old `if clip_ids:` turned an explicit empty selection into a
         # whole-pool export.
         mp, _, _, _ = _tree()
-        out = _call(mp, "export_metadata", {"path": "/scratch/x.csv", "clip_ids": []})
+        out = _call(mp, "export_metadata", {"path": os.path.join(SCRATCH, "x.csv"), "clip_ids": []})
         self.assertIn("error", out)
         self.assertEqual(out["error"]["code"], "INVALID_CLIP_IDS")
         self.assertEqual(mp.calls, [])

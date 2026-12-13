@@ -23,10 +23,13 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from src.utils.log_paths import append_line
+from src.utils.output_paths import write_json_atomically, write_text_atomically
 from src.utils.saved_paths import CONTENT_NOTICE
 
 
@@ -101,8 +104,7 @@ def ensure_memory_structure(project_root: str) -> Dict[str, Any]:
         (decisions_path(project_root), "# Decisions log\n\nLoad-bearing conclusions reached during work on this project.\n\n"),
     ):
         if not os.path.isfile(path):
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(header)
+            write_text_atomically(path, header)
             created.append(path)
     return {
         "success": True,
@@ -134,18 +136,10 @@ def write_heartbeat(project_root: str, payload: Dict[str, Any]) -> Dict[str, Any
     payload.setdefault("schema_version", HEARTBEAT_SCHEMA_VERSION)
     payload["updated_at"] = _now_iso()
     path = heartbeat_path(project_root)
-    tmp_path = path + ".tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-        os.replace(tmp_path, path)
+        write_json_atomically(path, payload, indent=2, sort_keys=True)
         return {"success": True, "path": path}
     except OSError as exc:
-        if os.path.isfile(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
@@ -362,11 +356,8 @@ def regenerate_bin_summary_from_manifest(
     path = bin_summary_path(project_root)
     # Atomic write (temp + os.replace): a crash mid-write must not truncate the
     # bin summary that session_start_context reads at startup (PS4).
-    tmp_path = path + ".tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            handle.writelines(lines)
-        os.replace(tmp_path, path)
+        write_text_atomically(path, "".join(lines))
         return {
             "success": True,
             "path": path,
@@ -382,11 +373,6 @@ def regenerate_bin_summary_from_manifest(
             },
         }
     except OSError as exc:
-        if os.path.isfile(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
@@ -445,10 +431,7 @@ def record_session_note(project_root: str, note: str, *, session_id: Optional[st
     header = f"# Session notes — {date}\n\n" if not os.path.isfile(path) else ""
     entry = f"## {_now_iso()}" + (f" ({session_id})" if session_id else "") + "\n\n" + note.strip() + "\n\n"
     try:
-        with open(path, "a", encoding="utf-8") as handle:
-            if header:
-                handle.write(header)
-            handle.write(entry)
+        append_line(path, header + entry, shared=True)
         return {"success": True, "path": path}
     except OSError as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -478,8 +461,7 @@ def record_correction(
         entry_lines.append(f"- **why**: {reason}\n")
     entry_lines.append("\n")
     try:
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write("".join(entry_lines))
+        append_line(path, "".join(entry_lines), shared=True)
         return {"success": True, "path": path}
     except OSError as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -502,8 +484,7 @@ def record_decision(
         tag_line = f"_Tags: {tag_str}_\n\n"
     entry = f"## {_now_iso()} — {title}\n\n_By: {author}_\n\n{tag_line}{description.strip()}\n\n"
     try:
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(entry)
+        append_line(path, entry, shared=True)
         return {"success": True, "path": path}
     except OSError as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -545,6 +526,9 @@ def read_panel_state(project_root: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+_PANEL_STATE_LOCK = threading.Lock()
+
+
 def write_panel_state(
     project_root: str,
     updates: Dict[str, Any],
@@ -559,29 +543,22 @@ def write_panel_state(
     """
     ensure_memory_structure(project_root)
     path = panel_state_path(project_root)
-    if merge:
-        existing = read_panel_state(project_root) or {}
-        payload = dict(existing)
-        payload.update(updates)
-    else:
-        payload = dict(updates)
-    payload["schema_version"] = PANEL_STATE_SCHEMA_VERSION
-    payload["updated_at"] = _now_iso()
-    if written_by:
-        payload["last_written_by"] = written_by
-    tmp_path = path + ".tmp"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-        os.replace(tmp_path, path)
-        return {"success": True, "path": path, "state": payload}
-    except OSError as exc:
-        if os.path.isfile(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+    with _PANEL_STATE_LOCK:  # two partial updates must both survive
+        if merge:
+            existing = read_panel_state(project_root) or {}
+            payload = dict(existing)
+            payload.update(updates)
+        else:
+            payload = dict(updates)
+        payload["schema_version"] = PANEL_STATE_SCHEMA_VERSION
+        payload["updated_at"] = _now_iso()
+        if written_by:
+            payload["last_written_by"] = written_by
+        try:
+            write_json_atomically(path, payload, indent=2, sort_keys=True)
+            return {"success": True, "path": path, "state": payload}
+        except OSError as exc:
+            return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 # ============ Soul (user-scoped, cross-project) ============
@@ -612,8 +589,7 @@ def ensure_soul_structure(analysis_base_root: str) -> Dict[str, Any]:
     for filename, template in seeds.items():
         path = os.path.join(d, filename)
         if not os.path.isfile(path):
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(template)
+            write_text_atomically(path, template)
             created.append(path)
 
     return {
@@ -662,8 +638,7 @@ def append_to_soul(
         block.append(f"_Why: {why}_\n\n")
     block.append(entry.strip() + "\n")
     try:
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write("".join(block))
+        append_line(path, "".join(block), shared=True)
         return {"success": True, "path": path}
     except OSError as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}

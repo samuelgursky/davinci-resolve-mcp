@@ -9,7 +9,14 @@
 const { spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { sameFile, writeThroughSync } = require('../../atomic-write.js');
 const { ffmpegInput, ffprobeInput } = require('../../local-media.js');
+
+/** Every media output passes here: the source is never replaced, however the output is spelled. */
+function writeMedia(srcPath, outPath, produce) {
+  if (sameFile(srcPath, outPath)) throw new Error(`${outPath} is the source file itself`);
+  writeThroughSync(path.resolve(outPath), produce);
+}
 
 /**
  * Consolidate a clip: trim [usedIn-handles, usedOut+handles] and transcode.
@@ -25,8 +32,11 @@ function consolidateClip(srcPath, opts) {
   const codecArgs = codec === 'prores'
     ? ['-c:v', 'prores_ks', '-profile:v', '0']
     : ['-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p'];
-  const r = spawnSync(ffmpegPath, ['-nostdin', '-v', 'error', '-ss', ss, ...ffmpegInput(srcPath, 'srcPath'), '-t', dur, ...codecArgs, '-an', '-y', path.resolve(outPath)], { encoding: 'utf8', timeout: 600000 });
-  if (r.status !== 0) throw new Error(`consolidateClip: ffmpeg failed: ${(r.stderr || '').slice(-300)}`);
+  const input = ffmpegInput(srcPath, 'srcPath');
+  writeMedia(srcPath, outPath, (staging) => {
+    const r = spawnSync(ffmpegPath, ['-nostdin', '-v', 'error', '-ss', ss, ...input, '-t', dur, ...codecArgs, '-an', '-y', staging], { encoding: 'utf8', timeout: 600000 });
+    if (r.status !== 0) throw new Error(`consolidateClip: ffmpeg failed: ${(r.stderr || '').slice(-300)}`);
+  });
   return { path: outPath, inFrame, outFrame, frames: outFrame - inFrame, handles };
 }
 
@@ -38,7 +48,7 @@ function probeFrameCount(p, ffprobePath = 'ffprobe') {
 
 /** Full media mode: copy the complete source into the package (byte-identical). */
 function copyFull(srcPath, outPath) {
-  fs.copyFileSync(srcPath, outPath);
+  writeMedia(srcPath, outPath, (staging) => fs.copyFileSync(srcPath, staging));
   return { path: outPath, bytes: fs.statSync(outPath).size, sourceBytes: fs.statSync(srcPath).size };
 }
 
@@ -50,8 +60,11 @@ function copyFull(srcPath, outPath) {
 function extractFrame(srcPath, frame, outPath, opts = {}) {
   const { frameRate = 24, ffmpegPath = 'ffmpeg' } = opts;
   const ss = (Math.max(0, frame) / frameRate).toFixed(6);
-  const r = spawnSync(ffmpegPath, ['-nostdin', '-v', 'error', '-ss', ss, ...ffmpegInput(srcPath, 'srcPath'), '-frames:v', '1', '-y', path.resolve(outPath)], { encoding: 'utf8', timeout: 600000 });
-  if (r.status !== 0) throw new Error(`extractFrame: ffmpeg failed: ${(r.stderr || '').slice(-300)}`);
+  const input = ffmpegInput(srcPath, 'srcPath');
+  writeMedia(srcPath, outPath, (staging) => {
+    const r = spawnSync(ffmpegPath, ['-nostdin', '-v', 'error', '-ss', ss, ...input, '-frames:v', '1', '-y', staging], { encoding: 'utf8', timeout: 600000 });
+    if (r.status !== 0) throw new Error(`extractFrame: ffmpeg failed: ${(r.stderr || '').slice(-300)}`);
+  });
   return outPath;
 }
 

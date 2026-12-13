@@ -4,6 +4,7 @@
 // outside outDir (GHSA-c3m4-m58c-4pc7). Values are refused rather than
 // rewritten: sanitising "a/b" and "a_b" to the same name would let one clip's
 // grade overwrite another's in the same run.
+import fs from 'node:fs';
 import path from 'node:path';
 
 const SAFE_COMPONENT = /^[A-Za-z0-9 ._-]{1,200}$/;
@@ -25,11 +26,19 @@ export function fileInside(dir, name) {
   return path.dirname(out) === root ? out : null;
 }
 
+/** A batch tool names its own files, but may still meet one the user made. */
+export function refuseExisting(file) {
+  if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+    throw new Error(`${file} already exists (pass overwrite: true to replace it, or choose another folder)`);
+  }
+}
+
 /**
  * Like fileInside, but every caller-supplied part is checked on its own and a
- * refusal throws, naming the field. `parts` maps field name → value.
+ * refusal throws, naming the field. `parts` maps field name → value. With
+ * `overwrite: false` a file that is already there is refused too.
  */
-export function outputFileIn(dir, parts, suffix) {
+export function outputFileIn(dir, parts, suffix, { overwrite } = {}) {
   for (const [field, value] of Object.entries(parts)) {
     if (!isSafeFileComponent(value)) {
       throw new Error(`${field} ${JSON.stringify(String(value))} is not a safe file name: use letters, digits, spaces, ".", "_" or "-"`);
@@ -37,5 +46,6 @@ export function outputFileIn(dir, parts, suffix) {
   }
   const out = fileInside(dir, `${Object.values(parts).map(String).join('_')}${suffix}`);
   if (!out) throw new Error(`output file name for ${Object.keys(parts).join('/')} is not a safe file name`);
+  if (overwrite === false) refuseExisting(out);
   return out;
 }

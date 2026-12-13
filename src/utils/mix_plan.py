@@ -55,11 +55,11 @@ import shutil
 import subprocess
 import tempfile
 import threading
-import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import delivery_targets, loudness_parse
 from .local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
+from .output_paths import write_atomically
 from .proc import option_like_path_error, safe_popen
 
 try:
@@ -488,33 +488,26 @@ def _write_wav(path: str, blocks: "Any") -> str:
     refused = option_like_path_error(path, "output_path")
     if refused:
         raise MixPlanError(refused)
-    directory = os.path.dirname(os.path.abspath(path))
-    if directory:
-        os.makedirs(directory, exist_ok=True)
     # Beside the destination, then moved over it: the destination may be one of the stems still
     # being read, and a failure halfway must not leave half a premix in its place.
-    partial = os.path.join(directory, f".{uuid.uuid4().hex}{os.path.splitext(path)[1]}")
-    writer = _Pipe(
-        ["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(SAMPLE_RATE),
-         "-ac", str(CHANNELS), "-i", "pipe:0", "-c:a", "pcm_s24le", partial],
-        writes=True,
-    )
-    try:
+    with write_atomically(os.path.abspath(path)) as partial:
+        writer = _Pipe(
+            ["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(SAMPLE_RATE),
+             "-ac", str(CHANNELS), "-i", "pipe:0", "-c:a", "pcm_s24le", partial],
+            writes=True,
+        )
         try:
-            for block in blocks:
-                writer.process.stdin.write(_np.clip(block, -1.0, 1.0).astype(_np.float32).tobytes())
-            writer.process.stdin.close()
-        except BrokenPipeError:
-            pass  # ffmpeg stopped early; its exit code and log say why
-        code, log = writer.finish()
-        writer.close()
-        if code != 0:
-            raise MixPlanError(f"could not write premix: {log}")
-        os.replace(partial, path)
-    finally:
-        writer.close()
-        if os.path.exists(partial):
-            os.unlink(partial)
+            try:
+                for block in blocks:
+                    writer.process.stdin.write(_np.clip(block, -1.0, 1.0).astype(_np.float32).tobytes())
+                writer.process.stdin.close()
+            except BrokenPipeError:
+                pass  # ffmpeg stopped early; its exit code and log say why
+            code, log = writer.finish()
+            if code != 0:
+                raise MixPlanError(f"could not write premix: {log}")
+        finally:
+            writer.close()
     return path
 
 

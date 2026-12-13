@@ -17,7 +17,10 @@ the environment is set by whoever launches the server, not by the caller.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import List, Optional
@@ -50,6 +53,8 @@ def log_path_problem(path: object) -> Optional[str]:
     """Why ``path`` may not be used as a caller-configured log, or None if it may."""
     if not isinstance(path, str) or not path.strip():
         return "log path must be a non-empty string"
+    if "\0" in path:
+        return "log path must not contain a NUL byte"
     raw = os.path.abspath(os.path.expanduser(path))
     if os.path.islink(raw):
         return "log path must not be a symlink"
@@ -70,13 +75,32 @@ def log_path_problem(path: object) -> Optional[str]:
     )
 
 
-def append_line(path: str, line: str) -> None:
-    """Append one line to a log without following a symlink at the final component.
+def append_line(path: str, line: str, *, shared: bool = False) -> None:
+    """Append text to a log without following a symlink at the final component.
 
-    New files are created owner-read/write only.
+    New files are created owner-read/write only, and another user's file is
+    refused: in a shared temp folder it would show them the log. `shared` is for
+    notes in a project folder, which colleagues may read and have started.
+    Anything but a plain file raises OSError: a named pipe would block the
+    server until somebody read it.
     """
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    if shared and not os.path.lexists(path):
+        from src.utils.output_paths import write_atomically
+
+        with contextlib.suppress(FileExistsError), write_atomically(path, overwrite=False):
+            pass
+    flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a plain file", path)
+        if not shared and hasattr(os, "getuid") and info.st_uid != os.getuid():
+            raise OSError(errno.EPERM, "the file belongs to another user", path)
+    except BaseException:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(line)

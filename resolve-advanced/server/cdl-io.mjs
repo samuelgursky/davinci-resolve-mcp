@@ -17,6 +17,9 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { drxCdl, drxGenerator, drxParser } from './libs.mjs';
+import { outputFileIn } from './safe-path.mjs';
+
+const { writeFileAtomicSync } = createRequire(import.meta.url)('../vendor/atomic-write.js');
 
 const { toPanel } = createRequire(import.meta.url)('../vendor/drx-parameters');
 
@@ -91,8 +94,8 @@ export async function importCDL(cdlContent, opts = {}) {
         warnings.push(`CDL '${id}': ${name} ${want} is outside what Resolve stores; ${+written[name].toFixed(4)} was written.`);
       }
     }
-    const drxPath = `${opts.outDir}/${id}.drx`;
-    fs.writeFileSync(drxPath, content);
+    const drxPath = outputFileIn(opts.outDir, { id }, '.drx', opts);
+    writeFileAtomicSync(drxPath, content);
     grades.push({ id, drxPath, identity });
     i++;
   }

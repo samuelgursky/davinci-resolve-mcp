@@ -288,7 +288,7 @@ export const drpTool = {
     if (action === 'inject_grades') {
       const p = S.inject_grades.parse(args);
       // The library writes the file itself: confine it first.
-      p.outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(args) });
+      p.outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(args), args });
       const report = await gen.injectGrades(p.drpPath, p.grades, { outputPath: p.outputPath });
       return { outputPath: p.outputPath, gradeCount: p.grades.length, bytes: report.bytes, clipsInjected: report.clipsInjected, misses: report.misses };
     }
@@ -341,7 +341,7 @@ export const drpTool = {
     if (action === 'relayout_node_graphs') {
       const p = S.relayout_node_graphs.parse(args);
       const dryRun = p.dryRun === undefined ? !p.outputPath : Boolean(p.dryRun);
-      if (!dryRun && p.outputPath) p.outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(args) });
+      if (!dryRun && p.outputPath) p.outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(args), args });
       return relayoutDrpNodeGraphs(p.drpPath, p);
     }
     if (action === 'extract_group_grades') {

@@ -79,23 +79,31 @@ def _path_text(raw: Any) -> Optional[str]:
     return os.path.realpath(os.path.abspath(os.path.expanduser(raw)))
 
 
-def _inside(root: str, path: str) -> bool:
+def analysis_root_problem(path: Any, *, approved: Any = None) -> Optional[str]:
+    """Why a caller may not choose this analysis folder, or None when it may.
+
+    Allowed are the default analysis root, the one the operator prefers
+    (`approved`), and any folder a tool output may go to.
+    """
+    target = _path_text(path)
+    if target is None:
+        return "analysis_root must be a non-empty path"
+    from src.utils import media_analysis, output_paths
+
+    for root in (str(media_analysis.default_analysis_root()), approved):
+        root = _path_text(root)
+        if root and output_paths.is_inside(root, target):
+            return None
     try:
-        return os.path.commonpath([root, path]) == root
-    except ValueError:  # different drives on Windows
-        return False
+        output_paths.confine_output_path(target, field="analysis_root", kind="dir")
+    except output_paths.OutputPathRefused as exc:
+        return str(exc)
+    return None
 
 
 def analysis_root_allowed(path: Any) -> bool:
     """May a caller choose this analysis folder? Inside an output root or the default analysis root."""
-    target = _path_text(path)
-    if target is None:
-        return False
-    from src.utils import media_analysis, output_paths
-
-    roots = list(output_paths.output_roots())
-    roots.append(os.path.realpath(str(media_analysis.default_analysis_root())))
-    return any(_inside(root, target) for root in roots)
+    return analysis_root_problem(path) is None
 
 
 def _bool_weakened(default: bool,

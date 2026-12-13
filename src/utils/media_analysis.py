@@ -35,6 +35,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from src.utils import analysis_caps as _analysis_caps
 from src.utils import transcription_names as _transcription_names
 from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input, local_media_input
+from src.utils.output_paths import is_inside, same_file, write_json_atomically, write_text_atomically
 from src.utils.saved_paths import CONTENT_NOTICE, REPORT_PATH_OUTSIDE, ignored_paths_note, saved_report_path
 
 # A caller's transcription.model or .language was not on the allowed lists.
@@ -1129,11 +1130,12 @@ def validate_output_root(output_root: Any, source_paths: Optional[Iterable[Any]]
     root = normalize_path(output_root)
 
     for source in _non_empty_source_paths(source_paths):
-        if root == source:
+        if root == source or same_file(root, source):
             errors.append(f"analysis root cannot equal a source file path: {source}")
             continue
         parent = os.path.dirname(source)
-        if parent and _is_relative_to(root, parent):
+        # By folder, not by text: most Macs ignore case and Unicode spelling.
+        if parent and is_inside(parent, root):
             errors.append(
                 "analysis root cannot be inside a source media directory: "
                 f"{root} is under {parent}"
@@ -2656,17 +2658,7 @@ def _run_command(
 
 def _write_json(path: str, payload: Dict[str, Any]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    write_text_atomically(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
 def _read_json(path: str) -> Dict[str, Any]:
@@ -3917,16 +3909,7 @@ def segments_to_vtt(segments: List[Dict[str, Any]]) -> str:
 
 def _write_text(path: str, content: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    write_text_atomically(path, content)
 
 
 def _iter_analysis_reports(project_root: str) -> List[Tuple[str, Dict[str, Any]]]:
@@ -6543,10 +6526,7 @@ def preserve_human_corrections(
         metrics["changelog_added"] = len(new_changelog_entries)
         try:
             os.makedirs(os.path.dirname(corrections_path), exist_ok=True)
-            tmp_path = corrections_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, sort_keys=True, default=str)
-            os.replace(tmp_path, corrections_path)
+            write_json_atomically(corrections_path, data, indent=2, sort_keys=True, default=str)
         except OSError as exc:
             metrics["error"] = f"Failed to write corrections.json: {exc}"
 
@@ -7308,11 +7288,12 @@ def build_coverage_report(
         })
 
     divergent: List[Dict[str, Any]] = []
-    if plan.get("output_root"):
+    project_root = (plan.get("output_root") or {}).get("project_root")
+    if project_root:
         try:
             from src.utils import analysis_store as _store
 
-            divergent = _store.store_divergence(plan["output_root"])
+            divergent = _store.store_divergence(project_root)
         except Exception:  # noqa: BLE001 — a pure read must not fail on the DB
             divergent = []
     total = len(coverage_clips)
@@ -8182,12 +8163,10 @@ def build_analysis_index(project_root: str, *, index_path: Optional[Any] = None)
         }
 
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    tmp_path = f"{db_path}.tmp"
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.remove(f"{tmp_path}{suffix}")
-        except OSError:
-            pass
+    # A new private file: two builds never share one, and nothing planted under a
+    # guessable name is opened. journal_mode=OFF, so it has no -wal or -shm.
+    fd, tmp_path = tempfile.mkstemp(prefix=".index-", suffix=".tmp", dir=os.path.dirname(db_path))
+    os.close(fd)
 
     counts = {
         "clips": 0,
@@ -8257,8 +8236,11 @@ def build_analysis_index(project_root: str, *, index_path: Optional[Any] = None)
         for key, value in counts.items():
             conn.execute("INSERT INTO index_metadata (key, value) VALUES (?, ?)", (f"count.{key}", str(value)))
         conn.commit()
-    finally:
+    except BaseException:
         conn.close()
+        os.remove(tmp_path)
+        raise
+    conn.close()
 
     for suffix in ("-wal", "-shm"):
         try:

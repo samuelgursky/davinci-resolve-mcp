@@ -28,7 +28,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveOutputPath, writeOutputFileSync } from '../output-root.mjs';
+import { resolveOutputPath, wantsOverwrite, writeOutputFileSync } from '../output-root.mjs';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { resolveDbPath } from '../db-patch.mjs';
@@ -64,6 +64,7 @@ const planSchema = z.object({
     .describe(
       'If set, write a .drx per matched+graded clip here plus plan.json (for timeline_item_color.apply_trace_plan on the live server). Use a temp-dir path: the live apply refuses .drx files outside the system temp dir by default.',
     ),
+  overwrite: z.boolean().optional().describe('Allow replacing files an earlier plan left in emitDir (default false)'),
   minConfidence: z
     .number()
     .min(0)
@@ -312,6 +313,9 @@ export const colorTraceTool = {
         p.emitDir = resolveOutputPath(p.emitDir, { field: 'emitDir', kind: 'dir' });
         fs.mkdirSync(p.emitDir, { recursive: true });
       }
+      const overwrite = wantsOverwrite(args);
+      const emitted = (name) => resolveOutputPath(path.join(p.emitDir, name), { field: 'emitDir', overwrite, args });
+      if (p.emitDir) emitted('plan.json'); // refuse before the first .drx is written
       const minConfidence = p.minConfidence ?? 0;
 
       const byMethod = { unmatched: 0 };
@@ -332,8 +336,8 @@ export const colorTraceTool = {
           gradeApply = { status: 'ready', sourceClip: m.src.name, sourceVersion: m.src.gradeVersion || null };
           if (p.emitDir) {
             // emit a .drx (lossless source-grade pass-through) for ApplyGradeFromDRX onto the target clip.
-            const drxPath = path.join(p.emitDir, `trace-${String(i).padStart(4, '0')}.drx`);
-            writeOutputFileSync(drxPath, drxEnvelope(m.src.name, m.src.gradeBody), { overwrite: true });
+            const drxPath = emitted(`trace-${String(i).padStart(4, '0')}.drx`);
+            writeOutputFileSync(drxPath, drxEnvelope(m.src.name, m.src.gradeBody), { overwrite });
             gradeApply.drxPath = drxPath;
             gradeApply.applyVia = {
               api: 'timeline_item_color.apply_trace_plan',
@@ -365,8 +369,8 @@ export const colorTraceTool = {
         matches,
       };
       if (p.emitDir) {
-        result.planPath = path.join(p.emitDir, 'plan.json');
-        writeOutputFileSync(result.planPath, JSON.stringify({ kind: 'color_trace.plan', createdAt: new Date().toISOString(), ...result }, null, 2), { overwrite: true });
+        result.planPath = emitted('plan.json');
+        writeOutputFileSync(result.planPath, JSON.stringify({ kind: 'color_trace.plan', createdAt: new Date().toISOString(), ...result }, null, 2), { overwrite });
       }
       return result;
     }

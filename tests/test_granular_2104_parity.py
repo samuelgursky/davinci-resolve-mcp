@@ -12,6 +12,8 @@ granular equivalents:
 The 21.0.4 methods are unavailable on the 19.1.3 baseline this suite runs
 against, so every case here is a stub contract, not a live result.
 """
+import os
+import tempfile
 import unittest
 
 import src.granular.resolve_control as rc
@@ -186,10 +188,20 @@ class GranularPresetToolsTest(unittest.TestCase):
                       self.resolve.calls)
 
     def test_export_passes_name_and_path(self):
-        out = rc.export_user_preferences_preset("Laptop", "/tmp/out")
-        self.assertTrue(out["success"])
-        self.assertIn(("ExportUserPreferencesPreset", "Laptop", "/tmp/out"),
-                      self.resolve.calls)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "out")
+
+            def export(name, staged):
+                self.resolve.calls.append(("ExportUserPreferencesPreset", name, os.path.basename(staged)))
+                with open(staged, "w", encoding="utf-8") as handle:
+                    handle.write("prefs")
+                return True
+
+            self.resolve.ExportUserPreferencesPreset = export
+            out = rc.export_user_preferences_preset("Laptop", path)
+            self.assertTrue(out["success"])
+            self.assertTrue(os.path.isfile(path))
+        self.assertIn(("ExportUserPreferencesPreset", "Laptop", "out"), self.resolve.calls)
 
     def test_load_docstring_carries_the_session_wide_warning(self):
         self.assertIn("SESSION-WIDE", rc.load_user_preferences_preset.__doc__)

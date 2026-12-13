@@ -49,9 +49,12 @@ def _output_signature(job: Dict[str, Any]) -> Optional[Tuple[int, int, int]]:
             for index, entry in enumerate(entries):
                 if index >= _MAX_SCAN:
                     break
-                if entry.is_file():
-                    st = entry.stat()
-                    size, newest = size + st.st_size, max(newest, st.st_mtime_ns)
+                try:
+                    if entry.is_file():
+                        st = entry.stat()
+                        size, newest = size + st.st_size, max(newest, st.st_mtime_ns)
+                except OSError:
+                    continue  # one unreadable entry must not hide the rest
         return (os.stat(str(folder)).st_mtime_ns, size, newest)
     except OSError:
         return None

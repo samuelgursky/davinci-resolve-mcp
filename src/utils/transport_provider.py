@@ -116,7 +116,8 @@ def capture(path: str, mode: str) -> Dict[str, Any]:
     # rather than followed: that file sits outside the staging folder the caller cleans up, and a provider must not
     # be able to have the server return an arbitrary file on disk as the image.
     named = out.get("path")
-    if named and os.path.realpath(str(named)) != os.path.realpath(path):
+    if ((named and os.path.realpath(str(named)) != os.path.realpath(path)) or os.path.islink(path)
+            or (os.path.isfile(path) and os.stat(path).st_nlink > 1)):  # a link is some other file too
         out["ok"] = False
         out["error"] = "the provider wrote its frame somewhere other than the path it was given"
         out["code"] = "PROVIDER_PATH_MISMATCH"

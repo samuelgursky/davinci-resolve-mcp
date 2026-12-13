@@ -21,10 +21,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
 from src.utils import actor_identity, timeline_brain_db
+from src.utils.output_paths import write_json_atomically
 
 logger = logging.getLogger("resolve-mcp.brain-edits")
 
@@ -327,6 +329,9 @@ def _registry_path_for(project_root: str) -> str:
     return os.path.join(base_root, REGISTRY_FILENAME)
 
 
+_REGISTRY_LOCK = threading.Lock()
+
+
 def update_brain_edits_registry(
     *,
     project_root: str,
@@ -345,32 +350,34 @@ def update_brain_edits_registry(
     path = _registry_path_for(project_root)
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
-    payload: Dict[str, Any]
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                payload = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+    with _REGISTRY_LOCK:
+        payload: Dict[str, Any]
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    payload = json.load(fh)
+            except json.JSONDecodeError:
+                # Starting over in place would erase every project's history.
+                os.replace(path, f"{path}.unreadable-{int(time.time())}")
+                payload = {"entries": []}
+            except OSError as exc:
+                return {"success": False, "error": f"could not read {path}: {exc}"}
+        else:
             payload = {"entries": []}
-    else:
-        payload = {"entries": []}
 
-    entries = payload.setdefault("entries", [])
-    entry = {
-        "project_root": project_root,
-        "project_name": project_name or os.path.basename(project_root.rstrip("/")),
-        **summary,
-    }
-    entries.append(entry)
-    if len(entries) > max_rows:
-        del entries[: len(entries) - max_rows]
-    payload["entries"] = entries
-    payload["updated_at"] = _now_iso()
+        entries = payload.setdefault("entries", [])
+        entry = {
+            "project_root": project_root,
+            "project_name": project_name or os.path.basename(project_root.rstrip("/")),
+            **summary,
+        }
+        entries.append(entry)
+        if len(entries) > max_rows:
+            del entries[: len(entries) - max_rows]
+        payload["entries"] = entries
+        payload["updated_at"] = _now_iso()
 
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2, default=str)
-    os.replace(tmp_path, path)
+        write_json_atomically(path, payload, indent=2, default=str)
     return {"success": True, "registry_path": path, "entry_count": len(entries)}
 
 

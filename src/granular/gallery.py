@@ -274,8 +274,9 @@ def export_stills_from_album(album_index: int, folder_path: str, file_prefix: st
 
     Args:
         album_index: 0-based album index.
-        folder_path: Directory to export to.
-        file_prefix: Filename prefix. Default: 'still'.
+        folder_path: Directory to export to. Files already in it are kept: a still of the
+            same name is saved as name_1.
+        file_prefix: Filename prefix, a name and not a path. Default: 'still'.
         format: File format (dpx, cin, tif, jpg, png, ppm, bmp, xpm, drx). Default: 'dpx'.
     """
     resolve = get_resolve()
@@ -291,8 +292,15 @@ def export_stills_from_album(album_index: int, folder_path: str, file_prefix: st
     stills = albums[album_index].GetStills()
     if not stills:
         return {"error": "No stills in album"}
-    result = albums[album_index].ExportStills(stills, folder_path, file_prefix, format)
-    return {"success": bool(result)}
+    folder, refused = confined_output(folder_path, field="folder_path", kind="dir")
+    if refused:
+        return refused
+    prefix, refused = confined_file_name(file_prefix, field="file_prefix")
+    if refused:
+        return refused
+    files = _output_paths.export_into_folder(
+        folder, lambda staging: albums[album_index].ExportStills(stills, staging, prefix, format))
+    return {"success": bool(files), "files": files}
 
 
 @mcp.tool()

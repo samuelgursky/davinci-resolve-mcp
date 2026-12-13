@@ -32,6 +32,8 @@ import json
 import os
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from src.utils.log_paths import append_line
+
 JOURNAL_DIRNAME = "project_journal"
 JOURNAL_FILE = "journal.jsonl"
 
@@ -70,8 +72,7 @@ def append(project_root: str, *, kind: str, summary: str,
         "timestamp": timestamp,
         "data": dict(data) if data else None,
     }
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({k: v for k, v in record.items() if v is not None}) + "\n")
+    append_line(path, json.dumps({k: v for k, v in record.items() if v is not None}) + "\n", shared=True)
     return {"success": True, "record": record}
 
 

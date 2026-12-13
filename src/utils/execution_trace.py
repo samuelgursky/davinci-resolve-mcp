@@ -33,6 +33,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Union
 
+from src.utils.log_paths import append_line
+
 logger = logging.getLogger("resolve-mcp.execution-trace")
 
 MAX_RECENT_EXECUTIONS = 100
@@ -699,7 +701,11 @@ def export_execution_report(
 
     fmt = _report_format(report_format)
     path = output_path or _default_report_path(trace, fmt)
-    real_path = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    real_path = os.path.abspath(os.path.expanduser(path))
+    if os.path.islink(real_path):
+        # Resolving it here would write through a link planted after the caller's check.
+        raise FileExistsError(f"Report path is a symbolic link: {real_path}")
+    real_path = os.path.join(os.path.realpath(os.path.dirname(real_path)), os.path.basename(real_path))
     if os.path.exists(real_path) and not overwrite:
         raise FileExistsError(f"Report already exists: {real_path}")
 
@@ -799,7 +805,6 @@ def _persist_trace_event(event_type: str, data: Any) -> None:
             "timestamp": _now_iso(),
             "data": data,
         }) + "\n"
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(line)
+        append_line(path, line)
     except Exception as exc:  # pragma: no cover
         logger.debug("Failed to persist execution trace event: %s", exc)

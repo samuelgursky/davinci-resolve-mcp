@@ -14,6 +14,7 @@ const fs = require('fs').promises;
 const path = require('path');
 const os = require('os');
 
+const { writeThrough } = require('../atomic-write.js');
 const { ffmpegInput, ffprobeInput } = require('../local-media.js');
 
 const execFileAsync = promisify(execFile);
@@ -258,15 +259,13 @@ async function convert(inputPath, outputPath, options = {}) {
     args.push('-map_metadata', '-1');
   }
 
-  args.push(outputPath);
-
   onProgress(20);
 
   // Run conversion
-  await execFileAsync('ffmpeg', args, {
+  await writeThrough(outputPath, (staging) => execFileAsync('ffmpeg', [...args, staging], {
     timeout: 300000, // 5 min
     maxBuffer: 10 * 1024 * 1024,
-  });
+  }));
 
   onProgress(90);
 

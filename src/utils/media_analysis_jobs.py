@@ -34,6 +34,7 @@ from src.utils.media_analysis import (
     stable_clip_directory,
     summarize_reports,
 )
+from src.utils.output_paths import write_text_atomically
 from src.utils.saved_paths import REPORT_PATH_MISSING, saved_report_path
 
 
@@ -256,11 +257,7 @@ def _write_job_sidecars(conn: sqlite3.Connection, project_root: str, job_id: str
     paths = _job_paths(project_root, job_id)
     os.makedirs(paths["job_dir"], exist_ok=True)
     status = batch_job_status(project_root, job_id)
-    tmp_progress = f"{paths['progress_json']}.tmp"
-    with open(tmp_progress, "w", encoding="utf-8") as handle:
-        json.dump(status, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-    os.replace(tmp_progress, paths["progress_json"])
+    write_text_atomically(paths["progress_json"], json.dumps(status, indent=2, ensure_ascii=False) + "\n")
 
     rows = conn.execute(
         """
@@ -271,19 +268,17 @@ def _write_job_sidecars(conn: sqlite3.Connection, project_root: str, job_id: str
         """,
         (job_id,),
     ).fetchall()
-    tmp_events = f"{paths['events_jsonl']}.tmp"
-    with open(tmp_events, "w", encoding="utf-8") as handle:
-        for row in rows:
-            payload = {
-                "time": row["event_time"],
-                "level": row["level"],
-                "message": row["message"],
-            }
-            if row["payload_json"]:
-                payload["payload"] = _read_json(row["payload_json"])
-            handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-            handle.write("\n")
-    os.replace(tmp_events, paths["events_jsonl"])
+    lines = []
+    for row in rows:
+        payload = {
+            "time": row["event_time"],
+            "level": row["level"],
+            "message": row["message"],
+        }
+        if row["payload_json"]:
+            payload["payload"] = _read_json(row["payload_json"])
+        lines.append(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    write_text_atomically(paths["events_jsonl"], "".join(lines))
 
 
 def _job_summary_from_row(row: sqlite3.Row) -> Dict[str, Any]:

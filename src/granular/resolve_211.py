@@ -7,6 +7,7 @@ from src.utils.resolve211_encryption import encrypt_dctl
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
 from src.utils.resolve211_edits import validate_edit_options, validate_transition_options, transition_result
 from src.granular.common import (
+    confined_output,
     mcp, READ_ONLY_TOOL, WRITE_TOOL, DESTRUCTIVE_TOOL, get_resolve, get_current_project,
     _get_timeline, _get_timeline_item, _resolve_safe_dir, _find_clip_by_id, _requires_method, has_method,
     granular_destructive_op,
@@ -371,4 +372,7 @@ def encrypt_dctl_native(input_path: str, output_path: str, expiry: str | None = 
     missing = _requires_method(r, "EncryptDCTL", "21.1")
     if missing:
         return missing
+    output_path, refused = confined_output(output_path, field="output_path")
+    if refused:
+        return refused
     return encrypt_dctl(r, input_path, output_path, expiry, _resolve_safe_dir)

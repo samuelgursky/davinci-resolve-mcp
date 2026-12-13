@@ -6,6 +6,8 @@ The native defaults turn source media on, and both wrappers here inherited
 them, so a default call crashed Resolve. Measurements are in
 src/utils/archive_guard.py and the api_truth entry.
 """
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +16,8 @@ from src.granular import project as granular
 from src.utils import archive_guard, destructive_hook
 from src.utils.api_truth import ACTION_SYMBOLS, API_TRUTH, traps_for
 from src.utils.execution_lifecycle import classify_operation_risk
+
+DRA = os.path.join(tempfile.gettempdir(), "archive-guard-x.dra")
 
 ACTIONS = ("archive", "safe_project_archive")
 
@@ -101,8 +105,8 @@ class CompoundTests(unittest.TestCase):
 
     def test_raw_archive_defaults_every_flag_off(self):
         native = NativeSpy(returns=False)
-        out = self.call("archive", {"name": "P", "path": "/tmp/x.dra"}, native)
-        self.assertEqual(native.calls, [("P", "/tmp/x.dra", False, False, False)])
+        out = self.call("archive", {"name": "P", "path": DRA}, native)
+        self.assertEqual(native.calls, [("P", DRA, False, False, False)])
         self.assertFalse(out["success"])
         self.assertIn("wrote nothing", out["error"])
 
@@ -110,20 +114,20 @@ class CompoundTests(unittest.TestCase):
         for flag in ("src_media", "proxy_media"):
             with self.subTest(flag=flag):
                 native = NativeSpy()
-                out = self.call("archive", {"name": "P", "path": "/tmp/x.dra", flag: True}, native)
+                out = self.call("archive", {"name": "P", "path": DRA, flag: True}, native)
                 self.assertFalse(out["success"])
                 self.assertEqual(native.calls, [])
 
     def test_acknowledged_crash_flag_is_forwarded(self):
         native = NativeSpy(returns=None)
-        out = self.call("archive", {"name": "P", "path": "/tmp/x.dra", "src_media": True,
+        out = self.call("archive", {"name": "P", "path": DRA, "src_media": True,
                                     "acknowledge_trap": True}, native)
-        self.assertEqual(native.calls, [("P", "/tmp/x.dra", True, False, False)])
+        self.assertEqual(native.calls, [("P", DRA, True, False, False)])
         self.assertIn("crashed", out["error"])
 
     def test_string_flag_is_refused_before_native(self):
         native = NativeSpy()
-        out = self.call("archive", {"name": "P", "path": "/tmp/x.dra", "src_media": "false"}, native)
+        out = self.call("archive", {"name": "P", "path": DRA, "src_media": "false"}, native)
         self.assertIn("error", out)
         self.assertEqual(native.calls, [])
 
@@ -131,12 +135,12 @@ class CompoundTests(unittest.TestCase):
 class GranularTests(unittest.TestCase):
     def call(self, native, **kwargs):
         with patch.object(granular, "get_resolve", return_value=native):
-            return granular.archive_project("P", "/tmp/x.dra", **kwargs)
+            return granular.archive_project("P", DRA, **kwargs)
 
     def test_defaults_are_all_off(self):
         native = NativeSpy(returns=False)
         out = self.call(native)
-        self.assertEqual(native.calls, [("P", "/tmp/x.dra", False, False, False)])
+        self.assertEqual(native.calls, [("P", DRA, False, False, False)])
         self.assertFalse(out["success"])
 
     def test_crash_flags_refused_without_acknowledgement(self):
@@ -150,7 +154,7 @@ class GranularTests(unittest.TestCase):
     def test_acknowledged_flag_reaches_native(self):
         native = NativeSpy(returns=None)
         self.call(native, archive_src_media=True, acknowledge_trap=True)
-        self.assertEqual(native.calls, [("P", "/tmp/x.dra", True, False, False)])
+        self.assertEqual(native.calls, [("P", DRA, True, False, False)])
 
     def test_tool_is_gated_and_labelled_destructive(self):
         """Read the decorators actually applied, the way the ratchet does, rather

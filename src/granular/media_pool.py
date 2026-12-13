@@ -654,17 +654,18 @@ def delete_clip_mattes(clip_id: str, matte_paths: List[str]) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def export_media_pool_metadata(file_path: str) -> Dict[str, Any]:
+def export_media_pool_metadata(file_path: str, overwrite: bool = False) -> Dict[str, Any]:
     """Export metadata of clips in the current Media Pool folder to a CSV file.
 
     Args:
         file_path: Absolute path for the exported CSV file.
+        overwrite: Replace an existing file. Default: False.
     """
     _, mp, err = _get_mp()
     if err:
         return err
-    result = mp.ExportMetadata(file_path)
-    return {"success": bool(result), "file_path": file_path}
+    result, refused = native_export(file_path, mp.ExportMetadata, field="file_path", overwrite=overwrite)
+    return refused or {"success": result, "file_path": file_path}
 
 
 @mcp.tool()

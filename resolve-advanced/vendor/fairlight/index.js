@@ -494,7 +494,7 @@ function backupFieldsBlob(db, timelineName) {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const backupPath = pathSafety.join(backupDir, `${safeName}_${timestamp}.blob`);
 
-  fsSafety.writeFileSync(backupPath, Buffer.from(row.FieldsBlob));
+  fsSafety.writeFileSync(backupPath, Buffer.from(row.FieldsBlob), { flag: 'wx' });
   return backupPath;
 }
 

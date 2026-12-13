@@ -21,7 +21,10 @@ class PrefixRemapMediaResolver {
   }
 
   resolve(p) {
-    return this.from && p.startsWith(this.from) ? this.to + p.slice(this.from.length) : p;
+    if (!this.from || !p.startsWith(this.from)) return p;
+    const rest = p.slice(this.from.length);
+    // `/Volumes/A` is not a prefix of `/Volumes/AB/x`.
+    return /[\\/]$/.test(this.from) || rest === '' || /^[\\/]/.test(rest) ? this.to + rest : p;
   }
 }
 

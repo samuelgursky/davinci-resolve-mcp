@@ -10,12 +10,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from src.utils import operator_settings
+from src.utils.output_paths import write_text_atomically
 
 DEFAULT_REPO = "samuelgursky/davinci-resolve-mcp"
 DEFAULT_INTERVAL_HOURS = 24.0
@@ -744,20 +744,10 @@ def _read_state(path: Path) -> Dict[str, Any]:
 def _write_state(path: Path, result: Mapping[str, Any]) -> None:
     # Atomic replace: _read_state resets to {} on a corrupt file, so a crash
     # mid-write would silently drop snooze/ignore preferences.
-    tmp_path = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex}")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tmp_path.open("w", encoding="utf-8") as handle:
-            json.dump(result, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp_path, path)
+        write_text_atomically(str(path), json.dumps(result, indent=2, sort_keys=True) + "\n")
     except OSError:
         return
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
 
 
 def _set_cached_status(result: Mapping[str, Any]) -> None:

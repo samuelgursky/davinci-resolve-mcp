@@ -39,6 +39,7 @@ from src.utils.lut_paths import (
     has_extension,
     master_lut_dir,
 )
+from src.utils.output_paths import write_atomically
 
 # A 129-point .cube is under 80 MB; nothing near this size is a LUT.
 MAX_LUT_BYTES = 256 * 1024 * 1024
@@ -79,13 +80,13 @@ def normalize_relative(name: str, *, default_ext: Optional[str] = None) -> str:
     if not isinstance(name, str) or not name.strip():
         raise LutPathError("name is required")
     candidate = name.strip().replace("\\", "/")
-    if candidate.startswith("/") or (len(candidate) > 1 and candidate[1] == ":"):
+    if candidate.startswith("/") or ":" in candidate:
         raise LutPathError(f"name must be relative, not an absolute path: {name!r}")
     parts = [segment.strip() for segment in candidate.split("/") if segment.strip()]
     if not parts:
         raise LutPathError("name is required")
     for segment in parts:
-        if segment in (".", ".."):
+        if segment.strip(" .") == "":
             raise LutPathError(f"unsafe path segment in {name!r}: {segment!r}")
     relative = "/".join(parts)
     if default_ext and not os.path.splitext(relative)[1]:
@@ -124,7 +125,8 @@ def list_luts(subdir: Optional[str] = None) -> Dict[str, Any]:
     if subdir:
         relative_parts = [s for s in subdir.replace("\\", "/").split("/") if s.strip()]
         for segment in relative_parts:
-            if segment in (".", ".."):
+            # "C:" would leave the folder on Windows, which also reads ".. " as "..".
+            if segment.strip(" .") == "" or ":" in segment:
                 raise LutPathError(f"unsafe subdir segment: {segment!r}")
         base = os.path.join(root, *relative_parts)
     if not os.path.isdir(base):
@@ -222,18 +224,12 @@ def install_lut(name: str, *, source: Optional[str] = None,
     if absolute.lower().endswith(".cube") and not _has_cube_size(payload):
         raise LutPathError("not a .cube LUT: it has no LUT_3D_SIZE or LUT_1D_SIZE line")
     os.makedirs(os.path.dirname(absolute), exist_ok=True)
-    # Claim the path first unless replacing: something may have appeared there since the check.
-    if not overwrite:
-        try:
-            open(absolute, "xb").close()
-        except FileExistsError:
-            raise LutPathError(f"{set_lut_path} already exists. Pass overwrite=true to replace it.")
-    if isinstance(payload, bytes):
-        with open(absolute, "wb") as handle:
-            handle.write(payload)
-    else:
-        with open(absolute, "w", encoding="utf-8") as handle:
-            handle.write(payload)
+    data = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+    try:
+        with write_atomically(absolute, overwrite=overwrite) as staging, open(staging, "wb") as handle:
+            handle.write(data)
+    except FileExistsError:
+        raise LutPathError(f"{set_lut_path} already exists. Pass overwrite=true to replace it.")
     return {
         "success": True,
         "path": absolute,

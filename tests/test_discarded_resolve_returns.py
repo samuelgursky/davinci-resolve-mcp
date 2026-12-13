@@ -87,12 +87,9 @@ ALLOWED: dict[tuple[str, str, str], str] = {
     ("server.py", "_fusion_comp_bulk_set_expressions", "StartUndo"): NIL,
     ("server.py", "_fusion_group_settings_load", "StartUndo"): NIL + "; tracked by undo_started",
     ("server.py", "_fusion_group_settings_load", "LoadSettings"): NIL,
-    ("server.py", "_fusion_group_settings_load", "SaveSettings"): (
-        NIL + "; the backup is verified by os.path.isfile, which is what makes the "
-        "load reversible"
-    ),
-    ("server.py", "_fusion_group_settings_export", "SaveSettings"): (
-        NIL + "; verified by os.path.isfile on the path it was asked to write"
+    ("server.py", "_save_fusion_group", "SaveSettings"): (
+        NIL + "; export_through reports whether a new file arrived in the empty folder "
+        "it was asked to write to, which is also what makes a load reversible"
     ),
     ("server.py", "_fusion_delete_keyframe", "DeleteKeyFrames"): (
         "measured on a live build to return None whether or not it removed anything; "

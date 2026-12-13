@@ -12,6 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { writeFileAtomicSync } = require('../../atomic-write.js');
 const { toOtio } = require('./otio');
 const { toFcp7Xml, fcp7TimecodeCoverage } = require('./emit-fcp7');
 const { toAafModel } = require('./emit-aaf');
@@ -129,7 +130,7 @@ function deliverToFolder(pkg, dir) {
   const written = [];
   const write = (name, content) => {
     const p = path.join(dir, name);
-    fs.writeFileSync(p, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+    writeFileAtomicSync(p, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
     written.push(p);
   };
   if (pkg.files.otio) write('conform.otio.json', pkg.files.otio);

@@ -229,7 +229,7 @@ class OperatorContextCallSitesTest(unittest.TestCase):
             if not isinstance(fn, ast.FunctionDef):
                 continue
             src = ast.unparse(fn)
-            if "_media_analysis_preferences_path()" in src and ("os.replace" in src or "json.dump(" in src):
+            if "_media_analysis_preferences_path()" in src and ("os.replace" in src or "json.dump(" in src or "_write_text_atomically(" in src):
                 writers.add(fn.name)
         self.assertEqual(writers, {"_write_media_analysis_preferences"})
 

@@ -37,6 +37,7 @@ from src.utils import analysis_memory, analysis_store, timeline_brain_db
 from src.utils import edit_handles as _edit_handles_mod
 from src.utils import silence_ripple as _silence_ripple_mod
 from src.utils import transcript_edit as _transcript_edit_mod
+from src.utils.output_paths import write_json_atomically
 
 PLAN_DIR_NAME = "edit_plans"
 DEFAULT_HANDLE_SECONDS = 0.25
@@ -103,12 +104,7 @@ def save_plan(project_root: str, plan: Dict[str, Any]) -> Dict[str, Any]:
     os.makedirs(_plan_dir(project_root), exist_ok=True)
     plan["saved_at"] = _now()
     plan["fingerprint"] = _plan_fingerprint(plan)
-    tmp = path + ".tmp"
-    if os.path.islink(tmp):
-        raise ValueError(f"Refusing to write plan through symlink: {tmp}")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(plan, handle, indent=2, default=str)
-    os.replace(tmp, path)
+    write_json_atomically(path, plan, indent=2, default=str)
     return plan
 
 
@@ -167,12 +163,7 @@ def mark_plan_executed(project_root: str, plan_id: str, result_summary: Dict[str
     plan["executed_at"] = _now()
     plan["execution_summary"] = result_summary
     plan["fingerprint"] = _plan_fingerprint(plan)
-    tmp = path + ".tmp"
-    if os.path.islink(tmp):
-        return
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(plan, handle, indent=2, default=str)
-    os.replace(tmp, path)
+    write_json_atomically(path, plan, indent=2, default=str)
 
 
 # ── shared evidence helpers ──────────────────────────────────────────────────

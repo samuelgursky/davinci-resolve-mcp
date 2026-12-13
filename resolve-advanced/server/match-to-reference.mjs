@@ -157,7 +157,7 @@ export async function computeMatchToReference(clips, opts = {}) {
       for (const k of ['r', 'g', 'b']) offset[k] = clamp(offset[k] + delta, olo, ohi);
     }
     const corr = Math.max(...['r', 'g', 'b'].map((k) => Math.max(Math.abs(gain[k] - 1), Math.abs(offset[k]))));
-    const drxPath = outputFileIn(opts.outDir, { id: c.id }, '_matchref.drx');
+    const drxPath = outputFileIn(opts.outDir, { id: c.id }, '_matchref.drx', opts);
     await generateAssertedAffineDRX(
       gain,
       offset,

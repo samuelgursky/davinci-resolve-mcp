@@ -4,10 +4,12 @@ from src.granular.common import *  # noqa: F401,F403
 from src.utils.page_lock import restoring_page
 from src.utils.project_cleanup import stop_render_before_close
 from src.utils.bool_params import coerce_bool
+from src.utils.output_paths import OutputPathRefused
 from src.utils.quick_export import run_quick_export
 from src.utils.render_settings import coerce_bools
 from src.utils.render_start import StartRefused, start_render
 from src.utils.render_target import (
+    confine_render_output,
     missing_target_dir,
     missing_target_dir_message,
     quick_export_upload_preview,
@@ -736,7 +738,7 @@ def get_project_info_endpoint() -> Dict[str, Any]:
 @granular_destructive_op()
 def archive_project(project_name: str, archive_path: str, archive_src_media: bool = False,
                     archive_render_cache: bool = False, archive_proxy_media: bool = False,
-                    acknowledge_trap: bool = False) -> Dict[str, Any]:
+                    acknowledge_trap: bool = False, overwrite: bool = False) -> Dict[str, Any]:
     """Archive a project to a file. On Resolve 21.1.0.14 this never produces an archive.
 
     Measured: with source media and proxies off, ArchiveProject returns False and
@@ -752,6 +754,7 @@ def archive_project(project_name: str, archive_path: str, archive_src_media: boo
         archive_render_cache: Include render cache. Default: False.
         archive_proxy_media: Include proxy media. Crashes Resolve 21.1.0.14. Default: False.
         acknowledge_trap: Must be true to send either crashing flag.
+        overwrite: Replace an existing file. Default: False.
     """
     from src.utils import archive_guard
     flags, flag_err = archive_guard.read_flags({
@@ -767,6 +770,10 @@ def archive_project(project_name: str, archive_path: str, archive_src_media: boo
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    archive_path, refused = confined_output(archive_path, field="archive_path", overwrite=overwrite)
+    if refused:
+        return refused
+    os.makedirs(os.path.dirname(archive_path), exist_ok=True)
     native = pm.ArchiveProject(project_name, archive_path, flags["src_media"],
                                flags["render_cache"], flags["proxy_media"])
     return archive_guard.outcome(native, flags, project_name=project_name,
@@ -899,20 +906,24 @@ def import_project_from_file(file_path: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def export_project_to_file(project_name: str, file_path: str, with_stills_and_luts: bool = True) -> Dict[str, Any]:
+def export_project_to_file(project_name: str, file_path: str, with_stills_and_luts: bool = True,
+                           overwrite: bool = False) -> Dict[str, Any]:
     """Export a project to a .drp file.
 
     Args:
         project_name: Name of the project to export.
         file_path: Absolute path for the exported .drp file.
         with_stills_and_luts: Include stills and LUTs in export. Default: True.
+        overwrite: Replace an existing file. Default: False.
     """
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
-    result = pm.ExportProject(project_name, file_path, with_stills_and_luts)
-    return {"success": bool(result), "project_name": project_name, "file_path": file_path}
+    result, refused = native_export(
+        file_path, lambda staged: pm.ExportProject(project_name, staged, with_stills_and_luts),
+        field="file_path", overwrite=overwrite)
+    return refused or {"success": result, "project_name": project_name, "file_path": file_path}
 
 
 @mcp.tool()
@@ -1189,8 +1200,9 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     Args:
         settings: Dict of render settings. All documented keys are forwarded:
             SelectAllFrames (bool), MarkIn (int), MarkOut (int),
-            TargetDir (str; must be an existing directory, refused before the
-            call otherwise), CustomName (str), UniqueFilenameStyle (0=Prefix/1=Suffix),
+            TargetDir (str; must be an existing directory inside the output
+            folders, refused before the call otherwise), CustomName (str; a name,
+            not a path), UniqueFilenameStyle (0=Prefix/1=Suffix),
             ExportVideo (bool), ExportAudio (bool), FormatWidth (int),
             FormatHeight (int), FrameRate (float), PixelAspectRatio (float),
             VideoQuality (int/str), AudioCodec (str), AudioBitDepth (int),
@@ -1212,6 +1224,10 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     missing_target = missing_target_dir(settings)
     if missing_target is not None:
         return {"error": missing_target_dir_message(missing_target)}
+    try:
+        settings = confine_render_output(settings)
+    except OutputPathRefused as exc:
+        return {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
@@ -1433,11 +1449,12 @@ def load_burn_in_preset(preset_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def export_current_frame_as_still(file_path: str) -> Dict[str, Any]:
+def export_current_frame_as_still(file_path: str, overwrite: bool = False) -> Dict[str, Any]:
     """Export the current frame as a still image.
 
     Args:
         file_path: Absolute path for the exported still image.
+        overwrite: Replace an existing file. Default: False.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -1445,8 +1462,9 @@ def export_current_frame_as_still(file_path: str) -> Dict[str, Any]:
     project = resolve.GetProjectManager().GetCurrentProject()
     if not project:
         return {"error": "No project currently open"}
-    result = project.ExportCurrentFrameAsStill(file_path)
-    return {"success": bool(result), "file_path": file_path}
+    result, refused = native_export(
+        file_path, project.ExportCurrentFrameAsStill, field="file_path", overwrite=overwrite)
+    return refused or {"success": result, "file_path": file_path}
 
 
 @mcp.tool()
@@ -1591,7 +1609,7 @@ def render_with_quick_export(
 
     Args:
         preset_name: Name of the Quick Export preset (from get_quick_export_render_presets).
-        target_dir: Output directory; maps to TargetDir in param_dict.
+        target_dir: Output directory inside the output folders; maps to TargetDir in param_dict.
         custom_name: Output filename; maps to CustomName.
         video_quality: Video quality setting (int or string per render-settings spec); maps to VideoQuality.
         enable_upload: Enable direct upload for supported web presets; maps to EnableUpload.
@@ -1599,6 +1617,10 @@ def render_with_quick_export(
             preview naming the preset and a confirm_token to send back.
         confirm_token: The token from that preview.
     """
+    try:
+        target_dir = confine_render_output({"TargetDir": target_dir, "CustomName": custom_name})["TargetDir"]
+    except OutputPathRefused as exc:
+        return {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
     if coerce_bool(enable_upload):
         gate_params = {"preset_name": preset_name, "target_dir": target_dir,
                        "custom_name": custom_name, "video_quality": video_quality,

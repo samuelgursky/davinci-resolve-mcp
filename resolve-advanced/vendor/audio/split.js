@@ -16,6 +16,7 @@ const path = require('path');
 const os = require('os');
 
 const ff = require('../ffmpeg-filter.js');
+const { sameFile, writeThrough } = require('../atomic-write.js');
 const { localMediaInput, ffmpegInput, ffprobeInput } = require('../local-media.js');
 
 const execFileAsync = promisify(execFile);
@@ -175,13 +176,14 @@ async function split(inputPath, outputDir, options = {}) {
 
     const segPath = path.join(outputDir, `${baseName}_${String(i + 1).padStart(3, '0')}${ext}`);
 
-    await execFileAsync(ffmpegPath, [
+    if (sameFile(segPath, inputPath)) throw new Error(`${segPath} is the input file itself`);
+    await writeThrough(segPath, (staging) => execFileAsync(ffmpegPath, [
       '-nostdin', '-y', ...ffmpegInput(inputPath, 'input'),
       '-ss', String(start),
       '-t', String(duration),
       '-c:a', codec,
-      segPath,
-    ], { timeout: 120000, maxBuffer: 10 * 1024 * 1024 });
+      staging,
+    ], { timeout: 120000, maxBuffer: 10 * 1024 * 1024 }), { overwrite: options.overwrite !== false });
 
     segments.push({
       index: i + 1,

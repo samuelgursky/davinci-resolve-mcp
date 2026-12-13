@@ -704,7 +704,7 @@ function confineLibraryOutputs(action, args) {
   const a = { ...(args || {}) };
   if (a.outDir !== undefined) a.outDir = resolveOutputPath(a.outDir, { field: 'outDir', kind: 'dir' });
   if (LIB_OUTPATH_ACTIONS.has(action) && a.outPath !== undefined) {
-    a.outPath = resolveOutputPath(a.outPath, { field: 'outPath', overwrite: wantsOverwrite(a) });
+    a.outPath = resolveOutputPath(a.outPath, { field: 'outPath', overwrite: wantsOverwrite(a), args: a });
   }
   return a;
 }
@@ -722,7 +722,7 @@ export const drxTool = {
     'extract_frames', 'intent_tags', 'gamut_legal',
   ],
   description:
-    "DaVinci Resolve per-clip grade (.drx) codec — offline, no Resolve required. Actions: parse (decode node graph + qualifiers/curves/windows/OFX), generate (params → .drx), generate_from_request, export_cdl (→ ASC CDL/CCC), merge, level_clips, skin_match, shot_match, cdl_io (import ASC CDL→ .drx; export_cdl is the reverse), white_balance_match (neutral-patch WB), grade_transfer (lossless Body copy → apply-ready .drx), relayout (tidy node-graph LAYOUT only — rewrites node x/y to Resolve's clean row, grade content byte-preserved; live recipe: grab still → relayout → reset_all_grades → ApplyGradeFromDRX. The reset is REQUIRED: same-structure applies keep the existing layout, positions in the .drx are ignored), contrast_normalize (black/white-point match), gamut_legal (broadcast-legal/clip QC), scope_read (frame stats + colorist readouts: parade delta, vectorscope skin-line, black-balance, %clip/%crush + deterministic intent signals). parse/export_cdl include a `valueFidelity` marker — decoded values are exact only for the calibrated native control set (OFX/uncalibrated params are raw; keyframed grades flagged), so don't treat decoded values as ground truth. Structural WRITE paths live-verified 2026-07: power windows (incl. polygon/curve vertex shapes), HSL/RGB/luma qualifiers, HDR zones + zone DEFINITIONS (custom Max Range/falloff), ColorSlice, sat/lum-axis + hue-axis HSL curves (single- and multi-band canonical cage), blur/key/motionEffects palettes, LUT attach (lut_apply; .cube must be Resolve-resolvable, e.g. the LUT dir), and OFX plugin params (any pluginId; params are self-describing name/value pairs, enum strings are PER-PLUGIN vocabularies — use the ResolveFX registry/observed values). Still experimental to write: Color Warper on Resolve 19 (R21 wire format). See CALIBRATION-STATUS.md.",
+    "DaVinci Resolve per-clip grade (.drx) codec — offline, no Resolve required. A file that already exists, in outDir too, is replaced only with overwrite: true. Actions: parse (decode node graph + qualifiers/curves/windows/OFX), generate (params → .drx), generate_from_request, export_cdl (→ ASC CDL/CCC), merge, level_clips, skin_match, shot_match, cdl_io (import ASC CDL→ .drx; export_cdl is the reverse), white_balance_match (neutral-patch WB), grade_transfer (lossless Body copy → apply-ready .drx), relayout (tidy node-graph LAYOUT only — rewrites node x/y to Resolve's clean row, grade content byte-preserved; live recipe: grab still → relayout → reset_all_grades → ApplyGradeFromDRX. The reset is REQUIRED: same-structure applies keep the existing layout, positions in the .drx are ignored), contrast_normalize (black/white-point match), gamut_legal (broadcast-legal/clip QC), scope_read (frame stats + colorist readouts: parade delta, vectorscope skin-line, black-balance, %clip/%crush + deterministic intent signals). parse/export_cdl include a `valueFidelity` marker — decoded values are exact only for the calibrated native control set (OFX/uncalibrated params are raw; keyframed grades flagged), so don't treat decoded values as ground truth. Structural WRITE paths live-verified 2026-07: power windows (incl. polygon/curve vertex shapes), HSL/RGB/luma qualifiers, HDR zones + zone DEFINITIONS (custom Max Range/falloff), ColorSlice, sat/lum-axis + hue-axis HSL curves (single- and multi-band canonical cage), blur/key/motionEffects palettes, LUT attach (lut_apply; .cube must be Resolve-resolvable, e.g. the LUT dir), and OFX plugin params (any pluginId; params are self-describing name/value pairs, enum strings are PER-PLUGIN vocabularies — use the ResolveFX registry/observed values). Still experimental to write: Color Warper on Resolve 19 (R21 wire format). See CALIBRATION-STATUS.md.",
   async handler({ action, args }) {
     args = confineLibraryOutputs(action, args);
     if (action === 'parse') {
@@ -831,7 +831,7 @@ export const drxTool = {
 
     if (action === 'level_clips') {
       const p = levelSchema.parse(args);
-      const r = await computeLevels(p.clips, { outDir: p.outDir, mode: p.mode, clampGain: p.clampGain });
+      const r = await computeLevels(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), mode: p.mode, clampGain: p.clampGain });
       // compact: don't echo every gain — return report + warnings + grade paths
       return {
         groups: r.report,
@@ -843,7 +843,7 @@ export const drxTool = {
 
     if (action === 'skin_match') {
       const p = skinMatchSchema.parse(args);
-      const r = await computeSkinMatch(p.clips, { outDir: p.outDir, heroId: p.heroId, clampGain: p.clampGain, minSkinFrac: p.minSkinFrac, metric: p.metric });
+      const r = await computeSkinMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), heroId: p.heroId, clampGain: p.clampGain, minSkinFrac: p.minSkinFrac, metric: p.metric });
       return {
         groups: r.report,
         warnings: r.warnings,
@@ -855,7 +855,7 @@ export const drxTool = {
 
     if (action === 'shot_match') {
       const p = shotMatchSchema.parse(args);
-      const r = await computeShotMatch(p.clips, { outDir: p.outDir, mode: p.mode, heroId: p.heroId, clampGain: p.clampGain });
+      const r = await computeShotMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), mode: p.mode, heroId: p.heroId, clampGain: p.clampGain });
       return {
         scenes: r.report,
         warnings: r.warnings,
@@ -868,13 +868,13 @@ export const drxTool = {
     if (action === 'cdl_io') {
       const p = cdlIoSchema.parse(args);
       const xml = await readContent(p.cdlPath, p.content);
-      const r = await importCDL(xml, { outDir: p.outDir });
+      const r = await importCDL(xml, { outDir: p.outDir, overwrite: wantsOverwrite(args) });
       return { imported: r.grades.length, grades: r.grades, warnings: r.warnings };
     }
 
     if (action === 'white_balance_match') {
       const p = wbMatchSchema.parse(args);
-      const r = await computeWhiteBalanceMatch(p.clips, { outDir: p.outDir, rect: p.rect, mode: p.mode, heroId: p.heroId, clampGain: p.clampGain });
+      const r = await computeWhiteBalanceMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), rect: p.rect, mode: p.mode, heroId: p.heroId, clampGain: p.clampGain });
       return {
         groups: r.report,
         warnings: r.warnings,
@@ -925,7 +925,7 @@ export const drxTool = {
 
     if (action === 'contrast_normalize') {
       const p = contrastNormSchema.parse(args);
-      const r = await computeContrastNormalize(p.clips, { outDir: p.outDir, heroId: p.heroId, clampGain: p.clampGain, clampOffset: p.clampOffset });
+      const r = await computeContrastNormalize(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), heroId: p.heroId, clampGain: p.clampGain, clampOffset: p.clampOffset });
       return {
         groups: r.report,
         warnings: r.warnings,
@@ -958,7 +958,7 @@ export const drxTool = {
 
     if (action === 'tone_curve_transfer') {
       const p = toneCurveTransferSchema.parse(args);
-      const r = await computeToneCurveTransfer(p.clips, { outDir: p.outDir, reference: p.reference, strength: p.strength, maxSlope: p.maxSlope, intentTags: p.intentTags });
+      const r = await computeToneCurveTransfer(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), reference: p.reference, strength: p.strength, maxSlope: p.maxSlope, intentTags: p.intentTags });
       return {
         report: r.report,
         warnings: r.warnings,
@@ -971,7 +971,7 @@ export const drxTool = {
     if (action === 'match_to_reference') {
       const p = matchToReferenceSchema.parse(args);
       const r = await computeMatchToReference(p.clips, {
-        outDir: p.outDir,
+        outDir: p.outDir, overwrite: wantsOverwrite(args),
         reference: p.reference,
         lumaPreserve: p.lumaPreserve,
         skinGate: p.skinGate,
@@ -989,13 +989,13 @@ export const drxTool = {
 
     if (action === 'saturation_match') {
       const p = saturationMatchSchema.parse(args);
-      const r = await computeSaturationMatch(p.clips, { outDir: p.outDir, mode: p.mode, heroId: p.heroId, clampScale: p.clampScale });
+      const r = await computeSaturationMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), mode: p.mode, heroId: p.heroId, clampScale: p.clampScale });
       return { report: r.report, warnings: r.warnings, skipped: r.skipped, gradeCount: r.grades.length, grades: r.grades.map((g) => ({ id: g.id, satScale: g.satScale, correctionPct: g.correctionPct, drxPath: g.drxPath })) };
     }
 
     if (action === 'black_balance') {
       const p = blackBalanceSchema.parse(args);
-      const r = await computeBlackBalance(p.clips, { outDir: p.outDir, clampOffset: p.clampOffset });
+      const r = await computeBlackBalance(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), clampOffset: p.clampOffset });
       return { report: r.report, warnings: r.warnings, skipped: r.skipped, gradeCount: r.grades.length, grades: r.grades.map((g) => ({ id: g.id, castSpreadPct: g.castSpreadPct, drxPath: g.drxPath })) };
     }
 
@@ -1013,7 +1013,7 @@ export const drxTool = {
 
     if (action === 'extract_frames') {
       const p = extractFramesSchema.parse(args);
-      return extractFrames(p.clips, { outDir: p.outDir, displayReferred: p.displayReferred });
+      return extractFrames(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), displayReferred: p.displayReferred });
     }
 
     if (action === 'intent_tags') {

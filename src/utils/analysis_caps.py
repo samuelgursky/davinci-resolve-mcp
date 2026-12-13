@@ -48,6 +48,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, List, Optional
 
 from src.utils import timeline_brain_db
+from src.utils.output_paths import write_atomically
 
 logger = logging.getLogger("resolve-mcp.analysis-caps")
 
@@ -670,8 +671,12 @@ def downscale_frame_if_needed(image_path: str, max_dim: Optional[int]) -> str:
             w, h = img.size
             if w <= max_dim and h <= max_dim:
                 return image_path
+            image_format = img.format
             img.thumbnail((max_dim, max_dim), PILImage.LANCZOS)
-            img.save(image_path)
+            small = img.copy()
+        # Saved after the source is closed: Windows will not replace an open file.
+        with write_atomically(image_path) as staging:
+            small.save(staging, format=image_format)
         logger.debug("downscaled %s from %dx%d to fit %dpx", image_path, w, h, max_dim)
     except Exception as exc:
         logger.debug("frame downscale failed for %s: %s", image_path, exc)

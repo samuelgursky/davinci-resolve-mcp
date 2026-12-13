@@ -1737,13 +1737,14 @@ def ti_import_fusion_comp(file_path: str, item_index: int = 0, track_type: str =
 
 
 @mcp.tool()
-def ti_export_fusion_comp(file_path: str, comp_index: int = 1, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
+def ti_export_fusion_comp(file_path: str, comp_index: int = 1, item_index: int = 0, track_type: str = "video", track_index: int = 1, overwrite: bool = False) -> Dict[str, Any]:
     """Export a Fusion composition to file.
 
     Args:
         file_path: Output path for the .comp file.
         comp_index: 1-based Fusion comp index. Default: 1.
         item_index: 0-based item index. Default: 0.
+        overwrite: Replace an existing file. Default: False.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
@@ -1751,7 +1752,9 @@ def ti_export_fusion_comp(file_path: str, comp_index: int = 1, item_index: int =
     comp = item.GetFusionCompByIndex(comp_index)
     if not comp:
         return {"error": f"No Fusion comp at index {comp_index}"}
-    return {"success": bool(item.ExportFusionComp(file_path, comp_index))}
+    result, refused = native_export(
+        file_path, lambda staged: item.ExportFusionComp(staged, comp_index), field="file_path", overwrite=overwrite)
+    return refused or {"success": result}
 
 
 @mcp.tool()
@@ -2398,13 +2401,14 @@ def ti_remove_from_color_group(item_index: int = 0, track_type: str = "video", t
 
 
 @mcp.tool()
-def ti_export_lut(export_type: str, path: str, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
+def ti_export_lut(export_type: str, path: str, item_index: int = 0, track_type: str = "video", track_index: int = 1, overwrite: bool = False) -> Dict[str, Any]:
     """Export LUT from a timeline item.
 
     Args:
         export_type: LUT type ('EXPORT_LUT_17PTCUBE', 'EXPORT_LUT_33PTCUBE', 'EXPORT_LUT_65PTCUBE', 'EXPORT_LUT_PANASONICVLUT').
         path: Output file path.
         item_index: 0-based item index. Default: 0.
+        overwrite: Replace an existing file. Default: False.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
@@ -2413,7 +2417,9 @@ def ti_export_lut(export_type: str, path: str, item_index: int = 0, track_type: 
         etype = _api_constant(resolve, export_type, export_type)
     except Exception:
         etype = export_type
-    return {"success": bool(item.ExportLUT(etype, path))}
+    result, refused = native_export(
+        path, lambda staged: item.ExportLUT(etype, staged), field="path", overwrite=overwrite)
+    return refused or {"success": result}
 
 
 @mcp.tool()

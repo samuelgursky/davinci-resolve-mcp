@@ -35,6 +35,7 @@ from src.utils.resolve_probe import has_method
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils import actor_identity, timeline_brain_db
+from .output_paths import OutputPathRefused, export_through, write_atomically
 from .resolve_writes import set_current_timeline, describe_switch_failure
 
 logger = logging.getLogger("resolve-mcp.timeline-versioning")
@@ -751,13 +752,20 @@ def prune_archived_versions(
             logger.warning("Cannot find archived timeline '%s' to collapse", archived_name)
             continue
 
-        export_path = os.path.join(export_dir, f"{archived_name}.drt")
+        # The name is free text in Resolve; only its slug may be a file name.
+        export_path = os.path.join(export_dir, f"{_slugify(archived_name)}.drt")
+        if os.path.lexists(export_path):
+            export_path = os.path.join(export_dir, f"{_slugify(archived_name)}-{row['id']}.drt")
         # ExportType.DRT is integer 1 in the Resolve API; passing the int avoids
         # a runtime dependency on the constant lookup.
         EXPORT_DRT = 1
-        exported = tl.Export(export_path, EXPORT_DRT)
+        try:
+            exported = export_through(export_path, lambda staged: tl.Export(staged, EXPORT_DRT))
+        except (OSError, OutputPathRefused) as exc:
+            logger.warning("Export(%s) failed: %s", export_path, exc)
+            continue
         if not exported:
-            logger.warning("Export(%s) returned False", export_path)
+            logger.warning("Export(%s) wrote no file", export_path)
             continue
 
         # Now remove the timeline from the bin. DeleteTimelines is a MediaPool
@@ -791,7 +799,8 @@ def prune_archived_versions(
 
 
 def _slugify(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("_") or "timeline"
+    """A file or folder name for `value`. Never `..`, a hidden name or a path."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).lstrip("._").rstrip("_. ") or "timeline"
 
 
 # ── Thumbnail capture ───────────────────────────────────────────────────────
@@ -832,7 +841,7 @@ def _capture_version_thumbnail(
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, f"v{timeline_version:02d}.png")
     try:
-        with open(out_path, "wb") as fh:
+        with write_atomically(out_path) as staging, open(staging, "wb") as fh:
             fh.write(png_bytes)
     except OSError as exc:
         logger.debug("thumbnail write failed: %s", exc)

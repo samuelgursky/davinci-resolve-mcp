@@ -90,15 +90,17 @@ report it (see below).
   server's `logs/` directory or the system temp directory, and the server will
   not follow a symlink there. To log elsewhere, the operator sets
   `RESOLVE_MCP_AUDIT_LOG_FILE` or `RESOLVE_MCP_OPERATION_LOG_FILE`.
-- The advanced server (`resolve-advanced`) writes only inside its output root:
-  the system temp directory, or the directories the operator lists in
-  `RESOLVE_ADVANCED_OUTPUT_DIR`. A destination outside it, a symlink, or an
-  existing file without `overwrite: true` is refused. Like the log paths above,
-  the root is widened only through the server's environment, never by a tool
-  argument.
-- The Python server confines caller-named output paths the same way. They must be
-  inside the system temp directory, `/tmp`, the `outputs` folder of the analysis root, or
-  the directories listed in `DAVINCI_RESOLVE_MCP_OUTPUT_DIR`. The advanced server's
+- Both servers write a caller-named output only inside an output folder: the
+  user's Documents, Movies, Videos, Desktop and Downloads, the system temp
+  directory, `/tmp` and the `outputs` folder of the analysis root. The operator
+  changes that list with `DAVINCI_RESOLVE_MCP_OUTPUT_DIR` in the server's
+  environment, never through a tool argument. The variable replaces the list; the
+  word `default` in it stands for the folders above. The advanced server also
+  reads `RESOLVE_ADVANCED_OUTPUT_DIR`, which wins there when it is set. A caller's
+  `analysis_root` follows the same rule, or is the default or preferred one.
+- Inside those folders, hidden names, PowerShell profile folders and per-user
+  application folders are still refused, and so are a symlink, a file the same
+  call reads, and an existing file without `overwrite: true`. The advanced server's
   `pipeline` `dbPath` must be inside its output root, and an existing file is opened only
   if it already holds the pipeline's tables.
 - Source media is immutable by default. This server must not modify, transcode,

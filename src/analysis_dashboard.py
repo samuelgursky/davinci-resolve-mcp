@@ -48,6 +48,7 @@ from src.utils.media_analysis_jobs import (
     resume_batch_job,
     run_batch_job_slice,
 )
+from src.utils.output_paths import write_json_atomically
 from src.utils.platform import setup_environment
 from src.utils.private_state import token_fingerprint
 from src.utils.resolve_connection import connect_resolve
@@ -13316,10 +13317,14 @@ def _resolve_all_project_contexts(base_root: str, *, max_depth: int = 12, max_pr
                 errors.append(open_error or f"Failed to open folder {folder_name}")
                 continue
             visit([*folder_path, folder_name], depth + 1)
-            _, parent_error = _safe_call(pm, "GotoParentFolder")
-            if parent_error:
-                errors.append(f"Failed to return from {folder_name}: {parent_error}")
-                _goto_project_folder(pm, folder_path)
+            returned, parent_error = _safe_call(pm, "GotoParentFolder")
+            if parent_error or not returned:
+                errors.append(f"Failed to return from {folder_name}: {parent_error or 'Resolve refused'}")
+                back, back_error = _goto_project_folder(pm, folder_path)
+                if not back:
+                    # Reading on would list another folder's projects under this one.
+                    errors.append(f"{_project_folder_label(folder_path)} folders: {back_error}")
+                    return
 
     visit([])
     restore_path = active_folder_path if active_folder_path is not None else []
@@ -15423,8 +15428,7 @@ def _write_restart_marker(repo_root: str, update_result: Dict[str, Any]) -> None
             "to_sha": update_result.get("to_sha"),
             "applied_at": _now_iso_safe(),
         }
-        with open(os.path.join(log_dir, ".mcp_restart_needed"), "w", encoding="utf-8") as fh:
-            json.dump(marker, fh, indent=2)
+        write_json_atomically(os.path.join(log_dir, ".mcp_restart_needed"), marker, indent=2)
     except OSError:
         pass
 

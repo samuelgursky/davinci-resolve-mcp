@@ -14,6 +14,8 @@ beyond the three wired for issue #131:
 The 21.0.4 methods are unavailable on the 19.1.3 baseline this suite runs
 against, so every case here is a stub contract, not a live result.
 """
+import os
+import tempfile
 import unittest
 
 import src.server as compound
@@ -62,6 +64,9 @@ class Resolve2104:
 
     def ExportUserPreferencesPreset(self, name, path):
         self.calls.append(("ExportUserPreferencesPreset", name, path))
+        if name in self.prefs_presets:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("prefs")
         return name in self.prefs_presets
 
 
@@ -222,9 +227,11 @@ class UserPreferencesPresetTest(_ResolveStubTest):
     def test_export_requires_name_and_path(self):
         out = compound.resolve_control("export_user_preferences_preset", {"name": "Laptop"})
         self.assertIn("error", out)
-        out = compound.resolve_control("export_user_preferences_preset",
-                                       {"name": "Laptop", "path": "/tmp/prefs.zip"})
-        self.assertTrue(out["success"])
+        with tempfile.TemporaryDirectory() as folder:
+            out = compound.resolve_control("export_user_preferences_preset",
+                                           {"name": "Laptop", "path": os.path.join(folder, "prefs.zip")})
+            self.assertTrue(out["success"])
+            self.assertEqual(os.listdir(folder), ["prefs.zip"])
 
     def test_pre_2104_build_is_version_guarded(self):
         compound.get_resolve = lambda: LegacyResolve()

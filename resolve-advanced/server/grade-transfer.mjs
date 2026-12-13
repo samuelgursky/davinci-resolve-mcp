@@ -16,10 +16,13 @@
  * LOCAL & deterministic; emits the .drx. APPLY (ApplyGradeFromDRX) is the caller's job.
  */
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import { readProjectXml, groupSegment, groupBodies } from './group-grade-read.mjs';
 import { drxEnvelope } from './tools/color_trace.mjs';
 import { drxTool } from './tools/drx.mjs';
 import { hostBasename } from './host-path.mjs';
+
+const { writeFileAtomicSync } = createRequire(import.meta.url)('../vendor/atomic-write.js');
 
 /** Count nodes a raw body decodes to, via the parse-safe Resolve_Color_Exchange envelope. */
 async function bodyNodeCount(bodyHex) {
@@ -62,6 +65,6 @@ export async function transferGrade(source = {}, opts = {}) {
 
   const label = opts.label || srcLabel;
   const content = drxEnvelope(label, bodyHex);
-  if (opts.outPath) fs.writeFileSync(opts.outPath, content);
+  if (opts.outPath) writeFileAtomicSync(opts.outPath, content);
   return { outPath: opts.outPath, content, nodeCount, bodyBytes: bodyHex.length / 2, label, source: srcKind };
 }

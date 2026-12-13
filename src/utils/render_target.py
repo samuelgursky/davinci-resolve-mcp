@@ -47,6 +47,26 @@ def missing_target_dir_error(settings: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def confine_render_output(settings: Any) -> Any:
+    """`settings` with a TargetDir the caller named checked as an output folder.
+
+    Raises OutputPathRefused for a folder outside the output roots, or for a
+    CustomName that is a path. Settings that name no folder are left alone, so a
+    project whose folder was chosen in Resolve keeps rendering there.
+    """
+    if not isinstance(settings, dict):
+        return settings
+    from src.utils import output_paths
+
+    settings = dict(settings)
+    target = settings.get("TargetDir")
+    if target is not None:
+        settings["TargetDir"] = output_paths.confine_output_path(target, field="TargetDir", kind="dir")
+    if settings.get("CustomName"):
+        output_paths.confine_file_prefix(settings["CustomName"], field="CustomName")
+    return settings
+
+
 def quick_export_upload_preview(preset: Any, target_dir: Any = None) -> Dict[str, Any]:
     """What a confirm token for a Quick Export with EnableUpload agrees to.
 

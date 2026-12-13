@@ -52,7 +52,10 @@ export function makeSamplers(opts = {}) {
   const refOffset = ff.number(opts.refOffset === undefined ? 0 : opts.refOffset, { field: 'refOffset', ...REF_OFFSET });
   const { decodeGrayNormalized } = require('../vendor/conform-qc/compare/decode.js'); // lazy → sharp
   // Absolute, so the output path ffmpeg reads positionally can never start with '-'.
-  const tmp = path.resolve(opts.tmpDir || fs.mkdtempSync(path.join(os.tmpdir(), 'qc-sample-')));
+  // Always a new folder: ffmpeg -y would write over, or through, whatever tmpDir already holds.
+  const parent = path.resolve(opts.tmpDir || os.tmpdir());
+  fs.mkdirSync(parent, { recursive: true });
+  const tmp = fs.mkdtempSync(path.join(parent, 'qc-sample-'));
   const mask = metrics.buildBurnInMask(DW, DH, opts.burnInRegions);
   let n = 0;
 

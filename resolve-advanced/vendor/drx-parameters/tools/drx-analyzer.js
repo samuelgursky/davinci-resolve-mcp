@@ -14,6 +14,7 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
@@ -119,20 +120,18 @@ function parseVarint(buf, offset) {
 
 // Decompress ZSTD data
 function decompressZstd(compressedData) {
-  const tmpIn = `/tmp/drx_analyze_${Date.now()}.zst`;
-  const tmpOut = `/tmp/drx_analyze_${Date.now()}.bin`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drx-analyze-'));
+  const tmpIn = path.join(dir, 'in.zst');
+  const tmpOut = path.join(dir, 'out.bin');
 
   try {
     fs.writeFileSync(tmpIn, compressedData);
     execFileSync('zstd', ['-d', tmpIn, '-o', tmpOut, '-f'], { stdio: 'ignore' });
-    const result = fs.readFileSync(tmpOut);
-    fs.unlinkSync(tmpIn);
-    fs.unlinkSync(tmpOut);
-    return result;
+    return fs.readFileSync(tmpOut);
   } catch (e) {
-    try { fs.unlinkSync(tmpIn); } catch {}
-    try { fs.unlinkSync(tmpOut); } catch {}
     return null;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 

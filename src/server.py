@@ -70,6 +70,11 @@ from src.utils.film_cues import export_cue_sheet as _export_film_cue_sheet
 # Platform-specific Resolve paths
 from src.utils.cdl import check_cdl_payload, normalize_cdl_payload
 from src.utils.media_paths import media_exists as _media_exists
+from src.utils.output_paths import OutputPathRefused as _OutputPathRefused
+from src.utils.output_paths import same_file as _same_file
+from src.utils.output_paths import write_atomically as _write_atomically
+from src.utils.output_paths import write_text_atomically as _write_text_atomically
+from src.utils.render_target import confine_render_output as _confine_render_output
 from src.utils.preset_files import preset_export_file as _preset_export_file
 from src.utils import magic_mask_scan as _magic_mask_scan
 from src.utils import render_progress as _render_progress
@@ -1576,11 +1581,53 @@ def _output_path_refused(exc: Exception) -> Dict[str, Any]:
 
     return _err(str(exc), code="OUTPUT_PATH_REFUSED", category="invalid_input", retryable=False,
                 remediation=(
-                    "Name a path inside an output root (the system temp directory or the "
-                    f"analysis root by default; set {_output_paths.OUTPUT_ROOT_ENV} to allow "
-                    "others), or omit it to use the default location. Pass overwrite=true "
-                    "to replace an existing file."
+                    "Name a path inside one of the folders listed in the message, or leave it out "
+                    "where the action has a default. Pass overwrite=true to replace an existing "
+                    "file. Only the person who runs this server can approve another folder: "
+                    f"{_output_paths.OUTPUT_ROOT_ENV} in its environment replaces the whole list, and "
+                    f"the word '{_output_paths.DEFAULT_ROOTS_WORD}' in it keeps the standard folders. "
+                    "Ask them; do not change it yourself."
                 ))
+
+
+def _native_export(p: Dict[str, Any], key: str, export) -> bool:
+    """Let Resolve write the file the caller named in p[key]. Raises OutputPathRefused.
+
+    `export(path)` makes the Resolve call; `path` is not the caller's path but a
+    fresh name that is moved into place (see output_paths.native_export).
+    """
+    from src.utils import output_paths as _output_paths
+
+    return _output_paths.native_export(
+        p[key], export, field=key, overwrite=_coerce_bool(p.get("overwrite"), False))
+
+
+def _confine_planned_file(p: Dict[str, Any], key: str) -> str:
+    """The checked form of p[key], without writing: what a dry run or a background start needs."""
+    from src.utils import output_paths as _output_paths
+
+    return _output_paths.confine_output_path(
+        p[key], field=key, overwrite=_coerce_bool(p.get("overwrite"), False))
+
+
+def _native_preset_export(p: Dict[str, Any], export) -> Dict[str, Any]:
+    """ExportRenderPreset / ExportBurnInPreset: p['path'] is a folder, the file is named after the preset."""
+    from src.utils import output_paths as _output_paths
+
+    folder = _output_paths.confine_output_path(p["path"], field="path", kind="dir")
+    target = os.path.join(folder, f"{_output_paths.confine_file_prefix(p['name'], field='name')}.xml")
+    if not _native_export({**p, "path": target}, "path",
+                          lambda staged: export(p["name"], os.path.dirname(staged))):
+        return {"success": False}
+    return {"success": True, "file": _preset_export_file(folder, p["name"])}
+
+
+def _confine_stills_target(p: Dict[str, Any]) -> Tuple[str, str]:
+    """The checked (folder, file-name prefix) a still export may write. Raises OutputPathRefused."""
+    from src.utils import output_paths as _output_paths
+
+    return (_output_paths.confine_output_path(p["folder_path"], field="folder_path", kind="dir"),
+            _output_paths.confine_file_prefix(p.get("prefix", "still")))
 
 
 #: Prefix of the private per-call directory `gallery_stills(grab_and_export)`
@@ -1805,6 +1852,28 @@ def _guarded_action_name(args, kwargs) -> str:
     if "action" in kwargs:
         return str(kwargs["action"])
     return str(args[0]) if args else "?"
+
+
+#: Every spelling a tool takes for the folder that analysis is read from and written to.
+_ANALYSIS_ROOT_KEYS = ("analysis_root", "analysisRoot", "project_root", "projectRoot")
+
+
+def _check_analysis_root(tool_name: str, params: Optional[Dict[str, Any]]) -> None:
+    """Raise OutputPathRefused when a caller points analysis at a folder it may not use.
+
+    Checked once for every tool: whatever an action does with the folder, it
+    ends up creating databases, reports and plans there.
+    """
+    if tool_name == "setup":  # sets the preference, under the operator-only rule
+        return
+    for key in _ANALYSIS_ROOT_KEYS:
+        value = (params or {}).get(key)
+        if not value:
+            continue
+        approved = _read_media_analysis_preferences().get("preferred_analysis_root")
+        problem = _operator_settings.analysis_root_problem(value, approved=approved)
+        if problem:
+            raise _OutputPathRefused(problem)
 
 
 def _guarded_params(args, kwargs) -> Optional[Dict[str, Any]]:
@@ -2287,11 +2356,14 @@ def _guard_missing_params(fn, tool_name=None):
 
                 t0 = time.perf_counter()
                 try:
+                    _check_analysis_root(tool_name, params)
                     result = fn(*args, **kwargs)
                 except _MissingParam as exc:
                     result = _missing_param_error(exc, action)
                 except _TimelineChanged as exc:
                     result = exc.error
+                except _OutputPathRefused as exc:
+                    result = _output_path_refused(exc)
                 except Exception as exc:
                     duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
                     lifecycle.run_on_error(ctx, exc, duration_ms)
@@ -9279,7 +9351,7 @@ def _timeline_thumbnail_contact_sheet(proj, tl, p: Dict[str, Any]) -> Dict[str, 
     os.makedirs(sheet_dir, exist_ok=True)
     filename = f"{slugify(tl.GetName() or 'timeline')}-{int(time.time())}.png"
     path = os.path.join(sheet_dir, filename)
-    with open(path, "wb") as handle:
+    with _write_atomically(path) as staging, open(staging, "wb") as handle:
         handle.write(png_bytes)
     for sample in sampled:
         sample.pop("thumbnail_rgb", None)
@@ -9299,9 +9371,7 @@ def _timeline_thumbnail_contact_sheet(proj, tl, p: Dict[str, Any]) -> Dict[str, 
             "Treat contact sheets as review evidence, not final visual analysis.",
         ],
     }
-    with open(metadata_path, "w", encoding="utf-8") as handle:
-        json.dump(metadata, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
+    _write_text_atomically(metadata_path, json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")
     return {
         "success": True,
         "path": path,
@@ -9398,15 +9468,31 @@ def _timeline_export_spec(p: Dict[str, Any], resolve_obj=None):
     }
 
 
-def _export_timeline_checked(tl, p: Dict[str, Any]):
+def _timeline_export_to(tl, path: str, spec: Dict[str, Any], *, overwrite: bool) -> bool:
+    """Timeline.Export to a path that is already confined."""
+    def export(target):
+        return tl.Export(target, spec["export_type"], spec["export_subtype"])
+
+    if "AAF" in str(spec["export_type_name"]).upper():
+        # An AAF can come with media files it names by path, and one subtype
+        # works from the AAF already there, so Resolve gets the real path.
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return bool(export(path))
+    from src.utils import output_paths as _output_paths
+
+    return _output_paths.export_through(path, export, overwrite=overwrite)
+
+
+def _export_timeline_checked(tl, p: Dict[str, Any], *, server_path: bool = False):
+    """`server_path` is for a path this server made up; a caller cannot pass it."""
     path = p.get("path")
     if not path:
         return _err("path is required")
     if _coerce_bool(p.get("require_temp_path"), True) and not _render_temp_path_ok(path):
         return _err("path must be under the system temp directory unless require_temp_path=False")
-    folder = os.path.dirname(os.path.abspath(path))
-    if folder:
-        os.makedirs(folder, exist_ok=True)
+    if not server_path:
+        path = _confine_planned_file(p, "path")
+    overwrite = _coerce_bool(p.get("overwrite"), False)
     # Resolve enum constants via get_resolve(), not the module global `resolve`
     # (which can be None and silently degrade the EXPORT_* args to strings — the
     # same failure class as issue #70).
@@ -9435,7 +9521,7 @@ def _export_timeline_checked(tl, p: Dict[str, Any]):
         return _ok(path=path, would_export=True, spec={k: v for k, v in spec.items() if k != "export_type"})
 
     def _work():
-        success = bool(tl.Export(path, spec["export_type"], spec["export_subtype"]))
+        success = _timeline_export_to(tl, path, spec, overwrite=overwrite)
         files = []
         primary_file = path
         if success and os.path.isdir(path):
@@ -10504,15 +10590,21 @@ def _compare_timelines(proj, tl, p: Dict[str, Any]):
 
 
 def _probe_interchange_roundtrip(proj, mp, tl, p: Dict[str, Any]):
-    output_dir = p.get("output_dir") or tempfile.mkdtemp(prefix="mcp_conform_roundtrip_")
-    if _coerce_bool(p.get("require_temp_path"), True) and not _render_temp_path_ok(output_dir):
-        return _err("output_dir must be under the system temp directory unless require_temp_path=False")
-    os.makedirs(output_dir, exist_ok=True)
+    from src.utils import output_paths as _output_paths
+
     spec = _timeline_export_spec(p, resolve)
-    base_name = p.get("name") or f"roundtrip_{str(spec['requested']).lower()}"
-    path = p.get("path") or os.path.join(output_dir, base_name + spec["extension"])
+    file_name = _output_paths.confine_file_prefix(
+        (p.get("name") or f"roundtrip_{str(spec['requested']).lower()}") + spec["extension"], field="name")
+    output_dir = p.get("output_dir")
+    if output_dir:
+        if _coerce_bool(p.get("require_temp_path"), True) and not _render_temp_path_ok(output_dir):
+            return _err("output_dir must be under the system temp directory unless require_temp_path=False")
+        output_dir = _output_paths.confine_output_path(output_dir, field="output_dir", kind="dir")
+    server_path = not output_dir and not p.get("path")
+    path = p.get("path") or os.path.join(
+        output_dir or tempfile.mkdtemp(prefix="mcp_conform_roundtrip_"), file_name)
     # background is a top-level option; a sub-step export must run synchronously.
-    export_result = _export_timeline_checked(tl, {**p, "path": path, "require_temp_path": _coerce_bool(p.get("require_temp_path"), True), "background": False, "async_job": False})
+    export_result = _export_timeline_checked(tl, {**p, "path": path, "require_temp_path": _coerce_bool(p.get("require_temp_path"), True), "background": False, "async_job": False}, server_path=server_path)
     if export_result.get("error") or not export_result.get("success"):
         return {"success": False, "stage": "export", "export": export_result}
     import_path = export_result.get("primary_file") or export_result.get("path") or path
@@ -12996,17 +13088,7 @@ def _write_server_preferences(preferences: Dict[str, Any]) -> None:
     # would then persist that empty state over the user's settings.
     path = _server_preferences_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(preferences, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    _write_text_atomically(path, json.dumps(preferences, indent=2, sort_keys=True) + "\n")
 
 
 def _apply_persisted_envelope_mode() -> str:
@@ -13050,17 +13132,7 @@ def _write_media_analysis_preferences(preferences: Dict[str, Any]) -> None:
     _operator_settings.check(_operator_settings.media_preference_violations(
         _read_media_analysis_preferences(), preferences, path=path))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(preferences, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    _write_text_atomically(path, json.dumps(preferences, indent=2, sort_keys=True) + "\n")
 
 
 def _setup_text_key(value: Any) -> str:
@@ -17374,7 +17446,8 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
     proj = pm.CreateProject(scratch)
     if not proj:
         return _err(f"Could not create scratch project {scratch!r}")
-    drp_tmp = os.path.join(tempfile.gettempdir(), f"{scratch}.drp")
+    drp_dir = tempfile.mkdtemp(prefix="mcp_media_template_")
+    drp_tmp = os.path.join(drp_dir, f"{scratch}.drp")
     try:
         mp_obj = proj.GetMediaPool()
         clips = mp_obj.ImportMedia([media_path])
@@ -17446,8 +17519,7 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
             "videoClipElement": vclip_m.group(0) if vclip_m else None,
             "audioClipElement": aclip_m.group(0) if aclip_m else None,
         }
-        with open(cache_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
+        _write_text_atomically(cache_path, json.dumps(payload))
         return _ok(
             cache_path=cache_path,
             media_ref=media_ref,
@@ -17460,10 +17532,7 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
             ),
         )
     finally:
-        try:
-            os.unlink(drp_tmp)
-        except OSError:
-            pass
+        shutil.rmtree(drp_dir, ignore_errors=True)
         from src.utils.project_cleanup import delete_project_safely
         delete_project_safely(pm, scratch, switch_to=previous)
 
@@ -19111,17 +19180,7 @@ def _write_setup_update_state(state: Dict[str, Any]) -> None:
     can't truncate the file that _setup_update_state then resets to {} (PS2)."""
     path = str(update_state_path(project_dir))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(state, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    _write_text_atomically(path, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def _setup_update_env() -> Dict[str, str]:
@@ -20455,7 +20514,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         (reported on 21.0.4.5: single-arg returns True, not a TypeError) and
         the preset is then named after the file, so pass name when the preset
         should be called something the filename does not say.
-      export_user_preferences_preset(name, path) -> {success}  — Resolve 21.0.4+
+      export_user_preferences_preset(name, path, overwrite?) -> {success}  — Resolve 21.0.4+
       open_control_panel(port?, open_browser?, force_restart?) -> {success, url, pid, port, status}
         — Launches the analysis control panel (src/analysis_dashboard.py) as a background process.
           Idempotent: returns the existing URL if already running. Binds
@@ -21008,7 +21067,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         })
         if err:
             return _err(err)
-        return {"success": bool(r.ExportUserPreferencesPreset(clean["name"], clean["path"]))}
+        return {"success": _native_export(
+            p, "path", lambda staged: r.ExportUserPreferencesPreset(clean["name"], staged))}
     return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state"])
 
 
@@ -22157,7 +22217,7 @@ def layout_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
       save(name) -> {success}
       load(name) -> {success}
       update(name) -> {success}
-      export(name, path) -> {success}
+      export(name, path, overwrite?) -> {success}
       import_preset(path, name?) -> {success}
       delete(name) -> {success}
     """
@@ -22186,7 +22246,7 @@ def layout_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         })
         if err:
             return _err(err)
-        return {"success": bool(r.ExportLayoutPreset(p["name"], p["path"]))}
+        return {"success": _native_export(p, "path", lambda staged: r.ExportLayoutPreset(p["name"], staged))}
     elif action == "import_preset":
         if "name" in p:
             return {"success": bool(r.ImportLayoutPreset(p["path"], p["name"]))}
@@ -22208,9 +22268,9 @@ def render_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
 
     Actions:
       import_render(path) -> {success}
-      export_render(name, path) -> {success, file}
+      export_render(name, path, overwrite?) -> {success, file}
       import_burnin(path) -> {success}
-      export_burnin(name, path) -> {success, file}
+      export_burnin(name, path, overwrite?) -> {success, file}
         Resolve treats an export `path` as a FOLDER: it creates it and writes
         `<name>.xml` inside (a path ending in .xml becomes a folder of that
         name). On success `file` is that .xml, the path to give import_render /
@@ -22228,15 +22288,11 @@ def render_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
     if action == "import_render":
         return {"success": bool(r.ImportRenderPreset(p["path"]))}
     elif action == "export_render":
-        if not r.ExportRenderPreset(p["name"], p["path"]):
-            return {"success": False}
-        return {"success": True, "file": _preset_export_file(p["path"], p["name"])}
+        return _native_preset_export(p, lambda name, folder: r.ExportRenderPreset(name, folder))
     elif action == "import_burnin":
         return {"success": bool(r.ImportBurnInPreset(p["path"]))}
     elif action == "export_burnin":
-        if not r.ExportBurnInPreset(p["name"], p["path"]):
-            return {"success": False}
-        return {"success": True, "file": _preset_export_file(p["path"], p["name"])}
+        return _native_preset_export(p, lambda name, folder: r.ExportBurnInPreset(name, folder))
     elif action == "list_burnin":
         missing = _requires_method(r, "GetBurnInPresetList", "21.0.4")
         if missing:
@@ -22366,11 +22422,6 @@ def _project_path_guard(path: Any, *, field: str = "path", require_temp_path: bo
     if require_temp_path and not _render_temp_path_ok(path):
         return _err(f"{field} must be under the system temp directory unless require_temp_path=False")
     return None
-
-
-def _project_path_parent(path: str) -> str:
-    parent = os.path.dirname(os.path.abspath(path))
-    return parent or os.getcwd()
 
 
 def _project_object_summary(project) -> Optional[Dict[str, Any]]:
@@ -22621,11 +22672,11 @@ def _safe_project_export(pm, p: Dict[str, Any]) -> Dict[str, Any]:
     path_err = _project_path_guard(path, require_temp_path=_coerce_bool(p.get("require_temp_path"), True))
     if path_err:
         return path_err
-    os.makedirs(_project_path_parent(path), exist_ok=True)
     with_stills = _coerce_bool(p.get("with_stills_and_luts"), False)
     if _coerce_bool(p.get("dry_run")):
+        _confine_planned_file(p, "path")
         return _ok(would_export=True, name=name, path=path, with_stills_and_luts=with_stills)
-    return {"success": bool(pm.ExportProject(name, path, with_stills))}
+    return {"success": _native_export(p, "path", lambda staged: pm.ExportProject(name, staged, with_stills))}
 
 
 def _safe_project_import(pm, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22665,7 +22716,7 @@ def _safe_project_archive(pm, p: Dict[str, Any]) -> Dict[str, Any]:
         refused = archive_guard.crash_refusal("project_manager", "safe_project_archive", flags)
         if refused:
             return refused
-    os.makedirs(_project_path_parent(path), exist_ok=True)
+    path = _confine_planned_file(p, "path")
     if _coerce_bool(p.get("dry_run")):
         return _ok(
             would_archive=True,
@@ -22675,6 +22726,8 @@ def _safe_project_archive(pm, p: Dict[str, Any]) -> Dict[str, Any]:
             render_cache=render_cache,
             proxy_media=proxy_media,
         )
+    # Not staged: an archive can hold all of the project's media.
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     native = pm.ArchiveProject(name, path, src_media, render_cache, proxy_media)
     return archive_guard.outcome(native, flags, name=name, path=path)
 
@@ -23358,16 +23411,16 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         the render, waits for the flag to clear, then closes.
       delete(name, close_current?) -> {success}
       import_project(path, name?) -> {success}
-      export_project(name, path, with_stills_and_luts?) -> {success}
-      archive(name, path, src_media?, render_cache?, proxy_media?) -> {success}
+      export_project(name, path, with_stills_and_luts?, overwrite?) -> {success}
+      archive(name, path, src_media?, render_cache?, proxy_media?, overwrite?) -> {success}
       restore(path, name?) -> {success}
       project_capabilities() -> {capabilities}
       probe_project_lifecycle() -> {project_manager, ...}
       probe_project_settings(keys?, try_write?) -> {snapshot, candidate_settings}
       safe_project_create(name, media_location_path?, dry_run?) -> {success}
-      safe_project_export(name, path, with_stills_and_luts?, dry_run?) -> {success}
+      safe_project_export(name, path, with_stills_and_luts?, overwrite?, dry_run?) -> {success}
       safe_project_import(path, name, dry_run?) -> {success}
-      safe_project_archive(name, path, src_media=false, render_cache=false, proxy_media=false, dry_run?) -> {success}
+      safe_project_archive(name, path, src_media=false, render_cache=false, proxy_media=false, overwrite?, dry_run?) -> {success}
       safe_project_restore(path, name, dry_run?) -> {success}
       safe_project_delete(name, close_current?, dry_run?) -> {success}
       safe_set_project_settings(settings, restore?, dry_run?) -> {success}
@@ -23522,7 +23575,9 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         })
         if err:
             return _err(err)
-        return {"success": bool(pm.ExportProject(p["name"], p["path"], _coerce_bool(p.get("with_stills_and_luts"), True)))}
+        with_stills = _coerce_bool(p.get("with_stills_and_luts"), True)
+        return {"success": _native_export(
+            p, "path", lambda staged: pm.ExportProject(p["name"], staged, with_stills))}
     elif action == "archive":
         err, _clean = _validate_params(p, {
             "name": {"type": str, "required": True, "non_empty": True},
@@ -23539,7 +23594,9 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             refused = archive_guard.crash_refusal("project_manager", "archive", flags)
             if refused:
                 return refused
-        native = pm.ArchiveProject(p["name"], p["path"], flags["src_media"],
+        archive_path = _confine_planned_file(p, "path")
+        os.makedirs(os.path.dirname(archive_path), exist_ok=True)
+        native = pm.ArchiveProject(p["name"], archive_path, flags["src_media"],
                                    flags["render_cache"], flags["proxy_media"])
         return archive_guard.outcome(native, flags, name=p["name"], path=p["path"])
     elif action == "restore":
@@ -23742,7 +23799,7 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
       set_preset(name) -> {success}
       refresh_luts() -> {success}
       get_gallery() -> {available}
-      export_frame_as_still(path) -> {success}
+      export_frame_as_still(path, overwrite?) -> {success}
       project_summary(include_clips?, clip_limit?) -> {project, current_page, timeline_count, current_timeline, media_pool}
         Live structural readout — what's in this project right now (no analysis needed).
       load_burnin_preset(name) -> {success}
@@ -23809,7 +23866,7 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
         })
         if err:
             return _err(err)
-        return {"success": bool(proj.ExportCurrentFrameAsStill(clean["path"]))}
+        return {"success": _native_export(p, "path", proj.ExportCurrentFrameAsStill)}
     elif action == "project_summary":
         return _project_summary(
             proj,
@@ -24267,6 +24324,11 @@ _RENDER_COERCED_BOOL_KEYS = ("UseUniqueFilenames",)
 def _validate_render_settings_payload(settings: Dict[str, Any], *, require_temp_target: bool = False):
     if not isinstance(settings, dict) or not settings:
         return None, _err("settings must be a non-empty object")
+    refusal = None
+    try:
+        settings = _confine_render_output(settings)
+    except _OutputPathRefused as exc:
+        refusal = str(exc)  # one of possibly several problems, so reported with the others
     settings, coerce_errors = _render_settings.coerce_bools(settings, _RENDER_COERCED_BOOL_KEYS)
     unknown = sorted(key for key in settings if key not in _RENDER_SETTING_KEYS)
     errors = list(coerce_errors)
@@ -24280,6 +24342,8 @@ def _validate_render_settings_payload(settings: Dict[str, Any], *, require_temp_
             errors.append("TargetDir must be under the system temp directory for this safe operation")
     elif require_temp_target:
         errors.append("TargetDir is required for this safe operation")
+    if refusal:
+        errors.append(refusal)
     for key in ("FormatWidth", "FormatHeight", "MarkIn", "MarkOut", "AudioBitDepth", "AudioSampleRate", "AddFrameHandles"):
         if key in settings and (not isinstance(settings[key], int) or isinstance(settings[key], bool)):
             errors.append(f"{key} must be an integer")
@@ -24388,8 +24452,7 @@ def _prepare_render_job(proj, p: Dict[str, Any]):
             remediation="Pass both, or neither to keep the current format and codec. "
                         "render(action='get_codecs', params={'format': ...}) lists the codecs.",
         )
-    settings = dict(p.get("settings") or {})
-    settings.setdefault("TargetDir", target_dir)
+    settings = _confine_render_output({"TargetDir": target_dir, **(p.get("settings") or {})})
     if p.get("custom_name"):
         settings["CustomName"] = p["custom_name"]
     validation, err = _validate_render_settings_payload(settings, require_temp_target=_coerce_bool(p.get("require_temp_target"), True))
@@ -24858,7 +24921,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       set_mode(mode) -> {success}
       get_resolutions(format, codec) -> {resolutions}
       get_settings() -> {settings}  (alias for set_render_settings with get)
-      set_settings(settings) -> {success, ignored_settings?, warnings?}
+      set_settings(settings) -> {success, ignored_settings?, warnings?}  — a TargetDir must be inside an output folder; only the operator can approve another, such as an external drive
         Resolve 21.0.4+ settings keys: UseFullExtents (bool),
         AddFrameHandles (int >= 0), DataBurnIn (burn-in preset name,
         "Same as project", or "None"). AddFrameHandles is ignored while
@@ -25250,6 +25313,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         if target_refusal:
             message = target_refusal.pop("message")
             return _err(message, **target_refusal)
+        settings = _confine_render_output(settings)
         result = {"success": bool(proj.SetRenderSettings(settings))}
         if ignored_settings:
             result["ignored_settings"] = ignored_settings
@@ -25281,6 +25345,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         qe_params, ignored_params = _filter_to_keys(
             p.get("params", {}), {"TargetDir", "CustomName", "VideoQuality", "EnableUpload"}
         )
+        qe_params = _confine_render_output(qe_params)
         if _coerce_bool(qe_params.get("EnableUpload")):
             gate = _quick_export_upload_gate("render.quick_export", p, preset=p["preset"],
                                              target_dir=qe_params.get("TargetDir"))
@@ -25480,7 +25545,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         UNSAFE. No dry_run. Prefer safe_relink.
       unlink(clip_ids) -> {success}
         UNSAFE. No dry_run. Prefer safe_unlink.
-      export_metadata(path, clip_ids?) -> {success}
+      export_metadata(path, clip_ids?, overwrite?) -> {success}
         — clip_ids omitted exports every clip; an empty clip_ids is INVALID_CLIP_IDS.
       get_unique_id() -> {id}
       create_stereo_clip(left_id, right_id) -> {success, name}
@@ -25897,16 +25962,15 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         before = [_clip_identity(c) for c in clips]
         return _with_media_identity({"success": bool(mp.UnlinkClips(clips))}, before, clips)
     elif action == "export_metadata":
-        path = p["path"]
         if p.get("clip_ids") is None:
-            return {"success": bool(mp.ExportMetadata(path))}
+            return {"success": _native_export(p, "path", mp.ExportMetadata)}
         # Passing clip_ids at all asks for exactly those clips. An empty or
         # all-missing list must not reach ExportMetadata(path, []), whose
         # behaviour on an empty list is unmeasured and may be "export everything".
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="exported")
         if clips_err:
             return clips_err
-        return {"success": bool(mp.ExportMetadata(path, clips))}
+        return {"success": _native_export(p, "path", lambda staged: mp.ExportMetadata(staged, clips))}
     elif action == "get_unique_id":
         return {"id": mp.GetUniqueId()}
     elif action == "create_stereo_clip":
@@ -26023,7 +26087,7 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       get_subfolders(path?) -> {subfolders}
       is_stale(path?) -> {stale}
       get_unique_id(path?) -> {id}
-      export(path?, export_path) -> {success}
+      export(path?, export_path, overwrite?) -> {success}
       transcribe_audio(path?, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status), done when Resolve itself reports the job finished (21.2+)
       clear_transcription(path?) -> {success}
       perform_audio_classification(path?) -> {success}  — Resolve 21+
@@ -26054,7 +26118,7 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
     elif action == "get_unique_id":
         return {"id": f.GetUniqueId()}
     elif action == "export":
-        return {"success": bool(f.Export(p["export_path"]))}
+        return {"success": _native_export(p, "export_path", f.Export)}
     elif action == "transcribe_audio":
         usd = _first_param(p, "use_speaker_detection", "useSpeakerDetection")
         args = () if usd is None else (bool(usd),)
@@ -27172,7 +27236,8 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
             try:
                 mix_target = _output_paths.confine_optional_output_path(
                     p.get("output_path") or p.get("outputPath"), field="output_path",
-                    overwrite=_coerce_bool(p.get("overwrite"), False))
+                    overwrite=_coerce_bool(p.get("overwrite"), False),
+                    inputs=[*dialogue, *(kwargs.get("music") or ()), *(kwargs.get("sfx") or ())])
             except _output_paths.OutputPathRefused as exc:
                 return _output_path_refused(exc)
             if not mix_target:
@@ -30227,7 +30292,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       create_fusion_clip(clip_ids) -> {success}
       import_into_timeline(path, options?) -> {success}
         UNSAFE. No path sandboxing. Prefer import_timeline_checked.
-      export(path, type, subtype?, background?) -> {success | job_id}  — type: AAF, EDL, FCPXML, etc.
+      export(path, type, subtype?, overwrite?, background?) -> {success | job_id}  — type: AAF, EDL, FCPXML, etc.
         UNSAFE. No path sandboxing. Prefer export_timeline_checked.
       get_setting(name?) -> {settings}
       set_setting(name, value) -> {success, known_limitation?}
@@ -30288,7 +30353,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         (unit-mixed) only when those readers or the rate are unavailable.
       detect_gaps_overlaps(track_types?, min_gap?) -> {gaps, overlaps}
       source_range_report(handles?, merge?) -> {ranges, occurrences}
-      export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, background?) -> {success, path, size | job_id}
+      export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, overwrite?, background?) -> {success, path, size | job_id}
       import_timeline_checked(path, options?, timeline_name?, import_source_clips?, sanitize_media?, require_temp_path?, dry_run?, background?) -> {success, name, id, media, sanitize?, warning? | job_id}
         Imports an FCP7 xmeml / FCPXML / AAF timeline. AAF (.aaf) is read natively by
         Resolve — the XML sanitize pass is SKIPPED for it (media relinks via the media
@@ -30781,11 +30846,13 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         # Timeline.Export needs resolved resolve.EXPORT_* enum *values*, which a
         # JSON/MCP caller cannot pass — handing it a string silently fails. Resolve
         # friendly type/subtype names (or EXPORT_* constant names) the same way
-        # export_timeline_checked does. This raw action keeps no path sandbox.
+        # export_timeline_checked does.
         spec = _timeline_export_spec(p, get_resolve())
+        export_path = _confine_planned_file(p, "path")
+        overwrite = _coerce_bool(p.get("overwrite"), False)
 
         def _work():
-            success = bool(tl.Export(p["path"], spec["export_type"], spec["export_subtype"]))
+            success = _timeline_export_to(tl, export_path, spec, overwrite=overwrite)
             return {
                 "success": success,
                 "export_type": spec["export_type_name"],
@@ -32159,7 +32226,7 @@ def timeline_item_fusion(action: str, params: Optional[Dict[str, Any]] = None) -
       get_comp_names(...) -> {names}
       get_comp_by_name(name, ...) -> {available}
       get_comp_by_index(index, ...) -> {available}
-      export_comp(path, index, ...) -> {success}
+      export_comp(path, index, overwrite?, ...) -> {success}
       import_comp(path, ...) -> {success}  — the file must be plain data: no Lua
         calls, text in script keys, Saver/uSaver/RunCommand/ExporterFBX tools,
         or expressions outside fusion_comp's expression language
@@ -32195,7 +32262,7 @@ def timeline_item_fusion(action: str, params: Optional[Dict[str, Any]] = None) -
         comp = item.GetFusionCompByIndex(p["index"])
         return {"available": comp is not None}
     elif action == "export_comp":
-        return {"success": bool(item.ExportFusionComp(p["path"], p["index"]))}
+        return {"success": _native_export(p, "path", lambda staged: item.ExportFusionComp(staged, p["index"]))}
     elif action == "import_comp":
         refusal = _fusion_policy.settings_file_refusal(p["path"])
         if refusal:
@@ -32778,9 +32845,7 @@ def _safe_export_lut(item, p: Dict[str, Any]):
         return _err("path is required")
     if _coerce_bool(p.get("require_temp_path"), True) and not _grade_temp_path_ok(path):
         return _err("path must be under the system temp directory unless require_temp_path=False")
-    folder = os.path.dirname(os.path.abspath(path))
-    if folder:
-        os.makedirs(folder, exist_ok=True)
+    path = _confine_planned_file(p, "path")
     resolve_obj = get_resolve()
     export_type, type_err = _resolve_lut_export_type(p.get("type", "33ptcube"), resolve_obj)
     if type_err:
@@ -32788,7 +32853,7 @@ def _safe_export_lut(item, p: Dict[str, Any]):
     if _coerce_bool(p.get("dry_run")):
         return _ok(path=path, type=export_type, would_export=True)
     before_exists = os.path.exists(path)
-    success = bool(item.ExportLUT(export_type, path))
+    success = _native_export(p, "path", lambda staged: item.ExportLUT(export_type, staged))
     return {
         "success": success,
         "path": path,
@@ -32981,10 +33046,11 @@ def _temp_path_resolved_ok(path: Any) -> bool:
     return _render_temp_path_ok(path)
 
 
-def _trace_report_path_problem(report_path: Any) -> Optional[str]:
+def _trace_report_path_problem(p: Dict[str, Any]) -> Optional[str]:
     """A caller report_path is written on dry runs and before any confirm token,
     so it is always confined to the system temp directory, whatever
     require_temp_path says (GHSA-c3m4-m58c-4pc7)."""
+    report_path = p.get("report_path")
     if not isinstance(report_path, str) or not report_path.strip():
         return "report_path must be a non-empty string"
     if not report_path.lower().endswith(".json"):
@@ -32993,18 +33059,27 @@ def _trace_report_path_problem(report_path: Any) -> Optional[str]:
         return "report_path must not be a symlink"
     if not _temp_path_resolved_ok(report_path):
         return "report_path must be under the system temp directory"
+    plan_path = p.get("plan_path")
+    if isinstance(plan_path, str) and _same_file(plan_path, report_path):
+        return "report_path must not be the plan itself"
+    if os.path.lexists(report_path) and not _coerce_bool(p.get("overwrite"), False):
+        return "report_path already exists (pass overwrite=true to replace it)"
     return None
 
 
 def _trace_report_path(p: Dict[str, Any], kind: str) -> Optional[str]:
     report_path = p.get("report_path")
     if report_path:
-        return None if _trace_report_path_problem(report_path) else os.path.abspath(report_path)
+        # Checked before anything was read or applied; the temp rule holds again at the write.
+        if os.path.islink(report_path) or not _temp_path_resolved_ok(report_path):
+            return None
+        return os.path.abspath(report_path)
     plan_path = p.get("plan_path")
     base = os.path.dirname(os.path.abspath(plan_path)) if plan_path else tempfile.gettempdir()
     # The default sits next to the plan only when the plan is in the temp dir.
-    if not _temp_path_resolved_ok(base):
-        base = tempfile.gettempdir()
+    if not plan_path or not _temp_path_resolved_ok(base) or os.path.samefile(base, tempfile.gettempdir()):
+        # A fixed name straight in the shared temp folder is anyone's to take first.
+        base = tempfile.mkdtemp(prefix="resolve-trace-")
     return os.path.join(base, f"{kind}-report.json")
 
 
@@ -33017,9 +33092,9 @@ def _trace_report(p: Dict[str, Any], plan: Dict[str, Any], kind: str, payload: D
     if not report_path:
         return None
     try:
-        with open(report_path, "w", encoding="utf-8") as fh:
-            json.dump({"kind": f"color_trace.{kind}", "written_at": _time.time(),
-                       "plan_source": plan.get("source"), **payload}, fh, indent=1, default=str)
+        _write_text_atomically(report_path, json.dumps(
+            {"kind": f"color_trace.{kind}", "written_at": _time.time(),
+             "plan_source": plan.get("source"), **payload}, indent=1, default=str))
         return report_path
     except Exception as exc:
         logger.warning("apply_trace_plan: could not write %s report: %s", kind, exc)
@@ -33046,7 +33121,7 @@ def _trace_active_version_name(item: Any) -> Optional[str]:
 
 def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
     if p.get("report_path"):
-        problem = _trace_report_path_problem(p.get("report_path"))
+        problem = _trace_report_path_problem(p)
         if problem:
             return _err(f"{problem}.", code="REPORT_PATH_NOT_ALLOWED", category="invalid_input",
                         remediation="Pass a .json path under the system temp directory, or omit "
@@ -34198,7 +34273,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
       safe_apply_drx(path, source?, grade_mode?, require_temp_path?) -> {success, path, source, changed_graphs, graphs, verification, warning?}
         REPLACES the target graph. Captures a version snapshot first; require_temp_path defaults True.
         # example: action_help(name='<action_name>')
-      apply_trace_plan(plan_path|plan, dry_run?, min_confidence?=0.8, start_tolerance?=0, grade_mode?=0, version_name?, require_temp_path?=True, allow_timeline_mismatch?, max_rows?=40, verbose?, report_path?, confirm_token?) -> {success, applied, failed, skipped, attention, summary, report_path}
+      apply_trace_plan(plan_path|plan, dry_run?, min_confidence?=0.8, start_tolerance?=0, grade_mode?=0, version_name?, require_temp_path?=True, allow_timeline_mismatch?, max_rows?=40, verbose?, report_path?, overwrite?, confirm_token?) -> {success, applied, failed, skipped, attention, summary, report_path}
         The live half of the advanced server's color_trace (a ColorTrace that matches on media
         identity, cross-project, from the project DB). Resolves each plan entry to a clip on the
         CURRENT timeline by (name, record start, duration), then ApplyGradeFromDRX per clip —
@@ -34217,7 +34292,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
         UNSAFE. No validation; no dry_run. Prefer safe_set_cdl.
       copy_grades(target_ids, confirm_token?, ...) -> {success}
         UNSAFE. Replaces target grades and is confirm-token gated. Prefer safe_copy_grade.
-      export_lut(type, path, ...) -> {success}
+      export_lut(type, path, overwrite?, ...) -> {success}
         UNSAFE. No path sandboxing. Prefer safe_export_lut.
       reset_all_node_colors(...) -> {success}
         DESTRUCTIVE. Erases per-node color labels on the item's graph.
@@ -34352,7 +34427,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
     elif action == "remove_from_color_group":
         return {"success": bool(item.RemoveFromColorGroup())}
     elif action == "export_lut":
-        return {"success": bool(item.ExportLUT(p["type"], p["path"]))}
+        return {"success": _native_export(p, "path", lambda staged: item.ExportLUT(p["type"], staged))}
     elif action == "get_color_cache":
         return {"enabled": item.GetIsColorOutputCacheEnabled()}
     elif action == "set_color_cache":
@@ -34555,7 +34630,7 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
       get_label(still_index, album_index?) -> {label}
       set_label(still_index, label, album_index?) -> {success}
       import_stills(paths, album_index?) -> {success}
-      export_stills(folder_path, prefix?, format?, album_index?) -> {success}
+      export_stills(folder_path, prefix?, format?, album_index?) -> {success, files}
       grab_and_export(folder_path, prefix?, format?, album_index?, delete_after?, cleanup?, allow_during_playback?) -> {files}
         — refuses with PLAYBACK_ACTIVE while playback runs.
       delete_stills(still_indices, album_index?) -> {success}
@@ -34625,13 +34700,18 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         stills = album.GetStills() or []
         if not stills:
             return _err("No stills to export")
-        return {"success": bool(album.ExportStills(stills, p["folder_path"], p.get("prefix", "still"), p.get("format", "dpx")))}
+        folder_path, prefix = _confine_stills_target(p)
+        from src.utils import output_paths as _output_paths
+
+        files = _output_paths.export_into_folder(
+            folder_path, lambda staging: album.ExportStills(stills, staging, prefix, p.get("format", "dpx")))
+        return {"success": bool(files), "files": files}
     elif action == "grab_and_export":
         import time, os, shutil, uuid
         folder_path = p.get("folder_path")
         if not folder_path:
             return _err("folder_path is required")
-        prefix = p.get("prefix", "still")
+        folder_path, prefix = _confine_stills_target(p)
         fmt = p.get("format", "dpx")
         delete_after = _coerce_bool(p.get("delete_after"), True)
         cleanup = _coerce_bool(p.get("cleanup"), True)
@@ -35055,6 +35135,17 @@ def _fusion_group_advisory(include: bool) -> Dict[str, Any]:
     }
 
 
+def _save_fusion_group(group, path: str, *, overwrite: bool = False) -> bool:
+    """SaveSettings to a confined path. Its return is not reliable; a new file there is."""
+    from src.utils import output_paths as _output_paths
+
+    def save(staged):
+        group.SaveSettings(staged)
+        return True
+
+    return _output_paths.export_through(path, save, overwrite=overwrite)
+
+
 def _fusion_group_settings_export(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     group_name = p.get("group_name")
     if not group_name:
@@ -35065,12 +35156,12 @@ def _fusion_group_settings_export(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     group = _find_fusion_group(comp, str(group_name))
     if not group:
         return _err(f"GroupOperator {group_name!r} not found in comp")
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    path = _confine_planned_file({**p, "path": path}, "path")
     try:
-        group.SaveSettings(path)
+        saved = _save_fusion_group(group, path, overwrite=_coerce_bool(p.get("overwrite"), False))
     except Exception as exc:
         return _err(f"SaveSettings failed: {exc}")
-    if not os.path.isfile(path):
+    if not saved:
         return _err(f"SaveSettings did not create file at {path!r}")
     try:
         parsed = parse_setting_file(path, group_name=str(group_name))
@@ -35103,18 +35194,15 @@ def _fusion_group_settings_splice_inputs(p: Dict[str, Any]) -> Dict[str, Any]:
         return tpl_err
     if not os.path.isfile(template_path):
         return _err(f"template_path not found: {template_path}")
-    dest_path = p.get("dest_path")
-    if dest_path:
-        from src.utils import output_paths as _output_paths
+    from src.utils import output_paths as _output_paths
 
-        try:
-            dest_path = _output_paths.confine_output_path(
-                str(dest_path), field="dest_path", overwrite=_coerce_bool(p.get("overwrite"), False))
-        except _output_paths.OutputPathRefused as exc:
-            return _output_path_refused(exc)
-    else:
-        root, ext = os.path.splitext(source_path)
-        dest_path = f"{root}.patched{ext or '.setting'}"
+    root, ext = os.path.splitext(source_path)
+    try:
+        dest_path = _output_paths.confine_output_path(
+            str(p.get("dest_path") or f"{root}.patched{ext or '.setting'}"), field="dest_path",
+            overwrite=_coerce_bool(p.get("overwrite"), False), inputs=(source_path, template_path))
+    except _output_paths.OutputPathRefused as exc:
+        return _output_path_refused(exc)
     try:
         summary = splice_inputs_block(
             source_path,
@@ -35177,21 +35265,27 @@ def _fusion_group_settings_load(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     group = _find_fusion_group(comp, str(group_name))
     if not group:
         return _err(f"GroupOperator {group_name!r} not found in comp")
+    from src.utils import output_paths as _output_paths
+
     backup_path = p.get("backup_path")
     if backup_path:
-        backup_path = os.path.abspath(str(backup_path))
+        backup_path = _output_paths.confine_output_path(os.path.abspath(str(backup_path)), field="backup_path")
     else:
         backup_path = default_backup_path(settings_path)
+        try:
+            backup_path = _output_paths.confine_output_path(backup_path)
+        except _OutputPathRefused:
+            # Settings often sit in Fusion's own folders, where tools do not write.
+            backup_path = os.path.join(_output_paths.server_output_dir(), os.path.basename(backup_path))
     try:
-        os.makedirs(os.path.dirname(backup_path) or ".", exist_ok=True)
-        group.SaveSettings(backup_path)
+        saved = _save_fusion_group(group, backup_path)
     except Exception as exc:
         return _err(f"backup SaveSettings failed: {exc}")
     # SaveSettings reports through the Lua bridge and its return is not
     # reliable, but the file it was asked to write is. This backup is the only
     # way back from the LoadSettings below, so loading without it would be an
     # irreversible replacement of the group's graph presented as a reversible one.
-    if not os.path.isfile(backup_path):
+    if not saved:
         return _err(
             f"backup SaveSettings did not create a file at {backup_path!r}",
             code="FUSION_BACKUP_NOT_WRITTEN", category="api_error", retryable=False,
@@ -36265,7 +36359,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       end_undo(keep?) -> {success}
       bulk_set_inputs(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, value
       bulk_set_expressions(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, expression
-      group_settings_export(group_name, path, include_advisory?) -> {path, published_inputs, input_count}
+      group_settings_export(group_name, path, overwrite?, include_advisory?) -> {path, published_inputs, input_count}
       group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?) -> {dest_path, summary}
         Replace a source .setting's `Inputs = ordered() { ... }` block with the matching block from template_path.
         Both files are read; neither GroupOperator is loaded into Resolve. Inner tools and outer structure are preserved.
@@ -37075,8 +37169,7 @@ def fuse_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         if gate:
             return gate
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(source)
+            _write_text_atomically(path, source)
         except OSError as e:
             return _err(f"Failed to write Fuse: {e}")
         return _ok(path=path,
@@ -37194,7 +37287,7 @@ def _resolve_dctl_subdir(subdir: Optional[str]) -> Optional[str]:
     if not parts:
         return None
     for p in parts:
-        if p in (".", "..") or "/" in p or "\\" in p:
+        if p in (".", "..") or ":" in p:  # "C:" would leave the folder on Windows
             raise ValueError(f"Unsafe subdir segment: '{p}'")
         if p.startswith("."):
             raise ValueError(f"Hidden subdir not allowed: '{p}'")
@@ -37474,8 +37567,7 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
         if gate:
             return gate
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(source)
+            _write_text_atomically(path, source)
         except OSError as e:
             return _err(f"Failed to write DCTL: {e}")
         if cat == "lut":
@@ -37555,7 +37647,11 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
         missing = _requires_method(r, "EncryptDCTL", "21.1")
         if missing:
             return missing
-        return encrypt_dctl(r, p.get("input_path"), p.get("output_path"), p.get("expiry"), _resolve_safe_dir)
+        from src.utils import output_paths as _output_paths
+
+        return encrypt_dctl(r, p.get("input_path"),
+                            _output_paths.confine_output_path(p.get("output_path"), field="output_path"),
+                            p.get("expiry"), _resolve_safe_dir)
 
     if action == "validate":
         source = p.get("source")
@@ -37833,8 +37929,7 @@ def _script_install_source(name: str, source: str, category: str, language: str,
     if os.path.exists(path) and not overwrite:
         return _err(f"Script '{name}{_SCRIPT_LANG_EXT[language]}' already exists at {path}. Pass overwrite=true to replace it.")
     try:
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(source)
+        _write_text_atomically(path, source)
     except OSError as exc:
         return _err(f"Failed to write script: {exc}")
     return _ok(
@@ -38348,8 +38443,7 @@ def script_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         if gate:
             return gate
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(source)
+            _write_text_atomically(path, source)
         except OSError as e:
             return _err(f"Failed to write script: {e}")
         return _ok(path=path, category=category, language=language,

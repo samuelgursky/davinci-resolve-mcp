@@ -14,6 +14,7 @@ const os = require('os');
 const { parseSilenceStarts } = require('./split');
 
 const ff = require('../ffmpeg-filter.js');
+const { writeThrough } = require('../atomic-write.js');
 const { ffmpegInput, ffprobeInput } = require('../local-media.js');
 
 const execFileAsync = promisify(execFile);
@@ -160,11 +161,11 @@ async function trim(inputPath, outputPath, options = {}) {
     args.push('-af', ff.chain(filters));
   }
 
-  args.push('-c:a', 'pcm_s24le', outputPath);
+  args.push('-c:a', 'pcm_s24le');
 
   onProgress(50);
 
-  await execFileAsync(ffmpegPath, args, { timeout: 300000, maxBuffer: 10 * 1024 * 1024 });
+  await writeThrough(outputPath, (staging) => execFileAsync(ffmpegPath, [...args, staging], { timeout: 300000, maxBuffer: 10 * 1024 * 1024 }));
 
   onProgress(90);
 

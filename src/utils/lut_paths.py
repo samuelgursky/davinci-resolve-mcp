@@ -15,6 +15,7 @@ import platform
 import shutil
 from typing import List, Optional, Tuple
 
+from src.utils.output_paths import same_file, write_atomically
 from src.utils.platform import get_resolve_plugin_paths
 
 # Subfolder under the master LUT root where relocated LUTs are staged. SetLUT
@@ -89,10 +90,11 @@ def ensure_lut_in_master(lut_path: str) -> Optional[str]:
         return None
     dst_dir = os.path.join(master, MASTER_LUT_RELOCATE_SUBDIR)
     dst = os.path.join(dst_dir, base)
-    if os.path.abspath(src) != os.path.abspath(dst):
+    if not same_file(src, dst):
         try:
             os.makedirs(dst_dir, exist_ok=True)
-            shutil.copy2(src, dst)
+            with write_atomically(dst) as staging:
+                shutil.copy2(src, staging)
         except Exception:
             return None
     return f"{MASTER_LUT_RELOCATE_SUBDIR}/{base}"

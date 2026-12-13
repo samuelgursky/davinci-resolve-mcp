@@ -44,10 +44,9 @@ from src.utils.cloud_operations import (
     load_cloud_project,
     restore_cloud_project,
 )
+from src.utils import output_paths as _output_paths
 from src.utils.layout_presets import (
     delete_layout_preset,
-    export_layout_preset,
-    import_layout_preset,
     list_layout_presets,
 )
 from src.utils.object_inspection import inspect_object, print_object_help
@@ -402,6 +401,30 @@ def _resolve_safe_dir(path):
     if _is_sandbox:
         return os.path.join(os.path.expanduser("~"), "Documents", "resolve-stills")
     return path
+
+def native_export(value, export, *, field, overwrite=False):
+    """(did Resolve write the caller-named file, error dict or None). See utils/output_paths."""
+    try:
+        return _output_paths.native_export(value, export, field=field, overwrite=overwrite), None
+    except _output_paths.OutputPathRefused as exc:
+        return False, {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
+
+
+def confined_output(value, *, field, kind="file", overwrite=False):
+    """(checked path, error dict or None) for a file or folder the caller named."""
+    try:
+        return _output_paths.confine_output_path(value, field=field, kind=kind, overwrite=overwrite), None
+    except _output_paths.OutputPathRefused as exc:
+        return None, {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
+
+
+def confined_file_name(value, *, field):
+    """(the name, error dict or None) for a caller-named file name that must not be a path."""
+    try:
+        return _output_paths.confine_file_prefix(value, field=field), None
+    except _output_paths.OutputPathRefused as exc:
+        return None, {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
+
 
 def _is_resolve_handle_live(candidate) -> bool:
     """Return True when a cached Resolve handle still answers root API calls."""

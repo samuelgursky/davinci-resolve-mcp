@@ -29,6 +29,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils import analysis_memory, embeddings, timeline_brain_db
+from src.utils.output_paths import write_json_atomically
 from src.utils.saved_paths import CONTENT_NOTICE, SavedFrames
 
 RELATIONSHIP_VISION_SOURCE = "vision_relationship_v1"
@@ -90,10 +91,7 @@ def _state_path(project_root: str) -> str:
 def _write_state(project_root: str, token: str, candidates: List[Dict[str, Any]]) -> None:
     analysis_memory.ensure_memory_structure(project_root)
     path = _state_path(project_root)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump({"vision_token": token, "candidates": candidates, "written_at": _now()}, handle, indent=2)
-    os.replace(tmp, path)
+    write_json_atomically(path, {"vision_token": token, "candidates": candidates, "written_at": _now()}, indent=2)
 
 
 def _read_state(project_root: str) -> Optional[Dict[str, Any]]:

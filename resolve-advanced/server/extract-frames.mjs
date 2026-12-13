@@ -24,6 +24,7 @@ import { fileInside, isSafeFileComponent } from './safe-path.mjs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const { sameFile, writeThrough } = require('../vendor/atomic-write.js');
 const { selectFrame } = require('../vendor/ffmpeg-filter.js');
 const { ffmpegInput, ffprobeInput } = require('../vendor/local-media.js');
 
@@ -189,14 +190,18 @@ export async function extractFrames(clips, opts = {}) {
       skipped.push({ id: c.id, reason: 'id is not a safe file name: use letters, digits, spaces, ".", "_" or "-" only' });
       continue;
     }
-    // ffmpeg -y writes through a link, so one left here would redirect the PNG.
-    if (fs.lstatSync(outPng, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    const there = fs.lstatSync(outPng, { throwIfNoEntry: false });
+    if (there?.isSymbolicLink()) {
       skipped.push({ id: c.id, reason: `output ${outPng} is a symbolic link` });
       continue;
     }
+    if (there && (opts.overwrite === false || sameFile(outPng, src))) {
+      skipped.push({ id: c.id, reason: sameFile(outPng, src) ? `output ${outPng} is the source itself` : `output ${outPng} already exists (pass overwrite: true to replace it)` });
+      continue;
+    }
     try {
-      const args = ['-nostdin', '-v', 'error', ...ffmpegInput(src, 'source'), '-vf', selectFrame(frameIdx), '-vframes', '1', '-y', outPng];
-      await runFfmpegToFile(args, ffmpeg);
+      const args = ['-nostdin', '-v', 'error', ...ffmpegInput(src, 'source'), '-vf', selectFrame(frameIdx), '-vframes', '1', '-y'];
+      await writeThrough(outPng, (staging) => runFfmpegToFile([...args, staging], ffmpeg));
     } catch (e) {
       skipped.push({ id: c.id, reason: `extract failed: ${e.message}` });
       continue;

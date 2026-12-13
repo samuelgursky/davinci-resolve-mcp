@@ -16,6 +16,7 @@
 
 const fs = require('node:fs/promises');
 const { openArchive, readFileBounded } = require('../bounded-read');
+const { writeFileAtomic } = require('../atomic-write.js');
 
 /** Find all SeqContainer*.xml entries regardless of folder name. */
 function listSeqContainerEntries(zip) {
@@ -219,14 +220,7 @@ async function injectGrades(drpPath, grades, opts = {}) {
   });
 
   const outputPath = opts.outputPath || drpPath;
-  if (opts.outputPath && opts.outputPath !== drpPath) {
-    await fs.writeFile(outputPath, outBuf);
-  } else {
-    // Atomic in-place overwrite.
-    const tmp = `${drpPath}.injecting`;
-    await fs.writeFile(tmp, outBuf);
-    await fs.rename(tmp, drpPath);
-  }
+  await writeFileAtomic(outputPath, outBuf);
 
   return { bytes: outBuf.length, clipsInjected, misses };
 }
