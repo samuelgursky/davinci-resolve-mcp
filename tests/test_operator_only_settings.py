@@ -147,7 +147,8 @@ class RefusalNamesTheEditTest(_Sandbox):
         result = server.setup("set_defaults", {"safe_mode": False})
         self.assertOperatorOnly(result)
         remediation = result["error"]["remediation"]
-        self.assertIn(self.prefs, remediation)
+        # The refusal names the resolved path; a Windows temp dir can be a short (8.3) name.
+        self.assertIn(os.path.realpath(self.prefs), remediation)
         self.assertIn('{"destructive": {"safe_mode": false}}', remediation)
 
 
