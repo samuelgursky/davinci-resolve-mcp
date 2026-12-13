@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v6.2.2 — the control panel opens from chat, and never ends a program it did not start
+
+### Fixes
+
+- **Opening the control panel from chat failed with "did not start accepting connections within 4s".** The panel waited for Resolve, and the call that opened it was holding Resolve's lock. The panel now starts first and shows "Loading project details…" until the project is read.
+- **`force_restart` ended whatever program was using the port.** The panel now ends a process only if its process number, start time, command line, port and token fingerprint all match what it recorded at launch. Any other program is left running, and the error suggests a free port.
+- **The same check now covers `close_control_panel` and the panel's button for stopping the network server.** Both could have ended an unrelated program that reused an old process number.
+
+### Upgrading
+
+- A control panel left open by an earlier version has no such record, so it cannot be replaced automatically. Close it yourself once, or open the new one on the suggested port. The same goes for a network server started by an earlier version.
+
+### Validation
+
+- New `tests/test_control_panel_launch_and_restart.py`. It uses only programs the test starts. Before the fix, the panel could not open while the lock was held, and an unrelated program on the port was ended.
+- A guard test fails if new code ends a process without this check.
+- The Windows code is tested with stand-ins only, not on Windows.
+
 ## What's New in v6.2.1 — Fusion and Whisper inputs take values, not code
 
 This server never runs code supplied by a caller. These inputs could still carry some into Fusion or Whisper.
