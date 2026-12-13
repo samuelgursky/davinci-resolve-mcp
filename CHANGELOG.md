@@ -2,6 +2,25 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v6.0.0 — one server to start, with every safety check on
+
+**Breaking change.** `src/resolve_mcp_server.py` no longer starts a server. If your MCP config names that file, change it to `src/server.py --full`, or run `install.py` again. The old file now exits with a message that shows the exact command. The 390 granular tools are the same.
+
+### Fixes
+
+- **The separate granular server ignored your safety settings.** Started on its own, it ran without safe mode, your audit log setting and timeline locks. `src/server.py --full` has all three.
+- **A preferences file that cannot be read turned safe mode off.** It now turns safe mode on, and each refusal says why. A missing file still means the default settings.
+- **More granular tools go through the safety checks:** `graph_apply_grade_from_drx`, `graph_apply_arri_cdl_lut`, `timeline_create_compound_clip`, `timeline_create_fusion_clip`, `timeline_convert_to_stereo`, `ti_update_sidecar`, `remove_lut_file` and `link_proxy_media`. With safe mode on, the high-risk ones are refused unless the call passes `allow_risky_operation=true`.
+- **Timeline locks** now cover deleting timelines by id and the Resolve 21.1 timeline tools.
+- **The control panel's "install to client" and "start networked server" buttons** pointed at the old file. They now use `src/server.py`.
+- The server and the command line refuse to start if a safety check failed to load.
+
+### Validation
+
+- New `tests/test_safety_entry_points.py` starts `src/server.py --full` as a separate process with safe mode on and checks that a grade overwrite is refused and logged. 19 of its first 20 tests failed before the fix.
+- A guard test fails if a granular tool lacks the safety check that its main-server twin has.
+- Not tested in a live Resolve, or on Windows.
+
 ## What's New in v5.15.0 — bulk Start TC and metadata, and AI jobs that end when Resolve ends
 
 ### New
