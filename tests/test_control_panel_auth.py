@@ -254,14 +254,40 @@ class PanelGateTest(unittest.TestCase):
         self.assertEqual(status, 200)
         cookie = headers.get("Set-Cookie") or headers.get("set-cookie")
         self.assertIsNotNone(cookie)
-        self.assertIn(f"{dash.PANEL_COOKIE_NAME}={self.panel.token}", cookie)
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Strict", cookie)
+        self.assertIn("Path=/api/", cookie)
         # <img> loads carry only the cookie — that must be enough.
-        status, _, payload = self.panel.request(
-            "GET", "/api/boot", headers={"Cookie": f"{dash.PANEL_COOKIE_NAME}={self.panel.token}"})
-        self.assertEqual(status, 200)
-        self.assertEqual(payload["project_name"], "Demo")
+        sent = {"Cookie": cookie.split(";", 1)[0]}
+        with tempfile.TemporaryDirectory() as tmp:
+            frame = os.path.join(tmp, "f.jpg")
+            with open(frame, "wb") as fh:
+                fh.write(b"JPEG")
+            with mock.patch.object(dash, "get_clip_frame_path", return_value=frame):
+                status, _, body = self.panel.request("GET", "/api/clips/c/frames/1", headers=sent)
+        self.assertEqual((status, body), (200, b"JPEG"))
+        # A browser sends a cookie to every port of the host, so another local
+        # server sees this one. It must not be the token, nor work as one.
+        self.assertNotIn(self.panel.token, cookie)
+        value = sent["Cookie"].split("=", 1)[1]
+        for method, path, headers in (
+            ("GET", "/api/boot", sent),
+            ("GET", "/api/mcp/status", sent),
+            ("GET", "/api/clips/c", sent),
+            ("GET", "/api/clips/c/frames/1/../../../../mcp/status", sent),
+            ("POST", "/api/session", {**sent, "Content-Type": "application/json"}),
+            ("POST", "/api/clips/c/frames/1", {**sent, "Content-Type": "application/json"}),
+            ("GET", "/api/boot", {"Authorization": f"Bearer {value}"}),
+        ):
+            with self.subTest(path=path, method=method):
+                status, _, _ = self.panel.request(method, path, headers=headers, body="{}" if method == "POST" else None)
+                self.assertEqual(status, 401)
+
+    def test_the_token_itself_is_not_accepted_as_a_cookie(self):
+        for name in (dash.PANEL_COOKIE_NAME, "davinci_panel_token"):
+            status, _, _ = self.panel.request(
+                "GET", "/api/clips/c/frames/1", headers={"Cookie": f"{name}={self.panel.token}"})
+            self.assertEqual(status, 401)
 
     def test_session_cookie_not_issued_without_bearer(self):
         status, headers, _ = self.panel.request(
@@ -356,16 +382,68 @@ class ProbeRecognises401Test(unittest.TestCase):
             result = mcp_server._control_panel_probe("127.0.0.1", 8765)
         self.assertEqual(result, {"is_dashboard": False, "version": None})
 
-    def test_probe_sends_bearer_when_token_known(self):
+    def test_probe_never_sends_a_token(self):
         captured = {}
 
         def fake_urlopen(req, timeout=None):
-            captured["auth"] = req.get_header("Authorization")
+            captured["headers"] = dict(req.header_items())
             raise OSError("stop here")
 
         with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            mcp_server._control_panel_probe("127.0.0.1", 8765)
+        self.assertEqual(captured["headers"], {})
+        with self.assertRaises(TypeError):
             mcp_server._control_panel_probe("127.0.0.1", 8765, token="abc")
-        self.assertEqual(captured["auth"], "Bearer abc")
+
+    def test_panel_reports_its_token_fingerprint_without_the_token(self):
+        panel = _PanelServer(token="launch-secret")
+        self.addCleanup(panel.close)
+        status, _, payload = panel.request("GET", "/api/boot")
+        self.assertEqual(status, 401)
+        self.assertNotIn("launch-secret", json.dumps(payload))
+        self.assertEqual(mcp_server._control_panel_reported_token_id("127.0.0.1", panel.port),
+                         mcp_server._control_panel_token_id("launch-secret"))
+
+
+class TokenStaysOutOfOutputTest(unittest.TestCase):
+    def _printed(self, *argv, env=None, tty=False):
+        import io
+        out = io.StringIO()
+        out.isatty = lambda: tty
+        server = mock.MagicMock()
+        child = {}
+        server.serve_forever.side_effect = lambda: child.update(os.environ)
+        environ = {k: v for k, v in os.environ.items() if k != dash.PANEL_TOKEN_ENV}
+        with mock.patch.dict(os.environ, {**environ, **(env or {})}, clear=True), \
+                mock.patch.object(sys, "argv", ["dash", *argv]), mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(dash, "DashboardState"), mock.patch.object(dash, "_warm_inventory_cache"), \
+                mock.patch.object(dash, "make_panel_server", return_value=server), \
+                mock.patch("src.utils.actor_identity.set_instance"), \
+                mock.patch.object(dash.Handler, "state", None, create=True), \
+                mock.patch.object(dash.Handler, "token", ""), \
+                mock.patch.object(dash.webbrowser, "open") as browser:
+            dash.main()
+            token = dash.Handler.token
+        self.assertNotIn(dash.PANEL_TOKEN_ENV, child, "programs the panel starts would inherit the token")
+        return out.getvalue(), token, browser
+
+    def test_a_token_the_launcher_passed_in_is_not_printed(self):
+        for flag in ("--open", "--no-open"):
+            printed, token, browser = self._printed(flag, env={dash.PANEL_TOKEN_ENV: "from-launcher"})
+            self.assertEqual(token, "from-launcher")
+            self.assertNotIn("from-launcher", printed)
+            self.assertIn("http://127.0.0.1:8765/", printed)
+        browser.assert_not_called()
+
+    def test_a_redirected_run_that_opens_the_browser_does_not_print_it(self):
+        printed, token, browser = self._printed("--open")
+        self.assertNotIn(token, printed)
+        self.assertIn(f"#token={token}", browser.call_args.args[0])
+
+    def test_a_person_starting_it_by_hand_still_gets_the_link(self):
+        for argv, tty in ((("--open",), True), (("--no-open",), True), (("--no-open",), False)):
+            printed, token, _ = self._printed(*argv, tty=tty)
+            self.assertIn(f"/#token={token}", printed)
 
 
 class PrivateStateTest(unittest.TestCase):
@@ -384,6 +462,19 @@ class PrivateStateTest(unittest.TestCase):
                     self.assertEqual(json.load(fh)["token"], "s")
                 if sys.platform != "win32":
                     self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_private_log_keeps_its_content_and_loses_wider_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "panel.log")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("old\n")
+            os.chmod(path, 0o644)
+            with private_state.open_private_log(path) as fh:
+                fh.write("new\n")
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "old\nnew\n")
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_transport_state_path_is_private(self):
         from src.utils import mcp_transport as T

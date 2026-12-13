@@ -631,7 +631,8 @@ _LOCALIZATION_SCRIPT = r"""
     const CONTROL_PANEL_ATTRIBUTE_ORIGINALS = new WeakMap();
     const CONTROL_PANEL_LOCALIZED_ATTRIBUTES = ['aria-label', 'title', 'placeholder'];
     let controlPanelLocale = (() => {
-      const stored = localStorage.getItem(CONTROL_PANEL_LOCALE_KEY);
+      let stored = null;
+      try { stored = localStorage.getItem(CONTROL_PANEL_LOCALE_KEY); } catch (_) { /* storage refused */ }
       if (stored === 'en' || stored === 'zh-CN') return stored;
       return navigator.languages?.some(language => language.toLowerCase().startsWith('zh'))
         ? 'zh-CN'
@@ -738,7 +739,9 @@ _LOCALIZATION_SCRIPT = r"""
       if (locale !== 'en' && locale !== 'zh-CN') throw new Error(`Unsupported locale: ${locale}`);
       controlPanelLocale = locale;
       document.documentElement.lang = locale;
-      if (persist) localStorage.setItem(CONTROL_PANEL_LOCALE_KEY, locale);
+      if (persist) {
+        try { localStorage.setItem(CONTROL_PANEL_LOCALE_KEY, locale); } catch (_) { /* storage refused */ }
+      }
       localizeControlPanelTree(document.body);
       document.querySelectorAll('[data-locale]').forEach(button => {
         const active = button.dataset.locale === locale;

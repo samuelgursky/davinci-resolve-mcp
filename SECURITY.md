@@ -33,13 +33,24 @@ Their posture:
   `secrets.token_urlsafe(32)` token, passed to the child via environment (not
   argv) and delivered to the browser in the URL fragment (`#token=…`), which
   never reaches the server or its logs. Every route except the static shell at
-  `/` returns 401 without it (`Authorization: Bearer …`, or the HttpOnly,
-  `SameSite=Strict` session cookie the panel exchanges it for so image loads
-  work). The transport requires `Authorization: Bearer <token>` on every request.
+  `/` returns 401 without it (`Authorization: Bearer …`). Images cannot send
+  that header, so the page also gets an HttpOnly, `SameSite=Strict` cookie. A
+  browser sends a cookie to every port of the same host, so this one is not the
+  token, cannot be turned into it, and opens only the image routes. The launcher
+  hands out the URL only after the panel has proved it holds this launch's
+  token, and never sends the token to a port to find out what is there. The
+  transport requires `Authorization: Bearer <token>` on every request.
 - **DNS-rebinding and CSRF guards.** The panel rejects any request whose
   `Host` header is not a loopback host, any request carrying a non-loopback
   `Origin`, and any `POST` that is not `Content-Type: application/json`. It
   never answers a CORS preflight, so no third-party page can call it.
+- **Analysis data cannot run as page code.** The panel escapes every value it
+  puts into markup, and a test fails on any template that does not. The page's
+  Content-Security-Policy allows only its own script, by hash, with no inline
+  handlers, and lets it talk only to the panel.
+- **Browsing is read-only.** The Conform QC browser opens a lineage database
+  read-only, works on a temporary copy, and only accepts files inside the
+  analysis folder or a folder named in `DAVINCI_PANEL_LINEAGE_DIRS`.
 - **Secrets on disk are private.** The panel's pidfile (token + pid + URL) and
   the transport's state file (token + URL) live under
   `~/.davinci-resolve-mcp/` (0700) and are written 0600 — never in a shared
@@ -47,7 +58,9 @@ Their posture:
   token is ever written to `logs/server.log`, which the server appends to with
   the default file mode and never clears. The transport logs the state file's
   path, not the token, and echoes a generated token only to an interactive
-  stderr.
+  stderr. The panel's own log, `.control_panel.log` in the analysis folder, is
+  0600 and does not hold the token. A panel started by hand with `--no-open`
+  prints its URL, token included, because that line is the only way to reach it.
 
 If you find a route that can be reached without the token, or a way to satisfy
 the Host/Origin checks from a non-loopback page, that is a security bug — please

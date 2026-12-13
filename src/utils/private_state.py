@@ -9,11 +9,19 @@ This module gives them one home under the user's HOME with 0700/0600 modes.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, Optional
+
+
+def token_fingerprint(token: Optional[str]) -> Optional[str]:
+    """A short, non-secret fingerprint of a launch token, safe to log or compare."""
+    if not token:
+        return None
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()[:16]
 
 
 def private_state_dir() -> str:
@@ -62,6 +70,21 @@ def write_private_file(path: str, text: str) -> None:
         _restrict_windows_acl(path)
     else:
         os.chmod(path, 0o600)
+
+
+def open_private_log(path: str):
+    """Open a log for appending, readable only by the current user.
+
+    An existing file keeps its content and loses any wider mode.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    handle = os.fdopen(fd, "a", encoding="utf-8")
+    if sys.platform != "win32":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return handle
 
 
 def write_private_json(path: str, payload: Dict[str, Any]) -> None:

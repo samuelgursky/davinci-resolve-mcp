@@ -178,6 +178,46 @@ class LaunchWhileGateHeld(_Sandbox):
         self.assertNotIn(state["token"], state["token_id"])
 
 
+    def test_the_log_holds_no_token_and_is_private(self) -> None:
+        result = self._launch()
+        self.assertTrue(result.get("success"), result)
+        with open(self.pidfile, encoding="utf-8") as fh:
+            token = json.load(fh)["token"]
+        with open(result["log_path"], encoding="utf-8") as fh:
+            log = fh.read()
+        self.assertIn(f":{self.port}/", log)
+        self.assertNotIn(token, log)
+        if os.name != "nt":
+            self.assertEqual(os.stat(result["log_path"]).st_mode & 0o777, 0o600)
+
+
+class TheTokenGoesOnlyToOurPanel(_Sandbox):
+    def test_a_program_that_takes_the_port_during_launch_is_not_called_the_panel(self) -> None:
+        # It answers just like a panel, but cannot know this launch's token.
+        from tests.test_control_panel_auth import _PanelServer
+        impostor = _PanelServer(token="someone-else")
+        self.addCleanup(impostor.close)
+        self.port = impostor.port
+        with mock.patch.object(server, "_port_owner_pid", return_value=None), \
+                mock.patch.object(server, "_port_accepts_connections", return_value=False):
+            result = self._launch()
+        self.assertFalse(result.get("success"), result)
+        self.assertNotIn("#token=", json.dumps(result).replace("#token=[hidden]", ""))
+        self.assertFalse(os.path.exists(self.pidfile))
+
+    def test_status_gives_the_link_only_for_the_process_we_started(self) -> None:
+        listener = _start_listener(self, self.port)
+        self._record(listener.pid, process_start="Thu Jan  1 00:00:00 1970")
+        status = server._control_panel_status()
+        self.assertFalse(status["running"])
+        self.assertNotIn("tok-recorded", json.dumps(status))
+
+        self._record(listener.pid)
+        status = server._control_panel_status()
+        self.assertTrue(status["running"])
+        self.assertIn("#token=tok-recorded", status["url"])
+
+
 class LifecycleActionsSkipTheGate(unittest.TestCase):
     """The launcher waits on the panel; it must not hold the Resolve gate meanwhile."""
 
@@ -297,7 +337,7 @@ class LoadingRoutesAnswer(unittest.TestCase):
 
     def test_probe_recognises_a_loading_panel(self) -> None:
         dash.Handler.state.loading = True
-        probe = server._control_panel_probe("127.0.0.1", self.panel.port, token=self.panel.token)
+        probe = server._control_panel_probe("127.0.0.1", self.panel.port)
         self.assertTrue(probe["is_dashboard"])
 
     def test_page_retries_boot_and_writes_status_as_text(self) -> None:

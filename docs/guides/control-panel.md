@@ -32,7 +32,8 @@ resolve_control(action="open_control_panel")
 
 Once running, `resolve_control(action="control_panel_status")` checks the
 pidfile (`~/.davinci-resolve-mcp/control_panel.json`, 0600 — it holds the
-token) and returns the token-bearing URL; `resolve_control(action="close_control_panel")`
+token) and returns the token-bearing URL, but only when the recorded process is
+confirmed to be the one that was launched; `resolve_control(action="close_control_panel")`
 stops it. The pidfile also records the panel's pid, port, a fingerprint of its
 token, and the process's start time and command line. A panel from an older
 version is reported as `stale_running`; re-call `open_control_panel` with
@@ -231,7 +232,10 @@ created, and render time against the active tier, and the AI-ops ledger
   the `.db` the advanced server's `conform` tool writes to inspect snapshots,
   diff a snapshot against its predecessor, and review per-cut frame-QC
   verdicts (MATCH / OFFSET / WRONG / REF_OFFLINE / UNREADABLE) with tallies.
-  Ingest and QC runs stay with the MCP tools; the panel never writes.
+  Ingest and QC runs stay with the MCP tools; the panel never writes. The file
+  must be inside the analysis folder. To browse one kept elsewhere, start the
+  panel (or the MCP server that launches it) with `DAVINCI_PANEL_LINEAGE_DIRS`
+  set to its folder; separate several folders with `:` (`;` on Windows).
 - **Media Pool History** — the provenance log for destructive media-pool
   operations (deletes, replaces, relinks), kept separate from timeline brain
   edits.

@@ -99,8 +99,9 @@ class ControlPanelIPv6Loopback(unittest.TestCase):
         self.assertEqual(url.port, self.port)
 
         token = url.fragment.split("=", 1)[1]
-        # First /api/boot is slow (cold inventory warm-up), so be patient.
-        probe = server._control_panel_probe("::1", self.port, timeout=30, token=token)
+        self.assertEqual(server._control_panel_reported_token_id("::1", self.port, timeout=30),
+                         server._control_panel_token_id(token))
+        probe = server._control_panel_probe("::1", self.port, timeout=30)
         self.assertTrue(probe["is_dashboard"], probe)
 
 
@@ -115,6 +116,13 @@ class PanelUrlHost(unittest.TestCase):
             self.assertEqual(dash.panel_url_host(host), expected)
         self.assertEqual(server._control_panel_url_host("::1"), "[::1]")
         self.assertEqual(server._control_panel_url_host("127.0.0.1"), "127.0.0.1")
+
+
+class PanelConnectionQueue(unittest.TestCase):
+    def test_a_burst_of_requests_waits_instead_of_being_reset(self) -> None:
+        httpd = dash.make_panel_server("127.0.0.1", 0, dash.Handler)
+        self.addCleanup(httpd.server_close)
+        self.assertGreaterEqual(httpd.request_queue_size, 64)
 
 
 if __name__ == "__main__":

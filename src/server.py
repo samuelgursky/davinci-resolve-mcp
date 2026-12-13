@@ -21264,10 +21264,8 @@ def _control_panel_read_token() -> Optional[str]:
 
 def _control_panel_token_id(token: Optional[str]) -> Optional[str]:
     """A short, non-secret fingerprint of a launch token, safe to log or compare."""
-    if not token:
-        return None
-    import hashlib
-    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()[:16]
+    from src.utils.private_state import token_fingerprint
+    return token_fingerprint(token)
 
 
 def _control_panel_is_ours(record: Dict[str, Any], pid: Optional[int], port: int) -> bool:
@@ -21375,6 +21373,12 @@ def _control_panel_status() -> Dict[str, Any]:
             except OSError:
                 pass
         return {"running": False, "pid": None, "port": None, "url": None}
+    if not _control_panel_is_ours(state, pid, state.get("port")):
+        # The recorded URL carries the token, and another program may hold the
+        # port by now. Hand it out only for the process this server started.
+        return {"running": False, "pid": None, "port": None, "url": None,
+                "note": f"PID {pid} could not be confirmed as the control panel this server started, "
+                        "so its URL is not shown. Call open_control_panel."}
     return {
         "running": True,
         "pid": pid,
@@ -21420,9 +21424,10 @@ def _pick_dashboard_python(repo_root: str) -> Tuple[str, Optional[str]]:
     return _sys.executable, "sys.executable"
 
 
-def _control_panel_probe(host: str, port: int, timeout: float = 1.5,
-                         token: Optional[str] = None) -> Dict[str, Any]:
+def _control_panel_probe(host: str, port: int, timeout: float = 1.5) -> Dict[str, Any]:
     """Probe a port to see whether a dashboard is listening and what version.
+
+    Never sends the token: whatever listens on the port would receive it.
 
     Returns ``{"is_dashboard": bool, "version": Optional[str]}``.
 
@@ -21438,10 +21443,8 @@ def _control_panel_probe(host: str, port: int, timeout: float = 1.5,
     import urllib.error
     import urllib.request
     url = f"http://{_control_panel_url_host(host)}:{port}/api/boot"
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:
         # 401: a panel whose token we lack. 503: a panel still loading its project.
@@ -21469,6 +21472,26 @@ def _control_panel_probe(host: str, port: int, timeout: float = 1.5,
     elif payload.get("mcp_version"):
         version = str(payload["mcp_version"])
     return {"is_dashboard": is_dashboard, "version": version}
+
+
+def _control_panel_reported_token_id(host: str, port: int, timeout: float = 1.5) -> Optional[str]:
+    """The fingerprint of its launch token a panel on `port` reports, or None.
+
+    Asks without a token, which a panel answers with 401 before any route runs,
+    and over a plain connection, so no proxy setting or redirect can send the
+    question elsewhere.
+    """
+    import http.client
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/api/boot")
+        payload = json.loads(conn.getresponse().read(65536).decode("utf-8"))
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+    token_id = payload.get("token_id") if isinstance(payload, dict) else None
+    return str(token_id) if token_id else None
 
 
 def _control_panel_remote_version(host: str, port: int, timeout: float = 1.5) -> Optional[str]:
@@ -21545,7 +21568,6 @@ def _port_owner_pid(host: str, port: int, timeout: float = 3.0) -> Optional[int]
 
 def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     import subprocess
-    import socket
     import time as _t
 
     host = str(p.get("host") or "127.0.0.1")
@@ -21672,7 +21694,10 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     log_path = os.path.join(os.path.expanduser("~/Documents/davinci-resolve-mcp-analysis"), ".control_panel.log")
     try:
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        log_handle = open(log_path, "a", encoding="utf-8")
+        # 0600 also repairs a log an earlier release left readable by others,
+        # which holds the tokens of the panels it started.
+        from src.utils.private_state import open_private_log
+        log_handle = open_private_log(log_path)
     except OSError:
         log_handle = subprocess.DEVNULL
 
@@ -21698,26 +21723,30 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     # failures, etc. would otherwise leave us reporting "launched" while the
     # child has already died. Poll until the child is serving or we time out.
     serving = False
-    for _ in range(40):  # ~4 seconds total
+    deadline = _t.monotonic() + 10
+    for _ in range(40):  # ~4 seconds, longer only if something on the port stalls
         rc = proc.poll()
         if rc is not None:
             # Child already exited — capture the tail of the log for diagnostics.
             tail = ""
             try:
-                with open(log_path, "r", encoding="utf-8") as handle:
-                    tail = handle.read()[-800:]
+                with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+                    # Earlier releases wrote launch tokens into this log.
+                    tail = re.sub(r"#token=[\w-]+", "#token=[hidden]", handle.read())[-800:]
             except OSError:
                 pass
             return _err(
                 f"Control panel child exited (rc={rc}) before serving. "
                 f"Log tail: {tail.strip()!r}",
             )
-        try:
-            with socket.create_connection((host, port), timeout=0.25):
-                serving = True
-                break
-        except OSError:
-            pass
+        # Accepting a connection is not enough: another program may have taken the
+        # port since it was checked. Only our child knows this launch's token, so
+        # only it can report the fingerprint. Until then the URL goes nowhere.
+        if _control_panel_reported_token_id(host, port) == _control_panel_token_id(panel_token):
+            serving = True
+            break
+        if _t.monotonic() >= deadline:
+            break
         _t.sleep(0.1)
     if not serving:
         try:
@@ -21725,7 +21754,7 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
         except OSError:
             pass
         return _err(
-            f"Control panel did not start accepting connections within 4s "
+            f"Control panel did not start answering on port {port} "
             f"(pid {proc.pid}). Check {log_path} for details.",
         )
 
