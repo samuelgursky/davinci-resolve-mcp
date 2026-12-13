@@ -2,6 +2,29 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v6.2.1 — Fusion and Whisper inputs take values, not code
+
+This server never runs code supplied by a caller. These inputs could still carry some into Fusion or Whisper.
+
+### Fixes
+
+- **Fusion expressions are now limited to arithmetic.** A Fusion expression is Lua, so text passed to `bulk_set_expressions` could run commands. Numbers, operators, comparisons, common math functions, `iif()`, `time`, and reads such as `Transform1.Size` still work. Anything else is refused, with the reason and position.
+- **Nodes and inputs that run scripts or write files are refused**: `Saver`, `uSaver`, `RunCommand`, `ExporterFBX`, and script or button-script inputs. Compositions that already contain them can still be read and rendered.
+- **`.setting` and `.comp` files are checked before Fusion loads them.** A file that contains a script or one of those nodes is refused, with the line and column.
+- **The offline `.comp` generator did not escape text properly.** A value ending in a backslash could break out of its quotes and become code. Text with a dot in it, such as "Mr. Smith", was also written as a connection.
+- **Whisper model and language names come from fixed lists.** Before, a file path could be loaded as a model, and such a file can contain code. Paths, URLs and other repositories are refused. A transcription provider you configured keeps its own model.
+
+### Changes to know about
+
+- Some Fusion templates are refused on import because they contain scripts or build text in expressions. Of 350 templates on a test Mac, 323 pass the new check.
+- You can still add a Fuse you have installed.
+
+### Validation
+
+- New `tests/test_fusion_caller_text_policy.py`, `tests/test_transcription_model_policy.py` and `resolve-advanced/test/fusion-caller-code.test.mjs`. Before the fix, the harmful values reached Fusion and Whisper.
+- Guard tests fail if a new call to Fusion or Whisper skips the check.
+- The list of math functions has not been checked in a live Fusion yet.
+
 ## What's New in v6.2.0 — safe mode covers uploads and plugin installs, and a tool cannot switch protection off
 
 ### Fixes
