@@ -2,6 +2,21 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.56 — trimmed audio clips keep their new length on Resolve 21
+
+### Fixes
+
+- **`drt assemble_from_interchange` wrote audio clips at their full source length on Resolve 21** (#441, reported by @bthurlow, fixed by @FFXFF1 in #449). Resolve 21 stores an audio clip's length with a fractional part, which the code did not recognize, so the trim was skipped with no warning.
+- **Other edits on the same clips:**
+  - Head trims, splits and audio cross-fades on these clips were refused. They now work.
+  - The `.drp` clip reader returned no usable length for them. It now returns whole frames.
+  - If a clip's length cannot be read, setting it is now an error instead of silently keeping the old length.
+
+### Validation
+
+- New tests use the clip length from the report (5989.44 frames). They cover tail trim, head trim, split, audio cross-fade and the `.drp` reader, and fail without the fix.
+- The reporter checked the trim in Resolve 21.0.3.7. We have not run this release against a live Resolve.
+
 ## What's New in v5.14.55 — the Node tests no longer connect to Resolve
 
 No server behavior changed.
