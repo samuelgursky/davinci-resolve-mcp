@@ -39,8 +39,10 @@ function clipDuration(clipXml) {
 function setClipStart(clipXml, v) {
   return clipXml.replace(/<Start>\d+<\/Start>/, () => `<Start>${v}</Start>`);
 }
+// Resolve 21 writes an audio clip's Duration as `frames|<LE-double fraction>` (#441);
+// zero the fraction when present so the trimmed clip ends on a whole frame.
 function setClipDuration(clipXml, v) {
-  return clipXml.replace(/<Duration>\d+<\/Duration>/, () => `<Duration>${v}</Duration>`);
+  return clipXml.replace(/<Duration>\d+(\|[0-9a-fA-F]+)?<\/Duration>/, (m, frac) => `<Duration>${v}${frac ? '|0000000000000000' : ''}</Duration>`);
 }
 // The source IN-point lives in <In> as `<framePos>|<LE-double of framePos*0.001>`, where framePos
 // is in TIMELINE frames (verified live: Resolve appended a clip with source-in 600 media-frames @29.97
