@@ -46,6 +46,7 @@ for p in [current_dir, project_dir]:
         sys.path.insert(0, p)
 
 from src.utils.resolve211_encryption import encrypt_dctl
+from src.utils.slate_analysis import analyze as _run_slate_analysis
 from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
 from src.utils.resolve211_blanking import validate_blanking
@@ -25404,7 +25405,7 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       perform_audio_classification(path?) -> {success}  — Resolve 21+
       clear_audio_classification(path?) -> {success}  — Resolve 21+
       analyze_for_intellisearch(path?, identify_faces?, is_better_mode?) -> {success}  — Resolve 21+, AI IntelliSearch Extra
-      analyze_for_slate(path?, marker_color?) -> {success}  — Resolve 21+, AI Slate ID Extra
+      analyze_for_slate(path?, marker_color?) -> {success, error?, extras_packages?}  — Resolve 21+, AI Slate ID and AI IntelliSearch - Faster Extras. On 21.2 success means it started (reported)
       remove_motion_blur(path?, deblur_option?) -> {success, created}  — Resolve 21+; renders NEW media (confirm-gated)
     """
     p = _params(params)
@@ -25475,7 +25476,8 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         if marker_color not in _MARKER_COLORS:
             return _err(f"Invalid marker_color {marker_color!r}. Valid colors: {', '.join(_MARKER_COLORS)}")
         with _ai_ledger_timed("analyze_for_slate") as _rec:
-            result = _ai_result_payload(f.AnalyzeForSlate(marker_color))
+            returned, details = _run_slate_analysis(f, get_resolve(), marker_color)
+            result = {**details, **_ai_result_payload(returned)}
             _rec.success = result["success"]
         return result
     elif action == "remove_motion_blur":
@@ -25710,7 +25712,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
       perform_audio_classification(clip_id) -> {success}  — Resolve 21+
       clear_audio_classification(clip_id) -> {success}  — Resolve 21+
       analyze_for_intellisearch(clip_id, identify_faces?, is_better_mode?) -> {success}  — Resolve 21+, AI IntelliSearch Extra
-      analyze_for_slate(clip_id, marker_color?) -> {success}  — Resolve 21+, AI Slate ID Extra
+      analyze_for_slate(clip_id, marker_color?) -> {success, error?, extras_packages?}  — Resolve 21+, AI Slate ID and AI IntelliSearch - Faster Extras. On 21.2 success means it started (reported)
       remove_motion_blur(clip_id, deblur_option?) -> {success, new, new_id}  — Resolve 21+; renders NEW media (confirm-gated)
       get_audio_mapping(clip_id) -> {mapping}
       get_mark_in_out(clip_id) -> {mark}
@@ -26030,7 +26032,8 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         if marker_color not in _MARKER_COLORS:
             return _err(f"Invalid marker_color {marker_color!r}. Valid colors: {', '.join(_MARKER_COLORS)}")
         with _ai_ledger_timed("analyze_for_slate", clip_id=p.get("clip_id")) as _rec:
-            result = _ai_result_payload(clip.AnalyzeForSlate(marker_color))
+            returned, details = _run_slate_analysis(clip, get_resolve(), marker_color)
+            result = {**details, **_ai_result_payload(returned)}
             _rec.success = result["success"]
         return result
     elif action == "remove_motion_blur":

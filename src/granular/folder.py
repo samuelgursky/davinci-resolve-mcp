@@ -1,6 +1,7 @@
 """Folder-oriented tools for media pool folders."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.utils import slate_analysis as _slate_analysis
 
 resolve = ResolveProxy()
 
@@ -394,7 +395,8 @@ def folder_analyze_for_slate(folder_path: str = "", marker_color: str = "Blue") 
         return missing
     if marker_color not in _MARKER_COLORS:
         return {"error": f"Invalid marker_color '{marker_color}'. Valid: {', '.join(_MARKER_COLORS)}"}
-    return _ai_result_payload(folder.AnalyzeForSlate(marker_color))
+    returned, details = _slate_analysis.analyze(folder, get_resolve(), marker_color)
+    return {**details, **_ai_result_payload(returned)}
 
 
 @mcp.tool()

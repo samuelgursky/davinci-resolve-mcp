@@ -60,6 +60,7 @@ if REPO_ROOT not in sys.path:
 
 import DaVinciResolveScript as dvr  # noqa: E402
 from src.utils.disposable_project import DisposableProject  # noqa: E402
+from src.utils.resolve_probe import api_constant  # noqa: E402
 
 PROJECT_PREFIX = "ZZ_r21_delta_"
 EXTRAS_DIR = ("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Extras")
@@ -461,7 +462,8 @@ def main():
         probe_analysis(speech_clip, folder, "MediaPoolItem",
                        "AnalyzeForIntellisearch", extras, args=(False, False))
         probe_analysis(speech_clip, folder, "MediaPoolItem",
-                       "AnalyzeForSlate", extras, args=("Blue",))
+                       "AnalyzeForSlate", extras,
+                       args=(api_constant(resolve, "MARKER_BLUE", "Blue"),))
         probe_transcription(speech_clip, extras)
         probe_generate_speech(scratch, extras)
         probe_reset_intellisearch(scratch)

@@ -2058,8 +2058,10 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "A caller cannot distinguish 'the Extra is missing' from 'the "
                    "analysis ran and found nothing' ahead of time; on 21.0.2.4 two of "
                    "the four leak the reason only as free text in the return value, and "
-                   "AnalyzeForSlate's bare False carries no reason at all.",
-        "recommended": "Until an API exists, treat a string return as the reason and "
+                   "AnalyzeForSlate's bare False carries no reason at all. On Studio "
+                   "21.2.1.7, Resolve.GetExtrasPackages() was reported to return each "
+                   "package's name and status (issue #445); not measured here.",
+        "recommended": "On 21.2+, call Resolve.GetExtrasPackages(). Before that, treat a string return as the reason and "
                        "read the pack names out of the Extras directory "
                        "(Blackmagic Design/DaVinci Resolve/Extras/*/log.dpl1) for "
                        "diagnostics only — that path is undocumented and may change.",
@@ -2070,25 +2072,20 @@ API_TRUTH: List[Dict[str, Any]] = [
         "symbol": "Folder.AnalyzeForSlate / MediaPoolItem.AnalyzeForSlate markerColor",
         "object": "MediaPoolItem / Folder",
         "signature": "(markerColor) -> Bool",
-        "reality": "The shipped 21.0.2 scripting README says markerColor must be one of "
-                   "the resolve.MARKER_* constants (resolve.MARKER_BLUE etc.). Those "
-                   "constants do not exist: on Studio 21.0.2.4, "
-                   "[c for c in dir(resolve) if c.startswith('MARKER_')] is empty. "
-                   "There is therefore no documented-correct way to call this method. "
-                   "The plain colour string the server passes is the only option "
-                   "available, and it returns False here — though with AI Slate ID "
-                   "absent, a string-rejection bug cannot be distinguished from the "
-                   "missing pack on this machine.",
-        "recommended": "Keep passing the plain colour name (server._MARKER_COLORS) — "
-                       "the documented constants are unavailable. Re-test on a machine "
-                       "with the AI Slate ID Extra installed before concluding the "
-                       "string form is rejected.",
-        # Deliberately NOT tagged `enum`: that tag denotes the issue-#70 class,
-        # where plain strings are rejected and a resolver must translate them
-        # into live enum constants. Here the documented constants do not exist
-        # on the handle at all, so there is nothing to resolve — the defect is
-        # in the documentation, not in a missing resolver.
-        "tags": ["ai", "extras", "missing-constant", "documentation", "resolve-21"],
+        "reality": "markerColor must be a resolve.MARKER_* constant, not a colour "
+                   "name. Reported in issue #445 from Studio 21.2.1.7 on macOS: "
+                   "AnalyzeForSlate('Blue') returned False with no reason and "
+                   "started nothing, while resolve.MARKER_BLUE (1.0) returned True "
+                   "and marked the slate on the same clip. Not re-measured here. "
+                   "On Studio 21.0.2.4 no MARKER_* name was listed by dir(resolve), "
+                   "and the name returned False with AI Slate ID not installed.",
+        "recommended": "Pass the constant, as server._run_slate_analysis does; it sends "
+                       "the name only when the build has no constant. The README "
+                       "is also reported to require AI IntelliSearch - Faster as "
+                       "well as AI Slate ID.",
+        "tags": ["ai", "extras", "enum", "silent-failure", "resolve-21", "reported"],
+        "issue": 445,
+        "mitigation": ["_run_slate_analysis"],
         "submit": "bug",
     },
     {

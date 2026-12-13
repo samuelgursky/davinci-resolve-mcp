@@ -195,8 +195,8 @@ equivalent, blocking full automation.
 ### Installed AI Extras packs are not discoverable from scripting
 
 - **Object:** `Resolve`
-- **Behavior:** AnalyzeForIntellisearch, AnalyzeForSlate, GenerateSpeech and RemoveMotionBlur each require a separately-downloaded Extras pack, but nothing in the scripting API reports which packs are installed. A caller cannot distinguish 'the Extra is missing' from 'the analysis ran and found nothing' ahead of time; on 21.0.2.4 two of the four leak the reason only as free text in the return value, and AnalyzeForSlate's bare False carries no reason at all.
-- **Workaround / current handling:** Until an API exists, treat a string return as the reason and read the pack names out of the Extras directory (Blackmagic Design/DaVinci Resolve/Extras/*/log.dpl1) for diagnostics only — that path is undocumented and may change.
+- **Behavior:** AnalyzeForIntellisearch, AnalyzeForSlate, GenerateSpeech and RemoveMotionBlur each require a separately-downloaded Extras pack, but nothing in the scripting API reports which packs are installed. A caller cannot distinguish 'the Extra is missing' from 'the analysis ran and found nothing' ahead of time; on 21.0.2.4 two of the four leak the reason only as free text in the return value, and AnalyzeForSlate's bare False carries no reason at all. On Studio 21.2.1.7, Resolve.GetExtrasPackages() was reported to return each package's name and status (issue #445); not measured here.
+- **Workaround / current handling:** On 21.2+, call Resolve.GetExtrasPackages(). Before that, treat a string return as the reason and read the pack names out of the Extras directory (Blackmagic Design/DaVinci Resolve/Extras/*/log.dpl1) for diagnostics only — that path is undocumented and may change.
 - **Tags:** ai, extras, introspection, resolve-21
 
 ### Resolve.DisableBackgroundTasksForCurrentResolveSession
@@ -610,9 +610,10 @@ values, or automation-hostile modal prompts.
 
 - **Object:** `MediaPoolItem / Folder`
 - **Signature:** `(markerColor) -> Bool`
-- **Behavior:** The shipped 21.0.2 scripting README says markerColor must be one of the resolve.MARKER_* constants (resolve.MARKER_BLUE etc.). Those constants do not exist: on Studio 21.0.2.4, [c for c in dir(resolve) if c.startswith('MARKER_')] is empty. There is therefore no documented-correct way to call this method. The plain colour string the server passes is the only option available, and it returns False here — though with AI Slate ID absent, a string-rejection bug cannot be distinguished from the missing pack on this machine.
-- **Workaround / current handling:** Keep passing the plain colour name (server._MARKER_COLORS) — the documented constants are unavailable. Re-test on a machine with the AI Slate ID Extra installed before concluding the string form is rejected.
-- **Tags:** ai, extras, missing-constant, documentation, resolve-21
+- **Behavior:** markerColor must be a resolve.MARKER_* constant, not a colour name. Reported in issue #445 from Studio 21.2.1.7 on macOS: AnalyzeForSlate('Blue') returned False with no reason and started nothing, while resolve.MARKER_BLUE (1.0) returned True and marked the slate on the same clip. Not re-measured here. On Studio 21.0.2.4 no MARKER_* name was listed by dir(resolve), and the name returned False with AI Slate ID not installed.
+- **Workaround / current handling:** Pass the constant, as server._run_slate_analysis does; it sends the name only when the build has no constant. The README is also reported to require AI IntelliSearch - Faster as well as AI Slate ID.
+- **Reference:** [issue #445](https://github.com/samuelgursky/davinci-resolve-mcp/issues/445)
+- **Tags:** ai, extras, enum, silent-failure, resolve-21, reported
 
 ### MediaPoolItem.SetClipProperty('Reel Name', ...)
 
