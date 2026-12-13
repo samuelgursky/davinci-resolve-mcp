@@ -10,9 +10,9 @@
 
 const fs = require('node:fs');
 const zlib = require('node:zlib');
-const AdmZip = require('adm-zip');
-const JSZip = require('jszip');
-const fzstd = require('fzstd');
+
+// The archive libraries are required where they are used: authoring from templates works in an
+// install that does not have them yet.
 
 const MiB = 1024 * 1024;
 const GiB = 1024 * MiB;
@@ -153,7 +153,7 @@ async function openArchive(input, what = typeof input === 'string' ? input : 'ar
   const buf = typeof input === 'string' ? await readFileBounded(input) : input;
   checkBytes(buf.length, 'fileBytes', what);
   checkEntryCount(buf, what);
-  const zip = await JSZip.loadAsync(buf);
+  const zip = await require('jszip').loadAsync(buf);
   let total = 0;
   for (const entry of Object.values(zip.files)) {
     const data = entry._data; // { compressedContent, uncompressedSize, compression }
@@ -184,6 +184,7 @@ async function openArchive(input, what = typeof input === 'string' ? input : 'ar
 function openArchiveSync(input, what = typeof input === 'string' ? input : 'archive') {
   const buf = typeof input === 'string' ? readFileBoundedSync(input) : input;
   checkEntryCount(buf, what);
+  const AdmZip = require('adm-zip');
   const entries = new AdmZip(buf).getEntries();
   let total = 0;
   return {
@@ -275,7 +276,7 @@ function zstdDecompress(input, what = 'compressed blob', { native = typeof zlib.
     return capped('blobBytes', what, LIMITS.blobBytes, (maxOutputLength) => zlib.zstdDecompressSync(buf, { maxOutputLength }));
   }
   checkBytes(bound, 'blobBytes', what);
-  return Buffer.from(fzstd.decompress(new Uint8Array(buf)));
+  return Buffer.from(require('fzstd').decompress(new Uint8Array(buf)));
 }
 
 // ── protobuf ────────────────────────────────────────────────────────────────

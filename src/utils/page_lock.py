@@ -62,6 +62,8 @@ class PageLockBusy(ResolveGateBusy):
 
 def _lock_file(handle, start, limit):
     """Take the file lock, or raise PageLockBusy at the limit."""
+    if not _HAS_FCNTL:
+        return
     while True:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

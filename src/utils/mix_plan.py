@@ -127,7 +127,7 @@ parse_loudness = loudness_parse.parse_loudness
 
 def _run(args: Sequence[str]) -> Tuple[int, bytes, str]:
     process = subprocess.run(
-        list(args), capture_output=True, check=False, timeout=600
+        list(args), stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=600
     )
     return process.returncode, process.stdout, process.stderr.decode("utf-8", "replace")
 
@@ -346,7 +346,8 @@ class _Pipe:
         self._log = tempfile.TemporaryFile()
         self.process = safe_popen(
             list(args), stderr=self._log,
-            **({"stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL} if writes else {"stdout": subprocess.PIPE}),
+            stdin=subprocess.PIPE if writes else subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL if writes else subprocess.PIPE,
         )
         self._deadline = threading.Timer(MAX_PASS_SECONDS, self.process.kill)
         self._deadline.daemon = True
