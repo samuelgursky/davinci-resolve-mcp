@@ -14,6 +14,17 @@ from unittest import mock
 from src.utils import destructive_hook
 from src.utils.execution_lifecycle import classify_operation_risk, inspect_operation
 
+
+def _live_confirm_token() -> str:
+    """A token the server's store will honour: a call carrying it really goes ahead.
+
+    The wrapper treats a gated call whose token is certain to be refused as one
+    that changes nothing, so standing in for a confirmed call needs a real token.
+    """
+    import src.server as server
+
+    return server._CONFIRM_TOKEN_STORE.issue(action="any", params={}, preview={})["confirm_token"]
+
 _SERVER_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "server.py")
 _PARAM_NAMES = frozenset({"p", "params"})
 _DRY_RUN_KEYS = ("dry_run", "dryRun")
@@ -404,7 +415,7 @@ class SecurityPolicy(unittest.TestCase):
 
         result = fake_media_pool(
             "delete_clips",
-            {"confirm_token": "secret", "allow_risky_operation": True},
+            {"confirm_token": _live_confirm_token(), "allow_risky_operation": True},
         )
 
         self.assertTrue(result["success"])
@@ -622,7 +633,7 @@ class WrapperWithProvider(unittest.TestCase):
         # delete_track is strict-default; pass a confirm_token so the pending-confirm
         # gate (delete_track is also token-gated) doesn't pre-empt the archive/strict
         # path we're exercising here.
-        result = fake_timeline("delete_track", {"confirm_token": "x"})  # strict-default action
+        result = fake_timeline("delete_track", {"confirm_token": _live_confirm_token()})  # strict-default action
         self.assertFalse(result["success"])
         self.assertIn("strict mode", (result["error"].get("message","") if isinstance(result["error"], dict) else result["error"]))
         self.assertEqual(calls, [], msg="underlying handler should NOT have been called")

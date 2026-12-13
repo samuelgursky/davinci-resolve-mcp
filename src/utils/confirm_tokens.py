@@ -56,6 +56,32 @@ PREFERENCE_SECTION = "destructive"
 TOKEN_PARAM_KEYS = ("confirm_token", "confirmToken")
 
 
+def token_supplied(params: Any) -> bool:
+    """Did the caller pass a confirm token? The one test every gated action uses.
+
+    Key presence, not truthiness. A caller that passes ``""``, null, false or 0 is
+    answering the preview, not asking for one, and that answer has to validate —
+    a truthiness test here once let every gated action run with an empty token.
+    """
+    return isinstance(params, dict) and any(key in params for key in TOKEN_PARAM_KEYS)
+
+
+def _supplied_token(params: Any) -> Optional[str]:
+    """The token string passed under either spelling, or None if none usable was passed.
+
+    Anything but one non-blank string is unusable: a non-string, a blank, or the two
+    spellings carrying different values.
+    """
+    if not isinstance(params, dict):
+        return None
+    values = [params[key] for key in TOKEN_PARAM_KEYS if key in params]
+    if not values or any(not isinstance(v, str) or not v.strip() for v in values):
+        return None
+    if len(set(values)) != 1:
+        return None
+    return values[0]
+
+
 def gate_required_from(preferences: Optional[Dict[str, Any]]) -> bool:
     """Read `destructive.require_confirm_token` out of a preferences payload.
 
@@ -238,26 +264,35 @@ class ConfirmTokenStore:
     ) -> Optional[Dict[str, Any]]:
         """Redeem a token.
 
-        Returns None when the call may proceed — which covers three distinct cases:
-        gating is switched off, no token was supplied (the caller is expected to
-        call `issue` in that case), or the token was valid and has now been spent.
-        Returns an error body when a token was supplied but is not good.
+        Returns None when the call may proceed: gating is switched off, or the
+        token was valid and has now been spent. Returns an error body otherwise —
+        including when no usable token was passed at all. A handler checks
+        `token_supplied` first and calls `issue` when it is False, so reaching
+        here without a token means a handler skipped its preview; refusing keeps
+        that mistake from turning into an unconfirmed mutation.
         """
         if not self.required():
             return None
-        supplied = params or {}
-        token = next((supplied.get(key) for key in TOKEN_PARAM_KEYS if supplied.get(key)), None)
-        if not token:
-            return None  # Caller is expected to call issue() in this case.
+        token = _supplied_token(params)
+        if token is None:
+            if token_supplied(params):
+                message = (
+                    "confirm_token must be the token string a preview returned; an empty, "
+                    "null, false or non-string value confirms nothing"
+                )
+            else:
+                message = "this action needs a confirm_token from its preview"
+            return self._invalid_token(action, message)
         current_client = client_session.current_client_id()
         with self.lock:
             self.gc()
             rec = self.tokens.get(token)
             owner = (rec or {}).get("client") or {}
+            # A token bound to a client is refused when the caller's client is
+            # unknown, too: "cannot tell who is asking" is not "the same client".
             foreign = (
                 rec is not None
                 and owner.get("id") is not None
-                and current_client is not None
                 and owner["id"] != current_client
             )
             if not foreign:
@@ -267,9 +302,13 @@ class ConfirmTokenStore:
             # preview. Spending it here would let one client confirm, or burn, a
             # mutation another client's user is still deciding on.
             owner_label = client_session.client_label(owner) or owner.get("id")
+            presented = (
+                "another client" if current_client is not None
+                else "a caller with no identifiable client"
+            )
             return self._err(
-                f"confirm_token was issued to another client ({owner_label}) of this "
-                "server; a client can only confirm a preview it was shown",
+                f"confirm_token was issued to client {owner_label} of this server and "
+                f"presented by {presented}; a client can only confirm a preview it was shown",
                 code="CONFIRM_TOKEN_OTHER_CLIENT",
                 category="destructive_blocked",
                 retryable=False,
@@ -284,18 +323,12 @@ class ConfirmTokenStore:
                 },
             )
         if rec is None:
-            return self._err(
+            return self._invalid_token(
+                action,
                 "confirm_token is invalid, expired, or was issued by a different "
                 "server instance (tokens are valid only on the instance that "
                 "issued them — e.g. a stdio-server token is not honored by the "
                 "networked server).",
-                code="CONFIRM_TOKEN_INVALID",
-                category="destructive_blocked",
-                retryable=False,
-                remediation=(
-                    f"Re-call {action} without confirm_token on this instance to "
-                    "receive a fresh token."
-                ),
             )
         if rec.get("action") != action:
             return self._err(
@@ -315,43 +348,123 @@ class ConfirmTokenStore:
                     "the params change."
                 ),
             )
+        return self._binding_refusal(action, rec, target_timeline, target_project)
+
+    def redeemable(
+        self,
+        params: Optional[Dict[str, Any]],
+        *,
+        target_project: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Is `consume` certain to refuse this token? False means yes. Does not spend it.
+
+        The destructive wrapper asks this before it archives a timeline, so a call
+        that is about to be refused changes nothing at all. It checks only what
+        `consume` will see the same way — the value, the token's existence and
+        expiry, the client, and a readable project that differs — and never the
+        action, params or timeline, which the wrapper cannot read as the handler will. It may say
+        True for a token `consume` then refuses (an archive is made for nothing),
+        but never False for one `consume` would accept: that would skip the
+        archive in front of a real mutation.
+        """
+        if not self.required():
+            return True
+        token = _supplied_token(params)
+        if token is None:
+            return False
+        current_client = client_session.current_client_id()
+        with self.lock:
+            self.gc()
+            rec = self.tokens.get(token)
+        if rec is None:
+            return False
+        owner_id = (rec.get("client") or {}).get("id")
+        if owner_id is not None and owner_id != current_client:
+            return False
+        if _normalized_timeline_ref(target_project) is None:
+            return True  # unreadable now may be readable when consume looks
+        project_only = {k: v for k, v in rec.items() if k != "target_timeline"}
+        return self._binding_refusal("", project_only, None, target_project) is None
+
+    def _invalid_token(self, action: str, message: str) -> Dict[str, Any]:
+        return self._err(
+            message,
+            code="CONFIRM_TOKEN_INVALID",
+            category="destructive_blocked",
+            retryable=False,
+            remediation=(
+                f"Re-call {action} without confirm_token on this instance to "
+                "receive a fresh token."
+            ),
+        )
+
+    def _binding_refusal(
+        self,
+        action: str,
+        rec: Dict[str, Any],
+        target_timeline: Optional[Dict[str, Any]],
+        target_project: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Refuse when the project or timeline the token was bound to is not the current one.
+
+        A current project or timeline that cannot be read counts as not the same one:
+        the token confirmed a change to one particular object, and nothing proves
+        that object is the one about to change.
+        """
         expected_pr = _normalized_timeline_ref(rec.get("target_project"))
         current_pr = _normalized_timeline_ref(target_project)
-        if (
-            expected_pr is not None
-            and current_pr is not None
-            and current_pr["id"] != expected_pr["id"]
-        ):
-            exp_name, cur_name = expected_pr["name"], current_pr["name"]
+        if expected_pr is not None and (current_pr is None or current_pr["id"] != expected_pr["id"]):
+            exp_name = expected_pr["name"]
+            if current_pr is None:
+                message = (
+                    f"confirm_token was issued in project {exp_name!r}, but the open project "
+                    "cannot be read now; refusing rather than mutating an unknown project"
+                )
+                remediation = (
+                    f"Check that project {exp_name!r} is open and Resolve is responding, "
+                    f"then re-call {action} without confirm_token to obtain a fresh token."
+                )
+            else:
+                cur_name = current_pr["name"]
+                message = (
+                    f"confirm_token was issued in project {exp_name!r}, but {cur_name!r} is "
+                    f"open now; refusing rather than mutating {cur_name!r}"
+                )
+                remediation = (
+                    f"Open project {exp_name!r} again, or re-call {action} without "
+                    f"confirm_token in {cur_name!r} to obtain a token for it."
+                )
             return self._err(
-                f"confirm_token was issued in project {exp_name!r}, but {cur_name!r} is "
-                f"open now; refusing rather than mutating {cur_name!r}",
+                message,
                 code="PROJECT_CHANGED",
                 category="busy",
                 retryable=False,
-                remediation=(
-                    f"Open project {exp_name!r} again, or re-call {action} without "
-                    f"confirm_token in {cur_name!r} to obtain a token for it."
-                ),
+                remediation=remediation,
                 state={
                     "expected_project": dict(expected_pr),
-                    "current_project": dict(current_pr),
+                    "current_project": dict(current_pr) if current_pr is not None else None,
                     "stage": "confirm_token validation",
                 },
             )
         expected_tl = _normalized_timeline_ref(rec.get("target_timeline"))
         current_tl = _normalized_timeline_ref(target_timeline)
-        if (
-            expected_tl is not None
-            and current_tl is not None
-            and current_tl["id"] != expected_tl["id"]
-        ):
+        if expected_tl is not None and (current_tl is None or current_tl["id"] != expected_tl["id"]):
             exp_name, exp_id = expected_tl["name"], expected_tl["id"]
-            cur_name, cur_id = current_tl["name"], current_tl["id"]
+            if current_tl is None:
+                message = (
+                    f"confirm_token was issued for timeline {exp_name!r} (id={exp_id!r}), but "
+                    "the current timeline cannot be read now; refusing rather than mutating "
+                    "an unknown timeline"
+                )
+            else:
+                cur_name, cur_id = current_tl["name"], current_tl["id"]
+                message = (
+                    f"confirm_token was issued for timeline {exp_name!r} (id={exp_id!r}), "
+                    f"but {cur_name!r} (id={cur_id!r}) is current now; refusing rather than "
+                    f"mutating {cur_name!r}"
+                )
             return self._err(
-                f"confirm_token was issued for timeline {exp_name!r} (id={exp_id!r}), "
-                f"but {cur_name!r} (id={cur_id!r}) is current now; refusing rather than "
-                f"mutating {cur_name!r}",
+                message,
                 code="TIMELINE_CHANGED",
                 category="busy",
                 retryable=False,
@@ -362,7 +475,7 @@ class ConfirmTokenStore:
                 ),
                 state={
                     "expected_timeline": dict(expected_tl),
-                    "current_timeline": dict(current_tl),
+                    "current_timeline": dict(current_tl) if current_tl is not None else None,
                     "stage": "confirm_token validation",
                 },
             )

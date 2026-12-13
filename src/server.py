@@ -106,6 +106,7 @@ from src.utils.bool_params import (
 from src.utils.confirm_tokens import (
     ConfirmTokenStore as _ConfirmTokenStore,
     gate_required_from as _gate_required_from,
+    token_supplied as _token_supplied,
 )
 from src.utils.operation_result import (
     build_operation_envelope as _build_operation_envelope,
@@ -1434,29 +1435,30 @@ _TOKEN_GATED_DESTRUCTIVE_ACTIONS = frozenset({
     ("timeline_item_color", "safe_copy_grade"),
     ("timeline_item_color", "safe_apply_drx"),
     ("timeline_item_color", "propose_grade"),
+    ("timeline_item_color", "copy_grades"),
 })
 
 
 def _action_will_gate_pending_confirm(
     tool_name: str, action: str, params: Optional[Dict[str, Any]]
 ) -> bool:
-    """True iff the next call to (tool_name, action, params) will short-circuit
-    to issue a confirm_token (no mutation, nothing to archive yet)."""
+    """True iff the next call to (tool_name, action, params) will stop at the
+    confirm gate without mutating: it issues a token, or it refuses the one it
+    was given. Either way there is nothing to archive yet."""
     if not _confirm_token_required():
         return False
-    if isinstance(params, dict) and ("confirm_token" in params or "confirmToken" in params):
-        return False
-    if (tool_name, action) in _TOKEN_GATED_DESTRUCTIVE_ACTIONS:
-        return True
-    # delete_clips is gated only when ripple=True.
-    if (
+    gated = (tool_name, action) in _TOKEN_GATED_DESTRUCTIVE_ACTIONS or (
+        # delete_clips is gated only when ripple=True.
         tool_name == "timeline"
         and action == "delete_clips"
         and isinstance(params, dict)
         and _coerce_bool(params.get("ripple"))
-    ):
-        return True
-    return False
+    )
+    if not gated:
+        return False
+    if _token_supplied(params):
+        return not _confirm_token_redeemable(params)
+    return True
 
 
 _destructive_hook.register_pending_confirm_check(_action_will_gate_pending_confirm)
@@ -2503,6 +2505,11 @@ def _consume_confirm_token(
         target_timeline=_confirm_target_timeline(action, timeline),
         target_project=_confirm_target_project(),
     )
+
+
+def _confirm_token_redeemable(params: Optional[Dict[str, Any]]) -> bool:
+    """Could the token in `params` be redeemed right now? Does not spend it."""
+    return _CONFIRM_TOKEN_STORE.redeemable(params, target_project=_confirm_target_project())
 
 
 def _activate_resolve_window() -> Dict[str, Any]:
@@ -6728,7 +6735,7 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
     refused = _playback_refusal(p, "replace_source_range", tl=tl)
     if refused:
         return refused
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         return _issue_confirm_token(
             action="timeline.replace_source_range", params=p, timeline=tl,
             preview={"operation": "timeline.replace_source_range",
@@ -7117,7 +7124,7 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
             },
         }
 
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         return _issue_confirm_token(
             action="timeline.ripple_insert",
             params=p,
@@ -23253,7 +23260,7 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
         gate = _ai_governance_gate("generate_speech", p)
         if gate:
             return gate
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="project_settings.generate_speech",
                 params=p,
@@ -24891,7 +24898,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         folders, folders_err = _folders_from_ids(root, p["folder_ids"], verb="deleted")
         if folders_err:
             return folders_err
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="media_pool.delete_folders", params=p,
                 preview={"operation": "media_pool.delete_folders",
@@ -25055,7 +25062,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
                 timelines.append(tl)
         if not timelines:
             return _err("No timelines found")
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="media_pool.delete_timelines", params=p,
                 preview={"operation": "media_pool.delete_timelines",
@@ -25189,7 +25196,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="deleted")
         if clips_err:
             return clips_err
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="media_pool.delete_clips", params=p,
                 preview={"operation": "media_pool.delete_clips",
@@ -25447,7 +25454,7 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         gate = _ai_governance_gate("remove_motion_blur", p)
         if gate:
             return gate
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="folder.remove_motion_blur",
                 params=p,
@@ -25538,7 +25545,7 @@ def _media_identity_gate(
     approves a specific change. Returns a response to send back (the token, or a
     refusal), or None to proceed.
     """
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         preview: Dict[str, Any] = {
             "operation": action_key,
             "warning": warning,
@@ -25858,7 +25865,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             before_tc = _start_tc_guard.current_start_tc(clip)
             if _start_tc_guard.needs_confirmation(clip, p["value"]):
                 action_key = "media_pool_item.set_clip_property"
-                if not (p.get("confirm_token") or p.get("confirmToken")) and _confirm_token_required():
+                if not _token_supplied(p) and _confirm_token_required():
                     return _issue_confirm_token(
                         action=action_key, params=p, timeline=None,
                         preview=_start_tc_guard.build_preview(action_key, proj, clip, p["value"]))
@@ -26002,7 +26009,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         gate = _ai_governance_gate("remove_motion_blur", p)
         if gate:
             return gate
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="media_pool_item.remove_motion_blur",
                 params=p,
@@ -27709,7 +27716,7 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
             return _err("timeline_name required")
         timeline_name = str(p["timeline_name"])
         keep_n = _safe_int(p.get("keep_n"), 10, minimum=1, maximum=1000)
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             plan = _timeline_versioning.plan_prune(
                 project_root=project_root, timeline_name=timeline_name, keep_n=keep_n,
             )
@@ -28758,7 +28765,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err("plan not found (or failed its fingerprint check) — re-plan")
         if plan.get("kind") != "selects":
             return _err(f"plan {plan.get('plan_id')} is a {plan.get('kind')} plan")
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_selects", params=p,
                 preview={
@@ -28865,7 +28872,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err("plan has no keep_ranges — re-plan with this version")
         audio_keep_ranges = sum(1 for r in keep_ranges if str(r.get("track_type", "video")).lower() == "audio")
         video_keep_ranges = len(keep_ranges) - audio_keep_ranges
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_tighten", params=p,
                 preview={
@@ -28996,7 +29003,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         audio_keep_ranges = sum(1 for r in keep_ranges if str(r.get("track_type", "video")).lower() == "audio")
         video_keep_ranges = len(keep_ranges) - audio_keep_ranges
         settings = plan.get("settings") or {}
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_silence_ripple", params=p,
                 preview={
@@ -29119,7 +29126,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err(f"alternate_index out of range (0-{len(alternates) - 1})")
         alternate = alternates[alt_index]
         item_block = plan.get("item") or {}
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_swap", params=p,
                 preview={
@@ -29834,7 +29841,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         return {"success": bool(tl.AddTrack(p["track_type"]))}
     elif action == "delete_track":
         # B2 — catastrophic: deletes track + every item on it.
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             try:
                 items_on_track = tl.GetItemListInTrack(p["track_type"], p["index"]) or []
                 item_count = len(items_on_track)
@@ -29889,7 +29896,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         # B2 — ripple=True is catastrophic; require confirmation.
         ripple = _coerce_bool(p.get("ripple"))
         if ripple:
-            if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+            if not _token_supplied(p) and _confirm_token_required():
                 return _issue_confirm_token(
                     action="timeline.delete_clips_ripple",
                     params=p,
@@ -30123,7 +30130,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                 "note": "No edits made. Re-run with dry_run=false (and a confirm_token) to apply.",
             }
 
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="timeline.apply_cuts", params=p, timeline=tl,
                 preview={
@@ -31983,7 +31990,7 @@ def _safe_copy_grade(item, p: Dict[str, Any]):
         return {"success": False, "targets": target_summaries, "missing": missing}
     # F6 / B2 — Whole-grade copy is a destructive replacement on every target.
     # Gameplan §3 B2 lists safe_copy_grade among ops that must require confirmation.
-    if "confirm_token" not in p and "confirmToken" not in p:
+    if not _token_supplied(p):
         if _confirm_token_required():
             preview = {
                 "operation": "safe_copy_grade",
@@ -32046,7 +32053,7 @@ def _safe_apply_drx(proj, item, p: Dict[str, Any]):
     if _coerce_bool(p.get("dry_run")):
         return _ok(path=path, source=source, grade_mode=p.get("grade_mode", p.get("mode", 0)), would_apply=True)
     # B2 — Whole-grade replacement is catastrophic; require confirmation.
-    if "confirm_token" not in p and "confirmToken" not in p:
+    if not _token_supplied(p):
         if _confirm_token_required():
             preview = {
                 "operation": "safe_apply_drx",
@@ -32329,7 +32336,7 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
         return _ok(timeline=live_name, applied=[], failed=[], summary=summary, report_path=report_path,
                    attention=_trace_compact(attention, max_rows), resolution=_trace_compact(public, max_rows),
                    note="nothing to apply — every plan entry was skipped (see skipped_by_reason)")
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         preview = {
             "operation": "apply_trace_plan",
             "warning": "REPLACES the node graph of every listed target clip (ApplyGradeFromDRX has "
@@ -32902,7 +32909,7 @@ def _bulk_match_to_hero(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         return payload
 
     # Execute path: confirm-token gated.
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         issued = _issue_confirm_token(
             action="timeline_item_color.bulk_match_to_hero",
             params=p,
@@ -33029,7 +33036,7 @@ def _propose_grade(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         return payload
 
     # Execute path for mutating classes — gate behind confirm_token like other destructive ops.
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         issued = _issue_confirm_token(
             action="timeline_item_color.propose_grade",
             params=p,
@@ -33538,7 +33545,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
                 remediation="Pass at least one target_ids value that exists on the current timeline.",
                 state={"target_ids": list(target_ids or []), "missing": missing},
             )
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             preview = {
                 "operation": "timeline_item_color.copy_grades",
                 "warning": "Replaces the entire node graph on every successfully resolved target item.",
@@ -34116,7 +34123,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
         refused = _refuse_empty_track_grade(p["path"], source)
         if refused:
             return refused
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="graph.apply_grade_from_drx",
                 params=p,
@@ -34133,7 +34140,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     elif action == "apply_arri_cdl_lut":
         return {"success": bool(g.ApplyArriCdlLut())}
     elif action == "reset_all_grades":
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="graph.reset_all_grades",
                 params=p,

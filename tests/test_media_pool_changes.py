@@ -10,6 +10,17 @@ import unittest
 from src.utils import destructive_hook, media_pool_changes, timeline_brain_db
 
 
+def _live_confirm_token() -> str:
+    """A token the server's store will honour: a call carrying it really goes ahead.
+
+    The wrapper treats a gated call whose token is certain to be refused as one
+    that changes nothing, so standing in for a confirmed call needs a real token.
+    """
+    import src.server as server
+
+    return server._CONFIRM_TOKEN_STORE.issue(action="any", params={}, preview={})["confirm_token"]
+
+
 class MediaPoolChanges(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="mpc_test_")
@@ -87,7 +98,7 @@ class HookBranchesMediaPool(unittest.TestCase):
         # never dispatches). delete_clips is now confirm-token gated (EX3); pass a
         # confirm_token to simulate the confirmed call so the wrapper proceeds to
         # the media_pool change-logging branch instead of the token-issuance skip.
-        result = fake_media_pool("delete_clips", {"clip_ids": ["a", "b"], "confirm_token": "x"})
+        result = fake_media_pool("delete_clips", {"clip_ids": ["a", "b"], "confirm_token": _live_confirm_token()})
         self.assertTrue(result["success"])
         self.assertEqual(called, ["delete_clips"])
         self.assertEqual(result["_versioning"]["category"], "media_pool")

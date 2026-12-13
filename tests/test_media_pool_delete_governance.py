@@ -34,8 +34,11 @@ class GatingWiringEX3Test(unittest.TestCase):
         # the call WILL gate (so it skips archiving the not-yet-mutated state).
         with mock.patch.object(s, "_confirm_token_required", return_value=True):
             self.assertTrue(s._action_will_gate_pending_confirm("media_pool", "delete_clips", {"clip_ids": ["x"]}))
-            # With a token present, it will NOT gate (it proceeds to mutate+archive).
-            self.assertFalse(s._action_will_gate_pending_confirm("media_pool", "delete_clips", {"clip_ids": ["x"], "confirm_token": "t"}))
+            # With a live token, it will NOT gate (it proceeds to mutate+archive).
+            token = s._CONFIRM_TOKEN_STORE.issue(action="media_pool.delete_clips", params={}, preview={})["confirm_token"]
+            self.assertFalse(s._action_will_gate_pending_confirm("media_pool", "delete_clips", {"clip_ids": ["x"], "confirm_token": token}))
+            # A token certain to be refused stops at the gate too: nothing to archive.
+            self.assertTrue(s._action_will_gate_pending_confirm("media_pool", "delete_clips", {"clip_ids": ["x"], "confirm_token": "t"}))
 
     def test_gated_deletes_are_also_in_destructive_registry(self):
         # Consistency: anything token-gated for media_pool must also be archived.

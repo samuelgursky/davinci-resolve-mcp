@@ -105,7 +105,10 @@ class GateMixin:
 
     def test_an_empty_token_does_not_skip_the_question(self):
         clip = _Clip()
-        self.assertEqual(self.call(clip, token="")["status"], "confirmation_required")
+        # Refused like every other gate here, not answered with a new preview.
+        result = self.call(clip, token="")
+        self.assertTrue(result.get("error"), result)
+        self.assertNotIn("status", result)
         self.assertEqual(clip.writes, [])
 
     def test_unreadable_usage_asks(self):

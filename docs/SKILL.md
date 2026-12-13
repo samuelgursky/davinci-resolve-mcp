@@ -265,14 +265,21 @@ process holds the gate for longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds
 (default 30), the call returns `RESOLVE_BUSY` with `state.busy_with` naming the
 holder. Retry once that operation finishes.
 
+Omit `confirm_token` to get the preview. Passing the key at all means "confirm":
+an empty string, null, false, 0 or any value that is not the issued token is
+refused with `CONFIRM_TOKEN_INVALID` and nothing is changed.
+
 A confirm token is bound to the project that was open when it was issued. Spent
-after a project switch, it is refused with `PROJECT_CHANGED`. The current
+after a project switch, or while the open project cannot be read, it is refused
+with `PROJECT_CHANGED`; a timeline-bound token is likewise refused with
+`TIMELINE_CHANGED` when the current timeline cannot be read. The current
 analysis run is tracked per project, so edits made after a switch are recorded
 against that project's run. A networked server process can serve several MCP clients
 at once. They share one Resolve, one open project and one current timeline, but
 each client is told apart. A confirm token is bound to the client that was shown
-the preview: another client presenting it gets `CONFIRM_TOKEN_OTHER_CLIENT`, and
-the token stays good for its owner. Records written on a networked server carry
+the preview: another client presenting it — or a caller with no client, such as
+the control panel — gets `CONFIRM_TOKEN_OTHER_CLIENT`, and the token stays good
+for its owner. Records written on a networked server carry
 the client in their actor (`network-http:<pid>:<client-id>`), and a
 `RESOLVE_BUSY` reply names the client holding Resolve. Call
 `resolve_control(action="connected_clients")` to see which clients are

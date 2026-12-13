@@ -630,7 +630,7 @@ def set_clip_property(clip_id: str, property_name: str, property_value: str,
         before_tc = _start_tc_guard.current_start_tc(clip)
         if _start_tc_guard.needs_confirmation(clip, property_value):
             params = {"clip_id": clip_id, "property_name": property_name, "property_value": property_value}
-            if not confirm_token and CONFIRM_TOKENS.required():
+            if confirm_token is None and CONFIRM_TOKENS.required():
                 return CONFIRM_TOKENS.issue(
                     action="set_clip_property", params=params,
                     preview=_start_tc_guard.build_preview("set_clip_property", project, clip, property_value))

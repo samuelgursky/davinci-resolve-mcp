@@ -34,10 +34,10 @@ class ConfirmTokenLifecycleTest(unittest.TestCase):
         self.assertEqual(out["status"], "confirmation_required")
         self.assertEqual(out["preview"]["warning"], "boom")
 
-    def test_consume_with_no_token_returns_none(self):
-        """No token in params + gating on means 'caller should issue one' (not blocked)."""
+    def test_consume_with_no_token_is_refused(self):
+        """Handlers preview when no token is passed; reaching consume without one is refused."""
         result = compound._consume_confirm_token(action="x", params={"k": 1})
-        self.assertIsNone(result)
+        self.assertEqual(result["error"]["code"], "CONFIRM_TOKEN_INVALID")
 
     def test_consume_with_valid_token_proceeds(self):
         issued = compound._issue_confirm_token(action="x", params={"k": 1}, preview={})
