@@ -2,6 +2,23 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.54 — live tests and scripts stay out of your projects
+
+No server behavior changed. This is about the repository's own live tests, probes and scripts, which run against the Resolve you have open.
+
+### Fixes
+
+- **They could close or delete a project that was not theirs.** If creating the test project failed, some closed and deleted whatever was open. Others reused a fixed project name, deleted folders they had not made, or force-quit any running Resolve.
+  - All of them now use one helper. It makes a project with a new name, records its id, refuses when your open project cannot be saved or reopened, and reopens it at the end.
+  - A script stops only a Resolve it started, and removes only folders it made.
+- **`scripts/resolve_headless.py stop`** now refuses a Resolve that has a UI. Add `--gui` to stop it anyway.
+
+### Validation
+
+- New tests with a stand-in Resolve cover the failed create, an unsaved or unsaveable open project, switching projects mid-run, and a Resolve the user opened.
+- `tests/test_live_scripts_are_disposable.py` reads every live script and fails on a direct create, close, delete, quit or kill. Exceptions are listed with a reason.
+- Not run in a live Resolve yet. Four of the changed scripts also completed against the stand-in Resolve; the rest have only been compiled and checked by the tests above.
+
 ## What's New in v5.14.53 — refuse calls that could damage other clips, grades or analysis
 
 Four calls could change or delete more than they were asked to. They now refuse with an explanation. These are stop-gaps: each refusal goes away when the call itself is fixed.

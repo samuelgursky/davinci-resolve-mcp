@@ -11,7 +11,7 @@ Usage:
     python src/server.py --full       # Start the 390-tool granular server instead
 """
 
-VERSION = "5.14.53"
+VERSION = "5.14.54"
 
 import base64
 import os
