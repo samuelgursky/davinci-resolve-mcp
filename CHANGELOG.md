@@ -2,6 +2,62 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v7.0.0 — exports stay in approved folders, renders start only when named, and grades keep their values
+
+### Fixes
+
+- **An export could land anywhere on the computer.** Every file or folder a call names must now be inside an approved folder. Links, hidden names and folders that hold application settings are refused.
+- **A failed export could leave half a file, or damage the one already there.** Files are now written beside the destination and moved into place when complete.
+- **An export could overwrite the file it was reading.** It is now refused, however the path is spelled.
+- **Resolve could say an export worked when no file appeared.** That is now reported as a failure.
+- **On Windows, the control panel's refusal of a request could be lost**, and the connection dropped instead.
+- **Control panel settings, reactions and edit history could be lost** when two changes came together, or when the history file was unreadable.
+- **A failed snapshot did not stop a batch.** With `--snapshot`, no step runs unless the snapshot worked.
+- **After a failed project switch, later steps edited the wrong project.** A failed project switch now stops the run, also with `--continue-on-error`. A failed timeline or bin switch skips the steps that depend on it.
+- **Misspelled options were ignored and the edit ran.** An unknown option, such as `--dryrun`, now stops the command.
+- **Actions that need confirming could not be confirmed from the command line.** The first call prints the exact command to repeat.
+- **`--help` after some commands ran the command.** It now only prints help.
+- **A damaged or hostile file could hang the server or fill its memory.** Project archives, grades, AAF, Premiere and audio files now have limits on size, depth and time. They are far above a real feature project, and a refusal names the limit and the size found.
+- **A search pattern could run for ever.** Patterns now stop after about a second.
+- **A premix held every stem in memory.** It now works in short blocks, and a failed premix no longer damages the file already there.
+- **Starting a render without naming a job rendered the whole queue.** It is now refused, and the answer lists the queued jobs.
+- **An old, broken or half-finished file could pass `verify_output`.** The file must now be written by this render, have the expected frames, and decode at the start, middle and end.
+- **A failed or cancelled Quick Export looked like success.**
+- **The 12-bit DNxHR target could fall back to 10-bit, and 16-bit stills to 8-bit.** The target is now "unavailable" instead.
+- **CDL saturation and offset were exported with the wrong factor.** Panel saturation 60 came out as 0.024 and is now 1.2. Offset came out five times too large.
+- **`lut_apply` now works on a node that already has a grade**, and leaves the rest of the node as it was.
+- **`verify_grade` could call two empty grades "landed".** When there is nothing to compare it now says it cannot tell.
+- **A missing colour value was written as 0.** It now means "not set".
+- **Some calls reached Resolve without waiting their turn**, including background jobs, resources, the command line and parts of the control panel. They now all take turns.
+- **Checking a job's progress could wait behind that job.** Progress, help and settings now answer at once.
+- **Reading a resource could open Resolve.** It no longer does.
+
+### Upgrading
+
+- **Breaking:** exports and renders to a folder outside Documents, Movies, Videos, Desktop, Downloads, the temp folder and the analysis `outputs` folder are refused. This includes external drives. To add a folder, set `DAVINCI_RESOLVE_MCP_OUTPUT_DIR` to `default:/Volumes/Renders` in the server's environment (`default;D:\Renders` on Windows) and restart the server. Without the word `default`, only the folders you list are allowed.
+- A render call that names no folder still uses the one already chosen in Resolve.
+- **Breaking:** replacing an existing file needs `overwrite=true`. Still exports never replace: a taken name becomes `name_1.ext`.
+- `analysis_root` must be the default folder, the preferred one, or inside an approved folder.
+- **Breaking:** `render` `start` needs `job_ids`, or `all: true` for the whole queue.
+- `verify_output` adds `verdict`: `verified`, `contradicted` or `unverified`. Renders started in Resolve's own window are `unverified`, and so is everything on a computer without ffmpeg.
+- Quick Export returns `success`, `finished` and `outputs`.
+- `export_cdl` returns `cdl`, `xml` and `warnings`. Group grade saturation now reads 0 to 100, with 50 neutral.
+- A call made during a background job now waits up to 30 seconds before it gets `RESOLVE_BUSY`. Before, it was about 5.
+- **Breaking:** `batch --yes` and `for-each --yes` are refused. Give each step its own `confirm_token`.
+- **Breaking:** unknown options and unknown keys in a batch step exit with 2 and run nothing.
+- New exit code 6: the command cannot tell whether the change was made.
+- Names, ids and paths stay as typed, so a clip called `001` is no longer turned into 1.
+- New limits per call: 200 samples in a contact sheet, 500 times in `extract_frames`, 32 tracks of each kind in `create_variant_from_ranges`, 4 hours of audio (2 for beat detection).
+- `grab_and_export` puts at most 64 MiB in one reply. Larger files stay on disk, marked `data_omitted`.
+- `project_read` `query` stops counting at 200,000 rows and says so with `rowCountIsMinimum`.
+
+### Validation
+
+- File writing was tested with a stand-in for Resolve: the same set of bad paths against every tool that writes. Exports through a live Resolve have not been tried. A render preset that carries its own folder may not be checked.
+- Rendering, grades and turn-taking were tested on stand-ins and generated files, not in a live Resolve. The grade factors come from earlier measurements in Resolve. How lift maps to CDL offset has not been measured, so it carries a warning.
+- The command line was tested on a stand-in for Resolve, not a live one.
+- The limits were not tried on a real feature project or Avid turnover.
+
 ## What's New in v6.4.0 — a safer control panel and setup, private secrets, and waiting for Resolve always ends
 
 ### Fixes
