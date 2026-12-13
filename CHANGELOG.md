@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.15.0 — bulk Start TC and metadata, and AI jobs that end when Resolve ends
+
+### New
+
+- **`media_pool apply_clip_data`** (#444) writes each clip's own Start TC and metadata from one map, keyed by clip name or id. It reports every clip, skips those already right so the call can be repeated after a disconnect, and asks once before changing Start TC on clips in use.
+
+### Fixes
+
+- **Background transcription, slate analysis, subtitles and scene cuts reported done too early** on recent Resolve builds (#446). Where Resolve has a job status (21.2+), `job_status` now reads `done` only when that status says so, and shows Resolve's progress until then.
+- **`analyze_for_slate` returned `False` with no reason on Resolve 21.2** (#445). Resolve expects its own marker constant, and the server sent the color name. Clips and folders are fixed on both servers. A `False` now comes with a likely reason and, where Resolve can list them, the installed Extras.
+- **`project_manager save`** says why a save may have failed, and names any AI job still running.
+- **`davinci-resolve-cli ai-status --watch`** no longer stops while Resolve reports "Analyzing".
+
+### Validation
+
+- `apply_clip_data` was run on Studio 19.1.3.7 in a throwaway project. Changing Start TC on a used clip took its timeline item offline there, and setting the old value again linked it back.
+- The slate and job status fixes are tested offline against the behavior @sfingali measured on Studio 21.2.1.7. They have not been run on 21.2 by us.
+
 ## What's New in v5.14.65 — temporary analysis cannot delete saved analysis
 
 ### Fixes
