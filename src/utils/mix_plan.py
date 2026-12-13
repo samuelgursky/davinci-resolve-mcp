@@ -54,11 +54,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import delivery_targets, loudness_parse
 from .local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
-from .proc import option_like_path_error
+from .proc import option_like_path_error, safe_popen
 
 try:
     import numpy as _np
@@ -73,6 +75,13 @@ _OPTIONAL_DEPENDENCY_CONTRACT = (
 
 SAMPLE_RATE = 48000
 CHANNELS = 2
+#: Ten seconds. What is in memory at once, per stem.
+BLOCK_FRAMES = 10 * SAMPLE_RATE
+#: A 24-bit stereo WAV cannot hold more than 4.1 hours.
+MAX_MIX_SECONDS = 4 * 3600
+#: One pass over the stems. Four hours of audio takes a few minutes; past this, ffmpeg is stuck.
+MAX_PASS_SECONDS = 1800
+_TOO_LONG = f"the stems run longer than {MAX_MIX_SECONDS} seconds, which is the limit for one premix"
 
 #: How far under dialogue a music bed sits by default, in LU. Named rather than buried:
 #: it is the single number most likely to be argued with, and a caller who disagrees
@@ -116,9 +125,9 @@ def _require() -> None:
 parse_loudness = loudness_parse.parse_loudness
 
 
-def _run(args: Sequence[str], *, stdin_bytes: Optional[bytes] = None) -> Tuple[int, bytes, str]:
+def _run(args: Sequence[str]) -> Tuple[int, bytes, str]:
     process = subprocess.run(
-        list(args), input=stdin_bytes, capture_output=True, check=False, timeout=600
+        list(args), capture_output=True, check=False, timeout=600
     )
     return process.returncode, process.stdout, process.stderr.decode("utf-8", "replace")
 
@@ -268,6 +277,8 @@ def plan(
     ]
 
     duration = max(probe_duration(path) for path in dialogue_paths + music_paths + sfx_paths)
+    if not duration <= MAX_MIX_SECONDS:
+        raise MixPlanError(_TOO_LONG)
     speech: List[Dict[str, float]] = []
     for path in dialogue_paths:
         speech.extend(_speech_regions(path, probe_duration(path)))
@@ -328,26 +339,103 @@ def plan(
 # ── rendering ────────────────────────────────────────────────────────────────
 
 
-def _decode(path: str) -> "Any":
-    """Decode to float32 interleaved stereo at SAMPLE_RATE. Shape (n, CHANNELS)."""
-    code, raw, stderr = _run(
-        ["ffmpeg", "-nostdin", "-v", "error", *_stem(ffmpeg_input, path), "-map", "0:a:0",
-         "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE),
-         "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"]
-    )
-    if code != 0 or not raw:
-        raise MixPlanError(
-            f"could not decode audio from {os.path.basename(path)}: {stderr[-300:]}"
+class _Pipe:
+    """One running ffmpeg. Its stderr goes to a file, so it cannot fill a pipe and stall."""
+
+    def __init__(self, args: Sequence[str], *, writes: bool = False) -> None:
+        self._log = tempfile.TemporaryFile()
+        self.process = safe_popen(
+            list(args), stderr=self._log,
+            **({"stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL} if writes else {"stdout": subprocess.PIPE}),
         )
-    samples = _np.frombuffer(raw, dtype=_np.float32).astype(_np.float64)
-    usable = (samples.size // CHANNELS) * CHANNELS
-    return samples[:usable].reshape(-1, CHANNELS)
+        self._deadline = threading.Timer(MAX_PASS_SECONDS, self.process.kill)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def finish(self) -> Tuple[int, str]:
+        """Wait for the process; its exit code and the end of its log."""
+        code = self.process.wait()
+        self._log.seek(0)
+        return code, self._log.read()[-300:].decode("utf-8", "replace")
+
+    def close(self) -> None:
+        self._deadline.cancel()
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        for stream in (self.process.stdin, self.process.stdout, self._log):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
-def _pad_to(block: "Any", length: int) -> "Any":
-    if block.shape[0] >= length:
-        return block[:length]
-    return _np.vstack([block, _np.zeros((length - block.shape[0], CHANNELS))])
+class _Stem(_Pipe):
+    """A stem decoded to float32 interleaved stereo at SAMPLE_RATE, one block at a time."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(
+            ["ffmpeg", "-nostdin", "-v", "error", *_stem(ffmpeg_input, path), "-map", "0:a:0",
+             "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE),
+             "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"]
+        )
+        self.name = os.path.basename(path)
+        self.frames = 0
+
+    def read(self) -> "Any":
+        """The next block, shape (n, CHANNELS); n is 0 at the end."""
+        raw = self.process.stdout.read(BLOCK_FRAMES * CHANNELS * 4)
+        if not raw:
+            code, log = self.finish()
+            if code != 0 or not self.frames:
+                raise MixPlanError(f"could not decode audio from {self.name}: {log}")
+        samples = _np.frombuffer(raw[: len(raw) // (CHANNELS * 4) * (CHANNELS * 4)], dtype=_np.float32)
+        self.frames += samples.size // CHANNELS
+        return samples.astype(_np.float64).reshape(-1, CHANNELS)
+
+
+def _mixed_blocks(stems: Sequence[Tuple[str, float, bool]], envelope_at: "Any", peaks: Dict[str, Any]) -> "Any":
+    """Yield the mix a block at a time. A feature reel held whole takes gigabytes per stem.
+
+    `stems` is (path, linear gain, ducked). `peaks` collects the peak and the clipped samples.
+    """
+    running: List[_Stem] = []
+    try:
+        for path, _, _ in stems:
+            running.append(_Stem(path))
+        offset = 0
+        live = [(stem, gain, ducked) for stem, (_, gain, ducked) in zip(running, stems)]
+        while live:
+            mix = _np.zeros((BLOCK_FRAMES, CHANNELS), dtype=_np.float64)
+            envelope = None
+            longest = 0
+            still = []
+            for stem, gain, ducked in live:
+                block = stem.read()
+                size = block.shape[0]
+                if not size:
+                    continue
+                still.append((stem, gain, ducked))
+                if ducked:
+                    if envelope is None:
+                        envelope = envelope_at(offset, BLOCK_FRAMES)
+                    block = block * envelope[:size, None]
+                mix[:size] += block * gain
+                longest = max(longest, size)
+            live = still
+            if longest:
+                mix = mix[:longest]
+                loud = _np.abs(mix)
+                peaks["peak"] = max(peaks["peak"], float(loud.max()))
+                peaks["clipped"] += int((loud > 1.0).sum())
+                offset += longest
+                if offset > MAX_MIX_SECONDS * SAMPLE_RATE:
+                    raise MixPlanError(_TOO_LONG)
+                yield mix
+    finally:
+        for stem in running:
+            stem.close()
 
 
 def duck_envelope(
@@ -357,14 +445,19 @@ def duck_envelope(
     duck_db: float,
     attack_s: float,
     release_s: float,
+    offset: int = 0,
+    count: Optional[int] = None,
 ) -> "Any":
     """A gain envelope that is 1.0 outside the windows and `duck_db` inside them.
+
+    `length` is the whole programme in samples. `offset` and `count` ask for one part of it.
 
     Ramps are linear in gain across the attack and release, placed so the bed is already
     down at the window's start rather than beginning to move there.
     """
     _require()
-    envelope = _np.ones(length, dtype=_np.float64)
+    count = length - offset if count is None else count
+    envelope = _np.ones(count, dtype=_np.float64)
     floor = float(10.0 ** (float(duck_db) / 20.0))
     attack = max(1, int(round(float(attack_s) * SAMPLE_RATE)))
     release = max(1, int(round(float(release_s) * SAMPLE_RATE)))
@@ -375,37 +468,52 @@ def duck_envelope(
         start, end = max(0, start), min(length, end)
         if end <= start:
             continue
-        ramp_in_from = max(0, start - attack)
-        if start > ramp_in_from:
-            envelope[ramp_in_from:start] = _np.minimum(
-                envelope[ramp_in_from:start],
-                _np.linspace(1.0, floor, start - ramp_in_from),
-            )
-        envelope[start:end] = _np.minimum(envelope[start:end], floor)
-        ramp_out_to = min(length, end + release)
-        if ramp_out_to > end:
-            envelope[end:ramp_out_to] = _np.minimum(
-                envelope[end:ramp_out_to],
-                _np.linspace(floor, 1.0, ramp_out_to - end),
-            )
+        for at, to, gain_from, gain_to in (
+            (max(0, start - attack), start, 1.0, floor),
+            (start, end, floor, floor),
+            (end, min(length, end + release), floor, 1.0),
+        ):
+            lo, hi = max(at, offset), min(to, offset + count)
+            if hi <= lo:
+                continue
+            step = (gain_to - gain_from) / max(1, to - at - 1)
+            ramp = gain_from + step * _np.arange(lo - at, hi - at)
+            part = envelope[lo - offset:hi - offset]
+            _np.minimum(part, ramp, out=part)
     return envelope
 
 
-def _write_wav(path: str, mix: "Any") -> str:
+def _write_wav(path: str, blocks: "Any") -> str:
     refused = option_like_path_error(path, "output_path")
     if refused:
         raise MixPlanError(refused)
     directory = os.path.dirname(os.path.abspath(path))
     if directory:
         os.makedirs(directory, exist_ok=True)
-    payload = _np.clip(mix, -1.0, 1.0).astype(_np.float32).tobytes()
-    code, _, stderr = _run(
+    # Beside the destination, then moved over it: the destination may be one of the stems still
+    # being read, and a failure halfway must not leave half a premix in its place.
+    partial = os.path.join(directory, f".{uuid.uuid4().hex}{os.path.splitext(path)[1]}")
+    writer = _Pipe(
         ["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(SAMPLE_RATE),
-         "-ac", str(CHANNELS), "-i", "pipe:0", "-c:a", "pcm_s24le", path],
-        stdin_bytes=payload,
+         "-ac", str(CHANNELS), "-i", "pipe:0", "-c:a", "pcm_s24le", partial],
+        writes=True,
     )
-    if code != 0:
-        raise MixPlanError(f"could not write premix: {stderr[-300:]}")
+    try:
+        try:
+            for block in blocks:
+                writer.process.stdin.write(_np.clip(block, -1.0, 1.0).astype(_np.float32).tobytes())
+            writer.process.stdin.close()
+        except BrokenPipeError:
+            pass  # ffmpeg stopped early; its exit code and log say why
+        code, log = writer.finish()
+        writer.close()
+        if code != 0:
+            raise MixPlanError(f"could not write premix: {log}")
+        os.replace(partial, path)
+    finally:
+        writer.close()
+        if os.path.exists(partial):
+            os.unlink(partial)
     return path
 
 
@@ -432,37 +540,31 @@ def render(
     )
 
     target = plan_result["target_lufs"]
-    dialogue_blocks = [_decode(item["path"]) for item in plan_result["dialogue"]["stems"]]
-    music_blocks = [(_decode(item["path"]), item["gain_db"]) for item in plan_result["music"]["stems"]]
-    sfx_blocks = [(_decode(item["path"]), item["gain_db"]) for item in plan_result["sfx"]["stems"]]
+    stems = [
+        (item["path"], 10.0 ** (gain_db / 20.0), ducked)
+        for group, ducked in (("dialogue", False), ("sfx", False), ("music", True))
+        for item in plan_result[group]["stems"]
+        for gain_db in [plan_result["dialogue"]["gain_db"] if group == "dialogue" else item["gain_db"]]
+    ]
+    # A second more than the longest stem, so no release ramp is squeezed against the end.
+    length = int((plan_result["duration_seconds"] + 1.0) * SAMPLE_RATE)
 
-    length = max(
-        [block.shape[0] for block in dialogue_blocks]
-        + [block.shape[0] for block, _ in music_blocks]
-        + [block.shape[0] for block, _ in sfx_blocks]
-    )
-    mix = _np.zeros((length, CHANNELS), dtype=_np.float64)
+    def envelope_at(offset: int, count: int) -> "Any":
+        return duck_envelope(
+            length, plan_result["ducking"]["windows"],
+            duck_db=duck_db, attack_s=attack_s, release_s=release_s, offset=offset, count=count,
+        )
 
-    dialogue_gain = 10.0 ** (plan_result["dialogue"]["gain_db"] / 20.0)
-    for block in dialogue_blocks:
-        mix += _pad_to(block, length) * dialogue_gain
-    for block, gain_db in sfx_blocks:
-        mix += _pad_to(block, length) * (10.0 ** (gain_db / 20.0))
-
-    envelope = duck_envelope(
-        length, plan_result["ducking"]["windows"],
-        duck_db=duck_db, attack_s=attack_s, release_s=release_s,
-    )
-    for block, gain_db in music_blocks:
-        mix += _pad_to(block, length) * (10.0 ** (gain_db / 20.0)) * envelope[:, None]
-
-    peak_before_clip = float(_np.abs(mix).max()) if mix.size else 0.0
-    clipped_samples = int((_np.abs(mix) > 1.0).sum())
+    def write(trim_db: float) -> Dict[str, Any]:
+        peaks = {"peak": 0.0, "clipped": 0}
+        trim = 10.0 ** (trim_db / 20.0)
+        _write_wav(destination, _mixed_blocks([(p, g * trim, d) for p, g, d in stems], envelope_at, peaks))
+        return peaks
 
     destination = output_path or os.path.join(
         tempfile.mkdtemp(prefix="mix_plan_"), "premix.wav"
     )
-    _write_wav(destination, mix)
+    peaks = write(0.0)
     achieved = measure(destination)
 
     spec = plan_result["standard"]
@@ -479,14 +581,12 @@ def render(
     if normalize and not spec["dialogue_gated"] and achieved["integrated_lufs"] is not None:
         program_trim_db = round(target - float(achieved["integrated_lufs"]), 2)
         if abs(program_trim_db) >= 0.1:
-            mix = mix * (10.0 ** (program_trim_db / 20.0))
-            peak_before_clip = float(_np.abs(mix).max()) if mix.size else 0.0
-            clipped_samples = int((_np.abs(mix) > 1.0).sum())
-            _write_wav(destination, mix)
+            peaks = write(program_trim_db)
             achieved = measure(destination)
         else:
             program_trim_db = 0.0
 
+    peak_before_clip, clipped_samples = peaks["peak"], peaks["clipped"]
     flags = _flags(achieved, target, spec, clipped_samples, peak_before_clip)
     return {
         **plan_result,

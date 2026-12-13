@@ -9,7 +9,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const AdmZip = require('adm-zip');
+const { openArchiveSync, readFileBoundedSync } = require('../bounded-read');
 const { isSafeArchiveEntryName } = require('./utils/safe-archive');
 const { XMLParser } = require('fast-xml-parser');
 
@@ -115,32 +115,33 @@ function validateDRP(input, options = {}) {
     ...options,
   };
 
-  let zip;
+  let archive;
   let files = {};
 
   // Step 1: Archive Integrity
   try {
+    let zipBuffer;
     if (typeof input === 'string') {
       if (!fs.existsSync(input)) {
         result.addIssue(SEVERITY.ERROR, 'archive', `File not found: ${input}`);
         return result;
       }
-      zip = new AdmZip(input);
+      zipBuffer = readFileBoundedSync(input);
     } else if (Buffer.isBuffer(input)) {
-      zip = new AdmZip(input);
+      zipBuffer = input;
     } else {
       result.addIssue(SEVERITY.ERROR, 'archive', 'Invalid input: expected file path or buffer');
       return result;
     }
 
     // Check ZIP magic bytes
-    const zipBuffer = typeof input === 'string' ? fs.readFileSync(input) : input;
     if (zipBuffer[0] !== 0x50 || zipBuffer[1] !== 0x4b ||
         zipBuffer[2] !== 0x03 || zipBuffer[3] !== 0x04) {
       result.addIssue(SEVERITY.ERROR, 'archive', 'Invalid ZIP magic bytes (expected PK..)');
       return result;
     }
 
+    archive = openArchiveSync(zipBuffer, typeof input === 'string' ? input : undefined);
     result.addIssue(SEVERITY.INFO, 'archive', 'ZIP archive structure valid');
 
   } catch (err) {
@@ -150,7 +151,7 @@ function validateDRP(input, options = {}) {
 
   // Step 2: Extract and check required files
   try {
-    const entries = zip.getEntries();
+    const { entries } = archive;
     result.stats.filesChecked = entries.length;
 
     for (const entry of entries) {
@@ -164,7 +165,7 @@ function validateDRP(input, options = {}) {
           continue;
         }
         try {
-          files[name] = zip.readFile(entry);
+          files[name] = archive.read(entry);
         } catch (err) {
           result.addIssue(SEVERITY.ERROR, 'archive', `Failed to extract: ${name}`, err.message);
         }

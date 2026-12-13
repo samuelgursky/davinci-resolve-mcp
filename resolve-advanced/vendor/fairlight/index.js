@@ -22,6 +22,7 @@
  */
 
 const zlib = require('zlib');
+const { inflate } = require('../bounded-read');
 
 // Fixed offsets (verified across 16+ projects, all Resolve versions)
 const SECTION_6_OFFSET = 281839;
@@ -125,7 +126,7 @@ function encodeFieldsBlob(entries) {
  */
 function decompressFLModel(rawBlob) {
   const expectedSize = rawBlob.readUInt32BE(0);
-  const data = zlib.inflateSync(rawBlob.slice(4));
+  const data = inflate(rawBlob.subarray(4), 'FLStudioModelBA');
   if (data.length !== expectedSize) {
     throw new Error(`FLStudioModelBA size mismatch: header says ${expectedSize}, got ${data.length}`);
   }

@@ -15,19 +15,11 @@
  * @module drp-format/protobuf-wire
  */
 
-function _readVarint(b, o) {
-  let shift = 0n; let result = 0n; let pos = o;
-  for (;;) {
-    const byte = b[pos++];
-    result |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) break;
-    shift += 7n;
-  }
-  return { value: result, next: pos };
-}
+const { readVarint: _readVarint } = require('../bounded-read');
 
 function _writeVarint(value) {
   let v = BigInt(value); const out = [];
+  if (v < 0n) throw new RangeError(`protobuf: cannot encode the negative value ${v} as a varint`);
   for (;;) {
     const byte = Number(v & 0x7fn);
     v >>= 7n;

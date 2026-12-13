@@ -2,15 +2,15 @@
 import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import JSZip from 'jszip';
 import { subtitleSchemas, planCaptionEdit } from './subtitle-db.mjs';
 const require = createRequire(import.meta.url);
+const { openArchive } = require('../vendor/bounded-read.js');
 const { decodePreset, setPresetInputs } = require('../vendor/drp-format/subtitle-preset.js');
 const { decodeCaption, checkCaptions } = require('../vendor/drp-format/subtitle-captions.js');
 const REFERENCES = { 'Word Highlight': 'word-highlight-track.xml', Lollipop: 'lollipop-track.xml' };
 
 async function readTimeline(path) {
-  const zip = await JSZip.loadAsync(await fs.readFile(path));
+  const zip = await openArchive(path);
   const entries = Object.keys(zip.files).filter(n => /^SeqContainer\/[^/]+\.xml$/.test(n));
   if (entries.length !== 1 || !zip.file('project.xml')) throw new Error('Expected a native single-timeline DRT export');
   const entry = entries[0], xml = await zip.file(entry).async('string');

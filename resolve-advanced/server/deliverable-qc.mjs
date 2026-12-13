@@ -17,6 +17,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { callerRegex } from './caller-regex.mjs';
 import { hostBasename } from './host-path.mjs';
 import { probeMedia } from './ffprobe-media.mjs';
 import { requireFfmpeg, optionalDepMessage } from './capabilities.mjs';
@@ -86,8 +87,9 @@ export function checkDeliverable(probe, spec = {}, opts = {}) {
   if (spec.filenameRegex != null && opts.filename != null) {
     let re;
     try {
-      re = new RegExp(spec.filenameRegex);
-    } catch {
+      re = callerRegex(spec.filenameRegex, '', 'filenameRegex');
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
       re = null;
     }
     add('filename', spec.filenameRegex, opts.filename, re ? re.test(opts.filename) : false, re ? undefined : 'invalid regex');

@@ -22,6 +22,9 @@ import { z } from 'zod';
 import JSZip from 'jszip';
 import { drt, drp } from '../libs.mjs';
 import { summarizeDrtTimelines } from '../sequences.mjs';
+import boundedRead from '../../vendor/bounded-read.js';
+
+const { openArchive } = boundedRead;
 
 const parseSchema = z.object({ drtPath: z.string().describe('Absolute path to a .drt (or .drp) file') });
 const listSequencesSchema = z.object({ drpPath: z.string().describe('Absolute path to a .drp (or .drt) file') });
@@ -254,8 +257,8 @@ export const drtTool = {
     }
     if (action === 'inject_into_drp') {
       const p = injectIntoDrpSchema.parse(args);
-      const drpZip = await JSZip.loadAsync(await fs.readFile(p.drpPath));
-      const drtZip = await JSZip.loadAsync(await fs.readFile(p.drtPath));
+      const drpZip = await openArchive(p.drpPath);
+      const drtZip = await openArchive(p.drtPath);
       let projectFolder = 'Primary1';
       let existingCount = 0;
       drpZip.forEach((path, e) => {
@@ -351,7 +354,7 @@ export const drtTool = {
       if (p.targetAppVersion !== undefined) {
         const targetPV = resolveTargetProjectVersion({ targetAppVersion: p.targetAppVersion });
         const appVer = `${p.targetAppVersion}${'.0'.repeat(Math.max(0, 4 - String(p.targetAppVersion).split('.').length))}`;
-        const zip = await JSZip.loadAsync(buffer);
+        const zip = await openArchive(buffer);
         const { out } = await applyVersionStamps(zip, targetPV, appVer);
         outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
         stamped = { targetProjectVersion: targetPV };
@@ -427,7 +430,7 @@ export const drtTool = {
       // every item MediaRef in the merged reel went dangling → offline)
       // plus Sm2MpCompoundClip clusters.
       const MEDIA_EL_RE = /<Element>\s*<Sm2Mp(?:VideoClip|AudioClip|Media|CompoundClip) DbId="[^"]+">[\s\S]*?<\/Sm2Mp(?:VideoClip|AudioClip|Media|CompoundClip)>\s*<\/Element>/g;
-      const base = await JSZip.loadAsync(buffers[0]);
+      const base = await openArchive(buffers[0]);
       const mpP = 'MediaPool/Master/MpFolder.xml';
       let mpXml = await base.file(mpP).async('string');
       let pjXml = await base.file('project.xml').async('string');
@@ -439,7 +442,7 @@ export const drtTool = {
       }
       let nextPoolId = 101; // template pool clips carry <ID>100</ID>
       for (const buf of buffers.slice(1)) {
-        const zip = await JSZip.loadAsync(buf);
+        const zip = await openArchive(buf);
         let mp2 = await zip.file(mpP).async('string');
         const mediaEls = mp2.match(MEDIA_EL_RE) || [];
         const mediaIds = new Set(mediaEls.flatMap((el) => el.match(UUID_RE) || []));
@@ -588,7 +591,7 @@ export const drtTool = {
       if (p.targetAppVersion !== undefined) {
         const targetPV = resolveTargetProjectVersion({ targetAppVersion: p.targetAppVersion });
         const appVer = `${p.targetAppVersion}${'.0'.repeat(Math.max(0, 4 - String(p.targetAppVersion).split('.').length))}`;
-        const zip = await JSZip.loadAsync(outBuf);
+        const zip = await openArchive(outBuf);
         const { out, elementPatches, stampPatches } = await applyVersionStamps(zip, targetPV, appVer);
         outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
         stamped = { targetProjectVersion: targetPV, elementPatches, stampPatches };
@@ -620,7 +623,7 @@ export const drtTool = {
       if (p.targetAppVersion !== undefined) {
         const targetPV = resolveTargetProjectVersion({ targetAppVersion: p.targetAppVersion });
         const appVer = `${p.targetAppVersion}${'.0'.repeat(Math.max(0, 4 - String(p.targetAppVersion).split('.').length))}`;
-        const zip = await JSZip.loadAsync(buffer);
+        const zip = await openArchive(buffer);
         const { out, elementPatches, stampPatches } = await applyVersionStamps(zip, targetPV, appVer);
         outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
         stamped = { targetProjectVersion: targetPV, elementPatches, stampPatches };
@@ -663,7 +666,7 @@ export const drtTool = {
     }
     if (action === 'extract_from_drp') {
       const p = extractFromDrpSchema.parse(args);
-      const drpZip = await JSZip.loadAsync(await fs.readFile(p.drpPath));
+      const drpZip = await openArchive(p.drpPath);
       const seqEntries = drt().listSeqContainerEntries(drpZip);
       // Which container (E128): SeqContainers list name-sorted by DbId, so a
       // bare index 0 picked whichever container's uuid sorted first — on
@@ -796,7 +799,7 @@ export const drtTool = {
       const p = downgradeSchema.parse(args);
       const stamp = resolveDowngradeStamp(p);
       const { targetPV, appVer } = stamp;
-      const zip = await JSZip.loadAsync(await fs.readFile(p.drtPath));
+      const zip = await openArchive(p.drtPath);
       const out = new JSZip();
       let elementPatches = 0;
       let stampPatches = 0;

@@ -15,7 +15,7 @@
  * @module grade-parameter-decoder
  */
 
-const { parseGradeBody, parseProtobuf, initZstd } = require('./grade-node-extractor');
+const { parseGradeBody, parseProtobuf } = require('./grade-node-extractor');
 
 // ═══════════════════════════════════════════════════════════════════════════
 // FIELD ID MAPPINGS - Based on Resolve Protobuf Analysis

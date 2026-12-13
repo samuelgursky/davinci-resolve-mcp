@@ -13,8 +13,8 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
-import JSZip from 'jszip';
 import { hostBasename } from './host-path.mjs';
+import boundedRead from '../vendor/bounded-read.js';
 
 const UUID_RE = /^[0-9a-fA-F-]{36}$/;
 
@@ -98,7 +98,7 @@ function patchXml(xml, selectorFn, refDbId, clear) {
 }
 
 async function loadZip(filePath) {
-  return JSZip.loadAsync(await fs.readFile(filePath));
+  return boundedRead.openArchive(filePath);
 }
 function mpFolderEntries(zip) {
   const names = [];

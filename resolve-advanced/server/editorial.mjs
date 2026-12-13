@@ -17,6 +17,8 @@
  * PURE + deterministic (edl/otio/xmeml). No Resolve, no LLM.
  */
 import { createRequire } from 'node:module';
+import { callerRegex } from './caller-regex.mjs';
+import boundedRead from '../vendor/bounded-read.js';
 
 const require = createRequire(import.meta.url);
 
@@ -852,6 +854,9 @@ export function listTransitions(events) {
   return out;
 }
 
+// Pairs held at once, about 200 MB. Ten thousand cuts of one source stay far below it.
+const MAX_PAIR_CANDIDATES = 4000000;
+
 /**
  * Pair old and new PICTURE/AUDIO events once each: same track+source, closest
  * record position wins, consumed on match (a source used twice at two speeds
@@ -884,20 +889,56 @@ export function pairEvents(oldEvents, newEvents, recTol = 1) {
   // once; the result is symmetric under swapping old and new.
   const pool = o.cuts.map((e) => ({ e, used: false, sig: sig(e) }));
   const newSigs = n.cuts.map(sig);
-  const cands = [];
-  for (let ni = 0; ni < n.cuts.length; ni++) {
-    for (let oi = 0; oi < pool.length; oi++) {
-      if (pool[oi].sig !== newSigs[ni]) continue;
-      cands.push({ oi, ni, d: Math.abs((pool[oi].e.recIn ?? 0) - (n.cuts[ni].recIn ?? 0)) });
-    }
-  }
-  cands.sort((a, b) => a.d - b.d || a.ni - b.ni || a.oi - b.oi);
   const usedNew = new Set();
   const taken = [];
-  for (const c of cands) {
-    if (pool[c.oi].used || usedNew.has(c.ni)) continue;
-    pool[c.oi].used = true; usedNew.add(c.ni);
-    taken.push(c);
+  const take = (cands) => {
+    cands.sort((a, b) => a.d - b.d || a.ni - b.ni || a.oi - b.oi);
+    for (const c of cands) {
+      if (pool[c.oi].used || usedNew.has(c.ni)) continue;
+      pool[c.oi].used = true; usedNew.add(c.ni);
+      taken.push(c);
+    }
+  };
+  // A reel cut from one long source gives every cut the same signature, so listing every pair is
+  // quadratic. Pairs are listed within a distance that grows instead: a pass takes everything up
+  // to its distance, so the next one only has farther pairs to add and the order is unchanged.
+  const at = (e) => e.recIn ?? 0;
+  const groups = new Map();
+  n.cuts.forEach((e, ni) => {
+    if (!groups.has(newSigs[ni])) groups.set(newSigs[ni], { news: [], olds: [] });
+    groups.get(newSigs[ni]).news.push(ni);
+  });
+  pool.forEach((p, oi) => groups.get(p.sig)?.olds.push(oi));
+  for (const { news, olds } of groups.values()) {
+    olds.sort((a, b) => at(pool[a].e) - at(pool[b].e) || a - b);
+    const widest = [...news.map((ni) => at(n.cuts[ni])), ...olds.map((oi) => at(pool[oi].e))]
+      .reduce(([lo, hi], v) => [Math.min(lo, v), Math.max(hi, v)], [Infinity, -Infinity]);
+    const span = widest[1] - widest[0];
+    let left = news, free = olds;
+    for (let reach = 1; left.length && free.length; reach *= 4) {
+      const last = !(reach < span);
+      const cands = [];
+      for (const ni of left) {
+        const here = at(n.cuts[ni]);
+        let lo = 0, hi = free.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (at(pool[free[mid]].e) < here - reach) lo = mid + 1; else hi = mid; }
+        for (let i = last ? 0 : lo; i < free.length; i += 1) {
+          const d = Math.abs(at(pool[free[i]].e) - here);
+          if (!last && d > reach) break;
+          cands.push({ oi: free[i], ni, d });
+        }
+        if (cands.length > MAX_PAIR_CANDIDATES) {
+          throw new boundedRead.LimitError(
+            'the pair of cuts', 'pairCandidates',
+            `${news.length} new and ${olds.length} old events share one source and track at nearly the same record position`,
+            MAX_PAIR_CANDIDATES,
+          );
+        }
+      }
+      take(cands);
+      left = left.filter((ni) => !usedNew.has(ni));
+      free = free.filter((oi) => !pool[oi].used);
+    }
   }
   taken.sort((a, b) => a.ni - b.ni);
   const pairs = taken.map((c) => ({ oe: pool[c.oi].e, ne: n.cuts[c.ni] }));
@@ -935,14 +976,14 @@ export function pairEvents(oldEvents, newEvents, recTol = 1) {
 // cuts read as `trimmed` by a constant per-source shift. Neither is an edit.
 const normalizeAliases = (list) => (Array.isArray(list) ? list : []).map((a) => {
   if (!a || typeof a !== 'object') throw new Error('sourceAliases: each entry is {from,to} or {pattern,replace}');
-  if (a.pattern != null) return { pattern: String(a.pattern), replace: String(a.replace ?? ''), re: new RegExp(a.pattern, a.flags || 'g'), inferred: false };
+  if (a.pattern != null) return { pattern: String(a.pattern), replace: String(a.replace ?? ''), re: callerRegex(a.pattern, a.flags || 'g', 'sourceAliases pattern'), inferred: false };
   if (a.from != null && a.to != null) return { from: String(a.from), to: String(a.to), inferred: false };
   throw new Error('sourceAliases: each entry is {from,to} or {pattern,replace}');
 });
 const aliasSource = (src, aliases) => {
   let s = String(src ?? '');
   for (const a of aliases) {
-    if (a.re) s = s.replace(a.re, a.replace);
+    if (a.re) s = a.re.replace(s, a.replace);
     else if (s === a.from) s = a.to;
   }
   return s;
@@ -1291,7 +1332,7 @@ export function timingGuards(oldEventsRaw, newEvents, opts = {}) {
   // sourceAliases the changelist reports (explicit or inferred) and read
   // the old cut through them first.
   const aliases = (opts.sourceAliases || []).map((a) => (a.pattern != null
-    ? { re: new RegExp(a.pattern, a.flags || 'g'), replace: String(a.replace ?? '') }
+    ? { re: callerRegex(a.pattern, a.flags || 'g', 'sourceAliases pattern'), replace: String(a.replace ?? '') }
     : { from: String(a.from), to: String(a.to) }));
   const oldEvents = aliases.length ? applyAliases(oldEventsRaw, aliases) : oldEventsRaw;
   const flags = [];

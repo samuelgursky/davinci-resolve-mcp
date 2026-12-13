@@ -18,6 +18,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { callerRegex } from './caller-regex.mjs';
 import { checksumFile } from './render-manifest.mjs';
 
 // ── ingest_verify ──────────────────────────────────────────────────────
@@ -146,8 +147,9 @@ const CAMERA_ORIGINAL_RE = /^([A-Z]\d{3}[_ ]?[CR]\d{3,4}|[A-Z]\d{3}_\d{8}_C\d+|M
 export function renamePlan(names, rule = {}) {
   let re;
   try {
-    re = new RegExp(rule.find, 'g');
-  } catch {
+    re = callerRegex(rule.find, 'g', 'rename_plan: find');
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
     throw new Error(`rename_plan: invalid find regex '${rule.find}'`);
   }
   const camRe = rule.cameraOriginalRe || CAMERA_ORIGINAL_RE;
@@ -164,7 +166,7 @@ export function renamePlan(names, rule = {}) {
       targets.set(key(name), (targets.get(key(name)) || 0) + 1);
       continue;
     }
-    const to = name.replace(re, rule.replace ?? '');
+    const to = re.replace(name, rule.replace ?? '');
     targets.set(key(to), (targets.get(key(to)) || 0) + 1);
     plan.push({ from: name, to, action: to === name ? 'noop' : 'rename' });
   }

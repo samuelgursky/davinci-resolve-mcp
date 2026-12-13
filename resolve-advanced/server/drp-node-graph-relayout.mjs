@@ -26,9 +26,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import JSZip from 'jszip';
 
 const require = createRequire(import.meta.url);
+const { openArchive } = require('../vendor/bounded-read.js');
 const layout = () => require('../vendor/drx-codec/node-layout.js');
 const drxParser = () => require('../vendor/drx-codec/drx-parser.js');
 
@@ -72,16 +72,26 @@ function versionsOf(ownerXml) {
   return { versions, active, linkedGroup, tableVerType };
 }
 
-function globToRegExp(glob) {
-  const esc = String(glob).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-  return new RegExp(`^${esc}$`, 'i');
+/** `*` and `?` only, case-blind. Not built on RegExp: `.*a.*a.*a` backtracks for hours. */
+function globMatches(glob, value) {
+  const g = String(glob).toLowerCase();
+  const v = String(value).toLowerCase();
+  let gi = 0, vi = 0, star = -1, retry = 0;
+  while (vi < v.length) {
+    if (g[gi] === '*') { star = gi; gi += 1; retry = vi; }
+    else if (gi < g.length && (g[gi] === '?' || g[gi] === v[vi])) { gi += 1; vi += 1; }
+    else if (star >= 0) { gi = star + 1; retry += 1; vi = retry; }
+    else return false;
+  }
+  while (g[gi] === '*') gi += 1;
+  return gi === g.length;
 }
 function matchesAny(value, globs) {
   if (globs === undefined || globs === null) return true;
   const list = Array.isArray(globs) ? globs : [globs];
   if (list.length === 0) return true;
   const v = String(value ?? '');
-  return list.some((g) => globToRegExp(g).test(v));
+  return list.some((g) => globMatches(g, v));
 }
 const asList = (v) => (v === undefined || v === null ? [] : Array.isArray(v) ? v : [v]);
 
@@ -92,8 +102,7 @@ const isMpFolder = (p) => /(^|\/)MpFolder\.xml$/.test(p);
 const isProjectXml = (p) => /(^|\/)project\.xml$/.test(p);
 
 async function loadZip(drpPath) {
-  const buf = await fs.readFile(drpPath);
-  const zip = await JSZip.loadAsync(buf);
+  const zip = await openArchive(drpPath);
   const entries = {};
   const names = [];
   zip.forEach((p, e) => {
@@ -287,13 +296,13 @@ export function graphInScope(g, s, decoded) {
   }
   if (asList(s.groups).length) {
     if (g.kind === 'local') {
-      if (!g.group || !asList(s.groups).some((x) => globToRegExp(x).test(g.group))) return false;
+      if (!g.group || !asList(s.groups).some((x) => globMatches(x, g.group))) return false;
     } else if (g.kind === 'group') {
-      if (!asList(s.groups).some((x) => globToRegExp(x).test(g.group))) return false;
+      if (!asList(s.groups).some((x) => globMatches(x, g.group))) return false;
     } else return false;
   }
   if (asList(s.excludeGroups).length && (g.kind === 'local' || g.kind === 'group') && g.group) {
-    if (asList(s.excludeGroups).some((x) => globToRegExp(x).test(g.group))) return false;
+    if (asList(s.excludeGroups).some((x) => globMatches(x, g.group))) return false;
   }
   if (s.versions === 'active' && !g.active) return false;
   if (asList(s.versionNames).length && !matchesAny(g.versionName, s.versionNames)) return false;

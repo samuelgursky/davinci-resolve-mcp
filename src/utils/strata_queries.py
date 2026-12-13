@@ -275,6 +275,10 @@ def _clip_bundle(
     return bundle
 
 
+# Each word hit gathers a bundle of every track around it.
+MAX_WORD_HITS = 1000
+
+
 def strata_query(
     project_root: str,
     *,
@@ -296,6 +300,8 @@ def strata_query(
     conn = timeline_brain_db.connect(project_root)
 
     if match_word:
+        if not 1 <= limit <= MAX_WORD_HITS:  # SQLite reads a negative LIMIT as no limit at all
+            return {"success": False, "error": f"limit must be between 1 and {MAX_WORD_HITS}, got {limit}"}
         escaped = match_word.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
         sql = (
             "SELECT w.clip_uuid, w.word, w.start_seconds, w.end_seconds, c.clip_name "
@@ -495,6 +501,8 @@ _CUT_WEIGHTS = {
 _BLINK_TOLERANCE_FRAMES = 1.5
 _BEAT_TOLERANCE_SECONDS = 0.05
 _BREATH_CLEAR_SECONDS = 0.3
+# Each frame is scored against every track. The default window is 17 frames.
+MAX_CANDIDATE_FRAMES = 5000
 
 
 def cut_candidates(
@@ -523,6 +531,15 @@ def cut_candidates(
         return {"success": False, "error": f"fps must be a positive number, got {fps!r}"}
     fps = float(fps)
     frame_dur = 1.0 / fps
+    frames = 2 * window_seconds * fps
+    if not math.isfinite(time_seconds) or not frames <= MAX_CANDIDATE_FRAMES:
+        return {
+            "success": False,
+            "error": (
+                f"window_seconds {window_seconds} at {fps} fps is {frames:.0f} frames to score; "
+                f"the limit is {MAX_CANDIDATE_FRAMES}. Both times must be finite numbers."
+            ),
+        }
 
     lo = max(0.0, time_seconds - window_seconds)
     hi = time_seconds + window_seconds

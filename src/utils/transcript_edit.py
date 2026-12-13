@@ -42,7 +42,10 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left, bisect_right
 from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
+
+from .caller_regex import find_spans
 
 #: Filler words. Shared with the strata analyzer's set so the two agree; kept as
 #: a local import to avoid a heavy module-level dependency.
@@ -494,9 +497,61 @@ def search_words(
     mode: str = "phrase",
     context_seconds: float = 1.5,
 ) -> List[Dict[str, Any]]:
-    """Find `query` in one clip's word stream. See `SEARCH_MODES` for modes."""
+    """Find `query` in one clip's word stream. See `SEARCH_MODES` for modes.
+
+    Raises ValueError for an unknown mode, and for a regex that is invalid or too slow.
+    """
+    return search_word_streams([words], query, mode=mode, context_seconds=context_seconds)[0]
+
+
+def _running_text(normalized: Sequence[str]) -> Tuple[str, List[int], List[int]]:
+    """The non-empty tokens joined by spaces, with each one's start offset and word index."""
+    starts: List[int] = []
+    indexes: List[int] = []
+    cursor = 0
+    for idx, token in enumerate(normalized):
+        if token:
+            starts.append(cursor)
+            indexes.append(idx)
+            cursor += len(token) + 1
+    return " ".join(token for token in normalized if token), starts, indexes
+
+
+def search_word_streams(
+    streams: Sequence[Sequence[Dict[str, Any]]],
+    query: str,
+    *,
+    mode: str = "phrase",
+    context_seconds: float = 1.5,
+) -> List[List[Dict[str, Any]]]:
+    """`search_words` over several clips. A regex runs once for all of them, under one deadline."""
     if mode not in SEARCH_MODES:
         raise ValueError(f"unknown search mode {mode!r}; valid: {', '.join(SEARCH_MODES)}")
+    if mode == "regex":
+        texts = [_running_text([normalize_token(w.get("word")) for w in words]) for words in streams]
+        found = find_spans(query, [text for text, _, _ in texts])
+        out = []
+        for words, (text, starts, indexes), spans in zip(streams, texts, found):
+            hits = []
+            for lo, hi in spans:
+                # The tokens overlapping [lo, hi): from the first that ends after `lo` to the
+                # last that starts before `hi`.
+                last = bisect_left(starts, hi) - 1
+                first = max(0, bisect_right(starts, lo) - 1)
+                if first <= last:
+                    end = starts[first + 1] - 1 if first + 1 < len(starts) else len(text)
+                    if end <= lo:
+                        first += 1
+                if first <= last:
+                    hits.append(_context(words, indexes[first], indexes[last], context_seconds))
+            out.append(hits)
+        return out
+    return [_search_tokens(words, query, mode, context_seconds) for words in streams]
+
+
+def _search_tokens(
+    words: Sequence[Dict[str, Any]], query: str, mode: str, context_seconds: float
+) -> List[Dict[str, Any]]:
     tokens = [t for t in (normalize_token(t) for t in query.split()) if t]
     normalized = [normalize_token(w.get("word")) for w in words]
     hits: List[Dict[str, Any]] = []
@@ -508,7 +563,7 @@ def search_words(
         for i in range(len(normalized) - size + 1):
             if normalized[i : i + size] == tokens:
                 hits.append(_context(words, i, i + size - 1, context_seconds))
-    elif mode == "all_words":
+    else:  # all_words
         # File-level AND gate: every query word must appear somewhere in this
         # clip, else the clip contributes nothing.
         present = set(normalized)
@@ -516,24 +571,6 @@ def search_words(
             return []
         wanted = set(tokens)
         hits = [_context(words, i, i, context_seconds) for i, t in enumerate(normalized) if t in wanted]
-    else:  # regex, matched over the running normalized text
-        pattern = re.compile(query, re.IGNORECASE)
-        offsets: List[Tuple[int, int, int]] = []
-        pieces: List[str] = []
-        cursor = 0
-        for idx, token in enumerate(normalized):
-            if not token:
-                continue
-            if pieces:
-                cursor += 1
-            offsets.append((cursor, cursor + len(token), idx))
-            pieces.append(token)
-            cursor += len(token)
-        text = " ".join(pieces)
-        for match in pattern.finditer(text):
-            covered = [wi for (lo, hi, wi) in offsets if lo < match.end() and hi > match.start()]
-            if covered:
-                hits.append(_context(words, covered[0], covered[-1], context_seconds))
     return hits
 
 

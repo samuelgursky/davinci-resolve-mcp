@@ -17,8 +17,7 @@
  * @module drp-format/extract-lut-refs
  */
 
-const fs = require('node:fs/promises');
-const JSZip = require('jszip');
+const { openArchive, readFileBounded } = require('../bounded-read');
 
 // Project-XML tags that historically hold a LUT path. Update as fixtures
 // surface new names. Documented mapping:
@@ -85,14 +84,14 @@ async function extractProjectLUTRefs(drpPathOrBuffer) {
   if (Buffer.isBuffer(drpPathOrBuffer)) {
     buf = drpPathOrBuffer;
   } else if (typeof drpPathOrBuffer === 'string') {
-    buf = await fs.readFile(drpPathOrBuffer);
+    buf = await readFileBounded(drpPathOrBuffer);
   } else {
     throw new TypeError(
       'extractProjectLUTRefs: first arg must be a string path or a Buffer',
     );
   }
 
-  const zip = await JSZip.loadAsync(buf);
+  const zip = await openArchive(buf);
   const projEntry = findProjectXmlEntry(zip);
   if (!projEntry) {
     // DRT or other archive layouts — no project.xml, no LUTs to surface.

@@ -1023,6 +1023,14 @@ write into a new subfolder of `output_dir`. The correction actions
 project's `clips/` folder, given as a path or by name. Leaving the path out keeps the default location. A refusal is
 `OUTPUT_PATH_REFUSED`.
 
+**Input limits** — files and parameters that would take unreasonable memory or time are
+refused with the limit and the size found, never shortened: 2 GiB read from one `.drp`/`.drt`
+(512 MiB per file inside), 4 hours of audio for `mix_plan` and the audio analyses (2 for beat
+detection), 200 contact-sheet samples, 500 `extract_frames` timestamps, and 32 tracks of each
+kind for `create_variant_from_ranges`. A caller's regular expression is stopped after 1.5
+seconds; avoid repeats inside repeats such as `(a+)+`. `project_read` `query` stops counting
+at 200,000 rows and then returns `rowCountIsMinimum: true`.
+
 **Offline audio and image QC on `media_analysis`** — no Resolve connection required:
 `measure_loudness`, `mix_plan` / `mix_plan_capabilities` (dialogue-anchored rough mix
 with dialogue-following ducking, rendered and re-measured), and `assess_grade` /

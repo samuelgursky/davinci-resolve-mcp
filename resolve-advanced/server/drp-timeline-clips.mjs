@@ -17,9 +17,7 @@
  */
 
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import boundedRead from '../vendor/bounded-read.js';
 
 const scalar = (xml, tag) => {
   const m = xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`));
@@ -104,53 +102,31 @@ export function parseSeqContainerClips(containerXml, sequenceId, { includeGrade 
   return rows;
 }
 
-/** Unzip a .drp into a temp dir and return {dir, mpFolderXmls, containers:[{file, xml}]}. */
+/** Read a .drp in memory: {mpFolderXmls, containers:[{file, xml}]}. */
 export function openDrp(drpPath) {
   if (!fs.existsSync(drpPath)) throw new Error(`.drp not found: ${drpPath}`);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drp-clips-'));
-  const r = spawnSync('unzip', ['-q', '-o', drpPath, '-d', dir], { encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`unzip failed for ${drpPath}: ${(r.stderr || '').slice(-200)}`);
-  const walk = (d, out = []) => {
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p, out);
-      else out.push(p);
-    }
-    return out;
-  };
-  const files = walk(dir);
-  const read = (p) => fs.readFileSync(p, 'utf8');
+  const { entries, read } = boundedRead.openArchiveSync(drpPath);
+  const pick = (re) => entries.filter((e) => !e.isDirectory && re.test(e.entryName)).sort((a, b) => (a.entryName < b.entryName ? -1 : 1));
+  const text = (e) => read(e).toString('utf8');
   return {
-    dir,
-    mpFolderXmls: files.filter((p) => /MpFolder\.xml$/.test(p)).map(read),
-    containers: files.filter((p) => /(^|\/)SeqContainer\/[^/]+\.xml$/.test(p)).map((p) => ({ file: p, xml: read(p) })),
-    close: () => {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-      } catch {
-        /* ignore */
-      }
-    },
+    mpFolderXmls: pick(/MpFolder\.xml$/).map(text),
+    containers: pick(/(^|\/)SeqContainer\/[^/]+\.xml$/).map((e) => ({ file: e.entryName, xml: text(e) })),
   };
 }
 
 /** readTimelineClips twin for a .drp: clips of the named timeline, video by default. */
 export function readTimelineClipsFromDrp(drpPath, timeline, trackType = 'video', includeGrade = false) {
   const drp = openDrp(drpPath);
-  try {
-    const timelines = listDrpTimelines(drp.mpFolderXmls);
-    const tl = timelines.find((t) => t.name === timeline);
-    if (!tl) {
-      throw new Error(`timeline "${timeline}" not found in ${drpPath}. Timelines: ${timelines.map((t) => JSON.stringify(t.name)).join(', ') || '(none)'}`);
-    }
-    if (!tl.sequenceId) throw new Error(`timeline "${timeline}" has no <Sm2Sequence> in its media-pool entry`);
-    const holder = drp.containers.find((c) => c.xml.includes(`<Sequence>${tl.sequenceId}</Sequence>`));
-    if (!holder) throw new Error(`no SeqContainer references sequence ${tl.sequenceId} for timeline "${timeline}"`);
-    let rows = parseSeqContainerClips(holder.xml, tl.sequenceId, { includeGrade });
-    if (trackType === 'video') rows = rows.filter((r) => r.trackType === 0);
-    else if (trackType === 'audio') rows = rows.filter((r) => r.trackType !== 0);
-    return rows;
-  } finally {
-    drp.close();
+  const timelines = listDrpTimelines(drp.mpFolderXmls);
+  const tl = timelines.find((t) => t.name === timeline);
+  if (!tl) {
+    throw new Error(`timeline "${timeline}" not found in ${drpPath}. Timelines: ${timelines.map((t) => JSON.stringify(t.name)).join(', ') || '(none)'}`);
   }
+  if (!tl.sequenceId) throw new Error(`timeline "${timeline}" has no <Sm2Sequence> in its media-pool entry`);
+  const holder = drp.containers.find((c) => c.xml.includes(`<Sequence>${tl.sequenceId}</Sequence>`));
+  if (!holder) throw new Error(`no SeqContainer references sequence ${tl.sequenceId} for timeline "${timeline}"`);
+  let rows = parseSeqContainerClips(holder.xml, tl.sequenceId, { includeGrade });
+  if (trackType === 'video') rows = rows.filter((r) => r.trackType === 0);
+  else if (trackType === 'audio') rows = rows.filter((r) => r.trackType !== 0);
+  return rows;
 }

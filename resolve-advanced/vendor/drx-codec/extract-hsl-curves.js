@@ -18,6 +18,7 @@
  */
 
 const drxParams = require('../drx-parameters');
+const { readVarint } = require('../bounded-read');
 
 const HSL_SPLINE_IDS = {
   hueVsHue: drxParams.HSL_CURVES.HUE_VS_HUE_SPLINE,
@@ -29,19 +30,6 @@ const HSL_SPLINE_IDS = {
 };
 
 // ─── Mini protobuf reader (shared shape with extract-custom-curves) ─────
-
-function readVarint(buf, offset) {
-  let result = 0n;
-  let shift = 0n;
-  let cur = offset;
-  while (cur < buf.length) {
-    const byte = buf[cur++];
-    result |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return { value: result, next: cur };
-    shift += 7n;
-  }
-  throw new Error('Truncated varint');
-}
 
 function readField(buf, offset) {
   const tag = readVarint(buf, offset);

@@ -9,8 +9,7 @@
  * @module drt-format/drt-parser
  */
 
-const fs = require('node:fs/promises');
-const JSZip = require('jszip');
+const { openArchive, readFileBounded } = require('../bounded-read');
 
 function listSeqContainerEntries(zip) {
   const out = [];
@@ -304,12 +303,12 @@ async function parseDRT(drtPathOrBuffer, options = {}) {
   if (Buffer.isBuffer(drtPathOrBuffer)) {
     buf = drtPathOrBuffer;
   } else if (typeof drtPathOrBuffer === 'string') {
-    buf = await fs.readFile(drtPathOrBuffer);
+    buf = await readFileBounded(drtPathOrBuffer);
   } else {
     throw new TypeError('parseDRT: first arg must be a string path or a Buffer');
   }
 
-  const zip = await JSZip.loadAsync(buf);
+  const zip = await openArchive(buf);
   const seqEntries = listSeqContainerEntries(zip);
   if (seqEntries.length === 0) {
     throw new Error('parseDRT: no SeqContainer*.xml entries found — is this a DRT/DRP?');

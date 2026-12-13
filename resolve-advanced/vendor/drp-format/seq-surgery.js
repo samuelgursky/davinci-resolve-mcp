@@ -15,8 +15,7 @@
  * @module drp-format/seq-surgery
  */
 
-const fs = require('node:fs');
-const JSZip = require('jszip');
+const { openArchive, readFileBounded } = require('../bounded-read');
 const { generateUUID } = require('./xml-builder');
 
 // SeqContainer entry, both conventions: SeqContainer/<uuid>.xml and <folder>/SeqContainer<N>.xml.
@@ -32,8 +31,8 @@ function listSeqEntries(zip) {
 }
 
 async function loadDrpZip(drpInput) {
-  const buf = Buffer.isBuffer(drpInput) ? drpInput : await fs.promises.readFile(drpInput);
-  return JSZip.loadAsync(buf);
+  const buf = Buffer.isBuffer(drpInput) ? drpInput : await readFileBounded(drpInput);
+  return openArchive(buf);
 }
 
 /**

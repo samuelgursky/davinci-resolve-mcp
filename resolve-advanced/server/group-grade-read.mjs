@@ -14,14 +14,11 @@
  * qualifier ranges, windows, Color Warper, ColorSlice, HDR zones) are EXACT; OFX/long-tail
  * IDs are raw (see parse().valueFidelity).
  */
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { drxTool } from './tools/drx.mjs';
 
 const require = createRequire(import.meta.url);
+const { openArchiveSync } = require('../vendor/bounded-read.js');
 const { extractDrxLutRefs } = require('../vendor/drx-codec/extract-lut-refs.js');
 const { extractHSLCurves } = require('../vendor/drx-codec/extract-hsl-curves.js');
 
@@ -42,16 +39,10 @@ const isIdentity = (a) => Array.isArray(a) && a.length === 9 && a.join(',') === 
 const STRUCTURAL = /hslcurves|trackingblob|polygonshape|gradientwindow|nodelut|softmatrix|(^|\.)matrix$/i;
 
 export function readProjectXml(drpPath) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ggr-'));
-  const r = spawnSync('unzip', ['-o', drpPath, 'project.xml', '-d', tmp], { encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`unzip failed for ${drpPath}: ${(r.stderr || '').slice(-200)}`);
-  const xml = fs.readFileSync(path.join(tmp, 'project.xml'), 'utf8');
-  try {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  } catch {
-    /* ignore */
-  }
-  return xml;
+  const { entries, read } = openArchiveSync(drpPath);
+  const entry = entries.find((e) => e.entryName === 'project.xml');
+  if (!entry) throw new Error(`${drpPath} has no project.xml: not a .drp project export`);
+  return read(entry).toString('utf8');
 }
 
 // project.xml stores a name as xml text (`Night &amp; Day`); callers name a group as

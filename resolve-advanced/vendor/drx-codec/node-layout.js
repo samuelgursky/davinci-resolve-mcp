@@ -34,9 +34,10 @@
 'use strict';
 
 const nodeZlib = require('zlib');
+const { zstdDecompress, readVarint: readVarintBig } = require('../bounded-read');
 
-// Same zstd backend priority as drx-generator.js: native node:zlib (Node 22+),
-// zstd-codec (WASM), fzstd (decompress-only — compress throws clearly).
+// Compression uses the same backends as drx-generator.js: native node:zlib (Node 22+), then
+// zstd-codec (WASM). Decompression goes through the size-limited shared reader.
 const HAS_NATIVE_ZSTD =
   typeof nodeZlib.zstdCompressSync === 'function' && typeof nodeZlib.zstdDecompressSync === 'function';
 
@@ -52,7 +53,6 @@ async function getZstd() {
   if (backend) return backend;
   if (HAS_NATIVE_ZSTD) {
     backend = {
-      decompress: (data) => nodeZlib.zstdDecompressSync(Buffer.from(data)),
       compress: (data) => nodeZlib.zstdCompressSync(Buffer.from(data)),
     };
     return backend;
@@ -62,16 +62,13 @@ async function getZstd() {
       ZstdCodec.run((zstd) => {
         const simple = new zstd.Simple();
         resolve({
-          decompress: (data) => Buffer.from(simple.decompress(new Uint8Array(data))),
           compress: (data) => Buffer.from(simple.compress(new Uint8Array(data))),
         });
       });
     });
     return backend;
   }
-  const fzstd = require('fzstd');
   backend = {
-    decompress: (data) => Buffer.from(fzstd.decompress(new Uint8Array(data))),
     compress: () => {
       throw new Error('no zstd compressor available (need Node 22+ zlib zstd or zstd-codec)');
     },
@@ -87,8 +84,7 @@ const MAGIC_STORED = 0x80;
 /** Split a Body into its container kind and the raw protobuf. */
 async function unwrapBody(body) {
   if (body[0] === MAGIC_ZSTD) {
-    const zstd = await getZstd();
-    return { magic: MAGIC_ZSTD, proto: zstd.decompress(body.subarray(1)) };
+    return { magic: MAGIC_ZSTD, proto: zstdDecompress(body.subarray(1), 'grade Body') };
   }
   if (body[0] === MAGIC_STORED) return { magic: MAGIC_STORED, proto: Buffer.from(body.subarray(1)) };
   throw new Error('not a grade Body (missing 0x81/0x80 magic)');
@@ -104,16 +100,8 @@ async function wrapBody(magic, proto) {
 // ---- minimal protobuf walker (varint + length-delimited only, as the Body uses) ----
 
 function readVarint(buf, p) {
-  let v = 0n;
-  let s = 0n;
-  let i = p;
-  for (;;) {
-    const b = buf[i++];
-    v |= BigInt(b & 0x7f) << s;
-    if (!(b & 0x80)) break;
-    s += 7n;
-  }
-  return [v, i];
+  const { value, next } = readVarintBig(buf, p);
+  return [value, next];
 }
 
 function encodeVarint(v) {

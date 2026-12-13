@@ -25,7 +25,7 @@
 
 const fs = require('node:fs');
 const nodePath = require('node:path');
-const JSZip = require('jszip');
+const { openArchive, readFileBounded } = require('../bounded-read');
 let _fzstd = null;
 try { _fzstd = require('fzstd'); } catch (e) { /* optional; zstd Clip blobs need it */ }
 const _zlib = require('node:zlib');
@@ -333,7 +333,7 @@ function patchSpec(action, tok, m) {
  */
 async function verifyOnlyPlanned(action, inZip, outBuf, plan) {
   const fail = (why) => { throw new Error(`${action} failed its read-back check: ${why} Nothing was written.`); };
-  const outZip = await JSZip.loadAsync(outBuf);
+  const outZip = await openArchive(outBuf);
   // Folder entries are not content (JSZip adds them on write), so only files are compared.
   const files = (z) => Object.keys(z.files).filter((n) => !z.files[n].dir).sort();
   const names = files(inZip);
@@ -376,8 +376,8 @@ async function rewriteMedia(action, drpInput, mappings, { refreshFile, ownTempla
     if (m.clipId != null && typeof m.clipId !== 'string') throw new TypeError(`${action}: clipId must be a string`);
   }
 
-  const input = Buffer.isBuffer(drpInput) ? drpInput : await fs.promises.readFile(drpInput);
-  const zip = await JSZip.loadAsync(input);
+  const input = Buffer.isBuffer(drpInput) ? drpInput : await readFileBounded(drpInput);
+  const zip = await openArchive(input);
   const xmlNames = Object.keys(zip.files).filter((n) => !zip.files[n].dir && n.endsWith('.xml'));
   const texts = new Map();
   for (const n of xmlNames) texts.set(n, await zip.file(n).async('string'));
@@ -511,7 +511,7 @@ async function rewriteMedia(action, drpInput, mappings, { refreshFile, ownTempla
     zip.file(file, out);
   }
   const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-  await verifyOnlyPlanned(action, await JSZip.loadAsync(input), buffer, plan);
+  await verifyOnlyPlanned(action, await openArchive(input), buffer, plan);
   const clipBlobsPatched = report.reduce((s, r) => s + r.blobsEdited, 0);
   return { buffer, relinked: report, specPatched, clipBlobsPatched };
 }

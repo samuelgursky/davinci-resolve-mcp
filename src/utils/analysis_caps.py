@@ -454,12 +454,12 @@ def get_caps_events(
             SELECT * FROM caps_events WHERE event_type = ?
             ORDER BY id DESC LIMIT ?
             """,
-            (event_type, int(limit)),
+            (event_type, max(1, int(limit))),
         ).fetchall()
     else:
         rows = conn.execute(
             "SELECT * FROM caps_events ORDER BY id DESC LIMIT ?",
-            (int(limit),),
+            (max(1, int(limit)),),
         ).fetchall()
     out: List[Dict[str, Any]] = []
     for r in rows:
@@ -491,7 +491,7 @@ def get_usage_history(
         ORDER BY day_bucket DESC
         LIMIT ?
         """,
-        (int(days),),
+        (max(1, int(days)),),
     ).fetchall()
     return [dict(r) for r in rows]
 

@@ -32,24 +32,13 @@ const SPLINE_IDS = {
 const SCALE = 1023;
 const SENTINEL_X = -1024;
 
+const { readVarint } = require('../bounded-read');
+
 /**
  * Read a single proto field at offset. Returns { wireType, fieldNum,
  * value, next } where value depends on wire type. Mirrors the
  * mini-parser used inside drx-parser.js but limited to what we need.
  */
-function readVarint(buf, offset) {
-  let result = 0n;
-  let shift = 0n;
-  let cur = offset;
-  while (cur < buf.length) {
-    const byte = buf[cur++];
-    result |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return { value: result, next: cur };
-    shift += 7n;
-  }
-  throw new Error('Truncated varint');
-}
-
 function readField(buf, offset) {
   const tag = readVarint(buf, offset);
   const tagNum = Number(tag.value);

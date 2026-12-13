@@ -29,8 +29,7 @@
 const nodeZlib = require('zlib');
 const { decodeKeyedDict, encodeKeyedDict, T_INT32, T_DOUBLE, T_STRING, T_BYTES } = require('./keyed-dict');
 const { decodeProtobuf, encodeProtobuf } = require('./protobuf-wire');
-let fzstd = null;
-try { fzstd = require('fzstd'); } catch (e) { /* optional; native zlib zstd covers Node 22.15+ */ }
+const { zstdDecompress } = require('../bounded-read');
 
 const TYPE_LINEAR = 0x02;
 const ZSTD_MAGIC = Buffer.from('28b52ffd', 'hex');
@@ -44,10 +43,7 @@ const ZSTD_MAGIC = Buffer.from('28b52ffd', 'hex');
  */
 function _unwrapKeyframes(buf) {
   if (buf.length > 5 && buf[0] === 0x81 && buf.subarray(1, 5).equals(ZSTD_MAGIC)) {
-    const z = buf.subarray(1);
-    if (typeof nodeZlib.zstdDecompressSync === 'function') return { buf: nodeZlib.zstdDecompressSync(z), zstd: true };
-    if (fzstd) return { buf: Buffer.from(fzstd.decompress(new Uint8Array(z))), zstd: true };
-    throw new Error("MediaTimemapBA: eased KeyframesBA is zstd; needs Node 22.15+ or the optional dep 'fzstd'");
+    return { buf: zstdDecompress(buf.subarray(1), 'eased KeyframesBA'), zstd: true };
   }
   return { buf, zstd: false };
 }

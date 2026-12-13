@@ -15,7 +15,7 @@
  */
 
 const fs = require('node:fs/promises');
-const JSZip = require('jszip');
+const { openArchive, readFileBounded } = require('../bounded-read');
 
 /** Find all SeqContainer*.xml entries regardless of folder name. */
 function listSeqContainerEntries(zip) {
@@ -159,8 +159,8 @@ async function injectGrades(drpPath, grades, opts = {}) {
     throw new TypeError('injectGrades: grades must be a non-empty array');
   }
 
-  const sourceBuf = await fs.readFile(drpPath);
-  const zip = await JSZip.loadAsync(sourceBuf);
+  const sourceBuf = await readFileBounded(drpPath);
+  const zip = await openArchive(sourceBuf);
 
   const seqPaths = listSeqContainerEntries(zip);
   if (seqPaths.length === 0) {

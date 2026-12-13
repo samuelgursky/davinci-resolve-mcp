@@ -16,9 +16,8 @@
  * format, not a reader limit). Resolve has no native .prproj importer — this is offline READ; to
  * conform, convert the events to OTIO/EDL/DRT (see authorInterchange) and import that.
  */
-import fs from 'node:fs';
-import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
+import boundedRead from '../vendor/bounded-read.js';
 
 const require = createRequire(import.meta.url);
 
@@ -26,8 +25,8 @@ export const TICKS_PER_SECOND = 254016000000;
 
 /** Read a .prproj into its XML string, transparently handling gzip (CC) and plain XML (CS6). */
 export function readPrprojXml(pathOrBuffer) {
-  const buf = Buffer.isBuffer(pathOrBuffer) ? pathOrBuffer : fs.readFileSync(pathOrBuffer);
-  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) return zlib.gunzipSync(buf).toString('utf8');
+  const buf = Buffer.isBuffer(pathOrBuffer) ? pathOrBuffer : boundedRead.readFileBoundedSync(pathOrBuffer, 'documentBytes', 'the .prproj file');
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) return boundedRead.gunzipDocument(buf, 'the .prproj file').toString('utf8');
   const s = buf.toString('utf8');
   if (s.includes('<PremiereData')) return s; // CS6 / uncompressed
   throw new Error('Not a .prproj: no gzip magic and no <PremiereData> root. A .prproj is gzip-compressed XML (CC) or plain XML (CS6).');
@@ -300,7 +299,25 @@ function clipEvent(clipNode, byId, track, fps, index) {
   };
 }
 
-function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
+/**
+ * One count for a whole document. The depth guard alone does not bound a walk: sequences that
+ * each use the next one ten times reach 10^8 clips from a few kilobytes of XML.
+ */
+function eventBudget() {
+  const { LimitError, LIMITS } = boundedRead;
+  let left = LIMITS.timelineEvents;
+  return () => {
+    left -= 1;
+    if (left < 0) {
+      throw new LimitError(
+        'the .prproj file', 'timelineEvents',
+        `more than ${LIMITS.timelineEvents} timeline items once its nested sequences are flattened`, LIMITS.timelineEvents,
+      );
+    }
+  };
+}
+
+function walkSequence(seqEntry, byId, spend, depth = 0, seen = new Set()) {
   const fps = deriveFps(seqEntry.node, byId);
   const events = [];
   let idx = 1;
@@ -347,6 +364,7 @@ function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
       const transitions = [];
       const clipEvents = [];
       for (const iref of itemRefs) {
+        spend();
         const cEntry = byId.get(refId(iref));
         if (!cEntry) continue;
         if (/ClipTrackItem$/.test(cEntry.tag)) {
@@ -406,7 +424,7 @@ function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
       events.push(...clipEvents);
     }
   }
-  return expandNestedPlaceholders(events, byId, fps, depth);
+  return expandNestedPlaceholders(events, byId, fps, depth, spend);
 }
 
 /**
@@ -415,12 +433,32 @@ function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
  * it, shifted up by the smallest offset at which none of the block's cuts
  * overlap what the parent (or an earlier block) already holds on those lanes.
  */
-function expandNestedPlaceholders(events, byId, fps, depth) {
+function expandNestedPlaceholders(events, byId, fps, depth, spend) {
   const laneOf = (t) => parseInt(String(t).replace(/\D/g, '') || '1', 10);
   const label = (kind, n) => (n === 1 ? kind : `${kind}${n}`);
-  const occupancy = new Map(); // lane label → [[recIn, recOut], …]
-  const occupy = (e) => { if (e.recIn == null || e.recOut == null) return; (occupancy.get(e.track) || occupancy.set(e.track, []).get(e.track)).push([e.recIn, e.recOut]); };
-  const free = (lane, a, b) => !(occupancy.get(lane) || []).some(([x, y]) => a < y && b > x);
+  // lane label → the taken spans, in order and not overlapping, so a lookup is a binary search:
+  // a project that nests the same sequence often has hundreds of thousands of spans to ask about.
+  const occupancy = new Map();
+  const firstEndingAfter = (spans, at) => {
+    let lo = 0, hi = spans.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (spans[mid][1] > at) hi = mid; else lo = mid + 1; }
+    return lo;
+  };
+  const occupy = (e) => {
+    if (e.recIn == null || e.recOut == null) return;
+    if (!occupancy.has(e.track)) occupancy.set(e.track, []);
+    const spans = occupancy.get(e.track);
+    let a = Math.min(e.recIn, e.recOut), b = Math.max(e.recIn, e.recOut);
+    const from = firstEndingAfter(spans, a);
+    let to = from;
+    for (; to < spans.length && spans[to][0] < b; to += 1) { a = Math.min(a, spans[to][0]); b = Math.max(b, spans[to][1]); }
+    spans.splice(from, to - from, [a, b]);
+  };
+  const free = (lane, a, b) => {
+    const spans = occupancy.get(lane) || [];
+    const at = firstEndingAfter(spans, a);
+    return at === spans.length || spans[at][0] >= b;
+  };
   for (const e of events) if (!e.__nestedExpand) occupy(e);
   const out = [];
   let idx = 1;
@@ -429,7 +467,7 @@ function expandNestedPlaceholders(events, byId, fps, depth) {
     if (!ph) { out.push({ ...ev, index: idx++ }); continue; }
     delete ev.__nestedExpand;
     const { nested, laneNum, trackKind, seenHere } = ph;
-    const inner = walkSequence(nested, byId, depth + 1, seenHere).filter((e) => e.track.charAt(0) === trackKind && e.recIn != null && e.recOut != null);
+    const inner = walkSequence(nested, byId, spend, depth + 1, seenHere).filter((e) => e.track.charAt(0) === trackKind && e.recIn != null && e.recOut != null);
     const winStart = ev.srcIn ?? 0;
     const winLen = (ev.recOut ?? 0) - (ev.recIn ?? 0);
     const block = [];
@@ -523,9 +561,10 @@ function sequenceEntries(byId) {
 export function parsePrprojDoc(pathOrBuffer) {
   const xml = readPrprojXml(pathOrBuffer);
   const { byId, projectVersion } = indexObjects(xml);
+  const spend = eventBudget();
   const sequences = sequenceEntries(byId).map((entry) => {
     const fps = deriveFps(entry.node, byId);
-    const events = walkSequence(entry, byId);
+    const events = walkSequence(entry, byId, spend);
     return {
       id: String(entry.node['@_ObjectID'] ?? entry.node['@_ObjectUID']),
       name: nodeName(entry.node) || `Sequence ${entry.node['@_ObjectID'] ?? entry.node['@_ObjectUID']}`,

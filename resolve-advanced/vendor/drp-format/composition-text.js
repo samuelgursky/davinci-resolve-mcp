@@ -17,6 +17,7 @@
  */
 
 const zlib = require('node:zlib');
+const { inflate, LIMITS, LimitError } = require('../bounded-read');
 
 // Matches the StyledText value, allowing Lua escape sequences (e.g. \" \\ \n) inside it.
 const STYLED_RE = /StyledText = Input \{ Value = "((?:[^"\\]|\\.)*)"/;
@@ -38,8 +39,38 @@ function luaUnescape(s) {
 
 // inflate that tolerates trailing bytes after the zlib stream (Resolve re-exports
 // embed the nested stream mid-buffer).
-function inflateLoose(buf) {
-  return zlib.inflateSync(buf, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+function inflateLoose(buf, budget) {
+  return inflate(buf, 'title composition', { finishFlush: zlib.constants.Z_SYNC_FLUSH, budget });
+}
+
+// A real composition holds one nested stream. The scan below tries every byte pair that looks
+// like a zlib header, so bound the tries as well as the bytes they produce.
+const MAX_STREAM_TRIES = 10000;
+
+/** Every zlib layer of a CompositionBA as one text, or null when it is not one. */
+function unpackText(hex) {
+  const b = Buffer.from(hex, 'hex');
+  const budget = { left: LIMITS.blobBytes };
+  const attempt = (buf) => {
+    try { return inflateLoose(buf, budget); } catch (err) {
+      if (err instanceof LimitError) throw err;
+      return null; // not a stream here
+    }
+  };
+  const outer = attempt(b.subarray(4)) || attempt(b);
+  if (!outer) return null;
+  const buffers = [outer];
+  let tries = 0;
+  // Scan for nested zlib streams (78 01 / 78 9c / 78 da) and decompress each.
+  for (let i = 0; i < outer.length - 1; i += 1) {
+    if (outer[i] === 0x78 && (outer[i + 1] === 0x01 || outer[i + 1] === 0x9c || outer[i + 1] === 0xda)) {
+      tries += 1;
+      if (tries > MAX_STREAM_TRIES) throw new LimitError('title composition', 'nested streams', `more than ${MAX_STREAM_TRIES} candidates`, MAX_STREAM_TRIES);
+      const inner = attempt(outer.subarray(i));
+      if (inner) buffers.push(inner);
+    }
+  }
+  return Buffer.concat(buffers).toString('utf8');
 }
 
 /**
@@ -49,21 +80,8 @@ function inflateLoose(buf) {
  * @returns {string|null}
  */
 function decodeTitleText(hex) {
-  const b = Buffer.from(hex, 'hex');
-  let outer = null;
-  for (const start of [4, 0]) {
-    try { outer = inflateLoose(b.subarray(start)); break; } catch { /* try next */ }
-  }
-  if (!outer) return null;
-
-  const buffers = [outer];
-  // Scan for nested zlib streams (78 01 / 78 9c / 78 da) and decompress each.
-  for (let i = 0; i < outer.length - 1; i += 1) {
-    if (outer[i] === 0x78 && (outer[i + 1] === 0x01 || outer[i + 1] === 0x9c || outer[i + 1] === 0xda)) {
-      try { buffers.push(inflateLoose(outer.subarray(i))); } catch { /* not a stream here */ }
-    }
-  }
-  const text = Buffer.concat(buffers).toString('utf8');
+  const text = unpackText(hex);
+  if (text === null) return null;
   const m = text.match(STYLED_RE);
   return m ? luaUnescape(m[1]) : null;
 }
@@ -80,7 +98,7 @@ function decodeTitleText(hex) {
 // text, then re-compress both layers and fix both length prefixes. Used by all setters.
 function rewriteInner(hex, transform) {
   const b = Buffer.from(hex, 'hex');
-  const outer = zlib.inflateSync(b.subarray(4));
+  const outer = inflate(b.subarray(4), 'title composition');
 
   // NOTE (measured 2026-08-30, Studio 19.1.3.7): the mechanics below are
   // generation-agnostic and byte-correct — a patched blob re-inflates with
@@ -190,19 +208,8 @@ function setTitleText(hex, newText) {
  * @returns {object} e.g. { text, font, style, size, vJustify, hJustify }
  */
 function decodeTitleInputs(hex) {
-  const b = Buffer.from(hex, 'hex');
-  let outer = null;
-  for (const start of [4, 0]) {
-    try { outer = inflateLoose(b.subarray(start)); break; } catch { /* try next */ }
-  }
-  if (!outer) return {};
-  const buffers = [outer];
-  for (let i = 0; i < outer.length - 1; i += 1) {
-    if (outer[i] === 0x78 && (outer[i + 1] === 0x01 || outer[i + 1] === 0x9c || outer[i + 1] === 0xda)) {
-      try { buffers.push(inflateLoose(outer.subarray(i))); } catch { /* not a stream */ }
-    }
-  }
-  const text = Buffer.concat(buffers).toString('utf8');
+  const text = unpackText(hex);
+  if (text === null) return {};
   const out = {};
   for (const [key, { name, type }] of Object.entries(TITLE_FIELDS)) {
     const m = text.match(fieldRegex(name, type));

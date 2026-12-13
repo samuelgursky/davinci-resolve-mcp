@@ -25,6 +25,10 @@ DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_HEAD_SCAN_SECONDS = 30.0
 DEFAULT_TAIL_SCAN_SECONDS = 30.0
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 180
+# The scan holds a window whole and looks at every sample of it.
+MAX_SAMPLE_RATE = 192000
+MAX_WINDOWS = 100
+MAX_SCAN_SAMPLES = 4 * 3600 * DEFAULT_SAMPLE_RATE  # four hours at the default rate, 460 MB
 
 
 def _err(message: str, **extra: Any) -> Dict[str, Any]:
@@ -47,9 +51,10 @@ def _coerce_float(value: Any, default: Optional[float] = None) -> Optional[float
     if value in (None, ""):
         return default
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _coerce_int(value: Any, default: Optional[int] = None) -> Optional[int]:
@@ -57,7 +62,7 @@ def _coerce_int(value: Any, default: Optional[int] = None) -> Optional[int]:
         return default
     try:
         return int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -678,6 +683,14 @@ def detect_sync_events_for_file(record: Dict[str, Any], params: Dict[str, Any], 
     fps = _record_fps(record, probe, params)
     start_tc = _start_timecode(record, probe, params)
     windows, warnings = _analysis_windows(probe.get("duration_seconds"), params)
+    scan_samples = sample_rate * sum(window["duration"] for window in windows)
+    for found, limit, what in (
+        (sample_rate, MAX_SAMPLE_RATE, "sample_rate"),
+        (len(windows), MAX_WINDOWS, "number of windows"),
+        (scan_samples, MAX_SCAN_SAMPLES, "number of audio samples to scan"),
+    ):
+        if found > limit:
+            return _err(f"The {what} is {found:.0f}; the limit is {limit}", path=path, clip_name=record.get("clip_name"))
 
     all_events = []
     for window in windows:

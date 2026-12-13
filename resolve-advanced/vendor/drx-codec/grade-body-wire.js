@@ -11,18 +11,14 @@
 const zlib = require('zlib');
 const { decodeProtobuf, encodeProtobuf } = require('../drp-format/protobuf-wire');
 const { zstdRawFrame } = require('../drp-format/timeline-markers-blob');
-
-let fzstd = null;
-try { fzstd = require('fzstd'); } catch (e) { /* optional; native zlib zstd covers Node 22.15+ */ }
+const { zstdDecompress } = require('../bounded-read');
 
 /** <Body> hex (0x81 = zstd, 0x80 = stored) → raw protobuf Buffer. */
 function decodeBody(hex) {
   const b = Buffer.from(String(hex).replace(/[^0-9a-fA-F]/g, ''), 'hex');
   if (b[0] === 0x80) return b.slice(1);
   if (b[0] !== 0x81) throw new Error(`grade body: unknown magic 0x${b[0].toString(16)}`);
-  if (typeof zlib.zstdDecompressSync === 'function') return zlib.zstdDecompressSync(b.slice(1));
-  if (!fzstd) throw new Error("grade body: zstd decoding needs Node 22.15+ or the optional dep 'fzstd'");
-  return Buffer.from(fzstd.decompress(new Uint8Array(b.slice(1))));
+  return zstdDecompress(b.subarray(1), 'grade body');
 }
 
 /**

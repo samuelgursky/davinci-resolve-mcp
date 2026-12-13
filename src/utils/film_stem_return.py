@@ -9,6 +9,7 @@ import re
 import wave
 
 from .film_cues import _rate
+from .input_limits import check_regular_file
 
 
 def digest(value):
@@ -17,6 +18,7 @@ def digest(value):
 
 
 def file_hash(path):
+    check_regular_file(path)
     result = hashlib.sha256()
     with open(path, 'rb') as stream:
         for block in iter(lambda: stream.read(1024*1024), b''): result.update(block)

@@ -33,20 +33,9 @@
  * @module drx-codec/extract-ofx-params
  */
 
-// ─── Mini protobuf reader (CJS-local copy to avoid cross-dep) ────────────
+const { readVarint } = require('../bounded-read');
 
-function readVarint(buf, offset) {
-  let result = 0n;
-  let shift = 0n;
-  let cur = offset;
-  while (cur < buf.length) {
-    const byte = buf[cur++];
-    result |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return { value: result, next: cur };
-    shift += 7n;
-  }
-  throw new Error('Truncated varint');
-}
+// ─── Mini protobuf reader ────────────────────────────────────────────────
 
 function readField(buf, offset) {
   const tag = readVarint(buf, offset);

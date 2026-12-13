@@ -18,8 +18,7 @@
  * @module drt-format/drt-validator
  */
 
-const fs = require('node:fs/promises');
-const JSZip = require('jszip');
+const { openArchive, readFileBounded } = require('../bounded-read');
 
 async function validateDRT(drtPathOrBuffer) {
   const errors = [];
@@ -29,7 +28,7 @@ async function validateDRT(drtPathOrBuffer) {
     buf = drtPathOrBuffer;
   } else if (typeof drtPathOrBuffer === 'string') {
     try {
-      buf = await fs.readFile(drtPathOrBuffer);
+      buf = await readFileBounded(drtPathOrBuffer);
     } catch (e) {
       return { valid: false, errors: [{ code: 'read-failed', message: e.message }] };
     }
@@ -39,7 +38,7 @@ async function validateDRT(drtPathOrBuffer) {
 
   let zip;
   try {
-    zip = await JSZip.loadAsync(buf);
+    zip = await openArchive(buf);
   } catch (e) {
     return { valid: false, errors: [{ code: 'zip-open', message: `failed to open zip: ${e.message}` }] };
   }

@@ -19,9 +19,10 @@ is not counted as coverage.
 
 import ast
 import os
-import re
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
+
+from .caller_regex import CallerRegexError, find_spans
 
 STUB_RELATIVE = os.path.join("docs", "reference", "DaVinciResolveScript.pyi")
 MAX_RESULTS = 200
@@ -217,22 +218,29 @@ def search(project_dir: str, pattern: str, *, kind: str = "all",
     if kind not in ("all", "methods", "options"):
         raise TypedApiError(f"kind must be all, methods or options, not {kind!r}")
     try:
-        expression = re.compile(pattern, re.IGNORECASE)
-    except re.error as exc:
-        raise TypedApiError(f"pattern is not a valid regular expression: {exc}")
-    try:
         limit = max(1, min(int(limit), MAX_RESULTS))
     except (TypeError, ValueError):
         raise TypedApiError("limit must be an integer")
 
     inventory = load(project_dir, source)
+    # Every text is matched in one call: the pattern runs in a child process with a deadline.
+    texts = {("method", key): " ".join([key] + row["signatures"] + [row["description"] or ""])
+             for key, row in inventory["methods"].items()}
+    for type_name, fields in inventory["option_types"].items():
+        texts[("type", type_name)] = type_name
+        for field, detail in fields.items():
+            texts[(type_name, field)] = " ".join([type_name, field, detail["type"], detail["description"] or ""])
+    try:
+        spans = find_spans(pattern, list(texts.values()), first_only=True)
+    except CallerRegexError as exc:
+        raise TypedApiError(str(exc))
+    hits = {key for key, found in zip(texts, spans) if found}
     wrapped = _wrapped_names(project_dir, _source_fingerprint(project_dir))
 
     methods: List[Dict[str, Any]] = []
     if kind in ("all", "methods"):
         for key, row in sorted(inventory["methods"].items()):
-            haystack = " ".join([key] + row["signatures"] + [row["description"] or ""])
-            if not expression.search(haystack):
+            if ("method", key) not in hits:
                 continue
             references = wrapped.get(row["method"], [])
             methods.append({
@@ -250,10 +258,9 @@ def search(project_dir: str, pattern: str, *, kind: str = "all",
         for type_name, fields in sorted(inventory["option_types"].items()):
             matched = {
                 field: detail for field, detail in fields.items()
-                if expression.search(" ".join([type_name, field, detail["type"],
-                                               detail["description"] or ""]))
+                if (type_name, field) in hits
             }
-            if expression.search(type_name):
+            if ("type", type_name) in hits:
                 matched = dict(fields)
             if matched:
                 options.append({

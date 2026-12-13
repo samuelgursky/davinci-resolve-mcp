@@ -27,6 +27,8 @@ const LIMITS = Object.freeze({
   minSilenceSeconds: 0.01,
   maxSilenceSeconds: 3600,
   maxSeconds: 7 * 24 * 3600,
+  // Each segment is one ffmpeg run and one file. A day of audio in ten second pieces is 8640.
+  maxSegments: 10000,
 });
 
 let ffmpegPath = 'ffmpeg';
@@ -88,6 +90,12 @@ async function detectSilencePoints(inputPath, options = {}) {
   return splitPoints;
 }
 
+function checkSegments(count, what) {
+  if (count > LIMITS.maxSegments) {
+    throw new RangeError(`${what} would make ${Math.ceil(count)} segments; the limit is ${LIMITS.maxSegments}`);
+  }
+}
+
 /**
  * Split an audio file into segments.
  *
@@ -142,12 +150,15 @@ async function split(inputPath, outputDir, options = {}) {
     if (!interval || interval <= 0) {
       throw new Error('interval required for interval mode');
     }
+    checkSegments(totalDuration / interval, `a ${interval} second interval`);
     for (let t = interval; t < totalDuration; t += interval) {
       splitPoints.push(t);
     }
   } else {
     throw new Error(`Unknown mode: ${mode}`);
   }
+
+  checkSegments(splitPoints.length, `${mode} mode`);
 
   onProgress(30);
 

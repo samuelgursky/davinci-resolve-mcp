@@ -84,6 +84,10 @@ def strength_schedule(
     return schedule
 
 
+# Every rung of the ladder decodes each of these frames twice.
+MAX_SAMPLED_TIMES = 200
+
+
 def _normalise_times(times: Any, time_seconds: Any) -> List[float]:
     if times is None and time_seconds is None:
         raise GradeLoopError("supply times=[...] or time_seconds=<float>")
@@ -92,14 +96,16 @@ def _normalise_times(times: Any, time_seconds: Any) -> List[float]:
         raw = [raw]
     if not isinstance(raw, (list, tuple)) or not raw:
         raise GradeLoopError("times must be a non-empty list of seconds")
+    if len(raw) > MAX_SAMPLED_TIMES:
+        raise GradeLoopError(f"times holds {len(raw)} timestamps; the limit is {MAX_SAMPLED_TIMES}")
     out: List[float] = []
     for value in raw:
         try:
             seconds = float(value)
         except (TypeError, ValueError):
             raise GradeLoopError(f"'{value}' is not a timestamp in seconds")
-        if seconds < 0:
-            raise GradeLoopError("timestamps must be >= 0")
+        if not 0 <= seconds < float("inf"):
+            raise GradeLoopError("timestamps must be >= 0 and finite")
         out.append(seconds)
     return out
 

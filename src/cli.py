@@ -1961,6 +1961,8 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
             exit_code=EXIT_USAGE,
         )
 
+    from src.utils.caller_regex import find_spans
+
     pattern: Optional[str] = None
     track_type = "video"
     track_index = 1
@@ -1988,8 +1990,9 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
             else:
                 raise ValueError(f"Unknown flag {tok!r}")
             i += 1
-        matcher = re.compile(pattern, re.IGNORECASE) if pattern else None
-    except (ValueError, re.error) as exc:
+        if pattern:
+            find_spans(pattern, [], first_only=True)  # report a broken pattern before connecting to Resolve
+    except ValueError as exc:
         return _emit(_envelope(ok=False, tool="api", error=str(exc)), json_mode=json_mode, exit_code=EXIT_USAGE)
 
     target_obj, err = _resolve_live_api_object(
@@ -2023,8 +2026,12 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
             name for name in dir(target_obj)
             if not name.startswith("_") and has_method(target_obj, name)
         )
-    if matcher:
-        methods = [m for m in methods if matcher.search(m)]
+    if pattern:
+        try:
+            spans = find_spans(pattern, methods, first_only=True)
+        except ValueError as exc:
+            return _emit(_envelope(ok=False, tool="api", error=str(exc)), json_mode=json_mode, exit_code=EXIT_USAGE)
+        methods = [m for m, found in zip(methods, spans) if found]
     return _emit(
         _envelope(ok=True, tool="api", action=f"{obj_name}.methods",
                   data={"object": obj_name, "count": len(methods), "methods": methods}),

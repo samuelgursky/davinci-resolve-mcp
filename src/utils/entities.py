@@ -16,6 +16,7 @@ aggregate stays below as an appendix).
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -92,12 +93,12 @@ def _cluster_vectors(
         norms = np.linalg.norm(matrix, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
         normalized = matrix / norms
-        sims = normalized @ normalized.T
-        for i in range(n):
-            row = sims[i]
-            for j in range(i + 1, n):
-                if row[j] >= threshold:
-                    uf.union(i, j)
+        # In blocks: the whole table of pairs takes 10 GB at 50,000 frames.
+        for at in range(0, n, 512):
+            sims = normalized[at:at + 512] @ normalized[at:].T
+            for i, row in enumerate(sims, at):
+                for j in np.flatnonzero(row[i - at + 1:] >= threshold):
+                    uf.union(i, i + 1 + int(j))
     except ImportError:
         for i in range(n):
             for j in range(i + 1, n):
@@ -112,13 +113,17 @@ def _cluster_vectors(
 def _representative(vectors: List[List[float]], members: List[int]) -> Tuple[int, Dict[int, float]]:
     """Member with the highest mean similarity to its cluster, plus each
     member's similarity to that representative."""
-    best_index = members[0]
-    best_mean = -1.0
+    # A member's summed similarity to the others is its dot product with the sum of them all, less
+    # its similarity to itself, so the pairs need not be walked.
+    units = []
     for i in members:
-        mean = sum(embeddings.cosine_similarity(vectors[i], vectors[j]) for j in members if j != i)
-        mean = mean / max(1, len(members) - 1)
-        if mean > best_mean:
-            best_mean, best_index = mean, i
+        norm = math.sqrt(sum(v * v for v in vectors[i]))
+        units.append([v / norm for v in vectors[i]] if norm else [0.0] * len(vectors[i]))
+    total = [sum(column) for column in zip(*units)]
+    scores = [sum(a * b for a, b in zip(unit, total)) - sum(a * a for a in unit) for unit in units]
+    best = max(scores)
+    # The first of equals, as rounding may order exact ties either way.
+    best_index = next(i for i, score in zip(members, scores) if score >= best - 1e-9)
     sims = {
         j: (1.0 if j == best_index else embeddings.cosine_similarity(vectors[best_index], vectors[j]))
         for j in members

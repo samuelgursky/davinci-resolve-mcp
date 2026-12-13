@@ -79,6 +79,9 @@ const querySchema = z.object({
 });
 const diffSchema = z.object({ dbA: z.string(), dbB: z.string() });
 
+// Rows counted past the limit. A feature project's largest table is in the tens of thousands.
+const MAX_COUNTED_ROWS = 200000;
+
 const READ_ONLY_RE = /^\s*(SELECT|WITH|PRAGMA)\b/i;
 
 function open(opts) {
@@ -241,9 +244,19 @@ export const projectReadTool = {
       if (/;\s*\S/.test(p.sql.trim().replace(/;\s*$/, ''))) throw new Error('query: a single statement only (no ";")');
       const db = open(p);
       try {
-        const rows = db.prepare(p.sql).all();
         const limit = p.limit ?? 1000;
-        return { rowCount: rows.length, truncated: rows.length > limit, rows: rows.slice(0, limit) };
+        const rows = [];
+        let rowCount = 0;
+        // Row by row: a join without a condition, or a WITH RECURSIVE without an end, would
+        // otherwise be collected in full before the limit applies.
+        for (const row of db.prepare(p.sql).iterate()) {
+          rowCount += 1;
+          if (rows.length < limit) rows.push(row);
+          if (rowCount >= Math.max(MAX_COUNTED_ROWS, limit + 1)) {
+            return { rowCount, rowCountIsMinimum: true, truncated: true, rows };
+          }
+        }
+        return { rowCount, truncated: rowCount > limit, rows };
       } finally {
         db.close();
       }

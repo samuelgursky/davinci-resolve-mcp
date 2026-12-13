@@ -51,6 +51,8 @@ from typing import Any, Dict, List, Sequence
 DEFAULT_BEATS_PER_BAR = 4
 #: Bars per phrase. 8 bars is the common pop/dance period; 4 suits shorter cuts.
 DEFAULT_BARS_PER_PHRASE = 8
+#: The samples are held whole, 320 MB an hour. Music for one cut is minutes.
+MAX_AUDIO_SECONDS = 2 * 3600
 
 
 def librosa_available() -> bool:
@@ -86,11 +88,13 @@ def detect_beats(media_path: str, *, sample_rate: int = 22050) -> Dict[str, Any]
     except MediaInputRefused as exc:
         return {"success": False, "error": str(exc), "code": exc.code}
     try:
-        y, sr = librosa.load(source, sr=sample_rate, mono=True)
+        y, sr = librosa.load(source, sr=sample_rate, mono=True, duration=MAX_AUDIO_SECONDS + 1)
     except Exception as exc:
         return {"success": False, "error": f"could not read audio from {media_path}: {exc}"}
     if y is None or len(y) == 0:
         return {"success": False, "error": "no audio samples decoded — is there an audio track?"}
+    if len(y) > MAX_AUDIO_SECONDS * sr:
+        return {"success": False, "error": f"the audio runs longer than {MAX_AUDIO_SECONDS} seconds, the limit for beat detection"}
 
     try:
         tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, units="frames")

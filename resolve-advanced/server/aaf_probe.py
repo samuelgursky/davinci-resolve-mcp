@@ -1059,6 +1059,15 @@ def _geometry_fields(op_group, op_name):
     return geometry
 
 
+# Segments visited in one file. The depth guard alone does not bound the walk: compositions that
+# each use the next one ten times reach 10^24 segments. A feature turnover visits tens of thousands.
+_MAX_SEGMENTS = 250_000
+
+
+class SegmentLimitError(BaseException):
+    """Too many segments. Not an Exception, so the per-component guards cannot swallow it."""
+
+
 def _walk_segment(segment, *, track, fps, rec, state, depth=0, transition=None):
     """
     Emit normalized events for ONE segment placed at record position `rec`.
@@ -1071,6 +1080,12 @@ def _walk_segment(segment, *, track, fps, rec, state, depth=0, transition=None):
     length rather than the sum of what we managed to decode — a partial decode must
     not silently slide every later clip earlier on the timeline.
     """
+    visited = state.setdefault("_visited", [0])
+    visited[0] += 1
+    if visited[0] > _MAX_SEGMENTS:
+        raise SegmentLimitError(
+            f"more than {_MAX_SEGMENTS} timeline segments once nested sequences are flattened, which is the limit"
+        )
     cls = type(segment).__name__
     declared = _length(segment)
 
@@ -1095,7 +1110,7 @@ def _walk_segment(segment, *, track, fps, rec, state, depth=0, transition=None):
                 start = int(getattr(segment, "start", 0) or 0)
             except Exception:
                 start = 0
-            sub = {"idx": 1, "events": [], "unhandled": state.setdefault("unhandled", {}), "effectsWithoutEvents": state.setdefault("effectsWithoutEvents", {})}
+            sub = {"_visited": visited, "idx": 1, "events": [], "unhandled": state.setdefault("unhandled", {}), "effectsWithoutEvents": state.setdefault("effectsWithoutEvents", {})}
             _walk_segment(inner_segment, track=track, fps=fps, rec=0, state=sub, depth=depth + 1)
             first = True
             for ev in sub["events"]:
@@ -1506,6 +1521,7 @@ def probe(path):
     import aaf2
 
     sequences = []
+    visited = [0]  # shared by every sequence in the file
     with aaf2.open(path, "r") as f:
         toplevel = list(f.content.toplevel())
         # Fall back to all composition mobs if no explicit top-level usage is set.
@@ -1525,7 +1541,7 @@ def probe(path):
             except Exception:
                 name = None
             # `idx` is monotonic across the WHOLE mob, every slot and every nested layer.
-            state = {"idx": 1, "events": [], "unhandled": {}, "effectsWithoutEvents": {}}
+            state = {"_visited": visited, "idx": 1, "events": [], "unhandled": {}, "effectsWithoutEvents": {}}
             edit_fps = None
             # FLAT slots number per media kind in slot order (A, A2, A3 … / V, V2 …):
             # an Avid turnover carries dialog, music and effects as SEPARATE flat
@@ -1617,7 +1633,7 @@ def main(argv):
         return 3
     try:
         sequences = probe(path)
-    except Exception as e:  # unreadable / not an AAF / decode failure
+    except (Exception, SegmentLimitError) as e:  # unreadable / not an AAF / decode failure / too large
         sys.stderr.write(f"AAF_PROBE_UNREADABLE: {type(e).__name__}: {e}\n")
         return 4
     json.dump({"ok": True, "sequences": sequences}, sys.stdout)

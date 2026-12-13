@@ -113,6 +113,7 @@ const BACKREF = /\$(?:[0-9&'`]|<[A-Za-z_]\w*>)/;
 // Replacements that are rules a caller writes, where $1 and $& are the feature.
 const INTENDED = new Set([
   'server/editorial.mjs: a.replace',
+  'server/caller-regex.mjs: replacement',
   "server/media-ops.mjs: rule.replace ?? ''",
 ]);
 

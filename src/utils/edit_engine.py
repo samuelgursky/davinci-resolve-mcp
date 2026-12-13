@@ -1833,6 +1833,7 @@ def search_spoken_content(
     hits: List[Dict[str, Any]] = []
     searched: List[str] = []
     without_speech: List[Dict[str, str]] = []
+    spoken: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
     for row in rows:
         clip = dict(row)
         words = _strata.read_words(conn, clip["clip_uuid"])
@@ -1844,13 +1845,15 @@ def search_spoken_content(
             })
             continue
         searched.append(clip.get("clip_name") or clip["clip_uuid"])
-        try:
-            found = _transcript_edit_mod.search_words(
-                words, query, mode=mode, context_seconds=context_seconds
-            )
-        except ValueError as exc:
-            return {"success": False, "error": str(exc)}
-        for hit in found:
+        spoken.append((clip, words))
+    try:
+        found = _transcript_edit_mod.search_word_streams(
+            [words for _, words in spoken], query, mode=mode, context_seconds=context_seconds
+        )
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+    for (clip, _), clip_hits in zip(spoken, found):
+        for hit in clip_hits:
             hits.append({
                 **hit,
                 "clip_uuid": clip["clip_uuid"],

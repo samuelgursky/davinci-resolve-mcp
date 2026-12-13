@@ -76,6 +76,7 @@ from src.utils import render_progress as _render_progress
 from src.utils.render_target import missing_target_dir_error as _missing_target_dir_error
 from src.utils.render_target import quick_export_upload_preview as _quick_export_upload_preview
 from src.utils import clip_info_tracks as _clip_info_tracks
+from src.utils.input_limits import BoundedZipFile, LimitError, read_zip_xml, read_text as read_text_bounded
 from src.utils import archive_guard
 from src.utils import subtitle_append_guard
 from src.utils import typed_api_search
@@ -8885,6 +8886,11 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
         if ti_err:
             return _err(ti_err.replace("clip_infos[", "ranges[", 1),
                         code="INVALID_TRACK_INDEX", category="invalid_input")
+        if track_index > _clip_info_tracks.MAX_NEW_TIMELINE_TRACKS:
+            return _err(
+                f"ranges[{index}] track_index {track_index} is past the "
+                f"{_clip_info_tracks.MAX_NEW_TIMELINE_TRACKS} tracks a variant is given; nothing was created",
+                code="INVALID_TRACK_INDEX", category="invalid_input")
         if media_type == 1:
             max_tracks["video"] = max(max_tracks["video"], track_index)
         else:
@@ -8957,10 +8963,12 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
                 remediation="Check the timecode is valid for the timeline's frame rate, "
                             "or omit start_timecode to build at the default start.",
             )
-    for track_type, needed in max_tracks.items():
-        while int(new_tl.GetTrackCount(track_type) or 0) < needed:
-            if not new_tl.AddTrack(track_type):
-                break
+    # A clip aimed at a track that does not exist lands on track 1 and reports success.
+    track_err = _clip_info_tracks.ensure_tracks(new_tl, max_tracks)
+    if track_err:
+        return _err(
+            f"The variant '{name}' was created without the tracks it needs: {track_err}; no clips were placed",
+            code="TRACK_CREATE_FAILED", category="api_error", retryable=False)
     appended = _guarded_append(mp, new_tl, append_infos, proj=proj)
     if not appended:
         return _err("AppendToTimeline returned no items for variant")
@@ -9154,8 +9162,20 @@ def _contact_sheet_png_bytes(samples: List[Dict[str, Any]], columns: int = 4, pa
     return width, height, _rgb_to_png_bytes(width, height, bytes(canvas))
 
 
+# The sheet is held uncompressed, and each sample moves the playhead and waits for the viewer.
+MAX_CONTACT_SHEET_SAMPLES = 200
+MAX_CONTACT_SHEET_GAP = 200
+
+
 def _timeline_contact_sheet_samples(tl, p: Dict[str, Any]) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Dict[str, Any]]]:
     max_samples = max(1, int(p.get("max_samples", p.get("maxSamples", 12))))
+    if max_samples > MAX_CONTACT_SHEET_SAMPLES:
+        return None, _err(
+            f"max_samples {max_samples} is over the limit of {MAX_CONTACT_SHEET_SAMPLES} frames in one contact sheet",
+            category="invalid_input")
+    for key in ("padding", "label_height", "labelHeight"):
+        if key in p and not 0 <= int(p[key] or 0) <= MAX_CONTACT_SHEET_GAP:
+            return None, _err(f"{key} must be between 0 and {MAX_CONTACT_SHEET_GAP} pixels", category="invalid_input")
     frames = p.get("frames")
     samples = []
     if frames is not None:
@@ -9456,15 +9476,16 @@ def _drt_expected_media_paths(path: str):
     file (measured: item readback even shows the wrong clip name). The archive
     is the ground truth for which files the timeline meant.
     """
-    import zipfile as _zf
     paths = set()
     try:
-        with _zf.ZipFile(path) as zf:
+        with BoundedZipFile(path) as zf:
             for n in zf.namelist():
                 if re.search(r"SeqContainer/.+\.xml$", n) or re.search(r"/SeqContainer\d*\.xml$", n):
                     xml = zf.read(n).decode("utf-8", "replace")
                     for m in re.finditer(r"<MediaFilePath>([^<]+)</MediaFilePath>", xml):
                         paths.add(m.group(1))
+    except LimitError:
+        raise
     except Exception:
         return None
     return paths or None
@@ -9595,9 +9616,26 @@ _BINARY_INTERCHANGE_EXTS = {".aaf"}
 _JSON_INTERCHANGE_EXTS = {".otio"}
 
 
-_FCP7_SEQUENCE_NAME_RE = re.compile(
-    r"(<sequence\b[^>]*>(?:(?!<name>|</sequence>)[\s\S])*?<name>)([\s\S]*?)(</name>)"
-)
+def _fcp7_sequence_name_span(text: str) -> Optional[Tuple[int, int]]:
+    """Where the first named <sequence> keeps its name, or None.
+
+    One pass: a single regular expression for this starts over at every <sequence> that has no
+    name, which takes hours on a file with many of them.
+    """
+    resume = 0
+    for opening in re.finditer(r"<sequence\b[^<>]*>", text):
+        if opening.start() < resume:
+            continue
+        name = text.find("<name>", opening.end())
+        if name < 0:
+            return None
+        closing = text.find("</sequence>", opening.end(), name)
+        if closing >= 0:
+            resume = closing
+            continue
+        end = text.find("</name>", name)
+        return (name + len("<name>"), end) if end >= 0 else None
+    return None
 
 
 def _rewrite_fcp7_sequence_name(xml_path: str, new_name: str):
@@ -9612,18 +9650,16 @@ def _rewrite_fcp7_sequence_name(xml_path: str, new_name: str):
     would drop the xmeml DOCTYPE).
     """
     try:
-        with open(xml_path, encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
-    except OSError as exc:
+        text = read_text_bounded(xml_path, errors="replace")
+    except (OSError, LimitError) as exc:
         return None, False, f"could not read {xml_path}: {exc}"
     escaped = (
         new_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     )
-    text, count = _FCP7_SEQUENCE_NAME_RE.subn(
-        lambda m: m.group(1) + escaped + m.group(3), text, count=1
-    )
-    if not count:
+    span = _fcp7_sequence_name_span(text)
+    if span is None:
         return None, False, None
+    text = text[:span[0]] + escaped + text[span[1]:]
     fd, out_path = tempfile.mkstemp(prefix="timeline_name_", suffix=".xml")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
@@ -9640,9 +9676,8 @@ def _drt_looks_tool_authored(path: str) -> Optional[str]:
     of those (measured: a real export re-imports; the same archive minus
     project.xml, or with an authored container, does not).
     """
-    import zipfile
     try:
-        with zipfile.ZipFile(path) as zf:
+        with BoundedZipFile(path) as zf:
             names = zf.namelist()
             has_project_xml = any(n == "project.xml" or n.endswith("/project.xml") for n in names)
             for n in names:
@@ -9652,6 +9687,8 @@ def _drt_looks_tool_authored(path: str) -> Optional[str]:
                         return "flat container-level <StartFrame>/<StartTC> elements"
             if not has_project_xml:
                 return "no project.xml in the archive"
+    except LimitError:
+        raise
     except Exception:
         return None
     return None
@@ -9695,7 +9732,12 @@ def _import_timeline_checked(proj, mp, p: Dict[str, Any]):
         # (measured live — the call neither returns nor times out until a
         # human dismisses the dialog), so a post-failure diagnosis may never
         # run. The authored template shape is detectable from the zip alone.
-        authored_shape = _drt_looks_tool_authored(path)
+        try:
+            authored_shape = _drt_looks_tool_authored(path)
+            # Read in full here, so an archive too large to check is refused before the import.
+            _drt_expected_media_paths(path)
+        except LimitError as exc:
+            return _err(str(exc), code="INPUT_TOO_LARGE", category="invalid_input")
         if authored_shape:
             return _err(
                 f"This {ext} carries the tool-AUTHORED template schema "
@@ -10026,7 +10068,9 @@ def _drp_pool_sequence_names(zf) -> Dict[str, Dict[str, str]]:
         if entry.endswith("/") or not re.search(r"(^|/)MpFolder[^/]*\.xml$", entry):
             continue
         try:
-            xml = zf.read(entry).decode("utf-8", "replace")
+            xml = read_zip_xml(zf, entry)
+        except LimitError:
+            raise
         except Exception:
             continue
         for m in re.finditer(r'<(Sm2MpTimelineClip|Sm2MpCompoundClip) DbId="([^"]+)">([\s\S]*?)</\1>', xml):
@@ -10051,7 +10095,9 @@ def _drp_seq_containers(zf) -> List[Dict[str, Any]]:
     out = []
     for index, entry in enumerate(entries):
         try:
-            xml = zf.read(entry).decode("utf-8", "replace")
+            xml = read_zip_xml(zf, entry)
+        except LimitError:
+            raise
         except Exception:
             xml = ""
         sid = re.search(r"<Sequence>([0-9a-f-]{36})</Sequence>", xml)
@@ -10082,49 +10128,46 @@ def _extract_seqcontainer_from_drp(drp_path: str, seq_entry: str, out_path: str)
     """
     import zipfile
 
-    with zipfile.ZipFile(drp_path, "r") as zf:
+    with BoundedZipFile(drp_path, "r") as zf:
         names = [n for n in zf.namelist() if not n.endswith("/")]
         seq_entries = [n for n in names if _SEQ_CONTAINER_RE.search(n)]
-        keep_xml = zf.read(seq_entry).decode("utf-8", "replace")
-        keep_seq_ids = re.findall(r"<Sequence>([0-9a-f-]{36})</Sequence>", keep_xml)
+        keep_xml = read_zip_xml(zf, seq_entry)
+        keep_seq_ids = set(re.findall(r"<Sequence>([0-9a-f-]{36})</Sequence>", keep_xml))
         # COMPOUND CLIPS (E130, the E45 law ported from drt.extract_from_drp): a
         # compound is a pool Sm2MpCompoundClip with an EMBEDDED Sm2Sequence
         # whose tracks live in their OWN SeqContainer — dropping that container
         # ships a compound that imports and reads back but is hollow. Walk the
         # kept container's MediaRefs → compound pool elements → embedded
         # sequence ids → keep those containers too, recursively.
-        mp_texts = {}
+        # Both directions are indexed once: a feature reel has thousands of MediaRefs, and
+        # searching every MpFolder.xml again for each of them takes hours.
+        compound_sequences: Dict[str, set] = {}
         for name in names:
-            if name.endswith("MpFolder.xml"):
-                mp_texts[name] = zf.read(name).decode("utf-8", "replace")
-        seq_xml_by_entry = {seq_entry: keep_xml}
+            if not name.endswith("MpFolder.xml"):
+                continue
+            for cm in re.finditer(
+                r'<Sm2MpCompoundClip DbId="([^"]+)">[\s\S]*?</Sm2MpCompoundClip>', read_zip_xml(zf, name)
+            ):
+                im = re.search(r'<Sm2Sequence DbId="([0-9a-f-]{36})">', cm.group(0))
+                if im:
+                    compound_sequences.setdefault(cm.group(1), set()).add(im.group(1))
+        containers_of: Dict[str, List[str]] = {}
+        refs_of: Dict[str, set] = {}
+        if compound_sequences:
+            for entry_name in seq_entries:
+                sx = keep_xml if entry_name == seq_entry else read_zip_xml(zf, entry_name)
+                refs_of[entry_name] = set(re.findall(r"<MediaRef>([0-9a-f-]{36})</MediaRef>", sx))
+                for sequence_id in set(re.findall(r"<Sequence>([0-9a-f-]{36})</Sequence>", sx)):
+                    containers_of.setdefault(sequence_id, []).append(entry_name)
         keep_containers = {seq_entry}
-        seen_refs = set()
-        queue = [keep_xml]
+        queue = [seq_entry]
         while queue:
-            xml = queue.pop()
-            for ref in re.findall(r"<MediaRef>([0-9a-f-]{36})</MediaRef>", xml):
-                if ref in seen_refs:
-                    continue
-                for mp_xml in mp_texts.values():
-                    cm = re.search(r'<Sm2MpCompoundClip DbId="%s">[\s\S]*?</Sm2MpCompoundClip>' % re.escape(ref), mp_xml)
-                    if not cm:
-                        continue
-                    seen_refs.add(ref)
-                    im = re.search(r'<Sm2Sequence DbId="([0-9a-f-]{36})">', cm.group(0))
-                    if not im:
-                        continue
-                    inner = im.group(1)
-                    for entry_name in seq_entries:
-                        if entry_name in keep_containers:
-                            continue
-                        sx = seq_xml_by_entry.get(entry_name)
-                        if sx is None:
-                            sx = zf.read(entry_name).decode("utf-8", "replace")
-                            seq_xml_by_entry[entry_name] = sx
-                        if ("<Sequence>%s</Sequence>" % inner) in sx:
+            for ref in refs_of.get(queue.pop(), ()):
+                for inner in compound_sequences.get(ref, ()):
+                    for entry_name in containers_of.get(inner, ()):
+                        if entry_name not in keep_containers:
                             keep_containers.add(entry_name)
-                            queue.append(sx)
+                            queue.append(entry_name)
         with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as out:
             for name in names:
                 if name == "Gallery.xml":
@@ -10183,10 +10226,12 @@ def _import_from_drp(proj, mp, p: Dict[str, Any]):
         return _err(_PRPROJ_REFUSAL, category="invalid_input")
 
     try:
-        with zipfile.ZipFile(drp_path, "r") as zf:
+        with BoundedZipFile(drp_path, "r") as zf:
             containers = _drp_seq_containers(zf)
     except zipfile.BadZipFile:
         return _err(f"Not a valid .drp/.drt (not a zip archive): {drp_path}", category="invalid_input")
+    except LimitError as exc:
+        return _err(str(exc), code="INPUT_TOO_LARGE", category="invalid_input")
     if not containers:
         return _err(f"No SeqContainer entries found in {drp_path} — is this a .drp/.drt?", category="invalid_input")
 
@@ -11280,6 +11325,10 @@ def _audio_mapping_report(mp, tl, p: Dict[str, Any]):
     return {"timeline_items": timeline_items, "media_pool_items": clip_rows}
 
 
+# Each one is a separate ffmpeg run of up to a minute.
+MAX_EXTRACT_FRAMES = 500
+
+
 def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
     """Extract still frames from a clip's source media at given timestamps.
 
@@ -11300,6 +11349,10 @@ def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
     timestamps = p.get("timestamps")
     if not isinstance(timestamps, list) or not timestamps:
         return _err("extract_frames requires 'timestamps' (a non-empty list of seconds)")
+    if len(timestamps) > MAX_EXTRACT_FRAMES:
+        return _err(
+            f"extract_frames was given {len(timestamps)} timestamps; the limit is {MAX_EXTRACT_FRAMES} in one call",
+            category="invalid_input")
     if not shutil.which("ffmpeg"):
         return _err("ffmpeg not found on PATH")
     from src.utils import output_paths as _output_paths
@@ -11333,7 +11386,7 @@ def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
                  "-frames:v", "1", "-q:v", "2", out_path],
                 capture_output=True, timeout=60,
             )
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        except (OSError, subprocess.SubprocessError, TypeError, ValueError) as exc:
             errors.append({"timestamp": ts, "error": str(exc)})
             continue
         if os.path.isfile(out_path):
@@ -15754,7 +15807,13 @@ def _imported_clip_summaries(items):
     }
 
 
+# Every frame file is checked before the import. About 11 hours at 25 frames a second.
+MAX_SEQUENCE_FRAMES = 1_000_000
+
+
 def _format_sequence_path(pattern: str, index: int):
+    if re.search(r"%[^a-zA-Z%]*\d{3}", str(pattern)):
+        return None  # %999999999d asks for a gigabyte of padding
     try:
         return pattern % index
     except (TypeError, ValueError):
@@ -15986,6 +16045,10 @@ def _safe_import_sequence(mp, p: Dict[str, Any]):
         return _err("StartIndex/EndIndex must be integers")
     if end < start:
         return _err("EndIndex must be greater than or equal to StartIndex")
+    if end - start + 1 > MAX_SEQUENCE_FRAMES:
+        return _err(
+            f"StartIndex {start} to EndIndex {end} is {end - start + 1} frames; the limit is {MAX_SEQUENCE_FRAMES}",
+            category="invalid_input")
     missing, unformattable = _missing_sequence_frames(pattern, start, end)
     if unformattable:
         return _err("Sequence pattern must be printf-style, e.g. frame_%03d.png")
@@ -17267,7 +17330,6 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
     requires the media file to exist locally.
     """
     import hashlib
-    import zipfile as _zipfile
 
     media_path = p.get("media_path") or p.get("path")
     if not media_path or not os.path.isabs(str(media_path)):
@@ -17328,7 +17390,7 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
         if not pm.ExportProject(scratch, drp_tmp):
             return _err("ExportProject failed during capture")
 
-        with _zipfile.ZipFile(drp_tmp) as zf:
+        with BoundedZipFile(drp_tmp) as zf:
             mp_xml = zf.read("MediaPool/Master/MpFolder.xml").decode("utf-8", "replace")
             seq_xml = ""
             for n in zf.namelist():
@@ -26197,6 +26259,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         says which route ran. Clip-level and separate from the timeline subtitle
         transcript (timeline.get_transcript) that propose_cuts uses.
       extract_frames(clip_id, timestamps, output_dir?) -> {frame_paths, output_dir, count, errors}
+        (at most 500 timestamps a call)
         Extract still JPEGs from the clip's source at the given timestamps (seconds)
         via ffmpeg. Source-safe: reads source, writes only to a scratch dir.
       perform_audio_classification(clip_id) -> {success}  — Resolve 21+
@@ -30051,7 +30114,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       story_spine_report() -> {beats, track_summaries, source_ranges, audio_spine}
       create_variant_from_ranges(name, ranges, markers?, cdl?, dry_run?) -> {success, id, items}
         ranges[] take track_type? (video|audio) and track_index? (1-based, within the
-        track_type, default 1); missing tracks are added, so V2/V3 multicam angles survive.
+        track_type, default 1, at most 32); missing tracks are added, so V2/V3 multicam angles
+        survive. If one cannot be added the call fails before any clip is placed.
         # example: action_help(name='<action_name>')
       bulk_set_item_properties(ops, dry_run?, readback?) -> {results, op_count}
         an op may carry clip_color and/or enabled with no other payload -- that is
@@ -30060,6 +30124,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       apply_look_to_items(target_ids, cdl?|copy_from_item_id?, dry_run?) -> {success}
         # example: action_help(name='<action_name>')
       thumbnail_contact_sheet(frames?|max_samples?, analysis_root?) -> {path, samples}
+        (max_samples: at most 200)
         frames are relative to the timeline start (frame 0 = first frame), like marker frameIds.
         NOT WYSIWYG: thumbnails are decoded from source media and exclude Fusion
         composition output (grade reflection is unreliable). Never present a
@@ -32282,14 +32347,16 @@ def _drx_track_grade_state(path) -> str:
     one and still returns True (issue #318).
     """
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
-    except OSError:
+        text = read_text_bounded(path, errors="replace")
+    except (OSError, LimitError):
         return "unreadable"
-    block = re.search(r"<pTrackVer>(.*?)</pTrackVer>", text, re.DOTALL)
-    if not block:
+    start = text.find("<pTrackVer>")
+    end = text.find("</pTrackVer>", start) if start >= 0 else -1
+    if end < 0:
         return "missing"
-    has = re.search(r"<HasCorrection>\s*(true|false)\s*</HasCorrection>", block.group(1), re.IGNORECASE)
+    has = re.search(
+        r"<HasCorrection>\s*(true|false)\s*</HasCorrection>", text[start:end], re.IGNORECASE
+    )
     return "present" if has and has.group(1).lower() == "true" else "empty"
 
 
@@ -34420,6 +34487,10 @@ def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, A
 # TOOL 24: gallery_stills
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# File bytes one grab_and_export reply carries. A UHD 10-bit DPX is 32 MiB, and base64 adds a third.
+MAX_INLINE_STILL_BYTES = 64 * 1024 * 1024
+
+
 @mcp.tool()
 @_guard_missing_params
 @_destructive_op("gallery_stills")
@@ -34441,7 +34512,8 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
     grab_and_export grabs a still from the current frame and exports it immediately,
     keeping the live GalleryStill reference (more reliable than separate grab + export).
     Requires Color page. Automatically produces a companion .drx grade file.
-    File data is inlined in the response (DRX as text, images as base64).
+    File data is inlined in the response (DRX as text, images as base64), up to 64 MiB a
+    call: past that a file carries data_omitted and stays on disk at its path.
     cleanup (default true) deletes the exported files after inlining. Only files
     this call produced are ever removed: the export goes to a private staging
     directory inside folder_path, so anything else written there meanwhile is
@@ -34581,11 +34653,21 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         except OSError:
             exported = []
         file_details = []
+        inlined = 0
         for f in exported:
             fpath = os.path.join(staging, f)
             if not os.path.isfile(fpath):
                 continue
             entry = {"name": f, "path": fpath, "size": os.path.getsize(fpath)}
+            if inlined + entry["size"] > MAX_INLINE_STILL_BYTES:
+                entry["data_omitted"] = (
+                    f"{entry['size']} bytes would take this reply over {MAX_INLINE_STILL_BYTES}; "
+                    "the file was kept at 'path' instead"
+                )
+                cleanup = False
+                file_details.append(entry)
+                continue
+            inlined += entry["size"]
             # Inline file data so cleanup can safely remove files
             try:
                 with open(fpath, "rb") as fh:

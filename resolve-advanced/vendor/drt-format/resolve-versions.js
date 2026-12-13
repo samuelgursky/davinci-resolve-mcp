@@ -23,6 +23,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const JSZip = require('jszip');
+const { openArchive } = require('../bounded-read');
 const { collectCapabilities, checkCapabilities } = require('./capabilities');
 
 // key → verified stamp. key is the major marketing version (caller-facing).
@@ -86,7 +87,7 @@ function restampVersions(xmlStr, src, target) {
  */
 async function retargetDRT(drtBuffer, targetKey, opts = {}) {
   const target = resolveVersion(targetKey);
-  const zin = await JSZip.loadAsync(drtBuffer);
+  const zin = await openArchive(drtBuffer);
 
   // find the source stamp from the (first) SeqContainer
   let seqEntry = null;

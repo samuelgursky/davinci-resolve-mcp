@@ -21,16 +21,15 @@
  * @module drp-format/set-framerate
  */
 
-const fs = require('node:fs');
-const JSZip = require('jszip');
+const { openArchive, readFileBounded } = require('../bounded-read');
 const { decodeRateBlob, encodeRateBlob } = require('./media-blobs');
 
 // Exact timeline FrameRate blob element. `[^]` (not `.`) so a stray newline can't break the match.
 const FRAMERATE_BLOB_RE = /<FrameRate>([0-9a-fA-F]{32})<\/FrameRate>/g;
 
 async function loadZip(drpInput) {
-  const buf = Buffer.isBuffer(drpInput) ? drpInput : await fs.promises.readFile(drpInput);
-  return JSZip.loadAsync(buf);
+  const buf = Buffer.isBuffer(drpInput) ? drpInput : await readFileBounded(drpInput);
+  return openArchive(buf);
 }
 
 /**

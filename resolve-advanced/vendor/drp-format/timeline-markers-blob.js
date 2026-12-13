@@ -32,6 +32,7 @@
  */
 
 const { encodeKeyedDict, decodeKeyedDict } = require('./keyed-dict');
+const { checkBytes } = require('../bounded-read');
 
 const MARKER_COLOR_BITS = {
   Blue: 2, Cyan: 4, Green: 8, Yellow: 16, Red: 32, Pink: 64, Purple: 128,
@@ -97,9 +98,13 @@ function zstdRawInflate(buf) {
   let o = 5 + (single ? [1, 2, 4, 8][fcsCode] : [0, 2, 4, 8][fcsCode]);
   if (fhd & 0x03) throw new Error('timeline-markers-blob: dictionary frames unsupported');
   const out = [];
+  let total = 0;
   for (;;) {
+    if (o + 3 > buf.length) throw new Error('timeline-markers-blob: truncated zstd frame');
     const bh = buf.readUIntLE(o, 3); o += 3;
     const last = bh & 1, type = (bh >> 1) & 3, size = bh >> 3;
+    total += size;
+    checkBytes(total, 'blobBytes', 'timeline markers');
     if (type === 0) { out.push(buf.subarray(o, o + size)); o += size; }
     else if (type === 1) { out.push(Buffer.alloc(size, buf[o])); o += 1; }
     else throw new Error('timeline-markers-blob: compressed zstd block — use a real zstd decoder');

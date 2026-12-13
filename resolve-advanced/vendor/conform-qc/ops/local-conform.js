@@ -9,6 +9,7 @@
  */
 
 const fs = require('fs');
+const path = require('path');
 const { spawnSync } = require('child_process');
 
 const { buildConformPackage, modelFromTurnover } = require('./conform-core');
@@ -16,11 +17,12 @@ const P = require('../packaging');
 
 /** List the video media under a footage folder (the filesystem media index input). */
 function listFootage(footageDir, { findPath = 'find' } = {}) {
-  const r = spawnSync(findPath, [footageDir, '-iname', '*.mov', '-o', '-iname', '*.mp4'], {
+  const r = spawnSync(findPath, [path.resolve(footageDir), '-iname', '*.mov', '-o', '-iname', '*.mp4'], {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
+    timeout: 10 * 60 * 1000, // a large network volume takes minutes, a dead mount never answers
   });
-  if (r.status !== 0) throw new Error(`local-conform: find failed in ${footageDir}: ${(r.stderr || '').slice(-200)}`);
+  if (r.status !== 0) throw new Error(`local-conform: find failed in ${footageDir}: ${(r.stderr || r.error?.message || '').slice(-200)}`);
   return r.stdout
     .split('\n')
     .filter((l) => l && !l.includes('/._'))

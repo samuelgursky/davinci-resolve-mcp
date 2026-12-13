@@ -89,7 +89,7 @@ def _drive(path, scratch):
         ("mix_plan.measure", lambda: mix_plan.measure(path)),
         ("mix_plan.probe_duration", lambda: mix_plan.probe_duration(path)),
         ("mix_plan._speech_regions", lambda: mix_plan._speech_regions(path, 1.0)),
-        ("mix_plan._decode", lambda: mix_plan._decode(path)),
+        ("mix_plan._Stem", lambda: mix_plan._Stem(path)),
         ("sync_detection._probe_media", lambda: sync_detection._probe_media(path, "ffprobe", 5)),
         ("sync_detection._decode_audio_window", lambda: sync_detection._decode_audio_window(
             path, {"start": 0.0, "duration": 1.0}, ffmpeg_path="ffmpeg",

@@ -280,7 +280,7 @@ function decodeMarkers(compressed) {
     containerOffset += 1 + bytesRead;
 
     const entry = container.slice(containerOffset, containerOffset + entryLen);
-    containerOffset += entryLen;
+    containerOffset += checkLength(entryLen);
 
     const marker = parseMarkerEntry(entry);
     markers.push(marker);
@@ -322,7 +322,7 @@ function parseMarkerEntry(entry) {
       const { value: len, bytesRead } = decodeVarint(entry, offset);
       offset += bytesRead;
       const data = entry.slice(offset, offset + len);
-      offset += len;
+      offset += checkLength(len);
 
       if (fieldNum === 2 && data.length > 8) {
         // Skip 8-byte header, parse inner protobuf
@@ -352,7 +352,7 @@ function parseMarkerInner(inner, marker) {
       const { value: len, bytesRead } = decodeVarint(inner, offset);
       offset += bytesRead;
       const content = inner.slice(offset, offset + len);
-      offset += len;
+      offset += checkLength(len);
 
       // Parse content
       parseMarkerContent(content, marker);
@@ -385,7 +385,7 @@ function parseMarkerContent(content, marker) {
       const { value: len, bytesRead } = decodeVarint(content, offset);
       offset += bytesRead;
       const str = content.slice(offset, offset + len).toString('utf-8');
-      offset += len;
+      offset += checkLength(len);
 
       if (stringIndex === 0) {
         marker.name = str;

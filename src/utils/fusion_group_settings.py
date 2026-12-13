@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from .input_limits import read_text
+
 
 FUSION_COMMIT_CHECKLIST: Tuple[str, ...] = (
     "Open the Fusion page for the modified timeline item (or comp scope).",
@@ -67,6 +69,7 @@ class InstanceInputSummary:
 # bounds of a block.
 _FIELD_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([\d.eE+-]+))')
 
+_WORD_RE = re.compile(r"\w*")
 _INPUT_HEAD_RE = re.compile(r"(Input\d+)\s*=\s*InstanceInput\s*\{")
 
 
@@ -132,7 +135,8 @@ def _shallow_fields(body: str) -> Dict[str, Any]:
                     fields[key] = num_val
             i = match.end()
         else:
-            i += 1
+            # No later start inside the same word can match either, and trying each is quadratic.
+            i = max(i + 1, _WORD_RE.match(body, i).end())
     return fields
 
 
@@ -203,8 +207,7 @@ def _group_inputs_span(
 
 
 def parse_setting_file(path: str, group_name: Optional[str] = None) -> Dict[str, Any]:
-    with open(path, encoding="utf-8", errors="replace") as handle:
-        content = handle.read()
+    content = read_text(path, errors="replace")
     _, _, inner = _group_inputs_span(content, group_name=group_name)
     inputs = parse_instance_input_block(inner)
     return {
@@ -229,8 +232,7 @@ def _read_template_inputs_block(
     template_path: str, group_name: Optional[str] = None
 ) -> str:
     """Pull the full `Inputs = ordered() { ... },` block from a .setting file."""
-    with open(template_path, encoding="utf-8", errors="replace") as handle:
-        content = handle.read()
+    content = read_text(template_path, errors="replace")
     start, end, _ = _group_inputs_span(content, group_name=group_name)
     return content[start:end]
 
@@ -289,8 +291,7 @@ def splice_inputs_block(
 
     Returns a summary with input counts before/after and a per-slot diff.
     """
-    with open(source_path, encoding="utf-8", errors="replace") as handle:
-        source_content = handle.read()
+    source_content = read_text(source_path, errors="replace")
     src_start, src_end, src_inner = _group_inputs_span(
         source_content, group_name=source_group_name
     )

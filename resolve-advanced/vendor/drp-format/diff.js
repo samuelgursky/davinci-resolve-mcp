@@ -14,9 +14,8 @@
  * @module drp-format/diff
  */
 
-const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
-const JSZip = require('jszip');
+const { openArchive, readFileBounded } = require('../bounded-read');
 
 const CLIP_TAGS = ['Sm2TiVideoClip', 'Sm2VideoClip', 'Sm2TiAudioClip', 'Sm2AudioClip'];
 
@@ -118,8 +117,8 @@ function extractInt(xml, tagName) {
  *   }
  */
 async function indexDrp(drpPath) {
-  const buf = await fs.readFile(drpPath);
-  const zip = await JSZip.loadAsync(buf);
+  const buf = await readFileBounded(drpPath);
+  const zip = await openArchive(buf);
 
   const seqContainers = listSeqContainerEntries(zip);
   const clipsById = new Map();

@@ -21,14 +21,11 @@
  * @module effect-encoder
  */
 
-const zlib = require('node:zlib');
-
 // Resolve 21 live Project.db compresses the 0x81 EffectFiltersBA payload with
 // ZSTD (magic 28 B5 2F FD), not zlib — confirmed decoding a live project's
-// Sm2TiItem.EffectFiltersBA. fzstd is decompress-only, which is all the
-// read/diff path needs; the encoder writes uncompressed 0x80 (Resolve reads both).
-let fzstd = null;
-try { fzstd = require('fzstd'); } catch (e) { /* optional; zstd payloads need it */ }
+// Sm2TiItem.EffectFiltersBA. The read/diff path only needs to
+// decompress; the encoder writes uncompressed 0x80 (Resolve reads both).
+const { zstdDecompress, inflate, checkLength, LimitError } = require('../bounded-read');
 
 
 /**
@@ -81,17 +78,17 @@ function decompressEffectPayload(compressed) {
   const firstByte = compressed[0];
   // ZSTD frame magic 28 B5 2F FD (Resolve 21 live Project.db).
   if (firstByte === 0x28 && compressed[1] === 0xb5 && compressed[2] === 0x2f && compressed[3] === 0xfd) {
-    if (!fzstd) throw new Error("EffectFiltersBA 0x81 payload is zstd; install optional dep 'fzstd' to decode");
-    return Buffer.from(fzstd.decompress(new Uint8Array(compressed)));
+    return zstdDecompress(compressed, 'EffectFiltersBA');
   }
   try {
     if (firstByte === 0x78) {
       // Standard zlib header
-      return zlib.inflateSync(compressed);
+      return inflate(compressed, 'EffectFiltersBA');
     }
     // Fall through to raw inflate (DEFLATE without zlib wrapper).
-    return zlib.inflateRawSync(compressed);
+    return inflate(compressed, 'EffectFiltersBA', { raw: true });
   } catch (err) {
+    if (err instanceof LimitError) throw err;
     throw new Error(
       `Failed to decompress EffectFiltersBA 0x81 payload ` +
       `(first byte 0x${firstByte.toString(16)}): ${err.message}`,
@@ -312,6 +309,7 @@ function readProtoFields(buf) {
       o += 8;
     } else if (wire === 2) {
       const l = decodeVarint(buf, o);
+      checkLength(l.value);
       o += l.bytesRead;
       fields.push({ field, wire, bytes: buf.slice(o, o + l.value) });
       o += l.value;
@@ -378,6 +376,7 @@ function* walkProtoFields(buf, base = 0) {
       o += 8;
     } else if (wire === 2) {
       const l = decodeVarint(buf, o);
+      checkLength(l.value);
       o += l.bytesRead;
       yield { field, wire, valOffset: base + o, bytes: buf.slice(o, o + l.value) };
       o += l.value;
@@ -533,7 +532,7 @@ function decodeEffectFiltersBA(blob) {
       offset += bytesRead;
     } else if (wireType === WIRE_TYPES.LENGTH_DELIMITED) {
       const { value: length, bytesRead } = decodeVarint(payload, offset);
-      offset += bytesRead + length;
+      offset += bytesRead + checkLength(length);
     } else if (wireType === WIRE_TYPES.FIXED32) {
       offset += 4;
     } else {

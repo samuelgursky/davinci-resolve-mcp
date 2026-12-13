@@ -6,9 +6,8 @@
  * @module grade-node-extractor
  */
 
-const AdmZip = require('adm-zip');
 const { XMLParser } = require('fast-xml-parser');
-const { ZstdCodec } = require('zstd-codec');
+const { openArchiveSync, zstdDecompress, checkLength } = require('../bounded-read');
 
 /**
  * Known node type identifiers based on Field 9.Field 1.Field 6 patterns
@@ -23,18 +22,6 @@ const NODE_TYPES = {
   6: 'Offset',
   18: 'Custom Curves',
 };
-
-/**
- * Initialize ZSTD codec
- */
-let zstdCodec = null;
-async function initZstd() {
-  if (zstdCodec) return zstdCodec;
-  zstdCodec = await new Promise((resolve) => {
-    ZstdCodec.run(zstd => resolve(new zstd.Streaming()));
-  });
-  return zstdCodec;
-}
 
 /**
  * Decode a protobuf varint
@@ -94,7 +81,7 @@ function parseProtobuf(buf, start, end, depth = 0) {
 
       case 2: // Length-delimited
         const lenResult = decodeVarint(buf, offset);
-        const len = lenResult.value;
+        const len = checkLength(lenResult.value);
         offset += lenResult.bytesRead;
 
         if (len > 50000 || offset + len > end) return fields;
@@ -321,14 +308,12 @@ function parseConnection(fields) {
  * Decompress and parse grade body data
  */
 async function parseGradeBody(hexData) {
-  const codec = await initZstd();
   const buf = Buffer.from(hexData, 'hex');
 
   let data;
   if (buf[0] === 0x81) {
     // ZSTD compressed
-    const compressed = new Uint8Array(buf.slice(1));
-    data = Buffer.from(codec.decompress(compressed));
+    data = zstdDecompress(buf.subarray(1), 'grade');
   } else if (buf[0] === 0x80) {
     // Uncompressed
     data = buf.slice(1);
@@ -352,19 +337,18 @@ async function parseGradeBody(hexData) {
  * Extract all grades from a DRP file
  */
 async function extractGradesFromDRP(drpPath) {
-  const zip = new AdmZip(drpPath);
+  const { entries, read } = openArchiveSync(drpPath);
   const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
 
   const results = [];
 
   // Find all sequence files
-  const entries = zip.getEntries();
   const seqFiles = entries.filter(e =>
     e.entryName.startsWith('SeqContainer/') && e.entryName.endsWith('.xml')
   );
 
   for (const seqFile of seqFiles) {
-    const seqXml = zip.readFile(seqFile).toString('utf-8');
+    const seqXml = read(seqFile).toString('utf-8');
     const parsed = parser.parse(seqXml);
 
     // Find all clips with Body
@@ -490,6 +474,5 @@ module.exports = {
   extractGradesFromDRP,
   extractNodes,
   parseProtobuf,
-  formatNodesForDisplay,
-  initZstd
+  formatNodesForDisplay
 };

@@ -27,6 +27,26 @@ function loadYaml() {
 
 const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 
+// Values in one spec file with every YAML alias written out. Real specs have a few hundred.
+export const MAX_SPEC_VALUES = 200000;
+
+/**
+ * An alias costs the YAML parser nothing, but compiling copies the value everywhere it is used, so
+ * nine aliases of nine aliases, nine times over, turn 400 bytes into billions of values.
+ */
+function checkExpandedSize(doc, file) {
+  let values = 0;
+  const pending = [doc];
+  while (pending.length) {
+    const value = pending.pop();
+    values += 1;
+    if (values > MAX_SPEC_VALUES) {
+      throw new Error(`${file} holds more than ${MAX_SPEC_VALUES} values once its YAML aliases are written out, which is the limit`);
+    }
+    if (value && typeof value === 'object') for (const v of Object.values(value)) pending.push(v);
+  }
+}
+
 /**
  * Deep-merge `override` onto `base`. Maps deep-merge; scalars/arrays replace; a key
  * `+foo` in override APPENDS its array to base.foo (or replaces if base.foo absent).
@@ -192,6 +212,7 @@ export function loadYamlDir(dir) {
   walk(dir);
   for (const file of files) {
     const doc = yaml.load(fs.readFileSync(file, 'utf8'));
+    checkExpandedSize(doc, file);
     if (!isObj(doc)) continue;
     // Note: `deliverables:` stays IN config (a list that flows through inheritance and is
     // read by the deliver stage) — not extracted to separate entities.

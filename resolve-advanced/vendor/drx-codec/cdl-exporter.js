@@ -16,6 +16,8 @@
  * @module drx/cdl-exporter
  */
 
+const { checkXml } = require('../bounded-read');
+
 /**
  * Default CDL values (neutral grade)
  */
@@ -317,6 +319,7 @@ function generateCCCFromVersions(versions, options = {}) {
  * @returns {Array} - Array of { id, cdlValues } objects
  */
 function parseCDL(cdlContent) {
+  checkXml(cdlContent, 'the CDL document');
   const results = [];
 
   // Simple XML parsing for CDL (avoid external dependencies)

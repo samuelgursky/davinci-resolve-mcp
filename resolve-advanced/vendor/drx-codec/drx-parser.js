@@ -12,15 +12,8 @@
  * @module drx/drx-parser
  */
 
-const fs = require('fs');
 const crypto = require('crypto');
-// zstd-codec (WASM) with fzstd (pure JS) fallback for Electron asar bundles
-let ZstdCodec;
-try {
-  ZstdCodec = require('zstd-codec').ZstdCodec;
-} catch {
-  ZstdCodec = null;
-}
+const { readFileBoundedSync, checkXml, zstdDecompress, checkLength } = require('../bounded-read');
 
 // Import shared DRX parameter library
 const drxParams = require('../drx-parameters');
@@ -38,48 +31,6 @@ for (const [paramId, info] of Object.entries(drxParams.PARAM_ID_MAP)) {
 
 // Re-export corrector types from shared library for backwards compatibility
 const CORRECTOR_TYPES = drxParams.CORRECTOR_NAMES;
-
-// ZSTD decoder — prefer Node's built-in zstd (Node 22+, available on Vercel)
-// over zstd-codec (WASM) over fzstd (pure JS). See drx-generator.js for the
-// reason: zstd-codec produced truncated frames on Vercel's runtime, and we
-// want parser + generator to agree on which backend is authoritative.
-const _nodeZlib = require('zlib');
-const _HAS_NATIVE_ZSTD = typeof _nodeZlib.zstdDecompressSync === 'function';
-
-let zstdCodec = null;
-
-async function getZstdCodec() {
-  if (zstdCodec) return zstdCodec;
-
-  if (_HAS_NATIVE_ZSTD) {
-    zstdCodec = {
-      decompress(data, _size) {
-        const buf = data instanceof Buffer
-          ? data
-          : Buffer.from(data instanceof Uint8Array ? data : new Uint8Array(data));
-        return _nodeZlib.zstdDecompressSync(buf);
-      },
-    };
-    return zstdCodec;
-  }
-
-  if (ZstdCodec) {
-    return new Promise((resolve) => {
-      ZstdCodec.run((zstd) => {
-        zstdCodec = new zstd.Streaming();
-        resolve(zstdCodec);
-      });
-    });
-  }
-
-  const fzstd = require('fzstd');
-  zstdCodec = {
-    decompress(data, _size) {
-      return fzstd.decompress(data instanceof Uint8Array ? data : new Uint8Array(data));
-    },
-  };
-  return zstdCodec;
-}
 
 // P4A: LRU cache for parsed DRX content (keyed by SHA-256 hash of input)
 // Avoids re-decompression + re-parsing for identical DRX data
@@ -330,7 +281,7 @@ function decodeColorSliceCenters(f2Bytes) {
       const tag = buf[p++]; const fnum = tag >>> 3; const wt = tag & 7;
       if (wt === 2) {
         let len = 0, s = 0, b;
-        do { b = buf[p++]; len |= (b & 0x7f) << s; s += 7; } while (b & 0x80);
+        do { b = buf[p++]; len |= (b & 0x7f) << s; s += 7; } while (b & 0x80); checkLength(len);
         const cs = p; p += len;
         if (fnum === target) return [cs, cs + len];
       } else if (wt === 0) { while (buf[p] & 0x80) p++; p++; }
@@ -385,7 +336,7 @@ function parseHdrZone(raw) {
   while (p < buf.length) {
     const tag = buf[p++]; const fnum = tag >>> 3; const wt = tag & 7;
     if (wt === 2) {
-      let len = 0, s = 0, b; do { b = buf[p++]; len |= (b & 0x7f) << s; s += 7; } while (b & 0x80);
+      let len = 0, s = 0, b; do { b = buf[p++]; len |= (b & 0x7f) << s; s += 7; } while (b & 0x80); checkLength(len);
       if (fnum === 1) z.name = buf.toString('utf8', p, p + len);
       p += len;
     } else if (wt === 5) {
@@ -478,7 +429,7 @@ function parseSplinePoint(raw) {
   while (p < buf.length) {
     const tag = buf[p++]; const fnum = tag >>> 3; const wt = tag & 7;
     if (wt === 5) { const f = buf.readFloatLE(p); p += 4; if (fnum === 1) x = f; else if (fnum === 2) y = f; }
-    else if (wt === 2) { let len = 0, s = 0, b; do { b = buf[p++]; len |= (b & 0x7f) << s; s += 7; } while (b & 0x80); p += len; }
+    else if (wt === 2) { let len = 0, s = 0, b; do { b = buf[p++]; len |= (b & 0x7f) << s; s += 7; } while (b & 0x80); checkLength(len); p += len; }
     else if (wt === 0) { while (buf[p] & 0x80) p++; p++; }
     else if (wt === 1) { p += 8; } else break;
   }
@@ -946,7 +897,7 @@ function extractMetadata(parsed) {
  * @returns {Promise<Object>} - Parsed DRX structure with nodes, connections, metadata
  */
 async function parseDRX(filePath) {
-  const xml = fs.readFileSync(filePath, 'utf-8');
+  const xml = readFileBoundedSync(filePath, 'documentBytes').toString('utf8');
   return parseDRXContent(xml);
 }
 
@@ -963,6 +914,7 @@ async function parseDRXContent(xml) {
   if (cached) {
     return cached;
   }
+  checkXml(xml, 'the .drx document');
 
   // Extract XML metadata
   const labelMatch = xml.match(/<Label>([^<]*)<\/Label>/);
@@ -995,7 +947,7 @@ async function parseDRXContent(xml) {
   // Decompress (or use the stored bytes directly for 0x80)
   const decompressed = buf[0] === 0x80
     ? buf.slice(1)
-    : Buffer.from((await getZstdCodec()).decompress(buf.slice(1)));
+    : zstdDecompress(buf.subarray(1), 'DRX body');
 
   // Parse protobuf
   const parser = new ProtobufParser(decompressed);
@@ -1048,7 +1000,7 @@ async function parseDRXBody(hexBody) {
 
   const decompressed = buf[0] === 0x80
     ? buf.slice(1)
-    : Buffer.from((await getZstdCodec()).decompress(buf.slice(1)));
+    : zstdDecompress(buf.subarray(1), 'DRX body');
 
   const parser = new ProtobufParser(decompressed);
   const parsed = parser.parse();

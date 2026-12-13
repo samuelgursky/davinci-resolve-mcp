@@ -19,7 +19,7 @@
  * @module drt-format/schema-fingerprint
  */
 
-const JSZip = require('jszip');
+const { openArchive } = require('../bounded-read');
 const { listSeqContainerEntries } = require('./drt-parser');
 
 /**
@@ -39,7 +39,7 @@ function schemaFingerprint(seqXml) {
 
 /** Fingerprint the first SeqContainer of a .drt/.drp buffer. */
 async function fingerprintDrt(drtBuffer) {
-  const zip = await JSZip.loadAsync(drtBuffer);
+  const zip = await openArchive(drtBuffer);
   const entries = listSeqContainerEntries(zip);
   if (entries.length === 0) throw new Error('fingerprintDrt: no SeqContainer found');
   return schemaFingerprint(await zip.file(entries[0]).async('string'));

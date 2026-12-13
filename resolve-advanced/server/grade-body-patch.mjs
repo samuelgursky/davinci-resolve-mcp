@@ -16,7 +16,6 @@
  * color "Blue" is written as "ClipColorBlue"; reading strips the prefix (see drx-parser node.color).
  */
 
-import * as fzstd from 'fzstd';
 import nodeZlib from 'node:zlib';
 import zstdCodecPkg from 'zstd-codec';
 import parserPkg from '../vendor/drx-codec/drx-parser.js';
@@ -24,6 +23,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { NODE_LUT_REF } = require('../vendor/drx-parameters');
+const { zstdDecompress } = require('../vendor/bounded-read.js');
 const { ProtobufParser } = parserPkg;
 const { ZstdCodec } = zstdCodecPkg;
 
@@ -108,7 +108,7 @@ async function compress(buf) {
 export function decompressBody(bodyHex) {
   const buf = Buffer.from(bodyHex, 'hex');
   if (buf[0] !== 0x81) throw new Error('not a DRX grade Body (missing 0x81 prefix)');
-  return Buffer.from(fzstd.decompress(new Uint8Array(buf.subarray(1))));
+  return zstdDecompress(buf.subarray(1), 'grade Body');
 }
 
 /**

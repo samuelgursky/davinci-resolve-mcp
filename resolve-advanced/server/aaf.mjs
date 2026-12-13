@@ -49,6 +49,13 @@ function probeCommand(aafPath) {
   return [pythonCmd(), [PROBE, aafPath]];
 }
 
+export const AAF_LIMITS = {
+  // pyaaf2 takes a minute or two on a large feature turnover.
+  ms: 10 * 60 * 1000,
+  // About 250 bytes an event, so a million events; close to the longest string Node can hold.
+  outputBytes: 256 * 1024 * 1024,
+};
+
 const REMEDIATION =
   'Install the offline AAF reader (`pip install pyaaf2`) to preview AAF without Resolve, ' +
   'OR convert to OTIO/EDL/FCP7-XML upstream, OR import it live via timeline.import_timeline_checked ' +
@@ -64,18 +71,34 @@ function runProbe(aafPath) {
       reject(new Error(`AAF offline preview needs Python + pyaaf2, but Python could not start (${e.message}). ${REMEDIATION}`));
       return;
     }
-    let out = '';
+    const out = [];
+    let outBytes = 0;
     let err = '';
-    child.stdout.on('data', (d) => (out += d));
-    child.stderr.on('data', (d) => (err += d));
+    const stop = (message) => {
+      clearTimeout(timer);
+      reject(new Error(message));
+      child.kill('SIGKILL');
+    };
+    const timer = setTimeout(
+      () => stop(`AAF probe stopped: reading ${aafPath} took longer than ${AAF_LIMITS.ms / 1000} seconds, which is the limit.`),
+      AAF_LIMITS.ms,
+    );
+    child.stdout.on('data', (d) => {
+      outBytes += d.length;
+      if (outBytes <= AAF_LIMITS.outputBytes) out.push(d);
+      else stop(`AAF probe stopped: it wrote more than ${AAF_LIMITS.outputBytes} bytes, which is the limit.`);
+    });
+    child.stderr.on('data', (d) => (err = (err + d).slice(-65536)));
     child.on('error', (e) => {
+      clearTimeout(timer);
       // ENOENT etc. — python not found.
       reject(new Error(`AAF offline preview needs Python + pyaaf2, but '${command}' could not start (${e.message}). ${REMEDIATION}`));
     });
     child.on('close', (code) => {
+      clearTimeout(timer);
       if (code === 0) {
         try {
-          resolve(JSON.parse(out));
+          resolve(JSON.parse(Buffer.concat(out).toString('utf8')));
         } catch (e) {
           reject(new Error(`AAF probe returned unreadable output: ${e.message}`));
         }

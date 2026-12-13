@@ -47,8 +47,7 @@
 
 const { decodeKeyedDict, encodeKeyedDict } = require('./keyed-dict.js');
 
-let fzstd = null;
-try { fzstd = require('fzstd'); } catch (e) { /* optional; 0x81 zstd payloads need it */ }
+const { zstdDecompress, readVarint: readVarintBig } = require('../bounded-read');
 
 const TEXT_STYLE_EFFECT = 136;
 const PARAM_FONT = 18;
@@ -61,17 +60,8 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 // ---------------------------------------------------------------------------
 
 function readVarint(buf, off) {
-  let value = 0n;
-  let shift = 0n;
-  let n = 0;
-  while (off + n < buf.length) {
-    const byte = buf[off + n];
-    value |= BigInt(byte & 0x7f) << shift;
-    n += 1;
-    if (!(byte & 0x80)) return { value: Number(value), bytesRead: n };
-    shift += 7n;
-  }
-  throw new Error('truncated varint');
+  const { value, next } = readVarintBig(buf, off);
+  return { value: Number(value), bytesRead: next - off };
 }
 
 function writeVarint(value) {
@@ -154,12 +144,7 @@ function unwrapEffectFilters(raw) {
     if (!payload.slice(0, 4).equals(ZSTD_MAGIC)) {
       throw new Error('EffectFiltersBA 0x81 payload is not a zstd frame');
     }
-    const zlib = require('node:zlib');
-    if (typeof zlib.zstdDecompressSync === 'function') {
-      return { version, marker, protobuf: zlib.zstdDecompressSync(payload) };
-    }
-    if (!fzstd) throw new Error("zstd decoding needs fzstd or Node with zlib.zstdDecompressSync");
-    return { version, marker, protobuf: Buffer.from(fzstd.decompress(new Uint8Array(payload))) };
+    return { version, marker, protobuf: zstdDecompress(payload, 'EffectFiltersBA') };
   }
   throw new Error(`unknown EffectFiltersBA payload marker 0x${marker.toString(16)}`);
 }
