@@ -9,6 +9,7 @@ This module gives them one home under the user's HOME with 0700/0600 modes.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -88,7 +89,10 @@ def open_private(path: str, flags: int) -> int:
     For files with a fixed name that are written in place: locks and logs. The
     mode has no meaning on Windows, where the file takes its folder's permissions.
     """
-    return os.open(path, flags | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if not no_follow and os.path.islink(path):  # Windows has no such flag
+        raise OSError(errno.ELOOP, "a symbolic link", path)
+    return os.open(path, flags | os.O_CREAT | no_follow, 0o600)
 
 
 def _replace(source: str, path: str) -> None:

@@ -251,11 +251,22 @@ class PanelGateTest(unittest.TestCase):
     def test_a_refused_request_is_read_to_the_end(self):
         # Unread bytes at close make the system reset the connection, refusal included.
         body = "{" + " " * 300_000 + "}"
-        with mock.patch.object(dash.Handler, "_discard_body", autospec=True,
-                               side_effect=dash.Handler._discard_body) as discard:
+        discard_body, done = dash.Handler._discard_body, threading.Event()
+        unread = []
+
+        def discard(handler):
+            discard_body(handler)
+            handler.connection.settimeout(0.2)
+            try:
+                unread.append(handler.rfile.read1(1))
+            except OSError:  # nothing more to read
+                unread.append(b"")
+            done.set()
+
+        with mock.patch.object(dash.Handler, "_discard_body", discard):
             status, _, _ = self.panel.request("POST", "/api/boot", headers={"Content-Type": "application/json"}, body=body)
-        self.assertEqual(status, 401)
-        discard.assert_called_once()
+            self.assertTrue(done.wait(10), "the rest of the request was not read")
+        self.assertEqual((status, unread), (401, [b""]))
 
     def test_a_refused_request_that_never_finishes_lets_go(self):
         with socket.create_connection(("127.0.0.1", self.panel.port), timeout=10) as conn:

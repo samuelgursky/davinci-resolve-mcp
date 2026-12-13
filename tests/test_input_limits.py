@@ -265,8 +265,10 @@ class LoopLimits(Hostile):
         from src import server
         from src.utils import grade_loop, strata_queries
 
-        with tempfile.NamedTemporaryFile() as media:
-            clip = unittest.mock.Mock(**{"GetClipProperty.return_value": media.name})
+        with tempfile.TemporaryDirectory() as folder:
+            media = Path(folder, "a.mov")
+            media.write_bytes(b"")
+            clip = unittest.mock.Mock(**{"GetClipProperty.return_value": str(media)})
             frames = server._extract_clip_frames(clip, {"timestamps": [0] * 5000})
         self.assertIn("the limit is 500", str(frames))
         samples, error = server._timeline_contact_sheet_samples(None, {"frames": [1] * 5000, "max_samples": 5000})

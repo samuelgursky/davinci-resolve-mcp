@@ -257,11 +257,14 @@ test('the standard folders work; home itself, hidden names, app settings and ano
 
 test('the refusal names the folder, how to approve it, and that the value replaces the list', () => {
   let text = '';
-  try {
-    resolveOutputPath(path.join(OUTSIDE, 'x.edl'));
-  } catch (e) {
-    text = e.message;
-  }
+  // A made-up home: on Windows the real one holds the temp folder, in AppData, which is never suggested.
+  withHome(() => {
+    try {
+      resolveOutputPath(path.join(OUTSIDE, 'x.edl'));
+    } catch (e) {
+      text = e.message;
+    }
+  }, { [OUTPUT_ROOT_ENV]: ROOT });
   const folder = fs.realpathSync.native(OUTSIDE);
   assert.ok(text.includes(JSON.stringify(folder)), text);
   assert.ok(text.includes(JSON.stringify(`default${path.delimiter}${folder}`)), text);

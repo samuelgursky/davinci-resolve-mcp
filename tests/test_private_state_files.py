@@ -130,6 +130,14 @@ class LockFileTest(TempDirTest):
                     if fd is not None:
                         os.close(fd)
 
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_a_link_is_refused_on_windows_too(self):
+        target = os.path.join(self.dir, "target")
+        os.symlink(target, target + ".lock")
+        with mock.patch.object(os, "O_NOFOLLOW", 0, create=True), self.assertRaises(OSError):
+            os.close(private_state.open_private(target + ".lock", os.O_RDWR))
+        self.assertFalse(os.path.exists(target))
+
     def test_gate_files_are_created_private(self):
         with self.gate(), resolve_gate.hold("t"):
             self.assertEqual(self.mode(self.lock), 0o600)

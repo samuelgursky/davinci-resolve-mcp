@@ -241,6 +241,8 @@ class OwnFiles(Case):
         writes(project_journal._journal_path(project),
                lambda: project_journal.append(project, kind="issue", summary="s"))
         writes(os.path.join(project, "x.jsonl"), lambda: log_paths.append_line(os.path.join(project, "x.jsonl"), "x\n"))
+        with mock.patch.object(os, "O_NOFOLLOW", 0, create=True):  # as on Windows
+            writes(os.path.join(project, "y.jsonl"), lambda: log_paths.append_line(os.path.join(project, "y.jsonl"), "x\n"))
 
     def test_the_notes_and_the_journal_are_still_written(self) -> None:
         project = self.folder("project")

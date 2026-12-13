@@ -10,6 +10,7 @@ Release history for the DaVinci Resolve MCP Server. The latest release is summar
 - **A failed export could leave half a file, or damage the one already there.** Files are now written beside the destination and moved into place when complete.
 - **An export could overwrite the file it was reading.** It is now refused, however the path is spelled.
 - **Resolve could say an export worked when no file appeared.** That is now reported as a failure.
+- **On Windows, project notes and logs could be written through a link.** They are now refused, as on Mac and Linux.
 - **On Windows, the control panel's refusal of a request could be lost**, and the connection dropped instead.
 - **Control panel settings, reactions and edit history could be lost** when two changes came together, or when the history file was unreadable.
 - **A failed snapshot did not stop a batch.** With `--snapshot`, no step runs unless the snapshot worked.

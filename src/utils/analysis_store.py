@@ -1034,6 +1034,8 @@ def replace_transcript(project_root: str, clip_refs: List[Any], segments: List[D
 def store_divergence(project_root: str) -> List[Dict[str, Any]]:
     """Clips whose analysis.json is newer than their DB row (a DB write failed)."""
     out: List[Dict[str, Any]] = []
+    if not os.path.isfile(timeline_brain_db.db_path_for_project(project_root)):
+        return out  # nothing stored yet, and connecting would create it
     try:
         conn = timeline_brain_db.connect(project_root)
         rows = conn.execute(

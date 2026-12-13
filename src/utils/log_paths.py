@@ -90,13 +90,17 @@ def append_line(path: str, line: str, *, shared: bool = False) -> None:
 
         with contextlib.suppress(FileExistsError), write_atomically(path, overwrite=False):
             pass
-    flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
-             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if not no_follow and os.path.islink(path):  # Windows has no such flag
+        raise OSError(errno.ELOOP, "a symbolic link", path)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | no_follow | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise OSError(errno.EINVAL, "not a plain file", path)
+        if not no_follow and os.path.islink(path):  # put there while it was being opened
+            raise OSError(errno.ELOOP, "a symbolic link", path)
         if not shared and hasattr(os, "getuid") and info.st_uid != os.getuid():
             raise OSError(errno.EPERM, "the file belongs to another user", path)
     except BaseException:
