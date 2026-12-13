@@ -160,7 +160,8 @@ class LaunchWhileGateHeld(_Sandbox):
             self.assertEqual(result["status"], "launched")
             with socket.create_connection(("127.0.0.1", self.port), timeout=2):
                 pass
-        self.assertLess(time.monotonic() - started, 10)
+        # Waiting for the gate would take 30 s. Starting a process on a busy machine can take over 10.
+        self.assertLess(time.monotonic() - started, 20)
 
     def test_recorded_identity_matches_the_child(self) -> None:
         result = self._launch()
