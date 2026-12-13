@@ -196,7 +196,7 @@
                                 <ntsc>FALSE</ntsc>
                             </rate>
                             <name>cut_src.mp4</name>
-                            <pathurl>file:///Users/samuelgursky/Movies/mcp_probe_tmp/cut_src.mp4</pathurl>
+                            <pathurl>file:///Users/example-user/Movies/mcp_probe_tmp/cut_src.mp4</pathurl>
                             <timecode>
                                 <string>00:00:00:00</string>
                                 <displayformat>NDF</displayformat>
@@ -361,7 +361,7 @@
                                 <ntsc>FALSE</ntsc>
                             </rate>
                             <name>white_src.mp4</name>
-                            <pathurl>file:///Users/samuelgursky/Movies/mcp_probe_tmp/white_src.mp4</pathurl>
+                            <pathurl>file:///Users/example-user/Movies/mcp_probe_tmp/white_src.mp4</pathurl>
                             <timecode>
                                 <string>00:00:00:00</string>
                                 <displayformat>NDF</displayformat>

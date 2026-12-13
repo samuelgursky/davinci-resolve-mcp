@@ -46,7 +46,7 @@ const pgScope = z
     IpAddress: z.string().optional(),
     port: z.number().int().optional(),
     user: z.string().optional(),
-    password: z.string().optional(),
+    password: z.string().optional().describe('Needed unless PGPASSWORD is set in the server environment and host is its PGHOST (this machine when unset)'),
     database: z.string().optional(),
     DbName: z.string().optional(),
   })

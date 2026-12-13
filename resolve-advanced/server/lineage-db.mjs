@@ -17,6 +17,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import { requireBetterSqlite3, optionalDepMessage } from './capabilities.mjs';
 import { hostBasename } from './host-path.mjs';
+import { pgConfig } from './pg-config.mjs';
 const V = '../vendor/conform-qc';
 const parse = require(`${V}/parse/index.js`);
 const resolveTarget = require(`${V}/oracle/resolve.js`);
@@ -272,13 +273,7 @@ async function readLiveCuts(opts) {
       pg.__client ||
       (await (async () => {
         const { Client } = loadPg();
-        const c = new Client({
-          host: pg.host || pg.IpAddress,
-          port: pg.port || 5432,
-          user: pg.user || 'postgres',
-          password: pg.password != null ? pg.password : process.env.PGPASSWORD,
-          database: pg.database || pg.DbName,
-        });
+        const c = new Client(pgConfig(pg));
         await c.connect();
         return c;
       })());

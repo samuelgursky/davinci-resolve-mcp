@@ -796,6 +796,23 @@ class InstallerTargetTests(unittest.TestCase):
         self.assertGreaterEqual(len(result["token"]), 43)
         self.assertEqual(json.loads(config.read_text(encoding="utf-8")), result)
 
+    def test_the_config_is_private_before_it_holds_the_token(self) -> None:
+        import pathlib
+        import tempfile
+        from unittest import mock
+
+        from src.utils import private_state
+
+        config = pathlib.Path(tempfile.mkdtemp(prefix="bridge_private_config_")) / "bridge.json"
+        with mock.patch.dict(
+            os.environ, {self.installer.ENV_CONFIG_PATH: str(config), **_home_env()}, clear=True
+        ), mock.patch.object(private_state, "write_private_file", wraps=private_state.write_private_file) as write:
+            self.installer.ensure_config(port=50126, rotate=False)
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual([p.name for p in config.parent.iterdir()], ["bridge.json"])
+        if os.name != "nt":
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+
     def test_install_writes_embeds_and_reports_the_overridden_config(self) -> None:
         import base64
         import pathlib

@@ -13,7 +13,7 @@ a namespaced subfolder of the master dir so SetLUT can resolve it.
 import os
 import platform
 import shutil
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from src.utils.platform import get_resolve_plugin_paths
 
@@ -22,6 +22,23 @@ from src.utils.platform import get_resolve_plugin_paths
 # "MCP/Foo.cube" works AND avoids clobbering stock/vendor LUTs that share a
 # basename (e.g. InstantC.cube). Verified live on Resolve Studio 19.1.3.7.
 MASTER_LUT_RELOCATE_SUBDIR = "MCP"
+
+# The extensions Resolve's LUT browser picks up, matching the official MCP's list.
+LUT_EXTENSIONS = (".3dl", ".cube", ".dat", ".lut", ".olut")
+
+# SetLUT also takes DCTL shaders, which live in the same folders.
+RELOCATABLE_EXTENSIONS = LUT_EXTENSIONS + (".dctl", ".dctle")
+
+
+def has_extension(path: str, extensions: Tuple[str, ...]) -> bool:
+    """Whether ``path``, and the file it is if it is a link, ends in one of these.
+
+    The master LUT folder is readable by every account on the machine, so only
+    LUT files may be copied into it. A link is judged by its target too:
+    ``look.cube`` may point at anything.
+    """
+    return all(os.path.splitext(p)[1].lower() in extensions
+               for p in (path, os.path.realpath(path)))
 
 
 def master_lut_dir() -> str:
@@ -55,7 +72,7 @@ def ensure_lut_in_master(lut_path: str) -> Optional[str]:
     the master dir), copies it into a namespaced subfolder of the master LUT
     dir when needed, and returns the master-relative path (forward slashes, as
     GetLUT reports) to hand back to SetLUT. Returns None if the source cannot
-    be found or the master dir is not writable.
+    be found, is not a LUT or DCTL file, or the master dir is not writable.
     """
     master = master_lut_dir()
     base = os.path.basename(lut_path)
@@ -68,7 +85,7 @@ def ensure_lut_in_master(lut_path: str) -> Optional[str]:
             candidates.append(os.path.join(user_dir, lut_path))
         candidates.append(os.path.join(master, lut_path))
     src = next((c for c in candidates if os.path.isfile(c)), None)
-    if not src:
+    if not src or not has_extension(src, RELOCATABLE_EXTENSIONS):
         return None
     dst_dir = os.path.join(master, MASTER_LUT_RELOCATE_SUBDIR)
     dst = os.path.join(dst_dir, base)

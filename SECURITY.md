@@ -53,14 +53,18 @@ Their posture:
   analysis folder or a folder named in `DAVINCI_PANEL_LINEAGE_DIRS`.
 - **Secrets on disk are private.** The panel's pidfile (token + pid + URL) and
   the transport's state file (token + URL) live under
-  `~/.davinci-resolve-mcp/` (0700) and are written 0600 — never in a shared
-  temp directory or `~/Documents`. Those are the only on-disk copies: neither
-  token is ever written to `logs/server.log`, which the server appends to with
-  the default file mode and never clears. The transport logs the state file's
-  path, not the token, and echoes a generated token only to an interactive
-  stderr. The panel's own log, `.control_panel.log` in the analysis folder, is
+  `~/.davinci-resolve-mcp/` (0700) and are private (0600) before anything is
+  written to them — never in a shared temp directory or `~/Documents`. Those
+  are the only on-disk copies: neither token is ever written to
+  `logs/server.log`, which the server appends to with the default file mode and
+  never clears. The transport logs the state file's path, not the token, and
+  echoes a generated token only to an interactive stderr. The panel's own log, `.control_panel.log` in the analysis folder, is
   0600 and does not hold the token. A panel started by hand with `--no-open`
   prints its URL, token included, because that line is the only way to reach it.
+  On Windows, file modes do not apply. The two state files are limited to the
+  current user with `icacls` before they get any content; if that fails, the
+  server logs a warning and they keep the permissions of the user's home folder.
+  The panel log and the lock files keep the permissions of their folder.
 
 If you find a route that can be reached without the token, or a way to satisfy
 the Host/Origin checks from a non-loopback page, that is a security bug — please

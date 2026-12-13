@@ -160,6 +160,66 @@ class InstallRemoveTests(TempLutRoot):
         with open(out["path"], encoding="utf-8") as handle:
             self.assertEqual(handle.read(), IDENTITY_CUBE)
 
+    def private_file(self, name="id_rsa", text="PRIVATE KEY"):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = os.path.join(folder.name, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return path
+
+    def test_install_refuses_a_source_that_is_not_a_lut(self):
+        sources = [self.private_file(), self.private_file("bridge.json"),
+                   self.private_file("renamed.cube")]
+        for source in sources:
+            with self.subTest(source=os.path.basename(source)):
+                with self.assertRaises(lut_files.LutPathError):
+                    lut_files.install_lut("x.cube", source_path=source)
+                self.assertEqual(lut_files.list_luts()["count"], 0)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need a privilege on Windows")
+    def test_install_refuses_a_lut_name_that_links_to_something_else(self):
+        secret = self.private_file()
+        link = os.path.join(os.path.dirname(secret), "look.3dl")
+        os.symlink(secret, link)
+        with self.assertRaises(lut_files.LutPathError):
+            lut_files.install_lut("x.3dl", source_path=link)
+        self.assertEqual(lut_files.list_luts()["count"], 0)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need a privilege on Windows")
+    def test_install_follows_a_link_to_a_real_lut(self):
+        real = self.private_file("real.cube", IDENTITY_CUBE)
+        link = os.path.join(os.path.dirname(real), "look.cube")
+        os.symlink(real, link)
+        self.assertTrue(lut_files.install_lut("x.cube", source_path=link)["success"])
+
+    def test_install_refuses_a_file_too_large_to_be_a_lut(self):
+        source = self.private_file("big.cube", IDENTITY_CUBE)
+        with patch.object(lut_files, "MAX_LUT_BYTES", 10):
+            with self.assertRaisesRegex(lut_files.LutPathError, "larger than"):
+                lut_files.install_lut("x.cube", source_path=source)
+
+    def test_install_accepts_every_lut_extension_in_any_case(self):
+        for ext in lut_files.LUT_EXTENSIONS:
+            with self.subTest(ext=ext):
+                source = self.private_file("Look" + ext.upper(), IDENTITY_CUBE)
+                self.assertTrue(lut_files.install_lut("ok" + ext, source_path=source)["success"])
+
+    def test_cube_size_is_found_past_a_byte_order_mark_and_in_old_mac_line_ends(self):
+        for label, blob in (("bom", b"\xef\xbb\xbfLUT_3D_SIZE 2\n0 0 0\n"),
+                            ("cr", b"TITLE \"x\"\rLUT_3D_SIZE 2\r0 0 0\r"),
+                            ("1d", b"LUT_1D_SIZE 2\n0 0 0\n1 1 1\n")):
+            with self.subTest(label=label):
+                source = self.private_file("Look.cube")
+                with open(source, "wb") as handle:
+                    handle.write(blob)
+                self.assertTrue(
+                    lut_files.install_lut(f"{label}.cube", source_path=source)["success"])
+
+    def test_cube_text_without_a_size_line_is_refused(self):
+        with self.assertRaises(lut_files.LutPathError):
+            lut_files.install_lut("x.cube", source="DAVINCI_MCP_TOKEN=abc")
+
     def test_install_from_a_file_copies_a_binary_lut_byte_for_byte(self):
         blob = bytes(range(256)) * 4
         source = os.path.join(self.root, "Vendor", "Stock.olut")

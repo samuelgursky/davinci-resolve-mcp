@@ -391,7 +391,8 @@ def install_lut_file(name: str, source: Optional[str] = None,
     Args:
         name: File name, e.g. "warm.cube". Relative only; .cube if no extension.
         source: LUT file text. Provide this or source_path, not both.
-        source_path: A LUT file on disk to copy in.
+        source_path: A LUT file on disk to copy in (.cube, .3dl, .dat, .lut or
+            .olut; anything else is refused).
         overwrite: Replace an existing file of the same name.
     """
     try:

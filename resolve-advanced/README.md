@@ -268,6 +268,11 @@ logs a one-line "needs setup" summary to stderr at startup.
 > backup is written to a fresh private directory under the system temp folder. A media path starting
 > with `-` is refused wherever ffprobe or ffmpeg would read it as an option (`OPTION_LIKE_PATH_REFUSED`).
 
+> **`PGPASSWORD` goes with `PGHOST`.** A tool call names the Postgres host, so the server's own
+> `PGPASSWORD` is used only for the host in `PGHOST`, or this machine when `PGHOST` is not set (and the port in `PGPORT`, default 5432). Any other
+> host needs `postgres.password` in the call; without one it is refused (`PG_PASSWORD_HOST_MISMATCH`).
+> For a library on another machine, set `PGHOST` next to `PGPASSWORD`, spelled the way calls name the host.
+
 > **Pinning the AAF interpreter.** `aaf_probe.py` runs under `AAF_PROBE_PYTHON`, falling back to
 > `PYTHON` and then plain `python3` on PATH. `install.py` sets that pin **only inside the `mcpServers`
 > JSON entry it writes**, so a host that spawns this advanced server some other way must pin it itself —

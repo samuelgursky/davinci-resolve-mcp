@@ -30,12 +30,18 @@ provided `.cube` and attenuating an existing one toward identity.
 """
 
 import os
-from typing import Any, Dict, List, Optional, Tuple
+import re
+from typing import Any, Dict, List, Optional, Tuple, Union
 
-from src.utils.lut_paths import MASTER_LUT_RELOCATE_SUBDIR, master_lut_dir
+from src.utils.lut_paths import (
+    LUT_EXTENSIONS,
+    MASTER_LUT_RELOCATE_SUBDIR,
+    has_extension,
+    master_lut_dir,
+)
 
-# The extensions Resolve's LUT browser picks up, matching the official MCP's list.
-LUT_EXTENSIONS = (".3dl", ".cube", ".dat", ".lut", ".olut")
+# A 129-point .cube is under 80 MB; nothing near this size is a LUT.
+MAX_LUT_BYTES = 256 * 1024 * 1024
 
 # Writes and deletes are confined to this subfolder of the master root.
 WRITABLE_SUBDIR = MASTER_LUT_RELOCATE_SUBDIR
@@ -163,13 +169,41 @@ def list_luts(subdir: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
+def _read_lut_file(source_path: str) -> bytes:
+    """The bytes of a LUT file named by the caller. Refuses anything else."""
+    if not os.path.isfile(source_path):
+        raise LutPathError(f"source_path not found: {source_path}")
+    if not has_extension(source_path, LUT_EXTENSIONS):
+        raise LutPathError(
+            f"source_path is not a LUT file: {source_path}. Expected one of: "
+            + ", ".join(LUT_EXTENSIONS)
+        )
+    # A copy has to be byte-exact. Two of the extensions this server
+    # advertises -- .dat and .olut -- are binary, and a .cube carries its
+    # TITLE in whatever encoding the vendor wrote it in, so decoding the
+    # source as UTF-8 turned "install the LUT I already have on disk" into
+    # a UnicodeDecodeError surfacing as LUT_ERROR.
+    with open(source_path, "rb") as handle:
+        payload = handle.read(MAX_LUT_BYTES + 1)
+    if len(payload) > MAX_LUT_BYTES:
+        raise LutPathError(f"source_path is larger than {MAX_LUT_BYTES} bytes, so it is not a LUT")
+    return payload
+
+
+def _has_cube_size(payload: Union[str, bytes]) -> bool:
+    """Whether .cube content states its size, the one line the format requires."""
+    data = payload.encode("utf-8") if isinstance(payload, str) else payload
+    return re.search(rb"(?im)(?:^|\r)(?:\xef\xbb\xbf)?[ \t]*LUT_[13]D_SIZE[ \t]", data) is not None
+
+
 def install_lut(name: str, *, source: Optional[str] = None,
                 source_path: Optional[str] = None,
                 overwrite: bool = False) -> Dict[str, Any]:
     """Write a LUT into the writable subdir from text or by copying a file.
 
     Refuses an existing destination unless `overwrite` is set, so an install
-    never silently replaces something already in use.
+    never silently replaces something already in use. `source_path` must itself
+    be a LUT file: the destination is readable by every account on the machine.
     """
     if (source is None) == (source_path is None):
         raise LutPathError("provide exactly one of source (text) or source_path (a file to copy)")
@@ -180,19 +214,13 @@ def install_lut(name: str, *, source: Optional[str] = None,
             f"{set_lut_path} already exists. Pass overwrite=true to replace it."
         )
     if source_path is not None:
-        if not os.path.isfile(source_path):
-            raise LutPathError(f"source_path not found: {source_path}")
-        # A copy has to be byte-exact. Two of the extensions this server
-        # advertises -- .dat and .olut -- are binary, and a .cube carries its
-        # TITLE in whatever encoding the vendor wrote it in, so decoding the
-        # source as UTF-8 turned "install the LUT I already have on disk" into
-        # a UnicodeDecodeError surfacing as LUT_ERROR.
-        with open(source_path, "rb") as handle:
-            payload = handle.read()
+        payload = _read_lut_file(source_path)
     else:
         payload = source
     if not payload.strip():
         raise LutPathError("refusing to install an empty LUT")
+    if absolute.lower().endswith(".cube") and not _has_cube_size(payload):
+        raise LutPathError("not a .cube LUT: it has no LUT_3D_SIZE or LUT_1D_SIZE line")
     os.makedirs(os.path.dirname(absolute), exist_ok=True)
     # Claim the path first unless replacing: something may have appeared there since the check.
     if not overwrite:

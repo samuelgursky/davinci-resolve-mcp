@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -97,6 +98,103 @@ class RedactSecretsAndIdentityTest(unittest.TestCase):
     def test_common_account_names_are_left_alone(self):
         out = ir.redact("the user opened the editor", {"home": "", "names": ["user", "editor"]})[0]
         self.assertEqual(out, "the user opened the editor")
+
+
+#: One made-up value per way a secret is written down in a config, a log or a
+#: command line. Every value contains LEAK, so one substring check covers it all.
+SECRET_CONFIG = r"""
+{
+  "mcpServers": {
+    "resolve": {
+      "args": ["--token", "LEAK-argv-json", "--port", "8000"],
+      "env": {
+        "DAVINCI_MCP_TOKEN": "LEAK-mcp",
+        "PGPASSWORD": "LEAK with spaces, and; punctuation",
+        "OPENAI_API_KEY" : 'LEAK-openai',
+        "AWS_SECRET_ACCESS_KEY": "LEAK/aws+x"
+      },
+      "headers": {"Authorization": "Basic LEAKbasic==", "Cookie": "a=LEAK1; davinci_panel_token=LEAK2"}
+    }
+  },
+  "accessToken": "LEAK-camel", "client_secret":"LEAK\"after-escape", "private-key": "LEAK-pk",
+  "password": ["LEAK-list-1", "LEAK-list-2"],
+  "token": {"value": "LEAK-nested"},
+  "inputs": [{"name": "API_KEY", "value": "LEAK-name-value"}]
+}
+{\"token\": \"LEAK-escaped\", \"password\": \"LEAK-escaped \\\"inner LEAK\"}
+{'token': 'LEAK-repr', 'password': 'LEAK repr two'}
+DAVINCI_PANEL_TOKEN=LEAK-env
+export PGPASSWORD=LEAK one,two&three;"LEAK four"
+password: LEAK yaml phrase LEAK
+token == "LEAK-py" or secret === 'LEAK-js'
+token: LEAK,yaml&LEAK
+Authorization: Basic LEAKbasic==
+authorization: Bearer LEAK.bearer
+Cookie: davinci_panel_token=LEAK-cookie; other="LEAK quoted"; third=LEAK3
+Set-Cookie: davinci_panel_token=LEAK-set; Path=/; HttpOnly; SameSite=Strict
+curl -H 'Cookie: sid=LEAK-curl' -H "X-Api-Key: LEAK-xapi" http://127.0.0.1:8765/api
+server --password LEAK-cli --api-key=LEAK-cli2
+postgres://postgres:LEAK-url@localhost:5432/resolve
+https://example.com/cb?access_token=LEAK-q&x=1&signature=LEAK-sig
+-----BEGIN OPENSSH PRIVATE KEY-----
+LEAKpem
+LEAKpem
+-----END OPENSSH PRIVATE KEY-----
+"token": "LEAK-cut off by the terminal
+"""
+
+
+class RedactConfigSecretsTest(unittest.TestCase):
+    def test_a_report_built_from_a_config_of_secrets_contains_none(self):
+        draft = ir.build_issue(
+            "bug", 'fails with "token": "LEAK-title"', SECRET_CONFIG,
+            steps=[line for line in SECRET_CONFIG.splitlines() if "LEAKpem" not in line],
+            expected=SECRET_CONFIG, actual=SECRET_CONFIG, error=SECRET_CONFIG,
+            environment={"OS": 'x "token": "LEAK-env"'}, identity=POSIX_ID,
+        )
+        for where in ("title", "body", "url"):
+            leaks = [line for line in draft[where].splitlines() if "LEAK" in line]
+            self.assertEqual(leaks, [], where)
+        self.assertGreater(draft["redactions"]["secrets"], 20)
+
+    def test_each_line_is_clean_on_its_own(self):
+        for line in SECRET_CONFIG.splitlines():
+            if "LEAKpem" in line:
+                continue
+            with self.subTest(line=line):
+                self.assertNotIn("LEAK", ir.redact(line, POSIX_ID)[0])
+
+    def test_a_secret_cut_at_the_scan_limit_is_not_shown(self):
+        text = "x" * 50 + ' "password": "' + "LEAK " * 20000
+        body = ir.build_issue("bug", "t", text, identity=POSIX_ID)["body"]
+        self.assertNotIn("LEAK", body)
+        self.assertIn("truncated", body)
+
+    def test_an_ordinary_report_is_left_alone(self):
+        text = (
+            'analyze failed: {"code": "CONFIRM_TOKEN_INVALID", "max_tokens": 4096, '
+            '"tokens_per_frame": 450, "token": null, "keyframe": "12", "key": "Pan", '
+            '"track_index": 2}\n'
+            "The confirm token expired, and the password prompt never came.\n"
+            "Cookies are not involved. ValueError: bad key 'clip_id' (tokens: 12)\n"
+            "http://127.0.0.1:8765/api/session?clip=3&frame=10 returned 401\n"
+            "git@host is not used; timeline_item_color(action='set_cdl', params={'node_index': 1})"
+        )
+        self.assertEqual(ir.redact(text, {"home": "", "names": []})[0], text)
+
+    def test_text_around_a_secret_survives(self):
+        out = ir.redact('{"host": "127.0.0.1", "token": "abc", "port": 8000}', POSIX_ID)[0]
+        self.assertEqual(out, '{"host": "127.0.0.1", "token": "<redacted>", "port": 8000}')
+
+    def test_redaction_time_does_not_explode_on_long_input(self):
+        shapes = ("a" , "a.", "-", "token", 'token="', "cookie: a=", "/a ", "://a:", "x@", '\\"',
+                  "-----BEGIN PRIVATE KEY-----")
+        for shape in shapes:
+            with self.subTest(shape=shape):
+                text = shape * (200_000 // len(shape))
+                start = time.process_time()
+                ir.build_issue("bug", "t", text, identity=POSIX_ID)
+                self.assertLess(time.process_time() - start, 5.0)
 
 
 class BuildIssueTest(unittest.TestCase):

@@ -37090,7 +37090,8 @@ def lut(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
       read(name) -> {size, title, domain_min, domain_max, entries, ...}
         — 3D .cube only; reports shape and header, never the whole table.
       install(name, source | source_path, overwrite?) -> {success, set_lut_path}
-        — source: .cube text. source_path: a file to copy in. Exactly one.
+        — source: .cube text. source_path: a LUT file to copy in (.cube, .3dl, .dat,
+          .lut, .olut; anything else is refused). Exactly one.
       remove(name) -> {success, removed}
         — MCP/ only.
       attenuate(source, strength, name) -> {success, set_lut_path, ...}

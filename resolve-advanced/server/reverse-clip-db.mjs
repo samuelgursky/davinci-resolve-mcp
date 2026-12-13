@@ -35,6 +35,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import { optionalDepMessage } from './capabilities.mjs';
 import { openGuarded, requireClosed, selectTimeline, updateOne, withProjectDbWrite } from './db-patch.mjs';
+import { pgConfig } from './pg-config.mjs';
 
 function loadPg() {
   try {
@@ -76,18 +77,6 @@ function sqliteBlobSource(db, { mediaPathContains, minBlobLen }) {
 }
 
 // ---- PostgreSQL backend ----
-function pgConfig(pg = {}) {
-  const cfg = {
-    host: pg.host || pg.IpAddress,
-    port: pg.port || 5432,
-    user: pg.user || 'postgres',
-    password: pg.password != null ? pg.password : process.env.PGPASSWORD,
-    database: pg.database || pg.DbName,
-  };
-  if (!cfg.host) throw new Error('postgres: provide host (or IpAddress)');
-  if (!cfg.database) throw new Error('postgres: provide database (or DbName)');
-  return cfg;
-}
 async function pgConnect(pg) {
   if (pg && pg.__client) return pg.__client;
   const { Client } = loadPg();

@@ -21,10 +21,11 @@ Usage:
 """
 import logging
 import os
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
+
+from src.utils.private_state import open_private, shared_temp_path
 
 logger = logging.getLogger("resolve-mcp.page-lock")
 
@@ -35,7 +36,7 @@ except ImportError:  # pragma: no cover - Windows
     _HAS_FCNTL = False
 
 _INTRA = threading.RLock()
-_LOCKFILE = os.path.join(tempfile.gettempdir(), "davinci_resolve_mcp_page.lock")
+_LOCKFILE = shared_temp_path("davinci_resolve_mcp_page.lock")
 
 # Nesting depth and the held file handle, both guarded by _INTRA. The file lock
 # is taken only at the outermost level — a second fcntl.flock() on a new fd from
@@ -53,7 +54,7 @@ def page_lock():
     try:
         if _depth == 1 and _HAS_FCNTL:
             try:
-                _fh = open(_LOCKFILE, "w", encoding="utf-8")
+                _fh = os.fdopen(open_private(_LOCKFILE, os.O_WRONLY), "w", encoding="utf-8")
                 fcntl.flock(_fh, fcntl.LOCK_EX)
             except OSError:
                 # Advisory lock is best-effort; never block real work on it.

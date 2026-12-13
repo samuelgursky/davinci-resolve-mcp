@@ -587,11 +587,11 @@ def ensure_config(port: int, rotate: bool) -> dict:
         "allowed_output_roots": existing_output or [str(Path.home() / "Movies")],
     }
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(config, indent=2, sort_keys=True), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
-    os.chmod(path, 0o600)
+    # Run as a script, so the repository is not on the import path yet.
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from src.utils.private_state import write_private_file
+    write_private_file(str(path), json.dumps(config, indent=2, sort_keys=True))
     return config
 
 

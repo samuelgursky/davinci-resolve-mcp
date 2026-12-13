@@ -220,7 +220,7 @@
                                     }
                                 },
                                 "available_image_bounds": null,
-                                "target_url": "/Users/samuelgursky/Movies/mcp_probe_tmp/cut_src.mp4"
+                                "target_url": "/Users/example-user/Movies/mcp_probe_tmp/cut_src.mp4"
                             }
                         },
                         "active_media_reference_key": "DEFAULT_MEDIA"
@@ -697,7 +697,7 @@
                                     }
                                 },
                                 "available_image_bounds": null,
-                                "target_url": "/Users/samuelgursky/Movies/mcp_probe_tmp/cut_src.mp4"
+                                "target_url": "/Users/example-user/Movies/mcp_probe_tmp/cut_src.mp4"
                             }
                         },
                         "active_media_reference_key": "DEFAULT_MEDIA"

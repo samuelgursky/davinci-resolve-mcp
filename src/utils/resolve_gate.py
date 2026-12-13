@@ -29,12 +29,12 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
 
+from src.utils.private_state import open_private, shared_temp_path
 from src.utils.proc import windows_pid_alive
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -64,8 +64,7 @@ class ResolveGateBusy(Exception):
 
 
 def lock_path() -> str:
-    return os.environ.get("RESOLVE_MCP_GATE_LOCK") or os.path.join(
-        tempfile.gettempdir(), "davinci_resolve_mcp_gate.lock")
+    return os.environ.get("RESOLVE_MCP_GATE_LOCK") or shared_temp_path("davinci_resolve_mcp_gate.lock")
 
 
 def _meta_path(path: str) -> str:
@@ -140,7 +139,7 @@ def _write_meta(path: str, label: str) -> None:
         if _meta_fd is None or _meta_fd_path != path:
             if _meta_fd is not None:
                 os.close(_meta_fd)
-            _meta_fd = os.open(_meta_path(path), os.O_RDWR | os.O_CREAT, 0o666)
+            _meta_fd = open_private(_meta_path(path), os.O_RDWR)
             _meta_fd_path = path
         data = json.dumps({"label": label, "pid": os.getpid(), "started_at": time.time()}).encode("utf-8")
         os.lseek(_meta_fd, 0, os.SEEK_SET)
@@ -179,7 +178,7 @@ def _acquire_file(label: str, timeout: float) -> None:
         if _lock_fd is not None:
             os.close(_lock_fd)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        _lock_fd, _fd_path = os.open(path, os.O_RDWR | os.O_CREAT, 0o666), path
+        _lock_fd, _fd_path = open_private(path, os.O_RDWR), path
     start = time.monotonic()
     while not _try_lock(_lock_fd):
         waited = time.monotonic() - start

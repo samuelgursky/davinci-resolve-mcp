@@ -21,8 +21,9 @@
  * schema mirrors SQLite but identifiers are CamelCase and must be quoted.
  * Needs the optional dep `pg` (lazy-loaded). Connection params come from the
  * caller (host/IpAddress, database/DbName, user, password, port); the password
- * is NEVER hardcoded — pass it (Resolve's default is "DaVinci") or set
- * PGPASSWORD. The project must still be CLOSED, and we pg_dump a backup first.
+ * is NEVER hardcoded — pass it (Resolve's default is "DaVinci"), or set
+ * PGPASSWORD together with PGHOST (see pg-config.mjs). The project must still be
+ * CLOSED, and we pg_dump a backup first.
  */
 
 import fs from 'node:fs';
@@ -35,6 +36,7 @@ import { optionalDepMessage } from './capabilities.mjs';
 import { binaryFromEnv } from './spawn-guard.mjs';
 import { hostBasename } from './host-path.mjs';
 import { openGuarded, requireClosed, selectTimeline, updateOne, withProjectDbWrite } from './db-patch.mjs';
+import { pgConfig } from './pg-config.mjs';
 
 const DISK_DB_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Disk Database/Resolve Projects');
 // Modern Studio installs keep the local library under "Resolve Project
@@ -149,22 +151,6 @@ function loadPg() {
   } catch {
     throw new Error(optionalDepMessage('pg', 'offline_ref Postgres path'));
   }
-}
-
-/** Normalize caller connection params (accepts Resolve's IpAddress/DbName aliases). */
-function pgConfig(pg = {}) {
-  const cfg = {
-    host: pg.host || pg.IpAddress,
-    port: pg.port || 5432,
-    user: pg.user || 'postgres',
-    // NEVER hardcode the password. Caller passes it (Resolve default "DaVinci")
-    // or it comes from the standard PGPASSWORD env. Undefined → pg uses.pgpass.
-    password: pg.password != null ? pg.password : process.env.PGPASSWORD,
-    database: pg.database || pg.DbName,
-  };
-  if (!cfg.host) throw new Error('postgres: provide host (or IpAddress)');
-  if (!cfg.database) throw new Error('postgres: provide database (or DbName)');
-  return cfg;
 }
 
 /** Connect (or use an injected client for tests via pg.__client). */

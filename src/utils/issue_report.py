@@ -41,6 +41,10 @@ MAX_URL_CHARS = 8000
 
 MAX_FIELD_CHARS = 4000
 
+#: How much of one field is redacted at all. Far more than is kept, so shortening
+#: by redaction still leaves a full field, and the cost of a huge one is bounded.
+MAX_SCAN_CHARS = 4 * MAX_FIELD_CHARS
+
 KINDS: Dict[str, Dict[str, str]] = {
     "bug": {"template": "bug_report.md", "label": "bug"},
     "feature": {"template": "feature_request.md", "label": "enhancement"},
@@ -108,24 +112,117 @@ _WINDOWS_PATH = re.compile(
     rf"(?<![\w])(?:[A-Za-z]:[\\/]|\\\\{_SEGMENT}\\)(?:{_DIR_SEGMENT}[\\/])*{_LAST_SEGMENT}"
 )
 
+#: The end of a setting's name that marks its value as a secret. Matched as an
+#: ending, so `DAVINCI_MCP_TOKEN`, `accessToken` and `davinci_panel_token` count;
+#: plural `tokens` does not, because here it is a number of model tokens.
+_SECRET_NAME = (
+    r"(?:token|secrets?|passwords?|passwd|passphrase|credentials?|cookies?|authorization"
+    r"|api[_-]?key|access[_-]?key|private[_-]?key)"
+)
+_OPEN_QUOTE = r"\\*[\"'`]"
+#: Between a name and its value, including the quote that closes a quoted name.
+_ASSIGN = rf"(?:{_OPEN_QUOTE})?[ \t]*(?:=>|!==?|={{1,3}}|:=?)[ \t]*"
+#: `"name": "API_KEY", "value": "..."`
+_NAME_VALUE = r"\\*[\"']\s*,\s*\\*[\"']value\\*[\"']\s*:\s*"
+#: Values that hold no secret: already redacted, or empty in a way worth seeing.
+_NOT_SECRET = (
+    r"(?!(?:\\*[\"'`])?<redacted|(?:null|none|true|false|undefined)(?![^\s,;&\"'`)\]}]))"
+)
+#: A whole value: quoted (plain or with escaped quotes), quoted but cut off, a
+#: list or object, or a bare word.
+_VALUE = (
+    r"(?P<value>"
+    r"[bru]{0,2}(?P<quote>[\"'`])(?:\\.|(?!(?P=quote))[^\\\r\n])*(?P=quote)"
+    r"|(?P<escaped>\\+[\"'])(?:(?!(?<!\\)(?P=escaped))[^\r\n])*(?<!\\)(?P=escaped)"
+    r"|[bru]{0,2}\\*[\"'`][^\r\n]*"
+    r"|\[[^\[\]]*\]?"
+    r"|\{(?:[^{}]+|\{[^{}]*\}?)*\}?"
+    r"|[^\s,;&\"'`\[{=][^\s,;&\"'`]*)"
+)
+_COOKIE_PAIR = r"[^\s=;,\"'`]+=(?:\"[^\"\r\n]*\"|[^\s;\"'`]*)"
+
 _SECRET_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|\Z)",
+            re.DOTALL,
+        ),
+        "<redacted-key>",
+    ),
     (re.compile(r"#token=[^\s&\"'`]+"), "#token=<redacted>"),
+    # user:password@ in a URL
+    (re.compile(r"://[^\s/:@\"'`<>]*:[^\s/\"'`<>]*@"), "://<redacted>@"),
+    (
+        re.compile(r"(?i)([?&](?:sig|signature|x-amz-signature|key|auth|code)=)[^\s&\"'`]+"),
+        r"\1<redacted>",
+    ),
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*"), "Bearer <redacted>"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "<redacted-key>"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), "<redacted-key>"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "<redacted-key>"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted-key>"),
     (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "<redacted-key>"),
+    # An unquoted Cookie header is a list of pairs: all of them, not the first.
     (
         re.compile(
-            r"(?i)\b(token|api[_-]?key|secret|password|passwd|authorization)"
-            r"(\s*[=:]\s*)(?!<redacted)[^\s,;&\"'`]+"
+            rf"(?i)\b((?:set-)?cookie[ \t]*[:=][ \t]*){_COOKIE_PAIR}"
+            rf"(?:;[ \t]*(?:{_COOKIE_PAIR}|[\w-]+))*"
         ),
-        r"\1\2<redacted>",
+        r"\1<redacted>",
+    ),
+    # The word after Authorization is the scheme; the credential follows it.
+    (
+        re.compile(
+            rf"(?i)(authorization[ \t]*[:=][ \t]*){_NOT_SECRET}(?![\"'`\[{{\\])"
+            r"(?:(?:digest|aws4-[\w-]+)[ \t]+[^\r\n]+|(?:[A-Za-z][\w-]*[ \t]+)?[^\s\"'`]+)"
+        ),
+        r"\1<redacted>",
+    ),
+    # A line of a .env file: the value runs to the end of the line.
+    (
+        re.compile(
+            r"(?m)^([ \t]*(?:export[ \t]+|set[ \t]+)?[A-Z0-9_]{0,80}"
+            r"(?:TOKEN|SECRETS?|PASSWORDS?|PASSWD|PASSPHRASE|CREDENTIALS?|COOKIES?"
+            rf"|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|AUTHORIZATION)=){_NOT_SECRET}[^\r\n]+"
+        ),
+        r"\1<redacted>",
+    ),
+    # A line of a YAML or INI file. A password may contain spaces; a token or key
+    # does not, so the rest of that line is kept.
+    (
+        re.compile(
+            r"(?im)^([ \t]*(?:-[ \t]+)?[\w.-]{0,80}(?:password|passwd|passphrase|secret)"
+            rf"[ \t]*[=:][ \t]*){_NOT_SECRET}(?![\"'`\[{{\\=])[^\r\n]+"
+        ),
+        r"\1<redacted>",
+    ),
+    (
+        re.compile(
+            rf"(?im)^([ \t]*(?:-[ \t]+)?[\w.-]{{0,80}}{_SECRET_NAME}"
+            rf"[ \t]*[=:][ \t]*){_NOT_SECRET}(?![\"'`\[{{\\=])\S+"
+        ),
+        r"\1<redacted>",
     ),
 )
 
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+#: Values whose quotes are kept, so the text around them still reads as JSON.
+_SECRET_ASSIGNMENTS: Tuple[re.Pattern, ...] = (
+    # --token abc, and the same as a list: "--token", "abc"
+    re.compile(
+        rf"(?i)(?P<name>(?<![\w-])--[\w-]{{0,60}}?{_SECRET_NAME}"
+        rf"(?:\\*[\"']\s*,\s*|[ \t]+))(?!--){_NOT_SECRET}{_VALUE}"
+    ),
+    re.compile(rf"(?i)(?P<name>{_SECRET_NAME}(?:{_ASSIGN}|{_NAME_VALUE})){_NOT_SECRET}{_VALUE}"),
+)
+
+# The lookbehind starts a match only at the front of a run. Without it a long run
+# with no @ in it is rescanned from every character.
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def _redact_value(match: re.Match) -> str:
+    quote = match["quote"] or match["escaped"] or ""
+    return f"{match['name']}{quote}<redacted>{quote}"
 
 
 def _trailing_punctuation(match: str) -> Tuple[str, str]:
@@ -185,6 +282,9 @@ def redact(text: Any, identity: Optional[Dict[str, Any]] = None) -> Tuple[str, D
 
     for pattern, replacement in _SECRET_PATTERNS:
         out, n = pattern.subn(replacement, out)
+        counts["secrets"] += n
+    for pattern in _SECRET_ASSIGNMENTS:
+        out, n = pattern.subn(_redact_value, out)
         counts["secrets"] += n
 
     out, n = _EMAIL.subn("<email>", out)
@@ -288,10 +388,25 @@ def normalize_kind(kind: Any) -> Optional[str]:
     return _KIND_ALIASES.get(str(kind or "").strip().lower().replace("-", "_").replace(" ", "_"))
 
 
+_CLIP_NOTE = "\n…(truncated)"
+
+
 def _clip(text: str, limit: int = MAX_FIELD_CHARS) -> str:
     if len(text) <= limit:
         return text
-    return text[:limit].rstrip() + "\n…(truncated)"
+    return text[:limit].rstrip() + _CLIP_NOTE
+
+
+def _cut_for_scan(text: str) -> str:
+    """The front of a huge field, ending between words.
+
+    A key cut in half would no longer have the length its pattern asks for.
+    """
+    if len(text) <= MAX_SCAN_CHARS:
+        return text
+    text = text[:MAX_SCAN_CHARS]
+    end = max(text.rfind(" "), text.rfind("\n"))
+    return text[:end] if end > MAX_SCAN_CHARS // 2 else text
 
 
 def _steps_markdown(steps: Any) -> str:
@@ -370,10 +485,15 @@ def build_issue(
     totals = {"secrets": 0, "emails": 0, "paths": 0, "identity": 0}
 
     def scrub(value: Any) -> str:
-        text, counts = redact(value, identity)
+        raw = "" if value is None else str(value)
+        scanned = _cut_for_scan(raw)
+        text, counts = redact(scanned, identity)
         for key, n in counts.items():
             totals[key] += n
-        return _clip(text.strip())
+        clipped = _clip(text.strip())
+        if len(scanned) < len(raw) and not clipped.endswith(_CLIP_NOTE):
+            clipped += _CLIP_NOTE
+        return clipped
 
     clean_title = scrub(title).replace("\n", " ")[:200]
     sections: List[str] = []

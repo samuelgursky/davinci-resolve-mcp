@@ -965,7 +965,8 @@ Key actions:
   bug" or "…as a feature request", draft a GitHub issue for this server. Fill
   it from the conversation (the failing tool/action and its error verbatim,
   expected vs actual, steps). Server version, Resolve build, connection mode
-  and OS are attached; paths, usernames, e-mails and secrets are redacted. It
+  and OS are attached; paths, usernames, e-mails and secrets are redacted,
+  including the values in pasted JSON config, `.env` lines, headers and cookies. It
   **files nothing**: show the user the draft, then hand them the returned
   `url` to review and submit on GitHub. Redaction cannot catch client or
   project names written as prose, so ask the user to check. Never call it
@@ -2377,6 +2378,12 @@ Key actions: `get_num_nodes(source?)`, `set_lut(node_index, lut_path, source?)`,
 `apply_grade_from_drx(path, grade_mode?, source?)` — grade_mode: `0`=no keyframes,
 `1`=source timecode aligned, `2`=start frames aligned,
 `reset_all_grades(source?)`
+
+`set_lut` with a path outside Resolve's master LUT folder copies the file into that folder
+first, and `lut install` with `source_path` does the same. Both take LUT files only
+(`.cube`, `.3dl`, `.dat`, `.lut`, `.olut`; `set_lut` also `.dctl`/`.dctle`): every account on
+the machine can read that folder. `lut install` also refuses a `.cube` that has no
+`LUT_3D_SIZE` or `LUT_1D_SIZE` line.
 
 DRX-apply gotchas (also apply to `timeline_item_color.safe_apply_drx`): ALWAYS pass
 `track_type`/`track_index`/`item_index` explicitly — the default target is video track 1

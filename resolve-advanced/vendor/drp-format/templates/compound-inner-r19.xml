@@ -33,7 +33,7 @@
        <MixedFrameRateAlignment>0</MixedFrameRateAlignment>
        <MediaRef>bcbdc92a-1348-40eb-899d-1294a86f22c4</MediaRef>
        <MediaStartTime>0</MediaStartTime>
-       <MediaFilePath>/Users/samuelgursky/Movies/mcp_probe_tmp/cut_src.mp4</MediaFilePath>
+       <MediaFilePath>/Users/example-user/Movies/mcp_probe_tmp/cut_src.mp4</MediaFilePath>
        <MediaReelNumber/>
        <MediaFrameRate>00000000000038400000000000000000</MediaFrameRate>
        <MediaTimemapBA>02401fd55555555555</MediaTimemapBA>
@@ -82,7 +82,7 @@
        <MixedFrameRateAlignment>0</MixedFrameRateAlignment>
        <MediaRef>f84ec51d-939c-4064-bfbc-ddef08cda41f</MediaRef>
        <MediaStartTime>0</MediaStartTime>
-       <MediaFilePath>/Users/samuelgursky/Movies/mcp_probe_tmp/white_src.mp4</MediaFilePath>
+       <MediaFilePath>/Users/example-user/Movies/mcp_probe_tmp/white_src.mp4</MediaFilePath>
        <MediaReelNumber/>
        <MediaFrameRate>00000000000038400000000000000000</MediaFrameRate>
        <MediaTimemapBA>02401fd55555555555</MediaTimemapBA>

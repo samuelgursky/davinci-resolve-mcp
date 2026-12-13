@@ -49,7 +49,7 @@ const pgSchema = z
     IpAddress: z.string().optional().describe('Resolve database IpAddress (alias for host) — from project_manager_database list'),
     port: z.number().int().optional().describe('default 5432'),
     user: z.string().optional().describe('default "postgres"'),
-    password: z.string().optional().describe('NEVER hardcoded — pass it (Resolve default "DaVinci") or set PGPASSWORD'),
+    password: z.string().optional().describe('NEVER hardcoded — pass it (Resolve default "DaVinci"), or set PGPASSWORD and PGHOST in the server environment (PGPASSWORD is used only for the PGHOST host, or this machine when PGHOST is not set)'),
     database: z.string().optional().describe('Postgres database name (or DbName)'),
     DbName: z.string().optional().describe('Resolve DbName (alias for database)'),
   })

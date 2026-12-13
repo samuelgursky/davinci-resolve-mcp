@@ -28,15 +28,15 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Dict, Optional
 
+from src.utils.private_state import open_private, shared_temp_path
 from src.utils.proc import windows_pid_alive
 
-_SIDECAR = os.path.join(tempfile.gettempdir(), "davinci_resolve_mcp_busy.json")
+_SIDECAR = shared_temp_path("davinci_resolve_mcp_busy.json")
 # A long op that has run this long is presumed crashed/leaked and ignored.
 MAX_OP_AGE_SECONDS = 2 * 60 * 60
 # Default time a preflight will wait for the bridge to free up before
@@ -86,7 +86,7 @@ def _read_record() -> Optional[Dict[str, Any]]:
 def _write_record(record: Dict[str, Any]) -> None:
     tmp_path = f"{_SIDECAR}.tmp-{os.getpid()}-{threading.get_ident()}"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
+        with os.fdopen(open_private(tmp_path, os.O_WRONLY | os.O_TRUNC), "w", encoding="utf-8") as handle:
             json.dump(record, handle)
         os.replace(tmp_path, _SIDECAR)
     except OSError:

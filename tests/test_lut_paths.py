@@ -124,6 +124,26 @@ class EnsureLutInMasterTest(unittest.TestCase):
         with open(dst, encoding="utf-8") as f:
             self.assertEqual(f.read(), "ORIG\n")
 
+    def test_only_lut_files_are_relocated(self):
+        for name in ("id_rsa", "bridge.json", "notes.txt"):
+            with self.subTest(name=name):
+                src = self._write(os.path.join(self.root, "private", name))
+                self.assertIsNone(lut_paths.ensure_lut_in_master(src))
+                self.assertFalse(os.path.exists(os.path.join(self.master, self.subdir, name)))
+
+    @unittest.skipIf(os.name == "nt", "symlinks need a privilege on Windows")
+    def test_a_lut_name_linking_to_another_file_is_not_relocated(self):
+        secret = self._write(os.path.join(self.root, "private", "id_rsa"))
+        link = os.path.join(self.user, "look.cube")
+        os.symlink(secret, link)
+        self.assertIsNone(lut_paths.ensure_lut_in_master("look.cube"))
+
+    def test_dctl_files_are_still_relocated(self):
+        for name in ("Glow.dctl", "Glow.DCTLE", "Look.3DL"):
+            with self.subTest(name=name):
+                self._write(os.path.join(self.user, name))
+                self.assertEqual(lut_paths.ensure_lut_in_master(name), f"{self.subdir}/{name}")
+
     def test_missing_source_returns_none(self):
         self.assertIsNone(lut_paths.ensure_lut_in_master("Nope.cube"))
 
