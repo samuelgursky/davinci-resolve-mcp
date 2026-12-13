@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -398,8 +399,19 @@ class ControlPanelChildTests(_FakeResolveTestCase):
             headers={"Authorization": f"Bearer {token}"},
         )
         # The first /api/boot is slow (cold inventory warm-up), so be patient.
-        with urllib.request.urlopen(request, timeout=60) as response:
-            boot = json.loads(response.read().decode("utf-8"))
+        # Until its project details are in, the panel answers 503 "still loading".
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    boot = json.loads(response.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    still_loading = exc.code == 503 and json.loads(exc.read()).get("loading") is True
+                if not still_loading or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
         self._stop(result["pid"])
 
         # The panel's own report proves its connect path ran and met the stand-in.
