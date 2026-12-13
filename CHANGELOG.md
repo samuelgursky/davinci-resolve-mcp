@@ -2,6 +2,21 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v6.0.1 — the inspect tool can only look
+
+Security fix for the granular tools (`src/server.py --full`).
+
+### Fixes
+
+- **`inspect_custom_object` could call any Resolve method that takes no arguments.** A read-only tool could quit Resolve or delete every render job. Each step of the path must now be a listed getter, such as `GetName()` or `GetCurrentProject()`. Anything else is refused, and the refusal lists what is allowed.
+- **It could also read private values**, including the secret that protects the in-app bridge. Private names and plain attributes are now refused.
+
+### Validation
+
+- New `tests/test_inspect_custom_object_allowlist.py`. Before the fix, `Quit` and `DeleteAllRenderJobs` were really called on the stand-in Resolve, and the secret was returned.
+- The list is checked against the scripting API reference in `docs/`.
+- Not tested in a live Resolve.
+
 ## What's New in v6.0.0 — one server to start, with every safety check on
 
 **Breaking change.** `src/resolve_mcp_server.py` no longer starts a server. If your MCP config names that file, change it to `src/server.py --full`, or run `install.py` again. The old file now exits with a message that shows the exact command. The 390 granular tools are the same.
