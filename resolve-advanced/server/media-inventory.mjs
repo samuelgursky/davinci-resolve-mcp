@@ -26,8 +26,9 @@ export function tcToFrames(tc, fps) {
   // the tc->frames->tc round trip asymmetric at NTSC rates.
   const nominal = Math.round(fps);
   let frames = (h * 3600 + mm * 60 + s) * nominal + f;
-  if (raw.includes(';')) {
-    const dropped = Math.round(nominal * 0.0666666667);
+  // Only the 30-based rates can drop; elsewhere a semicolon drops nothing.
+  const dropped = { 30: 2, 60: 4, 120: 8 }[nominal] || 0;
+  if (dropped && raw.includes(';')) {
     const totalMinutes = h * 60 + mm;
     frames -= dropped * (totalMinutes - Math.floor(totalMinutes / 10));
   }

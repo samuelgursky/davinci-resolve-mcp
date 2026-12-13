@@ -33,9 +33,9 @@ export function tcToFrames(tc, fps, dropFrame = false) {
   const nominal = Math.round(fps);
   let frames = (h * 3600 + mm * 60 + s) * nominal + f;
   // `;` marks a drop-frame label on its own; `dropFrame` carries an EDL's FCM
-  // line for colon-separated labels, and only 29.97/59.94 bases can drop.
-  if (raw.includes(';') || (dropFrame && (nominal === 30 || nominal === 60))) {
-    const dropped = Math.round(nominal * 0.0666666667);
+  // line for colon-separated labels. Only the 30-based rates can drop.
+  const dropped = { 30: 2, 60: 4, 120: 8 }[nominal] || 0;
+  if (dropped && (raw.includes(';') || (dropFrame && nominal !== 120))) {
     const totalMinutes = h * 60 + mm;
     frames -= dropped * (totalMinutes - Math.floor(totalMinutes / 10));
   }

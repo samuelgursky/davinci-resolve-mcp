@@ -38,6 +38,13 @@ class DropFrameRatesTest(unittest.TestCase):
             "01:00:00;00",
         )
 
+    def test_119_88_keeps_its_count(self):
+        self.assertEqual(_timecode_to_frame_id("01:00:00;00", 119.88), (431568, None))
+        self.assertEqual(
+            _frame_id_to_timecode(431568, 119.88, separator=";", drop_frame=True),
+            "01:00:00;00",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
