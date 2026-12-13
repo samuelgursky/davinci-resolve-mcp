@@ -36,6 +36,15 @@ async function getDuration(inputPath) {
 }
 
 /**
+ * Silence start times from silencedetect's stderr. A file that is silent from the
+ * first sample can report a slightly negative start; skipping that line would pair
+ * every later start with the wrong end, so read it and clamp it to 0.
+ */
+function parseSilenceStarts(stderr) {
+  return [...stderr.matchAll(/silence_start:\s*(-?[\d.]+)/g)].map(m => Math.max(0, parseFloat(m[1])));
+}
+
+/**
  * Detect silence gaps for splitting.
  */
 async function detectSilencePoints(inputPath, options = {}) {
@@ -48,7 +57,7 @@ async function detectSilencePoints(inputPath, options = {}) {
     '-f', 'null', '-',
   ], { maxBuffer: 50 * 1024 * 1024, timeout: 120000 });
 
-  const starts = [...stderr.matchAll(/silence_start:\s*([\d.]+)/g)].map(m => parseFloat(m[1]));
+  const starts = parseSilenceStarts(stderr);
   const ends = [...stderr.matchAll(/silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)/g)];
 
   const splitPoints = [];
@@ -170,4 +179,5 @@ async function split(inputPath, outputDir, options = {}) {
 module.exports = {
   split,
   detectSilencePoints,
+  parseSilenceStarts,
 };

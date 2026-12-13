@@ -11,6 +11,7 @@ const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const path = require('path');
 const os = require('os');
+const { parseSilenceStarts } = require('./split');
 
 const execFileAsync = promisify(execFile);
 
@@ -53,7 +54,7 @@ async function detectPops(inputPath, options = {}) {
 
   // Parse silence boundaries — the NON-silent regions are our pops
   const starts = [...stderr.matchAll(/silence_end:\s*([\d.]+)/g)].map(m => parseFloat(m[1]));
-  const ends = [...stderr.matchAll(/silence_start:\s*([\d.]+)/g)].map(m => parseFloat(m[1]));
+  const ends = parseSilenceStarts(stderr);
 
   // Get file duration
   const { stdout: probeOut } = await execFileAsync(ffprobePath, [
