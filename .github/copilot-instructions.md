@@ -9,7 +9,7 @@ This is the DaVinci Resolve MCP server: a Python MCP server (37 compound tools, 
 - Do not duplicate version numbers, tool counts, or kernel-action counts into prose — they drift. Reference the docs above.
 
 ## Key files
-- `src/server.py` — compound MCP server (37 tools); `src/resolve_mcp_server.py` — Full server (390 tools).
+- `src/server.py` — compound MCP server (37 tools); `src/server.py --full` — Full server (390 tools).
 - `resolve-advanced/` — offline Node advanced server (18 tools). `install.py` — universal installer.
 
 ## Domain routing

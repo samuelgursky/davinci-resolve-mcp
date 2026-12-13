@@ -72,7 +72,7 @@ def test_server_syntax():
     assert _parse(PROJECT_ROOT / "src" / "server.py") is not None
 
 
-def test_granular_entrypoint_syntax():
+def test_retired_granular_launcher_syntax():
     assert _parse(PROJECT_ROOT / "src" / "resolve_mcp_server.py") is not None
 
 

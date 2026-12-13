@@ -29,7 +29,7 @@ if exist restart-server.bat (
     
     :: Check if restart was successful
     timeout /t 3 /nobreak > nul
-    wmic process where "commandline like '%%python%%resolve_mcp_server.py%%'" get processid 2>nul | findstr /r "[0-9]" > nul
+    wmic process where "commandline like '%%python%%server.py%%'" get processid 2>nul | findstr /r "[0-9]" > nul
     if %ERRORLEVEL% EQU 0 (
         echo [32m✅ Server restart successful[0m
     ) else (

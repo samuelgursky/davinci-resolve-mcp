@@ -953,11 +953,52 @@ GRANULAR_TIMELINE_MODULES: FrozenSet[str] = frozenset({
     "src.granular.timeline", "src.granular.timeline_item", "src.granular.graph",
 })
 
-#: Granular writes in those modules that only navigate. A lock must never stop
-#: another client switching away from a locked timeline or moving the playhead.
+#: Granular writes in those modules that leave the timeline alone. A lock must
+#: never stop another client switching away from a locked timeline or moving the
+#: playhead, and a LUT file on disk is not part of any timeline.
 GRANULAR_LOCK_EXEMPT: FrozenSet[str] = frozenset({
-    "set_current_timeline", "timeline_set_current_timecode",
+    "set_current_timeline", "timeline_set_current_timecode", "remove_lut_file",
 })
+
+#: Granular writes in other modules that change the current timeline.
+GRANULAR_TIMELINE_WRITES_ELSEWHERE: FrozenSet[str] = frozenset({
+    "add_timeline_item_transition",
+    "flatten_timeline_item_multicam",
+    "set_timeline_output_blanking",
+    "set_timeline_item_output_blanking",
+    "set_timeline_item_use_timeline_for_output_blanking",
+    "normalize_timeline_audio_level",
+    "auto_align_timeline_clips",
+})
+
+#: Granular writes that name the timelines they change: tool -> id-list param.
+GRANULAR_TIMELINE_TARGETS_FROM_PARAMS: Dict[str, str] = {
+    "delete_timelines_by_id": "timeline_ids",
+}
+
+
+def _granular_lock_block(fn: Callable[..., Any], action: str,
+                         params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The lock check's refusal for this granular write, or None."""
+    if _TIMELINE_LOCK_CHECK is None:
+        return None
+    ids_key = GRANULAR_TIMELINE_TARGETS_FROM_PARAMS.get(action)
+    in_scope = (ids_key is not None
+                or action in GRANULAR_TIMELINE_WRITES_ELSEWHERE
+                or (getattr(fn, "__module__", "") in GRANULAR_TIMELINE_MODULES
+                    and action not in GRANULAR_LOCK_EXEMPT))
+    if not in_scope:
+        return None
+    try:
+        if ids_key is not None:
+            raw = params.get(ids_key)
+            ids = [str(t) for t in raw] if isinstance(raw, (list, tuple)) else (
+                [str(raw)] if raw else [])
+            return _TIMELINE_LOCK_CHECK("granular", action, params, timeline_ids=ids)
+        return _TIMELINE_LOCK_CHECK("granular", action, params)
+    except Exception as exc:  # the check must never break the write it guards
+        logger.warning("timeline lock check raised: %s", exc)
+        return None
 
 
 def register_timeline_lock_check(fn: Optional[_TimelineLockCheck]) -> None:
@@ -1058,8 +1099,52 @@ def _coerce_bool(value: Any, default: bool = False) -> bool:
     return coerce_bool(value, default)
 
 
+def safe_mode_state() -> Tuple[bool, Optional[str]]:
+    """(on, reason). A provider that cannot read the preferences turns safe mode
+    ON: a corrupt or unreadable file must not silently switch the guard off.
+    A missing file is not unreadable; the provider answers None and the default
+    stands."""
+    if _PREFERENCE_PROVIDER is None:
+        return False, None
+    try:
+        value = _PREFERENCE_PROVIDER("destructive.safe_mode")
+    except Exception as exc:
+        logger.warning("safe mode forced on: preferences unreadable: %s", exc)
+        return True, (f"the preferences file could not be read ({exc}), so safe mode "
+                      "is on until it can be")
+    return _coerce_bool(value, False), None
+
+
 def _safe_mode_enabled() -> bool:
-    return _coerce_bool(_read_preference("destructive.safe_mode", False), False)
+    return safe_mode_state()[0]
+
+
+#: Providers `src/server.py` registers at import. A server started without them
+#: runs every tool with safe mode off and no lock check.
+_REQUIRED_PROVIDERS = (
+    ("preference", "_PREFERENCE_PROVIDER"),
+    ("project_root", "_PROVIDER"),
+    ("pending_confirm", "_PENDING_CONFIRM_CHECK"),
+    ("timeline_lock", "_TIMELINE_LOCK_CHECK"),
+)
+
+
+def missing_safety_providers() -> list:
+    """Names of the safety providers nobody has registered."""
+    return [name for name, attr in _REQUIRED_PROVIDERS if globals().get(attr) is None]
+
+
+class SafetyNotInstalled(RuntimeError):
+    """A safety provider is missing; the caller must not serve tools."""
+
+
+def require_safety_providers() -> None:
+    """Raise rather than serve when any safety provider is missing."""
+    missing = missing_safety_providers()
+    if missing:
+        raise SafetyNotInstalled(
+            "refusing to start: safety providers not registered: " + ", ".join(missing)
+            + ". Start the server with src/server.py (or src/server.py --full).")
 
 
 def _audit_enabled() -> bool:
@@ -1139,22 +1224,27 @@ def _security_block_response(
 ) -> Dict[str, Any]:
     what = (f"{risk_level}-risk action" if recognised
             else "action with no established risk rating")
+    _on, why = safe_mode_state()
+    security = {
+        "risk_level": risk_level,
+        "risk_established": recognised,
+        "safe_mode": True,
+        "blocked": True,
+        "policy": "destructive.safe_mode",
+    }
+    if why:
+        security["safe_mode_reason"] = why
     return {
         "success": False,
         "status": "blocked_by_security_policy",
         "operation_id": operation_id,
-        "security": {
-            "risk_level": risk_level,
-            "risk_established": recognised,
-            "safe_mode": True,
-            "blocked": True,
-            "policy": "destructive.safe_mode",
-        },
+        "security": security,
         "error": {
             "message": (
                 f"Safe mode blocked {what} "
                 f"'{tool_name}.{action}'. "
-                f"Re-call with {override_hint}, or disable "
+                + (f"Safe mode is on because {why}. Repair the file, or " if why else "")
+                + f"{'r' if why else 'R'}e-call with {override_hint}, or disable "
                 "destructive.safe_mode in setup defaults."
             ),
             "code": "SAFE_MODE_BLOCKED",
@@ -1637,25 +1727,18 @@ def granular_destructive_op(
                     override_hint=f"{GRANULAR_OVERRIDE_PARAM}=true",
                 ))
 
-            if (_TIMELINE_LOCK_CHECK is not None
-                    and getattr(fn, "__module__", "") in GRANULAR_TIMELINE_MODULES
-                    and action not in GRANULAR_LOCK_EXEMPT):
-                try:
-                    locked = _TIMELINE_LOCK_CHECK("granular", action, params)
-                except Exception as exc:
-                    logger.warning("timeline lock check raised: %s", exc)
-                    locked = None
-                if locked is not None:
-                    _audit_security_event(
-                        operation_id=operation_id,
-                        tool_name="granular",
-                        action=action,
-                        risk_level=level,
-                        status="blocked",
-                        params=params,
-                        reason="timeline_locked",
-                    )
-                    return _block_for(fn, locked)
+            locked = _granular_lock_block(fn, action, params)
+            if locked is not None:
+                _audit_security_event(
+                    operation_id=operation_id,
+                    tool_name="granular",
+                    action=action,
+                    risk_level=level,
+                    status="blocked",
+                    params=params,
+                    reason="timeline_locked",
+                )
+                return _block_for(fn, locked)
 
             try:
                 result = fn(*args, **kwargs)

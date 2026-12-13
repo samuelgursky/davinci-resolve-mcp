@@ -14948,8 +14948,9 @@ def _resolve_mcp_paths() -> Dict[str, Any]:
     """
     installer, error = _load_installer_module()
     repo = _repo_root()
-    # Server entrypoint — same one the installer wires up.
-    server_path = os.path.join(repo, "src", "resolve_mcp_server.py")
+    # Server entrypoint — same one the installer wires up. It installs the
+    # safety layer (safe mode, audit log, timeline locks) and takes --transport.
+    server_path = os.path.join(repo, "src", "server.py")
     # Prefer the repo venv python so the configured client launches the
     # MCP server with all dependencies available.
     candidates = [

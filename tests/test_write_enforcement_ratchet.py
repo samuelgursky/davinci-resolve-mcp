@@ -269,8 +269,10 @@ def _live_tool(name: str):
 
 
 def _is_destructive(tool: str, explicit) -> bool:
+    # EXTERNAL_DESTRUCTIVE_TOOL is destructive too: reading only the in-project
+    # hint left remove_lut_file and link_proxy_media outside enforcement.
     if explicit is not None:
-        return explicit == "DESTRUCTIVE_TOOL"
+        return explicit in ("DESTRUCTIVE_TOOL", "EXTERNAL_DESTRUCTIVE_TOOL")
     return _annotations_for_tool_name(tool).destructiveHint
 
 
@@ -368,6 +370,23 @@ class GranularWriteEnforcementTest(unittest.TestCase):
         extra = sorted(tool for tool, (explicit, _c, _g, enforced, _i) in self.tools.items()
                        if enforced and not _is_destructive(tool, explicit))
         self.assertEqual(extra, [], "hooked but not hinted destructive")
+
+    def test_granular_twin_of_a_safe_mode_blocked_action_is_hooked(self) -> None:
+        """Safe mode must not be escapable by calling the granular twin.
+
+        `graph_apply_grade_from_drx` replaced a node graph with safe mode on while
+        the compound `graph.apply_grade_from_drx`, rated HIGH, was refused. The twin
+        is found by name the way the hook rates it: namespace stripped, then the
+        compound tables' most severe rating for that action.
+        """
+        ratings = destructive_hook._established_compound_ratings()
+        escaping = sorted(
+            tool for tool, (_e, _c, _g, enforced, _i) in self.tools.items()
+            if not enforced
+            and ratings.get(destructive_hook._granular_action_name(tool))
+            in destructive_hook.SAFE_MODE_BLOCKED_RISK_LEVELS)
+        self.assertEqual(escaping, [], "granular tools whose compound twin safe mode "
+                                       "blocks, with no hook of their own")
 
     def test_the_granular_backlog_has_no_stale_entries(self) -> None:
         """The ratchet: hooking a tool takes it off the list, so the list only shrinks."""

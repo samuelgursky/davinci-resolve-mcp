@@ -631,7 +631,8 @@ def timeline_duplicate() -> Dict[str, Any]:
     return {"success": False, "error": "Failed to duplicate timeline"}
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def timeline_create_compound_clip(
     clip_ids: List[str],
     track_type: str = "video",
@@ -675,7 +676,8 @@ def timeline_create_compound_clip(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def timeline_create_fusion_clip(clip_ids: List[str], track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Create a Fusion clip from selected items.
 
@@ -906,7 +908,8 @@ def timeline_detect_scene_cuts() -> Dict[str, Any]:
     return {"success": bool(result)}
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def timeline_convert_to_stereo() -> Dict[str, Any]:
     """Convert the current timeline to stereo."""
     _, tl, err = _get_timeline()

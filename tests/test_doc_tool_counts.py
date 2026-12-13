@@ -12,8 +12,8 @@ match — a stale count fails the offline suite and the release publish gate ins
 shipping wrong numbers.
 
 Two non-doc places quote the granular count too, and both are checked here because
-neither fails on its own in the offline suite: the startup log line in
-`src/resolve_mcp_server.py`, and the literal in `tests/test_import.py`. That file is
+neither fails on its own in the offline suite: the `--full` startup log line in
+`src/server.py`, and the literal in `tests/test_import.py`. That file is
 pytest-style, so `unittest discover` does not collect it — its stale `341` survived a
 green 2560-test run and would only have surfaced in the publish gate, which runs it as
 a script.
@@ -79,17 +79,17 @@ class DocToolCountsDriftTest(unittest.TestCase):
             ("README.md", f"Advanced%20(offline)-{adv}%20tools"),
             ("README.md", f"MCP%20Tools-{comp}%20({gran}%20full)"),
             ("README.zh-CN.md", f"MCP%20Tools-{comp}%20({gran}%20full)"),
-            ("README.zh-CN.md", f"`src/resolve_mcp_server.py` | {gran} |"),
+            ("README.zh-CN.md", f"`src/server.py --full` | {gran} |"),
             ("README.zh-CN.md", f"**{comp}** 复合 / **{gran}** 细粒度"),
             ("README.zh-TW.md", f"MCP%20Tools-{comp}%20({gran}%20full)"),
-            ("README.zh-TW.md", f"`src/resolve_mcp_server.py` | {gran} |"),
+            ("README.zh-TW.md", f"`src/server.py --full` | {gran} |"),
             ("README.zh-TW.md", f"**{comp}** 複合 / **{gran}** 細粒度"),
             ("resolve-advanced/README.md", f"## Tools ({adv})"),
             ("docs/install.md", f"`src/server.py` | {comp} |"),
-            ("docs/install.md", f"`src/resolve_mcp_server.py` | {gran} |"),
+            ("docs/install.md", f"`src/server.py --full` | {gran} |"),
             ("docs/install.md", f"full {gran}-tool server"),
             ("install.py", f'{comp} compound · {gran} full · 3 platforms'),
-            ("src/resolve_mcp_server.py", f"({gran} granular tools)"),
+            ("src/server.py", f"Starting full {gran}-tool granular server"),
             ("tests/test_import.py", f"assert total == {gran}"),
             # test_import.py hard-codes the compound count too. Adding a 35th
             # tool failed there while this guard passed, because the guard
@@ -157,9 +157,8 @@ class StaleCountsTest(unittest.TestCase):
             r"\*\*(\d+)\*\* granular",
             r"\*\*(\d+)\*\* (?:细粒度|細粒度)",
             r"entrypoint — (\d+) tools",
-            r"`src/resolve_mcp_server\.py` \| (\d+) \|",
             r"`src/server\.py --full` \| (\d+) tools",
-            r"`src/server\.py --full` 或 `src/resolve_mcp_server\.py` \| (\d+) \|",
+            r"`src/server\.py --full` \| (\d+) \|",
             r"MCP%20Tools-\d+%20\((\d+)%20full\)",
         )
         # Every file is expected to quote the figure at least once in a form

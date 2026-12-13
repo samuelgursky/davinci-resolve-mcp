@@ -69,7 +69,7 @@ def measure_system_resources() -> Dict[str, float]:
     try:
         # Find the server process
         for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
-            if proc.info['cmdline'] and any('resolve_mcp_server.py' in cmd for cmd in proc.info['cmdline'] if cmd):
+            if proc.info['cmdline'] and any('server.py' in cmd for cmd in proc.info['cmdline'] if cmd):
                 # Get memory usage
                 process = psutil.Process(proc.info['pid'])
                 mem_info = process.memory_info()

@@ -1,44 +1,27 @@
 #!/usr/bin/env python3
-"""DaVinci Resolve MCP Server (granular tools)."""
+"""Retired launcher. The granular tools are served by `src/server.py --full`.
+
+This file used to start the granular server on its own, without the safety layer
+that `src/server.py` installs (safe mode, the audit log path, timeline locks).
+It now starts nothing, imports nothing beyond the standard library, and exits
+non-zero with the command to use instead, so an MCP client still pointed here
+fails visibly rather than running unguarded.
+"""
 
 import os
 import sys
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-project_dir = os.path.dirname(current_dir)
 
-for path in (project_dir, current_dir):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-from src.utils.platform import get_resolve_paths
-
-paths = get_resolve_paths()
-api_path = os.environ.get("RESOLVE_SCRIPT_API") or paths["api_path"]
-lib_path = os.environ.get("RESOLVE_SCRIPT_LIB") or paths["lib_path"]
-modules_path = os.path.join(api_path, "Modules") if api_path else paths["modules_path"]
-
-if api_path:
-    os.environ["RESOLVE_SCRIPT_API"] = api_path
-if lib_path:
-    os.environ["RESOLVE_SCRIPT_LIB"] = lib_path
-if modules_path and modules_path not in sys.path:
-    sys.path.append(modules_path)
-
-from src.granular import VERSION, mcp
-from src.granular.common import connect_at_startup, logger
-from src.utils.mcp_stdio import run_fastmcp_stdio
-from src.utils.update_check import start_background_update_check
+def _message() -> str:
+    server = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+    return (
+        "davinci-resolve-mcp: src/resolve_mcp_server.py no longer starts a server.\n"
+        "Start the granular tools with: src/server.py --full\n"
+        f"  {sys.executable} {server} --full\n"
+        "Update your MCP client config to that command, or re-run install.py.\n"
+    )
 
 
 if __name__ == "__main__":
-    try:
-        connect_at_startup()
-        start_background_update_check(VERSION, project_dir, logger)
-        logger.info(f"Starting DaVinci Resolve MCP Server v{VERSION} (390 granular tools)")
-        run_fastmcp_stdio(mcp)
-    except KeyboardInterrupt:
-        logger.info("Server shutdown requested")
-    except Exception as exc:
-        logger.error(f"Server error: {exc}")
-        sys.exit(1)
+    sys.stderr.write(_message())
+    sys.exit(2)

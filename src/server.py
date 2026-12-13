@@ -1376,16 +1376,17 @@ def _ai_governance_gate(op: str, p: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def _destructive_preference_provider(key: str) -> Any:
-    """Reader for C6 preferences out of the existing media-analysis prefs file."""
-    try:
-        prefs = _read_media_analysis_preferences()
-        if key.startswith("destructive."):
-            destructive = prefs.get("destructive")
-            if isinstance(destructive, dict):
-                return destructive.get(key.split(".", 1)[1])
-        return prefs.get(key)
-    except Exception:
-        return None
+    """Reader for C6 preferences out of the existing media-analysis prefs file.
+
+    Raises ConfigParseError when the file exists but cannot be read, so the hook
+    can tell "unreadable" (safe mode forced on) from "absent" (defaults).
+    """
+    prefs = _read_media_analysis_preferences_strict()
+    if key.startswith("destructive."):
+        destructive = prefs.get("destructive")
+        if isinstance(destructive, dict):
+            return destructive.get(key.split(".", 1)[1])
+    return prefs.get(key)
 
 
 _destructive_hook.register_preference_provider(_destructive_preference_provider)
@@ -12684,7 +12685,7 @@ def _read_json_strict(path: str) -> Dict[str, Any]:
             raw = handle.read()
     except FileNotFoundError:
         return {}
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise ConfigParseError(f"{path}: {exc}") from exc
     if not raw.strip():
         return {}
@@ -12692,7 +12693,9 @@ def _read_json_strict(path: str) -> Dict[str, Any]:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ConfigParseError(f"{path}: {exc}") from exc
-    return payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict):
+        raise ConfigParseError(f"{path}: expected a JSON object, found {type(payload).__name__}")
+    return payload
 
 
 _SERVER_PREFS_ENV = "RESOLVE_MCP_SERVER_PREFS"
@@ -38060,6 +38063,13 @@ _advertise_tool_actions(mcp)
 
 
 if __name__ == "__main__":
+    # Covers the compound server, --full and the networked transports alike.
+    try:
+        _destructive_hook.require_safety_providers()
+    except _destructive_hook.SafetyNotInstalled as exc:
+        logger.error(str(exc))
+        print(f"davinci-resolve-mcp: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
     # Before any tool can answer: a saved result_envelope default has to be in
     # force on the first call, not the second.
     logger.info(f"Result envelope mode: {_apply_persisted_envelope_mode()}")

@@ -325,9 +325,8 @@ except Exception as exc:
 def connect_at_startup():
     """Connect to a running Resolve as the granular server starts, and log it.
 
-    This is the connection that used to run at import. The launchers
-    (`src/resolve_mcp_server.py` and `src/server.py --full`) call it right after
-    importing the package, so starting the server behaves as before: it
+    This is the connection that used to run at import. The launcher
+    (`src/server.py --full`) calls it right after importing the package, so starting the server behaves as before: it
     connects to a Resolve that is already open and never launches one. Launching
     is still left to `get_resolve()` on the first tool call. A missing
     DaVinciResolveScript was already reported above and skips the attempt, as

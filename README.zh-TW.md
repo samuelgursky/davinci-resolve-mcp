@@ -139,7 +139,7 @@ venv/bin/python -m src.control_panel
 | 模式 | 進入點 | 工具數 | 適合對象 |
 |------|--------|--------|----------|
 | 複合（Compound） | `src/server.py` | 37 | 多數 AI 助理的預設模式。相關的 Resolve 操作以 action 參數歸在同一個工具底下，減少上下文用量。 |
-| 完整／細粒度（Full / granular） | `src/server.py --full` 或 `src/resolve_mcp_server.py` | 390 | 想要每個 Resolve API 方法各對應一個 MCP 工具的進階使用者。 |
+| 完整／細粒度（Full / granular） | `src/server.py --full` | 390 | 想要每個 Resolve API 方法各對應一個 MCP 工具的進階使用者。 |
 
 除非你確實需要「一個方法一個工具」的細粒度介面，否則建議使用複合伺服器。
 

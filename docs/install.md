@@ -185,7 +185,7 @@ The MCP server comes in two modes:
 | Mode | File | Tools | Best For |
 |------|------|-------|----------|
 | **Compound** (default) | `src/server.py` | 37 | Most users — fast, clean, low context usage |
-| **Full** | `src/resolve_mcp_server.py` | 390 | Power users who want one tool per API method |
+| **Full** | `src/server.py --full` | 390 | Power users who want one tool per API method |
 
 The compound server's `timeline_item` tool includes dedicated actions for common workflows:
 
@@ -201,8 +201,12 @@ The compound server's `timeline_item` tool includes dedicated actions for common
 The installer uses the compound server by default. To use the full server:
 ```bash
 python src/server.py --full    # Launch full 390-tool server
-# Or point your MCP config directly at src/resolve_mcp_server.py
 ```
+
+`src/resolve_mcp_server.py` no longer starts a server: it ran the granular tools
+without safe mode, the audit log or timeline locks. It now exits with an error
+naming `src/server.py --full`; point any MCP config still using it at that
+command, or re-run `python install.py`.
 
 ### Local Control Panel
 

@@ -97,7 +97,8 @@ semantics.
 ## Key Paths
 
 - Compound server: `src/server.py`
-- Granular server entrypoint: `src/resolve_mcp_server.py`
+- Granular server: `src/server.py --full` (`src/resolve_mcp_server.py` is a
+  retired stub that only prints this command and exits)
 - Local control panel launcher: `src/control_panel.py`
 - Granular implementation: `src/granular/`
 - Utilities: `src/utils/`

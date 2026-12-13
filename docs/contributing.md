@@ -86,8 +86,9 @@ This MCP server controls DaVinci Resolve via its Scripting API. Some tools perfo
 davinci-resolve-mcp/
 ├── install.py                    # Universal installer (macOS/Windows/Linux)
 ├── src/
-│   ├── server.py                # Compound MCP server — 37 tools (default)
-│   ├── resolve_mcp_server.py    # Thin full-server entrypoint — 390 tools
+│   ├── server.py                # Compound MCP server — 37 tools (default);
+│   │                            # --full: granular entrypoint — 390 tools
+│   ├── resolve_mcp_server.py    # Retired launcher: exits, names `server.py --full`
 │   ├── granular/                # Modular full-server implementation
 │   └── utils/                   # Platform detection, Resolve connection helpers
 ├── tests/                       # offline suite (test_*.py) + live harnesses (live_*.py):

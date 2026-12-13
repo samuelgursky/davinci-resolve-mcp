@@ -33,7 +33,7 @@ if [ -f "./restart-server.sh" ]; then
     
     # Check if restart was successful
     sleep 3
-    pgrep -f "python.*resolve_mcp_server.py" > /dev/null
+    pgrep -f "python.*src/server.py" > /dev/null
     if [ $? -eq 0 ]; then
         echo "✅ Server restart successful"
     else

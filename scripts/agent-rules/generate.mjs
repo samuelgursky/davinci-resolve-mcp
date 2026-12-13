@@ -209,7 +209,7 @@ emit(
     ``,
     `## Key files`,
     // Exact phrasing below is asserted by tests/test_doc_tool_counts.py — keep it.
-    `- \`src/server.py\` — compound MCP server (${counts.compound} tools); \`src/resolve_mcp_server.py\` — Full server (${counts.granular} tools).`,
+    `- \`src/server.py\` — compound MCP server (${counts.compound} tools); \`src/server.py --full\` — Full server (${counts.granular} tools).`,
     `- \`resolve-advanced/\` — offline Node advanced server (${counts.advanced} tools). \`install.py\` — universal installer.`,
     ``,
     `## Domain routing`,

@@ -40,6 +40,7 @@ def _invalidate_analysis_registry_for_clip(project, clip, *, reason: str) -> Opt
         return {"success": False, "error": f"registry invalidation skipped: {type(exc).__name__}: {exc}"}
 
 @mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def link_proxy_media(clip_name: str, proxy_file_path: str) -> str:
     """Link a proxy media file to a clip.
     

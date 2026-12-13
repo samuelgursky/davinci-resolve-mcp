@@ -2342,9 +2342,7 @@ def main():
         # Try to find the compound server first.
         candidates = [
             project_dir / "src" / "server.py",
-            project_dir / "src" / "resolve_mcp_server.py",
             project_dir / "src" / "main.py",
-            project_dir / "resolve_mcp_server.py",
         ]
         server_path = None
         for c in candidates:

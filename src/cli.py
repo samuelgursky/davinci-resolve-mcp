@@ -126,6 +126,7 @@ def _load_server():
         import src.server as server_module
         from src.utils.tool_action_index import TOOL_ACTIONS
 
+    server_module._destructive_hook.require_safety_providers()
     return server_module, TOOL_ACTIONS
 
 
@@ -1910,6 +1911,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 },
                 next_actions=["npx davinci-resolve-mcp setup"],
             ),
+            json_mode=json_mode,
+            exit_code=EXIT_ERROR,
+        )
+    except RuntimeError as exc:
+        from src.utils.destructive_hook import SafetyNotInstalled
+
+        if not isinstance(exc, SafetyNotInstalled):
+            raise
+        # The safety layer did not install: run nothing rather than run unguarded.
+        return _emit(
+            _envelope(ok=False, error={"code": "SAFETY_NOT_INSTALLED", "message": str(exc)}),
             json_mode=json_mode,
             exit_code=EXIT_ERROR,
         )

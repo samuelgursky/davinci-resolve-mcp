@@ -453,7 +453,7 @@ This skill document covers the **compound server** (the default). Each compound
 tool accepts an `action` string and an optional `params` object.
 
 **Granular writes are enforced, not archived.** Every destructive-hinted granular
-tool (deletes, clears, resets, replaces, sets, loads — 132 of the 387) runs
+tool (deletes, clears, resets, replaces, sets, loads — 142 of the 390) runs
 through `granular_destructive_op`: while `destructive.safe_mode` is on, a
 HIGH-risk call is refused unless that call passes `allow_risky_operation: true`
 (a parameter the hook adds to each hooked tool's schema), and every call writes
@@ -466,6 +466,20 @@ confirm-token gate. What the granular hook does **not** do is duplicate the
 timeline into an Archive bin first, as the compound hook does: a granular write
 has no recovery version, and a refused-or-audited call is the whole of its
 safety. Use the compound server when you want the archive.
+
+A granular tool is never a way round a gate its compound twin is behind: one
+whose action the compound server rates HIGH or CRITICAL carries the hook at that
+rating (`graph_apply_grade_from_drx`, `ti_update_sidecar`,
+`timeline_convert_to_stereo`, ...). Granular writes that land on a timeline also
+meet another client's timeline lock, including `delete_timelines_by_id` (checked
+against the ids it names) and the native 21.1 timeline writers. The granular
+tools are served only by `src/server.py --full`, which installs the safety layer;
+the old `src/resolve_mcp_server.py` launcher exits with that command instead.
+
+**An unreadable preferences file means safe mode ON.** If the preferences file
+exists but cannot be read or parsed, safe mode is treated as on, and a refused
+call's message (and `security.safe_mode_reason`) says why. A missing file is not
+unreadable: the defaults apply.
 
 **Compound safe mode fails closed.** On the compound server every dispatched
 action carries a risk rating. While `destructive.safe_mode` is on, HIGH and

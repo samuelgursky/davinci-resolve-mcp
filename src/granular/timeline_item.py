@@ -2113,7 +2113,8 @@ def ti_set_clip_enabled(enabled: bool, item_index: int = 0, track_type: str = "v
     return {"success": bool(item.SetClipEnabled(enabled))}
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def ti_update_sidecar(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Update sidecar file for a timeline item.
 

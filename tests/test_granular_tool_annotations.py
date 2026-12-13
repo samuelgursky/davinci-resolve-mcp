@@ -114,7 +114,6 @@ class NamespacePrefixesAreStripped(unittest.TestCase):
             "folder.py:folder_analyze_for_slate",
             "folder.py:folder_perform_audio_classification",
             "timeline.py:timeline_analyze_dolby_vision",
-            "timeline.py:timeline_convert_to_stereo",
             "timeline.py:timeline_grab_all_stills",
             "timeline.py:timeline_grab_still",
             "timeline.py:timeline_update_marker_custom_data",
@@ -124,7 +123,6 @@ class NamespacePrefixesAreStripped(unittest.TestCase):
             "timeline_item.py:ti_smart_reframe",
             "timeline_item.py:ti_stabilize",
             "timeline_item.py:ti_update_marker_custom_data",
-            "timeline_item.py:ti_update_sidecar",
         }
         self.assertEqual(
             sorted(set(fell_through) - allowed), [],
