@@ -54,7 +54,7 @@ class LineageBrowsingOnlyReads(unittest.TestCase):
         self.outside.mkdir()
 
     def _store(self, folder, *, wal=True):
-        path = folder / "my reel #1?.db"
+        path = folder / ("my reel #1.db" if os.name == "nt" else "my reel #1?.db")  # Windows allows no "?"
         db = sqlite3.connect(path)
         if wal:
             db.execute("PRAGMA journal_mode=WAL")

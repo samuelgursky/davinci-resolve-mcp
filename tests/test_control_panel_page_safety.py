@@ -14,12 +14,12 @@ import json
 import re
 import shutil
 import subprocess
-import tempfile
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
 
 import src.analysis_dashboard as dash
+from tests._analysis_folder import analysis_folder
 from tests.panel_html_lint import lint, page_script
 
 HARNESS = Path(__file__).with_name("control_panel_page_harness.cjs")
@@ -71,7 +71,7 @@ def hostile_report(text):
 
 def fixtures(text):
     """What each route answers, the analysis views through the real readers."""
-    with tempfile.TemporaryDirectory() as root:
+    with analysis_folder() as root:
         folder = Path(root, "clips", "clip-1")
         folder.mkdir(parents=True)
         (folder / "analysis.json").write_text(json.dumps(hostile_report(text)), encoding="utf-8")

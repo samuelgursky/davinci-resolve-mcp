@@ -14,6 +14,7 @@ keeps the frame paths of the project that first made them.
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 from typing import Any, Iterable, List, Optional, Set, Tuple
@@ -47,19 +48,30 @@ def _is_plain_name(name: Any) -> bool:
     )
 
 
+def _same_windows_drive(target: str, folder: str) -> bool:
+    """Is `target` on the lettered drive `folder` is on? Looking at it then contacts no new machine."""
+    drive = ntpath.splitdrive(target)[0].lower()
+    return re.fullmatch("[a-z]:", drive) is not None and drive == ntpath.splitdrive(folder)[0].lower()
+
+
 def _below_linked_base(target: str, folder: str) -> Optional[str]:
     """The part of `target` that is `folder` reached through a link above it, else None.
 
     macOS spells one folder `/var/...` and `/private/var/...`, and people link
-    their Documents folder. Only a folder with the base's own name is looked at,
-    so a path that leads elsewhere is still never touched.
+    their Documents folder. Windows keeps a short name beside a long one:
+    `RUNNER~1` and `runneradmin` are one folder. Only a folder with the base's
+    own name is looked at, so a path that leads elsewhere is still never touched.
     """
-    if os.name == "nt" or target.startswith(("//", "/net/", "/Network/")):
+    if os.name == "nt":
+        if not _same_windows_drive(target, folder):
+            return None
+    elif target.startswith(("//", "/net/", "/Network/")):
         return None  # looking could contact the machine it names
     current = os.path.dirname(target)
     while current != os.path.dirname(current):
-        if os.path.basename(current) == os.path.basename(folder):
-            if os.path.realpath(current) == folder:  # true before the folder exists, too
+        if os.path.normcase(os.path.basename(current)) == os.path.normcase(os.path.basename(folder)):
+            # True before the folder exists, too.
+            if os.path.normcase(os.path.realpath(current)) == os.path.normcase(folder):
                 return current
         current = os.path.dirname(current)
     return None

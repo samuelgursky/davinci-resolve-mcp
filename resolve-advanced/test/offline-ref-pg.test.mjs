@@ -12,6 +12,9 @@ import assert from 'node:assert/strict';
 import { listInProject, linkInProject, unlinkInProject } from '../server/offline-ref-db.mjs';
 
 // Folder tree (id -> owner); null owner = a project Master root.
+// A machine can carry its own database password (GitHub's Windows machines do); none of these tests use it.
+delete process.env.PGPASSWORD;
+
 const FOLDERS = { mA: null, sA: 'mA', mB: null, sB: 'mB' };
 const walkUp = (f) => {
   let cur = f;

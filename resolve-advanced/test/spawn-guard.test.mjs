@@ -97,6 +97,9 @@ function fakeClient() {
   };
 }
 
+// A machine can carry its own database password (GitHub's Windows machines do); these tests do not use it.
+delete process.env.PGPASSWORD;
+
 test('pg_dump is the operator\'s choice; a caller pgDumpPath is never run', { skip: process.platform === 'win32' }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-guard-'));
   const record = path.join(dir, 'argv.txt');

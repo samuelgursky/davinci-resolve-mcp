@@ -21,6 +21,9 @@ import { fairlightTool } from '../server/tools/fairlight.mjs';
 import { linkInProject, unlinkInProject } from '../server/offline-ref-db.mjs';
 import { locateReverseClip, writeReverseClip } from '../server/reverse-clip-db.mjs';
 
+// A machine can carry its own database password (GitHub's Windows machines do); none of these tests use it.
+delete process.env.PGPASSWORD;
+
 const require = createRequire(import.meta.url);
 const { identityTimemap } = require('../vendor/drp-format/media-timemap.js');
 const Database = loadSqlite();

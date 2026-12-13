@@ -108,10 +108,10 @@ class OnlyOurOwnInstallIsReplaced(_Launcher):
         (self.root / "src").mkdir(parents=True)
         (self.root / "install.py").write_text("", encoding="utf-8")
         (self.root / "src" / "server.py").write_text("", encoding="utf-8")
-        for text in ('{"name": "my-server"}', "not json", "null"):
+        for number, text in enumerate(('{"name": "my-server"}', "not json", "null")):
             with self.subTest(package_json=text):
                 (self.root / "package.json").write_text(text, encoding="utf-8")
-                proc = self.run_launcher(_make_package(self.tmp / text[:3].strip('{"'), "1.0.0"), "sync", "--no-deps")
+                proc = self.run_launcher(_make_package(self.tmp / f"case-{number}", "1.0.0"), "sync", "--no-deps")
                 self.assertIn("non-managed", proc.stderr)
 
     def test_a_copy_of_this_package_without_a_marker_is_still_upgraded(self):

@@ -161,6 +161,14 @@ class SavedFramePathTests(SavedAnalysisBase):
         os.symlink(secret, link)
         self.assertIsNone(saved_paths.SavedFrames(self.root).path(self.clip_dir_name, link))
 
+    def test_only_a_path_on_the_same_windows_drive_is_looked_at(self) -> None:
+        folder = r"C:\Users\runneradmin\analysis"
+        self.assertTrue(saved_paths._same_windows_drive(r"c:\Users\RUNNER~1\analysis\a.json", folder))
+        for other in (r"D:\analysis\a.json", r"\\host\share\analysis\a.json", "//host/share/analysis/a.json",
+                      r"\\?\UNC\host\share\a.json", r"\\?\C:\analysis\a.json"):
+            self.assertFalse(saved_paths._same_windows_drive(other, folder), other)
+        self.assertFalse(saved_paths._same_windows_drive(r"\\host\share\a", r"\\host\share"))
+
     @unittest.skipUnless(hasattr(os, "symlink") and os.name == "posix", "needs symlinks")
     def test_root_spelled_through_a_symlink_still_matches(self) -> None:
         path = self.frame("sampled_0001.jpg")

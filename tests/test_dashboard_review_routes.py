@@ -2,11 +2,11 @@
 import csv
 import io
 import json
-import tempfile
 import unittest
 from pathlib import Path
 
 import src.analysis_dashboard as dash
+from tests._analysis_folder import analysis_folder
 
 
 def _project(root, clip, **visual):
@@ -17,21 +17,21 @@ def _project(root, clip, **visual):
 
 class FilePathClips(unittest.TestCase):
     def test_a_clip_without_a_resolve_id_can_be_opened_from_its_card(self):
-        with tempfile.TemporaryDirectory() as root:
+        with analysis_folder() as root:
             _project(root, {"file_path": "/media/beach.mov"}, clip_summary="A beach.")
             card = dash.list_analyzed_clips(root)["clips"][0]
             self.assertEqual(card["clip_id"], "beach-1a2b")
             self.assertEqual(dash.get_analyzed_clip(root, card["clip_id"])["clip_summary"], "A beach.")
 
     def test_a_resolve_id_is_kept(self):
-        with tempfile.TemporaryDirectory() as root:
+        with analysis_folder() as root:
             _project(root, {"clip_id": "uuid-1", "clip_name": "Beach"})
             self.assertEqual(dash.list_analyzed_clips(root)["clips"][0]["clip_id"], "uuid-1")
 
 
 class CsvExport(unittest.TestCase):
     def _row(self, **visual):
-        with tempfile.TemporaryDirectory() as root:
+        with analysis_folder() as root:
             _project(root, {"clip_id": "c", "clip_name": visual.pop("name")}, **visual)
             raw, _, _ = dash.export_clip_selection(root, ["c"], "csv")
         return next(csv.DictReader(io.StringIO(raw.decode("utf-8"))))
