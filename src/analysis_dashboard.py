@@ -5282,9 +5282,36 @@ HTML = r"""<!doctype html>
       }
       const payload = await res.json();
       if (!res.ok || payload.success === false) {
-        throw new Error(payload.error || res.statusText);
+        const error = new Error(payload.error || res.statusText);
+        if (payload.loading === true) error.loading = true;
+        throw error;
       }
       return payload;
+    }
+
+    // The panel listens before it has read the active Resolve project; until
+    // then its routes answer "still loading". Wait it out with a status line.
+    async function bootWhenLoaded() {
+      let loadingBanner = null;
+      try {
+        for (;;) {
+          try {
+            return await api('/api/boot');
+          } catch (err) {
+            if (!err.loading) throw err;
+            if (!loadingBanner) {
+              loadingBanner = document.createElement('div');
+              loadingBanner.setAttribute('role', 'status');
+              loadingBanner.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:9999;padding:8px 14px;border-radius:6px;background:#111827;color:#e6edf3;border:1px solid #1f2937;font:13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;';
+              document.body.appendChild(loadingBanner);
+            }
+            loadingBanner.textContent = 'Loading project details…';
+            await new Promise(resolve => setTimeout(resolve, 1000));
+          }
+        }
+      } finally {
+        if (loadingBanner) loadingBanner.remove();
+      }
     }
 
     function setText(id, value) {
@@ -6519,7 +6546,7 @@ HTML = r"""<!doctype html>
       // Exchange the bearer token for the HttpOnly session cookie first so
       // thumbnail <img> loads (which cannot carry headers) are authorized.
       await api('/api/session', { method: 'POST', body: '{}' });
-      state.boot = await api('/api/boot');
+      state.boot = await bootWhenLoaded();
       state.activeContext = state.boot.active_context || {
         project_name: state.boot.project_name,
         project_id: state.boot.project_id,
@@ -14575,11 +14602,10 @@ def read_clip_corrections(project_root: str, clip_id: str) -> Dict[str, Any]:
 class DashboardState:
     def __init__(self, project_name: str, project_id: str, analysis_root: str):
         self.base_analysis_root = os.path.realpath(os.path.abspath(os.path.expanduser(str(analysis_root))))
-        if project_name == "Dashboard Analysis" and project_id == "dashboard":
-            current = _current_resolve_project_context(self.base_analysis_root)
-            if current:
-                project_name = current["project_name"]
-                project_id = current.get("project_id")
+        # With the default names the active Resolve project is read later, by
+        # load_resolve_context, so the panel can listen without waiting for the
+        # Resolve gate. Until then routes answer "still loading".
+        self.loading = project_name == "Dashboard Analysis" and project_id == "dashboard"
         self.project_name = project_name
         self.project_id = project_id
         root = project_root_for_dashboard(
@@ -14592,6 +14618,31 @@ class DashboardState:
         self.output_root = root
         self.project_root = root["project_root"]
         self.lock = threading.Lock()
+
+    def load_resolve_context(self) -> None:
+        """Adopt the active Resolve project, if any. Never raises; always ends loading.
+
+        Resolve closed, or busy past the gate's timeout, leaves the default context.
+        """
+        if not self.loading:
+            return
+        try:
+            current = _current_resolve_project_context(self.base_analysis_root)
+            if current:
+                root = project_root_for_dashboard(
+                    project_name=current["project_name"],
+                    project_id=current.get("project_id"),
+                    analysis_root=self.base_analysis_root,
+                )
+                if root.get("success"):
+                    self.project_name = current["project_name"]
+                    self.project_id = current.get("project_id")
+                    self.output_root = root
+                    self.project_root = root["project_root"]
+        except Exception:  # noqa: BLE001 - a failed read keeps the default context
+            pass
+        finally:
+            self.loading = False
 
     def context(self) -> Dict[str, Any]:
         return _context_payload(self.project_name, self.project_id, self.output_root, source="active")
@@ -15080,18 +15131,24 @@ def _transport_start() -> Dict[str, Any]:
 
 
 def _transport_stop() -> Dict[str, Any]:
-    """Stop the running networked MCP instance via its state-file PID."""
-    import signal as _sig
+    """Stop the running networked MCP instance via its state-file PID.
+
+    Only when the live process still has the start time and command line the
+    server recorded for itself: a pid alone may since belong to another program.
+    """
     from src.utils.mcp_transport import read_transport_state, clear_transport_state
+    from src.utils.proc import terminate_recorded_process
     state = read_transport_state()
     if not state:
         return {"success": True, "note": "No networked transport running."}
     pid = state.get("pid")
-    if isinstance(pid, int):
-        try:
-            os.kill(pid, _sig.SIGTERM)
-        except (OSError, ProcessLookupError):
-            pass
+    outcome = terminate_recorded_process(pid, state.get("process_start"), state.get("process_command"))
+    if outcome == "not_ours":
+        return {
+            "success": False,
+            "error": (f"PID {pid} could not be confirmed as the networked server that recorded it, "
+                      "so it was left running. Stop that server where it was started."),
+        }
     # Only the record of the server just signalled: a second server that wrote
     # the file meanwhile keeps its entry.
     clear_transport_state(pid=pid if isinstance(pid, int) else None)
@@ -15714,9 +15771,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _answered_loading(self) -> bool:
+        """While the project context loads, every API route but the session handshake says so."""
+        path = urlparse(self.path).path
+        if getattr(self.state, "loading", False) is not True or not path.startswith("/api/") \
+                or path == "/api/session":
+            return False
+        self._json(
+            {
+                "success": False,
+                "loading": True,
+                "error": "Project details are still loading. Retry in a moment.",
+                "panel": "davinci-resolve-mcp",
+                "mcp_version": _mcp_version(),
+            },
+            HTTPStatus.SERVICE_UNAVAILABLE,
+        )
+        return True
+
     def do_GET(self) -> None:
         try:
-            if not self._gate():
+            if not self._gate() or self._answered_loading():
                 return
             self._route_get()
         except Exception as exc:  # pragma: no cover - runtime safety for dashboard users
@@ -15724,7 +15799,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
-            if not self._gate():
+            if not self._gate() or self._answered_loading():
                 return
             if urlparse(self.path).path == "/api/session":
                 self._set_session_cookie()
@@ -16493,8 +16568,13 @@ def main() -> None:
     # flush: under --no-open the URL (with its token) is the only handle the
     # operator gets, and a piped/redirected stdout would otherwise hold it back.
     print(f"DaVinci Resolve MCP: {url}", flush=True)
-    print(f"Project analysis root: {state.project_root}", flush=True)
-    threading.Thread(target=_warm_inventory_cache, args=(state.project_root,), daemon=True).start()
+    print(f"Analysis root: {state.base_analysis_root}", flush=True)
+
+    def load_then_warm() -> None:
+        state.load_resolve_context()
+        _warm_inventory_cache(state.project_root)
+
+    threading.Thread(target=load_then_warm, daemon=True).start()
     if args.open:
         webbrowser.open(url)
     try:

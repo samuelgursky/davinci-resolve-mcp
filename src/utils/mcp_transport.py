@@ -28,7 +28,7 @@ import sys
 import time
 
 from src.utils.private_state import private_state_dir, write_private_json
-from src.utils.proc import windows_pid_alive
+from src.utils.proc import process_identity, windows_pid_alive
 
 logger = logging.getLogger("davinci-resolve-mcp")
 
@@ -141,6 +141,9 @@ def _auth_middleware_cls(token):
 
 
 def write_transport_state(transport, host, port, token):
+    # Start time and command line let the control panel's stop button check that
+    # the recorded pid is still this server before it signals it.
+    identity = process_identity(os.getpid()) or {}
     try:
         write_private_json(TRANSPORT_STATE_PATH, {
             "transport": transport,
@@ -150,6 +153,8 @@ def write_transport_state(transport, host, port, token):
             "token": token,
             "loopback": host in LOOPBACK_HOSTS,
             "pid": os.getpid(),
+            "process_start": identity.get("start"),
+            "process_command": identity.get("command"),
             "started_at": time.time(),
         })
     except OSError as exc:

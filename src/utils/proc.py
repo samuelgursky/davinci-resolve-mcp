@@ -139,3 +139,95 @@ def windows_pid_alive(pid: int) -> Optional[bool]:
         return None
     except Exception:
         return None
+
+
+def process_identity(pid: int) -> Optional[dict]:
+    """``{"start", "command"}`` for a running process, or None.
+
+    Recorded when this code starts a long-lived process, and compared before it
+    ends one: pids are reused, and the start time is what tells a new process
+    from the recorded one. The values are opaque strings, comparable only with
+    what this function returned for the same process on the same machine. On
+    Windows ``command`` is the executable's path, not its arguments.
+    """
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    if os.name == "nt":
+        return _windows_process_identity(pid)
+    stat_path = f"/proc/{pid}/stat"
+    if os.path.isfile(stat_path):
+        try:
+            with open(stat_path, "rb") as fh:
+                stat = fh.read().decode("utf-8", "replace")
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                raw_cmd = fh.read()
+        except OSError:
+            return None
+        # Field 22 (starttime); the command name in field 2 may contain spaces.
+        fields = stat[stat.rfind(")") + 2:].split()
+        command = raw_cmd.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        if len(fields) < 20 or not command:
+            return None
+        return {"start": fields[19], "command": command}
+    try:
+        out = safe_run(
+            ["ps", "-ww", "-o", "lstart=", "-o", "command=", "-p", str(pid)],
+            capture_output=True, timeout=5, check=False,
+            # UTC, so a time-zone change between the two reads cannot alter lstart.
+            env=dict(os.environ, LC_ALL="C", TZ="UTC0"),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parts = out.stdout.decode("utf-8", "replace").strip().split(None, 5)
+    if out.returncode != 0 or len(parts) < 6:
+        return None
+    return {"start": " ".join(parts[:5]), "command": parts[5]}
+
+
+def _windows_process_identity(pid: int) -> Optional[dict]:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                            ctypes.byref(kernel), ctypes.byref(user)):
+                return None
+            size = wintypes.DWORD(32768)
+            image = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
+                return None
+        finally:
+            kernel32.CloseHandle(handle)
+        start = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return {"start": str(start), "command": image.value} if image.value else None
+    except Exception:
+        return None
+
+
+def terminate_recorded_process(pid: Any, start: Any, command: Any) -> str:
+    """End ``pid`` only if it is still the process recorded as ``(start, command)``.
+
+    Returns ``"terminated"``, ``"not_ours"`` (another program has the pid now,
+    the record lacks either value, or the live process cannot be read) or
+    ``"gone"``. Signals that one process, never its group.
+    """
+    if not isinstance(pid, int) or pid <= 0 or not start or not command:
+        return "not_ours"
+    live = process_identity(pid)
+    if live is None or live != {"start": start, "command": command}:
+        return "not_ours"
+    import signal
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "gone"
+    except OSError:
+        return "not_ours"
+    return "terminated"

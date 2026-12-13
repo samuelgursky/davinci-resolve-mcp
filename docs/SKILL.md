@@ -731,6 +731,14 @@ single-user; it is an operational surface
 for server status, Resolve clips, source-safe analysis jobs, preferences, and
 diagnostics as those sections are added.
 
+From chat, `resolve_control(action="open_control_panel")` does the same and
+returns the URL. The panel listens before it reads the active Resolve project,
+so it opens while Resolve is busy; the page says "Loading project details…"
+until then. `force_restart=true` replaces only a panel this server started and
+recorded (pid, start time, command line, port, token fingerprint). If another
+program holds the port the call fails with `PORT_IN_USE` and suggests a free
+port: pass that `port` instead. Never end the other program for the user.
+
 The **Review tab → History** button opens the timeline-history surface:
 per-timeline version chain, brain-edit deltas, manual archive, and rollback.
 Backed by `timeline_versioning` MCP actions; see that tool's section below for

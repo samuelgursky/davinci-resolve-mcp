@@ -100,7 +100,10 @@ from src.utils.page_lock import (
     restoring_page as _restoring_page,
     page_lock as _page_lock,
 )
-from src.utils.proc import OPTION_LIKE_PATH_REFUSED, launch_detached, option_like_path_error, safe_run, windows_pid_alive
+from src.utils.proc import (
+    OPTION_LIKE_PATH_REFUSED, launch_detached, option_like_path_error, process_identity, safe_run,
+    terminate_recorded_process, windows_pid_alive,
+)
 from src.utils.readback import verify_by_readback, verification_stats as _verification_stats
 from src.utils import operation_result as _operation_result
 from src.utils import operation_log as _operation_log
@@ -20310,6 +20313,12 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           override. The returned url carries a per-launch bearer token in its
           fragment (#token=…); the panel refuses every request without it, so
           give the user that exact URL, not a bare http://127.0.0.1:8765.
+          force_restart replaces only a panel this server started: pid, start
+          time, command line, port and token fingerprint must all match its
+          record. Any other program on the port is left running and the call
+          fails with PORT_IN_USE, naming a free port to use instead. Does not
+          hold the Resolve gate; the panel listens first and loads the project
+          afterwards.
       control_panel_status() -> {running, pid, port, url}
       connected_clients() -> {instance, networked, transport, you, clients, count}
         — Which MCP clients this server process is serving. On a networked server
@@ -20319,6 +20328,9 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           client. transport is {transport, url, loopback} — never the token.
           No connection needed.
       close_control_panel() -> {success, was_running}
+        — Ends the recorded panel only if it is still the same process (same
+          start time and command line); otherwise drops the record and leaves
+          the process running.
       save_state() -> {state_token, page, current_timeline_id, current_timecode, selected_clip_ids}
         — Captures the current Resolve UI state so it can be restored after a preview.
       restore_state(state_token, allow_during_playback?) -> {success, restored: {...}}
@@ -21250,6 +21262,62 @@ def _control_panel_read_token() -> Optional[str]:
     return str(token) if token else None
 
 
+def _control_panel_token_id(token: Optional[str]) -> Optional[str]:
+    """A short, non-secret fingerprint of a launch token, safe to log or compare."""
+    if not token:
+        return None
+    import hashlib
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()[:16]
+
+
+def _control_panel_is_ours(record: Dict[str, Any], pid: Optional[int], port: int) -> bool:
+    """True only when every value recorded at launch matches the live process on `port`.
+
+    Pid, port, token fingerprint, and the process's start time and command line:
+    a pid can be reused by another program, and the start time tells them apart.
+    """
+    if not record or pid is None or record.get("pid") != pid or record.get("port") != port:
+        return False
+    if not record.get("token") or record.get("token_id") != _control_panel_token_id(record.get("token")):
+        return False
+    start, command = record.get("process_start"), record.get("process_command")
+    if not start or not command:
+        return False
+    return process_identity(pid) == {"start": start, "command": command}
+
+
+def _control_panel_stranger_error(host: str, port: int, pid: Optional[int]) -> Dict[str, Any]:
+    import socket
+    suggestion = None
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as sock:
+            sock.bind((host, 0))
+            suggestion = sock.getsockname()[1]
+    except OSError:
+        pass
+    owner = f" (PID {pid})" if pid else ""
+    if _control_panel_probe(host, port)["is_dashboard"]:
+        # Our own panel from before identities were recorded, or one whose
+        # record is gone. Say so, but never end it on its own word.
+        return _err(
+            f"Port {port} is in use by what looks like an earlier control panel{owner}, but this "
+            "server has no record that proves it started that process, so it is left running.",
+            code="PORT_IN_USE", category="precondition",
+            remediation=("Ask the user to end the old panel once"
+                         + (f" (process {pid})" if pid else "")
+                         + (f", or re-call open_control_panel with port={suggestion}." if suggestion
+                            else ", or pass a different port.")),
+        )
+    return _err(
+        f"Port {port} is in use by a program this server did not start{owner}. It is left "
+        "running. Open the control panel on another port"
+        + (f", for example port={suggestion}." if suggestion else "."),
+        code="PORT_IN_USE", category="precondition",
+        remediation=(f"Re-call open_control_panel with port={suggestion}." if suggestion
+                     else "Re-call open_control_panel with a different port."),
+    )
+
+
 _CONTROL_PANEL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -21360,8 +21428,8 @@ def _control_panel_probe(host: str, port: int, timeout: float = 1.5,
 
     - ``is_dashboard`` is True when /api/boot responds with a recognizable
       dashboard payload (``success: true`` plus a project field), OR answers
-      401 with the panel's self-identifying body (a live panel whose token we
-      do not hold). This lets callers distinguish an older dashboard that
+      401 or 503 with the panel's self-identifying body (a live panel whose
+      token we do not hold, or one still loading its project). This lets callers distinguish an older dashboard that
       predates the ``mcp_version`` surface from a non-dashboard process
       squatting on the port.
     - ``version`` is the reported MCP version, or None if the dashboard
@@ -21376,7 +21444,8 @@ def _control_panel_probe(host: str, port: int, timeout: float = 1.5,
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:
-        if exc.code != 401:
+        # 401: a panel whose token we lack. 503: a panel still loading its project.
+        if exc.code not in (401, 503):
             return {"is_dashboard": False, "version": None}
         try:
             payload = json.loads(exc.read().decode("utf-8") or "{}")
@@ -21405,6 +21474,16 @@ def _control_panel_probe(host: str, port: int, timeout: float = 1.5,
 def _control_panel_remote_version(host: str, port: int, timeout: float = 1.5) -> Optional[str]:
     """Backwards-compat wrapper around :func:`_control_panel_probe`. None on failure."""
     return _control_panel_probe(host, port, timeout).get("version")
+
+
+def _port_accepts_connections(host: str, port: int, timeout: float = 0.5) -> bool:
+    """True when something is listening on the port, whoever it is."""
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _port_owner_pid(host: str, port: int, timeout: float = 3.0) -> Optional[int]:
@@ -21479,52 +21558,47 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     port = int(p.get("port") or 8765)
     force_restart = _media_analysis_bool(p.get("force_restart", p.get("forceRestart")), False)
 
-    # Freshness check: probe the port directly (works whether or not THIS MCP
-    # tracks the listener in its pidfile). This unifies two scenarios:
-    #   1. Tracked stale: pidfile present, our prior MCP spawn still alive,
-    #      now running an older VERSION.
-    #   2. Untracked stale: process survived an MCP restart with
-    #      start_new_session=True; pidfile was removed but the dashboard is
-    #      still listening on the port.
-    # Both surface as `status: "stale_running"` so the caller knows to
-    # force_restart. A non-dashboard squatter on the port still falls through
-    # to a port-collision error.
-    existing = _control_panel_status()
+    # Something already listens on the port. It is ours only if every value
+    # recorded at launch (pid, start time, command line, port, token
+    # fingerprint) matches the live process. Anything else, including a panel
+    # whose launch record is gone, is a program this server did not start: it
+    # is named and left running, never signalled.
+    _control_panel_status()  # drops a record whose process has exited
+    record = _control_panel_read_state() or {}
     port_pid = _port_owner_pid(host, port)
     live_version = VERSION
+    if port_pid is None and _port_accepts_connections(host, port):
+        # The owner cannot be looked up (no lsof, as on Windows, or it timed
+        # out). Only our own recorded panel, still the same process, may stand
+        # in for it; anything else is a stranger.
+        if not _control_panel_is_ours(record, record.get("pid"), port):
+            return _control_panel_stranger_error(host, port, None)
+        port_pid = record["pid"]
 
-    if port_pid is not None and not force_restart:
-        tracked = existing if existing.get("running") else {}
-        tracked_token = _control_panel_read_token() if tracked else None
-        probe = _control_panel_probe(host, port, token=tracked_token)
-        url = tracked.get("url") or f"http://{host}:{port}"
-        if probe["is_dashboard"]:
-            remote_version = probe["version"]
-            # Compare with explicit None handling: an older dashboard that
-            # predates the mcp_version field is also stale — it can't honor
-            # newer surfaces and the caller needs to know. A panel whose token
-            # we don't hold (untracked survivor) is unusable too: nobody can
-            # log in to it, so it must be relaunched.
-            if remote_version != live_version or not tracked_token:
+    if port_pid is not None:
+        if not _control_panel_is_ours(record, port_pid, port):
+            return _control_panel_stranger_error(host, port, port_pid)
+        if not force_restart:
+            # No token on the probe: the panel answers 401 with its version
+            # before any route runs, so the probe never waits on Resolve. The
+            # identity check above already tied the recorded token to it.
+            probe = _control_panel_probe(host, port)
+            remote_version = probe["version"] if probe["is_dashboard"] else None
+            url = record.get("url") or f"http://{_control_panel_url_host(host)}:{port}"
+            if remote_version != live_version:
                 reported = remote_version or "unknown (predates the mcp_version field)"
-                why = (
-                    f"The running control panel reports version {reported} but the "
-                    f"MCP server is at {live_version}."
-                    if remote_version != live_version else
-                    "The running control panel's launch token is not on record, so "
-                    "its URL cannot be issued."
-                )
                 return {
                     "success": True,
                     "status": "stale_running",
-                    "url": url if tracked_token else None,
+                    "url": url,
                     "pid": port_pid,
                     "port": port,
                     "running_version": remote_version,
                     "live_version": live_version,
                     "remediation": (
-                        f"{why} Re-call open_control_panel with "
-                        "force_restart=true to terminate the stale process and relaunch."
+                        f"The running control panel reports version {reported} but the "
+                        f"MCP server is at {live_version}. Re-call open_control_panel with "
+                        "force_restart=true to end it and relaunch."
                     ),
                 }
             return {
@@ -21536,23 +21610,12 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
                 "running_version": remote_version,
                 "note": "Control panel already running; returning existing URL.",
             }
-        # Port held by a non-dashboard process — surface as collision.
-        return _err(
-            f"Port {port} is already in use by PID {port_pid} (not a control panel). "
-            "Re-call with force_restart=true to terminate it, or pass a different port.",
-        )
-
-    # Force-restart path: kill whatever owns the port (could be the tracked PID
-    # or an untracked stale process) before re-spawning.
-    if force_restart:
-        tracked_pid = int((existing or {}).get("pid") or 0)
-        for victim in {tracked_pid, port_pid or 0} - {0}:
-            try:
-                os.kill(victim, 15)  # SIGTERM
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
+        outcome = terminate_recorded_process(
+            port_pid, record.get("process_start"), record.get("process_command"))
+        if outcome == "not_ours":
+            return _control_panel_stranger_error(host, port, port_pid)
         for _ in range(20):
-            if _port_owner_pid(host, port) is None:
+            if _port_owner_pid(host, port) is None and not _port_accepts_connections(host, port):
                 break
             _t.sleep(0.1)
         try:
@@ -21560,15 +21623,22 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
         except OSError:
             pass
 
-    # Safety net: if force_restart couldn't free the port (e.g. PID owned by
-    # another user, SIGTERM ignored), bail rather than spawning a child that
-    # will crash silently with "Address already in use".
+    # Safety net: if the port is still held (SIGTERM ignored, or a program took
+    # it meanwhile), bail rather than spawning a child that will crash silently
+    # with "Address already in use".
     port_pid = _port_owner_pid(host, port)
     if port_pid is not None:
-        return _err(
-            f"Port {port} is still in use by PID {port_pid} after force_restart. "
-            "Pass a different port or kill the process manually.",
-        )
+        if _control_panel_is_ours(record, port_pid, port):
+            return _err(
+                f"Port {port} is still held by the previous control panel (PID {port_pid}) "
+                "after it was asked to stop. Retry in a moment, or pass a different port.",
+                code="PORT_IN_USE", category="precondition",
+            )
+        return _control_panel_stranger_error(host, port, port_pid)
+    if _port_accepts_connections(host, port):
+        # Owner unknown but the port is taken. Launching would look like a
+        # success: the wait below connects to whoever is already there.
+        return _control_panel_stranger_error(host, port, None)
     project_name = p.get("project_name") or "Dashboard Analysis"
     project_id = p.get("project_id") or "dashboard"
     analysis_root = p.get("analysis_root") or os.path.expanduser("~/Documents/davinci-resolve-mcp-analysis")
@@ -21663,12 +21733,18 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     # URL fragment — browsers never send fragments, so it stays out of every
     # request line and log.
     url = f"http://{_control_panel_url_host(host)}:{port}/#token={panel_token}"
+    # Read once the child is serving: by then any interpreter re-exec is done,
+    # so the command line is the one a later restart or close will see.
+    identity = process_identity(proc.pid) or {}
     state = {
         "pid": proc.pid,
         "port": port,
         "host": host,
         "url": url,
         "token": panel_token,
+        "token_id": _control_panel_token_id(panel_token),
+        "process_start": identity.get("start"),
+        "process_command": identity.get("command"),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "project_name": project_name,
         "project_id": project_id,
@@ -21866,10 +21942,19 @@ def _close_control_panel() -> Dict[str, Any]:
         except OSError:
             pass
         return {"success": True, "was_running": False, "note": "Stale pidfile cleaned up."}
-    try:
-        os.kill(pid, 15)  # SIGTERM
-    except (ProcessLookupError, PermissionError, OSError) as exc:
-        return _err(f"Failed to terminate control panel (pid {pid}): {exc}")
+    outcome = terminate_recorded_process(pid, state.get("process_start"), state.get("process_command"))
+    if outcome != "terminated":
+        try:
+            os.remove(_control_panel_pidfile())
+        except OSError:
+            pass
+        if outcome == "gone":
+            return {"success": True, "was_running": False, "note": "Stale pidfile cleaned up."}
+        return {
+            "success": True, "was_running": False,
+            "note": (f"PID {pid} is no longer the control panel this server started, so it was "
+                     "left running. The stale record was removed."),
+        }
     # Best-effort: give it a moment to die, then remove pidfile
     import time as _t
     for _ in range(10):
@@ -38463,6 +38548,16 @@ def _report_dispatch_problem(message: str) -> None:
         pass
 
 
+# Actions that never call Resolve and must not hold its gate. The control panel
+# is a separate process that takes the gate itself; a launch that held it while
+# waiting for the panel to answer could stall the panel's own Resolve reads.
+_GATE_FREE_ACTIONS = frozenset({
+    ("resolve_control", "open_control_panel"),
+    ("resolve_control", "close_control_panel"),
+    ("resolve_control", "control_panel_status"),
+})
+
+
 def _install_threaded_tool_dispatch(fastmcp) -> int:
     """Run synchronous tool bodies in a worker thread instead of inline on the
     event loop.
@@ -38512,6 +38607,8 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
                 f"{tool_name}.{kwargs.get('action')}" if kwargs.get("action") else tool_name)
 
             def call():
+                if (tool_name, kwargs.get("action")) in _GATE_FREE_ACTIONS:
+                    return fn(**kwargs)
                 try:
                     with resolve_gate.hold(label):
                         return fn(**kwargs)

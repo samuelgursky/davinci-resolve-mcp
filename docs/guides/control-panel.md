@@ -33,9 +33,20 @@ resolve_control(action="open_control_panel")
 Once running, `resolve_control(action="control_panel_status")` checks the
 pidfile (`~/.davinci-resolve-mcp/control_panel.json`, 0600 — it holds the
 token) and returns the token-bearing URL; `resolve_control(action="close_control_panel")`
-stops it. A panel whose token is not on record (e.g. one that survived an MCP
-restart from before this scheme) is reported as `stale_running`; re-call
-`open_control_panel` with `force_restart=true` to relaunch it.
+stops it. The pidfile also records the panel's pid, port, a fingerprint of its
+token, and the process's start time and command line. A panel from an older
+version is reported as `stale_running`; re-call `open_control_panel` with
+`force_restart=true` to replace it. `force_restart` and `close_control_panel`
+end a process only when every recorded value matches the live process, because
+a pid can be reused by another program. Anything else on the port, including a
+panel whose record is gone, is left running, and the error names the port and
+suggests a free one.
+
+The panel starts listening before it reads the active Resolve project, so it
+opens even while Resolve is busy. Until the project is read (at most the Resolve
+wait timeout, 30 s by default; after that it keeps the default project) the page
+shows "Loading project details…" and API routes answer HTTP 503 with
+`"loading": true`.
 
 ## Navigation and deep links
 
