@@ -43,8 +43,13 @@ def _scan_native_dry_run_actions() -> set:
     funcs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
     def reads_dry_run(nodes) -> bool:
+        # `p["dry_run"] = False` overwrites the caller's request; it is not a read.
+        stores = {
+            id(c.slice) for n in nodes for c in ast.walk(n)
+            if isinstance(c, ast.Subscript) and isinstance(c.ctx, ast.Store)
+        }
         return any(
-            isinstance(c, ast.Constant) and c.value in _DRY_RUN_KEYS
+            isinstance(c, ast.Constant) and c.value in _DRY_RUN_KEYS and id(c) not in stores
             for n in nodes for c in ast.walk(n)
         )
 
@@ -56,6 +61,13 @@ def _scan_native_dry_run_actions() -> set:
                 for k, v in zip(a.keys, a.values):
                     if k is None and isinstance(v, ast.Name) and v.id in _PARAM_NAMES:
                         return True  # {**p, ...}
+                    if k is None and isinstance(v, ast.DictComp) and any(
+                        isinstance(g.iter, ast.Call) and isinstance(g.iter.func, ast.Attribute)
+                        and isinstance(g.iter.func.value, ast.Name)
+                        and g.iter.func.value.id in _PARAM_NAMES
+                        for g in v.generators
+                    ):
+                        return True  # {**{k: v for k, v in p.items() if ...}, ...}
                     if isinstance(k, ast.Constant) and k.value in _DRY_RUN_KEYS:
                         return True
             if (isinstance(a, ast.Call) and getattr(a.func, "id", "") == "dict"
@@ -582,7 +594,9 @@ class SecurityPolicy(unittest.TestCase):
         self.assertTrue(result["dry_run"])
         self.assertEqual(calls, ["add"])
 
-    def test_dry_run_on_a_non_destructive_action_is_untouched(self) -> None:
+    def test_dry_run_on_an_unregistered_action_refuses(self) -> None:
+        """The wrapper cannot tell an unregistered read from an unregistered
+        write that ignores dry_run, so neither runs under a dry-run request."""
         self._prefs(safe_mode=False)
         calls: list[str] = []
 
@@ -592,7 +606,9 @@ class SecurityPolicy(unittest.TestCase):
             return {"success": True, "items": []}
 
         result = fake_timeline("get_current", {"dry_run": True})
-        self.assertTrue(result["success"])
+        self.assertEqual(result["error"]["code"], "DRY_RUN_UNAVAILABLE")
+        self.assertEqual(calls, [])
+        self.assertTrue(fake_timeline("get_current", {"dry_run": False})["success"])
         self.assertEqual(calls, ["get_current"])
 
     def test_no_archive_filtered_payload_still_refuses_dry_run(self) -> None:

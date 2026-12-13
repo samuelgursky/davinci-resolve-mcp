@@ -26,6 +26,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { assertNoBinaryOverrides } from './spawn-guard.mjs';
+import { normaliseDryRun } from './dry-run.mjs';
 
 import { drpTool } from './tools/drp.mjs';
 import { drtTool } from './tools/drt.mjs';
@@ -86,7 +87,7 @@ export async function callTool(tool, { action, args }) {
     assertNoBinaryOverrides(args || {});
     const refusal = unknownActionMessage(tool, action);
     if (refusal) return toError(new Error(refusal));
-    return toContent(await tool.handler({ action, args: args || {} }));
+    return toContent(await tool.handler({ action, args: normaliseDryRun(args || {}) }));
   } catch (err) {
     return toError(err);
   }

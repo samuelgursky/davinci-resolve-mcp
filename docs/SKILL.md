@@ -385,13 +385,17 @@ Example trace shape returned by `resolve_control(action="get_execution_trace")`:
   availability was not determined, never that there is none; and
   `pre_state_available` separates "no project open" from "state never read".
   For an actual preview, use the action's own `dry_run` where it has one.
-  Where it has none, an explicit `dry_run=true` on a registered destructive
-  action is refused with `DRY_RUN_UNAVAILABLE` (`status: dry_run_unavailable`,
+  `dry_run` and `dryRun` mean the same thing; send one of them, as true or
+  false (`"true"`/`"false"`/`1`/`0` are read the same way). Both spellings
+  with different values, or a value that is not clearly true or false, are
+  refused with `DRY_RUN_INVALID` before anything runs. Where the action has
+  no dry-run path, an explicit `dry_run=true` on any of its actions is
+  refused with `DRY_RUN_UNAVAILABLE` (`status: dry_run_unavailable`,
   `simulated: false`, `executed: false`, plus the same static risk block)
-  before any archive, state lookup, or handler execution. Until v2.211.0 the
-  flag was silently ignored on those actions and the mutation ran; the
-  actions that do honour it are listed in `NATIVE_DRY_RUN_ACTIONS`
-  (`src/utils/destructive_hook.py`) and pinned to the handlers by a test.
+  before any archive, state lookup, or handler execution; reads included, so
+  drop the flag on a read. The actions that do honour it are listed in
+  `NATIVE_DRY_RUN_ACTIONS` (`src/utils/destructive_hook.py`) and pinned to
+  the handlers by a test.
 - **`list_lifecycle_hooks()`**: Returns active execution lifecycle pipeline hooks
   (`risk_classification`, `resolve_state_inspection`, `readback_verification`,
   `drift_detection`, `provenance_trace`). All of them observe; none replaces a
@@ -1991,7 +1995,7 @@ structure, interchange, comparison, missing-media, and relink-planning helpers:
 - `probe_timeline_structure(track_types?, include_markers?, include_clip_properties?)`
 - `detect_gaps_overlaps(track_types?, min_gap?)`
 - `source_range_report(handles?, merge?)`
-- `export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, dry_run?)`
+- `export_timeline_checked(path, format?|type?, subtype?, require_temp_path?)`
 - `import_timeline_checked(path, options?, timeline_name?, import_source_clips?, require_temp_path?, dry_run?)`
 - `compare_timelines(right_timeline_id?|right_timeline_index?|left_snapshot?, right_snapshot?)`
 - `probe_interchange_roundtrip(format?, output_dir?, cleanup_imported?)`

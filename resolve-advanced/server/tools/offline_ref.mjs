@@ -86,13 +86,13 @@ const linkDbSchema = z.object({
     ),
   frameOffset: z.number().int().optional(),
   iConfirmProjectClosed: z.boolean().optional().describe('Required true — the project must be closed in Resolve before patching'),
-});
+}).strict();
 const unlinkDbSchema = z.object({
   ...dbTarget,
   timelineName: z.string().optional(),
   timelineId: z.string().optional(),
   iConfirmProjectClosed: z.boolean().optional(),
-});
+}).strict();
 
 export const offlineRefTool = {
   name: 'offline_ref',

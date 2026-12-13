@@ -40,23 +40,40 @@ const dbTarget = {
   projectName: z.string().optional().describe('Project name — auto-found under the Resolve Disk Database'),
 };
 const confirm = z.boolean().optional().describe('Required true — project must be CLOSED in Resolve before patching');
+const dryRun = z.boolean().optional().describe('Report what would change without writing');
 
+// Writers are strict: an unknown key (a misspelled safety flag included) is refused, not dropped.
 const listFoldersSchema = z.object({ ...dbTarget });
-const renameFolderSchema = z.object({ ...dbTarget, folder: z.string().describe('Current folder name'), newName: z.string(), iConfirmProjectClosed: confirm });
+const renameFolderSchema = z.object({ ...dbTarget, folder: z.string().describe('Current folder name'), newName: z.string(), dryRun, iConfirmProjectClosed: confirm }).strict();
 const folderColorSchema = z.object({
   ...dbTarget,
   folder: z.string(),
   color: z.string().describe('e.g. FOLDER_COLOR_BLUE / FOLDER_COLOR_NONE'),
+  dryRun,
   iConfirmProjectClosed: confirm,
-});
+}).strict();
 const listClipsSchema = z.object({ ...dbTarget });
 const clipMarksSchema = z.object({
   ...dbTarget,
   clip: z.string().describe('Media-pool clip name'),
   markIn: z.number().int().optional(),
   markOut: z.number().int().optional(),
+  dryRun,
   iConfirmProjectClosed: confirm,
-});
+}).strict();
+
+const DRY_RUN_NOTE = 'Dry run — nothing written. Re-run with dryRun:false + iConfirmProjectClosed:true (project CLOSED in Resolve).';
+
+/** A writer's dry run: read the target row on a read-only, schema-guarded open. */
+function previewRow(dbPath, guard, table, name, describe) {
+  const db = openGuarded(dbPath, guard);
+  try {
+    const row = selectOne(db, table, 'Name', name);
+    return { dryRun: true, backup: null, ...describe(db, row), note: DRY_RUN_NOTE };
+  } finally {
+    db.close();
+  }
+}
 
 const relayoutSchema = z.object({
   ...dbTarget,
@@ -67,7 +84,7 @@ const relayoutSchema = z.object({
   spacingY: z.number().int().optional().describe('Lane pitch for stacked branches (default 178)'),
   layout: z.enum(['topology', 'row']).optional().describe('topology (default) or row'),
   iConfirmProjectClosed: confirm,
-});
+}).strict();
 
 const listSubtitleStylesSchema = z.object({ ...dbTarget });
 const setSubtitleStyleSchema = z.object({
@@ -83,7 +100,7 @@ const setSubtitleStyleSchema = z.object({
   positionY: z.number().optional().describe('Normalised Y (0-1)'),
   dryRun: z.boolean().optional().describe('Report the decoded before/after without writing'),
   iConfirmProjectClosed: confirm,
-});
+}).strict();
 
 // Subtitle tracks are Sm2TiTrack rows with Type = 2, linked to their timeline via
 // Sm2TiTrack.Sequence -> Sm2Sequence.Sm2Sequence_id -> Sm2Timeline. (Note the join
@@ -124,6 +141,7 @@ export const projectDbTool = {
     'check_captions(same selectors, maxCharacters?:24) flags timing gaps/zero lengths/overflow heuristics. Subtitle track defaults to 1. ' +
     'Speed ramps: list_video_items(projectName|projectDb, timeline?) lists video items with their decoded retime; '+
     'set_speed_ramp(projectName|projectDb, itemId | timeline+track?+index?, segments:[{durationFrames, speed, easeFrames?}], allowRetimed?, dryRun?) writes a variable-speed ramp from the clip head (Studio 21 protobuf Sm2TimeMap + Duration; render-verified on 21.0.4.5); easeFrames (frames, or auto) eases the speed point where that segment starts, like Ease In and Out. ' +
+    'rename_folder, set_folder_color and set_clip_marks also take dryRun:true to preview the change without writing. Writes refuse keys they do not know rather than ignoring them. ' +
     'New subtitle and speed-ramp writes require Resolve fully QUIT (checked through the process list) and iConfirmProjectClosed:true; dryRun:true previews without writing. Unique SQLite snapshot backup, schema guards, atomic transaction and readback. Readback is not render verification. Uses better-sqlite3 or node:sqlite (Node 22.16+ / 23.8+); automatic Windows/macOS/Linux library discovery.',
   async handler({ action, args }) {
     if (Object.hasOwn(subtitleSchemas, action)) return subtitleDbAction(action, args, resolveDbPath);
@@ -139,9 +157,13 @@ export const projectDbTool = {
     }
     if (action === 'rename_folder') {
       const p = renameFolderSchema.parse(args);
+      const guard = { table: 'Sm2MpFolder', column: 'Name', label: 'rename-folder' };
+      if (p.dryRun) {
+        return previewRow(await resolveDbPath(p), guard, 'Sm2MpFolder', p.folder, () => ({ from: p.folder, to: p.newName }));
+      }
       requireClosed(p);
       const dbPath = await resolveDbPath(p);
-      return withProjectDbWrite(dbPath, p, { table: 'Sm2MpFolder', column: 'Name', label: 'rename-folder' }, (db) => {
+      return withProjectDbWrite(dbPath, p, guard, (db) => {
         const row = selectOne(db, 'Sm2MpFolder', 'Name', p.folder);
         db.prepare('UPDATE Sm2MpFolder SET Name = ? WHERE rowid = ?').run(p.newName, row.rid);
         const after = db.prepare('SELECT Name FROM Sm2MpFolder WHERE rowid = ?').get(row.rid);
@@ -150,9 +172,17 @@ export const projectDbTool = {
     }
     if (action === 'set_folder_color') {
       const p = folderColorSchema.parse(args);
+      const guard = { table: 'Sm2MpFolder', column: 'ColorTag', label: 'folder-color' };
+      if (p.dryRun) {
+        return previewRow(await resolveDbPath(p), guard, 'Sm2MpFolder', p.folder, (db, row) => ({
+          folder: p.folder,
+          before: db.prepare('SELECT ColorTag FROM Sm2MpFolder WHERE rowid = ?').get(row.rid).ColorTag,
+          color: p.color,
+        }));
+      }
       requireClosed(p);
       const dbPath = await resolveDbPath(p);
-      return withProjectDbWrite(dbPath, p, { table: 'Sm2MpFolder', column: 'ColorTag', label: 'folder-color' }, (db) => {
+      return withProjectDbWrite(dbPath, p, guard, (db) => {
         const row = selectOne(db, 'Sm2MpFolder', 'Name', p.folder);
         db.prepare('UPDATE Sm2MpFolder SET ColorTag = ? WHERE rowid = ?').run(p.color, row.rid);
         const after = db.prepare('SELECT ColorTag FROM Sm2MpFolder WHERE rowid = ?').get(row.rid);
@@ -170,10 +200,21 @@ export const projectDbTool = {
     }
     if (action === 'set_clip_marks') {
       const p = clipMarksSchema.parse(args);
-      requireClosed(p);
       if (p.markIn == null && p.markOut == null) throw new Error('provide markIn and/or markOut');
+      const guard = { table: 'Sm2MpMedia', column: 'MarkIn', label: 'clip-marks' };
+      if (p.dryRun) {
+        return previewRow(await resolveDbPath(p), guard, 'Sm2MpMedia', p.clip, (db, row) => {
+          const now = db.prepare('SELECT MarkIn, MarkOut FROM Sm2MpMedia WHERE rowid = ?').get(row.rid);
+          return {
+            clip: p.clip,
+            before: { markIn: now.MarkIn, markOut: now.MarkOut },
+            after: { markIn: p.markIn ?? now.MarkIn, markOut: p.markOut ?? now.MarkOut },
+          };
+        });
+      }
+      requireClosed(p);
       const dbPath = await resolveDbPath(p);
-      return withProjectDbWrite(dbPath, p, { table: 'Sm2MpMedia', column: 'MarkIn', label: 'clip-marks' }, (db) => {
+      return withProjectDbWrite(dbPath, p, guard, (db) => {
         const row = selectOne(db, 'Sm2MpMedia', 'Name', p.clip);
         if (p.markIn != null) db.prepare('UPDATE Sm2MpMedia SET MarkIn = ? WHERE rowid = ?').run(p.markIn, row.rid);
         if (p.markOut != null) db.prepare('UPDATE Sm2MpMedia SET MarkOut = ? WHERE rowid = ?').run(p.markOut, row.rid);

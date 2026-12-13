@@ -15520,6 +15520,26 @@ def _restore_current_folder(mp, previous):
                      "SetCurrentFolder returned %r", restored)
 
 
+def _missing_folder_paths(mp, path: str) -> List[str]:
+    """The folders `_ensure_folder_path` would create for `path`, outermost first."""
+    if not path or path in ("Master", "/", ""):
+        return []
+    parts = path.strip("/").split("/")
+    if parts and parts[0] == "Master":
+        parts = parts[1:]
+    current = mp.GetRootFolder()
+    built = ["Master"]
+    missing: List[str] = []
+    for part in parts:
+        built.append(part)
+        if current is not None:
+            current = next((sub for sub in (current.GetSubFolderList() or [])
+                            if sub.GetName() == part), None)
+        if current is None:
+            missing.append("/".join(built))
+    return missing
+
+
 def _ensure_folder_path(mp, path: str):
     if not path or path in ("Master", "/", ""):
         return mp.GetRootFolder(), None
@@ -15712,6 +15732,17 @@ def _organize_clips(mp, root, p: Dict[str, Any]):
     target_path = p.get("target_path")
     if not target_path:
         return _err("target_path is required")
+    if _coerce_bool(p.get("dry_run")):
+        # A preview names the bins it would create and creates none of them.
+        would_create = _missing_folder_paths(mp, target_path) if _coerce_bool(p.get("create_missing")) else []
+        if not would_create and not _navigate_folder(mp, target_path):
+            return _err(f"Target folder not found: {target_path}")
+        resolved, err = _clips_from_params(root, mp, p)
+        if err:
+            return err
+        clips, missing = resolved
+        return _ok(target_path=target_path, clips=_clip_summaries(clips), missing=missing,
+                   would_create_folders=would_create)
     if _coerce_bool(p.get("create_missing")):
         target, target_err = _ensure_folder_path(mp, target_path)
     else:
@@ -15723,8 +15754,6 @@ def _organize_clips(mp, root, p: Dict[str, Any]):
     if err:
         return err
     clips, missing = resolved
-    if _coerce_bool(p.get("dry_run")):
-        return _ok(target_path=target_path, clips=_clip_summaries(clips), missing=missing)
     return {"success": bool(mp.MoveClips(clips, target)), "moved": len(clips), "missing": missing}
 
 
@@ -27337,7 +27366,10 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
         async_mode = _media_analysis_async_mode(p, dry_run_explicit=dry_run_explicit)
         if async_mode:
             p["_async_mode"] = async_mode
-            return _media_analysis_sync("start_batch_job", p, ctx)
+            # A dry_run left here came from the dry_run_first_default preference
+            # (an explicit one returns async_mode None). The job is real work, so
+            # it re-enters as a real call rather than as a preview it would ignore.
+            return _media_analysis_sync("start_batch_job", {**p, "dry_run": False}, ctx)
         action = "plan"
 
     if action == "coverage_report":
@@ -29545,7 +29577,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         (unit-mixed) only when those readers or the rate are unavailable.
       detect_gaps_overlaps(track_types?, min_gap?) -> {gaps, overlaps}
       source_range_report(handles?, merge?) -> {ranges, occurrences}
-      export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, dry_run?, background?) -> {success, path, size | job_id}
+      export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, background?) -> {success, path, size | job_id}
       import_timeline_checked(path, options?, timeline_name?, import_source_clips?, sanitize_media?, require_temp_path?, dry_run?, background?) -> {success, name, id, media, sanitize?, warning? | job_id}
         Imports an FCP7 xmeml / FCPXML / AAF timeline. AAF (.aaf) is read natively by
         Resolve — the XML sanitize pass is SKIPPED for it (media relinks via the media

@@ -65,7 +65,7 @@ const expandSchema = z.object({
   sourceTimeline: z.string(),
   targetTimeline: z.string(),
   targetBuses: z.array(z.object({}).passthrough()).describe('Bus specs: [{ name, format: "stereo"|"5.1"|"7.1"|... }]'),
-});
+}).strict();
 
 export const fairlightTool = {
   name: 'fairlight',
@@ -120,7 +120,7 @@ export const fairlightTool = {
       }
     }
     if (action === 'import_template') {
-      const p = z.object({ dbPath: z.string(), template: z.object({}).passthrough(), iConfirmProjectClosed: confirmClosed }).parse(args);
+      const p = z.object({ dbPath: z.string(), template: z.object({}).passthrough(), iConfirmProjectClosed: confirmClosed }).strict().parse(args);
       return withProjectDbWrite(p.dbPath, p, { ...FAIRLIGHT_GUARD, label: 'fairlight-import' },
         (db) => patcher.importTemplate(db, p.template));
     }
@@ -134,7 +134,7 @@ export const fairlightTool = {
       }
     }
     if (action === 'restore') {
-      const p = z.object({ dbPath: z.string(), backupPath: z.string(), timeline: z.string(), iConfirmProjectClosed: confirmClosed }).parse(args);
+      const p = z.object({ dbPath: z.string(), backupPath: z.string(), timeline: z.string(), iConfirmProjectClosed: confirmClosed }).strict().parse(args);
       const blob = backupInsideDbFolder(p.dbPath, p.backupPath);
       return withProjectDbWrite(p.dbPath, p, { ...FAIRLIGHT_GUARD, label: 'fairlight-restore' },
         (db) => patcher.restoreFieldsBlob(db, blob, p.timeline));

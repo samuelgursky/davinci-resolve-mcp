@@ -37,7 +37,7 @@ from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple
 
 from src.utils import analysis_runs, brain_edits, log_paths, media_pool_changes, timeline_versioning
 from src.utils.api_truth import API_TRUTH, traps_for, trap_notice
-from src.utils.bool_params import coerce_bool, explicit_bool_param
+from src.utils.bool_params import coerce_bool, explicit_bool_param, recognised_bool
 from src.utils.execution_lifecycle import (
     RiskAssessment,
     RiskClassificationHook,
@@ -632,7 +632,6 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("media_analysis", "mix_plan"),
     ("media_analysis", "plan"),
     ("media_analysis", "publish_clip_metadata"),
-    ("media_analysis", "start_batch_job"),
     ("media_pool", "clear_clip_marks"),
     ("timeline_markers", "add"),
     ("timeline_item_color", "apply_trace_plan"),
@@ -689,6 +688,7 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("media_pool", "normalize_metadata"),
     ("media_pool", "organize_clips"),
     ("render", "prepare_render_job"),
+    ("render", "prepare_delivery_job"),
     ("render", "render_job_lifecycle_probe"),
     # setup's writers all honour dry_run and report what would change.
     ("setup", "set"),
@@ -700,6 +700,41 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
 })
 
 
+_DRY_RUN_SPELLINGS = ("dry_run", "dryRun")
+
+
+def normalise_dry_run(
+    params: Optional[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Return (params with at most one boolean `dry_run` key, None) or (None, reason).
+
+    Handlers read `dry_run`; callers also send `dryRun`. Folding the spellings
+    here, before any guard looks at the call, means the guards and the handler
+    read the same answer. A null value counts as absent. Spellings that
+    disagree, or a value that is not clearly true or false, are refused: there
+    is no safe guess between a preview and a real run.
+    """
+    if not isinstance(params, dict) or not any(k in params for k in _DRY_RUN_SPELLINGS):
+        return params, None
+    values: Dict[str, bool] = {}
+    for key in _DRY_RUN_SPELLINGS:
+        raw = params.get(key)
+        if raw is None:
+            continue
+        value = recognised_bool(raw)
+        if value is None:
+            return None, f"{key}={raw!r} is not true or false"
+        values[key] = value
+    if len(set(values.values())) > 1:
+        return None, "dry_run and dryRun disagree; send one of them"
+    if "dryRun" not in params and isinstance(params.get("dry_run"), bool):
+        return params, None  # already canonical
+    out = {k: v for k, v in params.items() if k not in _DRY_RUN_SPELLINGS}
+    if values:
+        out["dry_run"] = next(iter(values.values()))
+    return out, None
+
+
 def _explicit_dry_run_requested(params: Optional[Dict[str, Any]]) -> bool:
     return explicit_bool_param(params, "dry_run", "dryRun") is True
 
@@ -707,17 +742,44 @@ def _explicit_dry_run_requested(params: Optional[Dict[str, Any]]) -> bool:
 def lacks_native_dry_run(
     tool_name: str, action: str, params: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """True when the caller asked for a dry run this destructive action cannot honour.
+    """True when the caller asked for a dry run this action cannot honour.
 
-    Keyed on the destructive registry rather than `is_destructive()` so the
+    Every action outside NATIVE_DRY_RUN_ACTIONS counts, registered or not: an
+    unregistered action that writes (a lifecycle probe installing a plugin, a
+    checked export) ignores the flag just as surely, and a read has nothing
+    to preview. Keyed on the registries rather than `is_destructive()` so the
     no-archive filters (a Notes edit, say) cannot let a dry-run request slip
-    through to a handler that would execute it for real.
+    through. An action the tool does not have is left to its own error.
     """
+    if not _explicit_dry_run_requested(params) or (tool_name, action) in NATIVE_DRY_RUN_ACTIONS:
+        return False
     return (
-        _explicit_dry_run_requested(params)
-        and action in DESTRUCTIVE_ACTIONS_BY_TOOL.get(tool_name, frozenset())
-        and (tool_name, action) not in NATIVE_DRY_RUN_ACTIONS
+        action in DESTRUCTIVE_ACTIONS_BY_TOOL.get(tool_name, frozenset())
+        or _is_known_action(tool_name, action)
     )
+
+
+def _dry_run_invalid_response(
+    *, operation_id: str, tool_name: str, action: str, reason: str,
+) -> Dict[str, Any]:
+    return {
+        "success": False,
+        "status": "dry_run_invalid",
+        "simulated": False,
+        "executed": False,
+        "operation_id": operation_id,
+        "error": {
+            "message": (
+                f"'{tool_name}.{action}' was not run: {reason}. It is unclear whether "
+                "this call is a preview or a real run. Nothing was simulated and nothing "
+                "was executed."
+            ),
+            "code": "DRY_RUN_INVALID",
+            "category": "invalid_params",
+            "retryable": False,
+            "remediation": "Send dry_run once, as true or false.",
+        },
+    }
 
 
 def _dry_run_unavailable_response(
@@ -2166,6 +2228,27 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
 
         @functools.wraps(fn)
         def wrapper(action: str, params: Optional[Dict[str, Any]] = None, *args, **kwargs) -> Any:
+            # One spelling of dry_run from here on, so every guard below and the
+            # handler itself read the same answer.
+            raw_params = params
+            params, dry_run_error = normalise_dry_run(params)
+            if dry_run_error:
+                operation_id = f"op_{uuid.uuid4().hex[:12]}"
+                assessment = assess_action_risk(tool_name, action, {})
+                _audit_security_event(
+                    operation_id=operation_id,
+                    tool_name=tool_name,
+                    action=action,
+                    risk_level=assessment.level.value,
+                    status="blocked",
+                    params=raw_params,
+                    reason="dry_run_invalid",
+                    recognised=assessment.recognised,
+                )
+                return _dry_run_invalid_response(
+                    operation_id=operation_id, tool_name=tool_name, action=action,
+                    reason=dry_run_error,
+                )
             # Trap push. `_inner` has a dozen return paths (dry-run refusal,
             # safe-mode block, pending-confirm, strict/no-context, normal); one
             # outer attach point covers all of them and cannot drift as those
