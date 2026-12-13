@@ -2901,6 +2901,19 @@ Resolve API returned `False`. This usually means a precondition was not met
 
 ## Known Gotchas
 
+### Media paths must be files on this machine
+
+Every action that decodes media (analysis, sync detection, sound density,
+pre-balance and reference match, beat cuts, mixing, and the advanced server's
+audio, deliverable, media and conform actions) opens only an existing regular
+file. A URL, an ffmpeg protocol (`concat:`, `data:`, `pipe:`), a device, a
+frame pattern such as `shot_%04d.dpx`, and a playlist or manifest (`.m3u8`,
+ffconcat, DASH, IMF CPL, SDP, AviSynth) are refused; pass the media file itself.
+Links to files work. For a file whose name starts with `-`, pass the absolute
+path. Codes: `MEDIA_INPUT_REFUSED` (not a local path), `MEDIA_FILE_UNUSABLE`
+(missing, not a regular file, or points at other files),
+`OPTION_LIKE_PATH_REFUSED`.
+
 ### `copy_grades` refuses until you acknowledge it
 
 `TimelineItem.CopyGrades` **replaces** the target's grade — it does not merge —

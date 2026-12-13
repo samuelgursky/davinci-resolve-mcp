@@ -20,7 +20,8 @@
  *  2. `assertNotOption(value)` refuses a caller path that a child would parse
  *     as an option. A file named `-report` handed to ffprobe positionally is an
  *     option, not a file. Apply it wherever a caller path lands in a positional
- *     slot of an argv.
+ *     slot of an argv. Media paths go through vendor/local-media.js instead,
+ *     which makes the same check and also requires a local file.
  */
 
 /** Option names that select which executable a helper spawns. */

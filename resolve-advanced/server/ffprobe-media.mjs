@@ -5,7 +5,9 @@
  */
 import { spawnSync } from 'node:child_process';
 import { requireFfmpeg } from './capabilities.mjs';
-import { assertNotOption } from './spawn-guard.mjs';
+import { createRequire } from 'node:module';
+
+const { ffprobeInput, MEDIA_FILE_UNUSABLE } = createRequire(import.meta.url)('../vendor/local-media.js');
 
 /** Parse an "a/b" rational string → number (0 on divide-by-zero). */
 export function ratio(s) {
@@ -16,15 +18,22 @@ export function ratio(s) {
 }
 
 /**
- * Probe a media file. Returns null on failure (skip-not-fake at the caller).
+ * Probe a media file. Returns null on failure (skip-not-fake at the caller);
+ * throws when `file` is not a file path at all (a URL, a protocol, an option).
  * @param {string} file
  * @param {{ffprobe?:string}} [opts]
  */
 export function probeMedia(file, opts = {}) {
+  let input = null;
+  try {
+    input = ffprobeInput(file, 'file');
+  } catch (e) {
+    if (e.code !== MEDIA_FILE_UNUSABLE) throw e;
+  }
   requireFfmpeg();
-  assertNotOption(file, 'file'); // ffprobe reads its input positionally
+  if (!input) return null;
   const ffprobe = opts.ffprobe || 'ffprobe';
-  const r = spawnSync(ffprobe, ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], {
+  const r = spawnSync(ffprobe, ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', ...input], {
     encoding: 'utf8',
     timeout: 30000,
     maxBuffer: 32 * 1024 * 1024,

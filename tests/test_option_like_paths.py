@@ -145,9 +145,9 @@ class SoundDensityDurationTests(unittest.TestCase):
 
         with mock.patch("shutil.which", return_value="/usr/bin/ffmpeg"), \
                 mock.patch("subprocess.run", side_effect=capture):
-            sound_density.measure_track_levels({"A1": OPTION}, duration_seconds=12)
+            sound_density.measure_track_levels({"A1": __file__}, duration_seconds=12)
         cmd = seen[0]
-        self.assertEqual(cmd[cmd.index("-i") + 1], OPTION)
+        self.assertEqual(cmd[cmd.index("-i") + 1], os.path.abspath(__file__))
         self.assertLess(cmd.index("-t"), cmd.index("-i"))
         self.assertEqual(cmd[cmd.index("-t") + 1], "12")
 

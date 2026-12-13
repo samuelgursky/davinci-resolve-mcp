@@ -23,6 +23,7 @@ import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from src.utils import strata, timeline_brain_db
+from src.utils.local_media import MediaInputRefused, local_media_input
 
 logger = logging.getLogger("resolve-mcp.strata-faces")
 
@@ -266,7 +267,11 @@ def extract_landmark_frames(
     """Sample the video at ~rate_hz and run FaceMesh per sampled frame."""
     if _cv2 is None or _mp is None:  # pragma: no cover
         raise RuntimeError("face strata require opencv-python + mediapipe")
-    cap = _cv2.VideoCapture(video_path)
+    try:
+        source = local_media_input(video_path)  # OpenCV opens URLs too
+    except MediaInputRefused as exc:
+        raise RuntimeError(str(exc)) from exc
+    cap = _cv2.VideoCapture(source)
     if not cap.isOpened():
         raise RuntimeError(f"could not open video: {video_path}")
     native_fps = cap.get(_cv2.CAP_PROP_FPS) or 24.0

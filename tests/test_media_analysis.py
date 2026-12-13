@@ -5526,7 +5526,7 @@ class ReadthroughSinglePassTests(unittest.TestCase):
             return 0, "", ""
 
         with unittest.mock.patch.object(_media_analysis_module, "_run_command", fake_run):
-            result = _media_analysis_module._readthrough_analysis("/media/a.mov")
+            result = _media_analysis_module._readthrough_analysis(__file__)
 
         whole_file = [(args, timeout) for args, timeout in calls if "-frames:v" not in args]
         self.assertEqual(len(whole_file), 1, calls)

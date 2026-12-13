@@ -55,6 +55,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
 from src.utils import ffmpeg_filter
+from src.utils.local_media import MediaInputRefused, ffmpeg_input
 from src.utils.media_analysis import _parse_silencedetect
 
 DEFAULT_THRESHOLD_DB = -30.0
@@ -253,9 +254,9 @@ def build_audio_filter_args(
     detection ran on the merge would place the gate against the wrong signal.
     """
     args = [
-        "ffmpeg", "-hide_banner", "-nostats",
+        "ffmpeg", "-nostdin", "-hide_banner", "-nostats",
         "-ss", str(start_sec),
-        "-i", media_path,
+        *ffmpeg_input(media_path, "media path"),
         "-t", str(duration),
         "-vn",
     ]
@@ -400,9 +401,14 @@ def calibrate_silence_gate(
             gate_db=DEFAULT_THRESHOLD_DB, basis="fallback_default", usable=False,
             reason="no audio streams",
         )
-    args = build_audio_filter_args(
-        media_path, start_sec, end_sec - start_sec, "astats", audio_streams=streams
-    )
+    try:
+        args = build_audio_filter_args(
+            media_path, start_sec, end_sec - start_sec, "astats", audio_streams=streams
+        )
+    except MediaInputRefused as exc:
+        return NoiseCalibration(
+            gate_db=DEFAULT_THRESHOLD_DB, basis="fallback_default", usable=False, reason=str(exc),
+        )
     code, _, stderr = _run_command(args)
     if code != 0 and streams > 1:
         # Same amerge fallback as detection: mismatched sample rates are refused.

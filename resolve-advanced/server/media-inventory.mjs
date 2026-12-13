@@ -84,9 +84,17 @@ export function mediaInventory(files, opts = {}) {
   const skipped = [];
   for (const f of files) {
     const p = typeof f === 'string' ? f : f.path;
-    const probe = probeMedia(p, opts);
+    let probe = null;
+    let reason = 'unreadable / not media';
+    try {
+      probe = probeMedia(p, opts);
+    } catch (e) {
+      // One path that is not a local file must not end the inventory.
+      if (e.code !== 'MEDIA_INPUT_REFUSED' && e.code !== 'OPTION_LIKE_PATH_REFUSED') throw e;
+      reason = e.message;
+    }
     if (!probe) {
-      skipped.push({ path: p, reason: 'unreadable / not media' });
+      skipped.push({ path: p, reason });
       continue;
     }
     const v = probe.video || {};

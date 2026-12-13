@@ -8,6 +8,8 @@
 
 const { spawnSync } = require('child_process');
 const fs = require('fs');
+const path = require('path');
+const { ffmpegInput, ffprobeInput } = require('../../local-media.js');
 
 /**
  * Consolidate a clip: trim [usedIn-handles, usedOut+handles] and transcode.
@@ -23,14 +25,14 @@ function consolidateClip(srcPath, opts) {
   const codecArgs = codec === 'prores'
     ? ['-c:v', 'prores_ks', '-profile:v', '0']
     : ['-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p'];
-  const r = spawnSync(ffmpegPath, ['-v', 'error', '-ss', ss, '-i', srcPath, '-t', dur, ...codecArgs, '-an', '-y', outPath], { encoding: 'utf8', timeout: 600000 });
+  const r = spawnSync(ffmpegPath, ['-nostdin', '-v', 'error', '-ss', ss, ...ffmpegInput(srcPath, 'srcPath'), '-t', dur, ...codecArgs, '-an', '-y', path.resolve(outPath)], { encoding: 'utf8', timeout: 600000 });
   if (r.status !== 0) throw new Error(`consolidateClip: ffmpeg failed: ${(r.stderr || '').slice(-300)}`);
   return { path: outPath, inFrame, outFrame, frames: outFrame - inFrame, handles };
 }
 
 /** Probe the frame count of a media file. */
 function probeFrameCount(p, ffprobePath = 'ffprobe') {
-  const r = spawnSync(ffprobePath, ['-v', 'error', '-select_streams', 'v:0', '-count_frames', '-show_entries', 'stream=nb_read_frames', '-of', 'default=nokey=1:noprint_wrappers=1', p], { encoding: 'utf8', timeout: 120000 });
+  const r = spawnSync(ffprobePath, ['-v', 'error', '-select_streams', 'v:0', '-count_frames', '-show_entries', 'stream=nb_read_frames', '-of', 'default=nokey=1:noprint_wrappers=1', ...ffprobeInput(p)], { encoding: 'utf8', timeout: 120000 });
   return r.status === 0 ? parseInt((r.stdout || '').trim(), 10) : null;
 }
 
@@ -48,7 +50,7 @@ function copyFull(srcPath, outPath) {
 function extractFrame(srcPath, frame, outPath, opts = {}) {
   const { frameRate = 24, ffmpegPath = 'ffmpeg' } = opts;
   const ss = (Math.max(0, frame) / frameRate).toFixed(6);
-  const r = spawnSync(ffmpegPath, ['-v', 'error', '-ss', ss, '-i', srcPath, '-frames:v', '1', '-y', outPath], { encoding: 'utf8', timeout: 600000 });
+  const r = spawnSync(ffmpegPath, ['-nostdin', '-v', 'error', '-ss', ss, ...ffmpegInput(srcPath, 'srcPath'), '-frames:v', '1', '-y', path.resolve(outPath)], { encoding: 'utf8', timeout: 600000 });
   if (r.status !== 0) throw new Error(`extractFrame: ffmpeg failed: ${(r.stderr || '').slice(-300)}`);
   return outPath;
 }

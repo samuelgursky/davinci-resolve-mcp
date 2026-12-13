@@ -79,8 +79,14 @@ def detect_beats(media_path: str, *, sample_rate: int = 22050) -> Dict[str, Any]
         }
     import librosa
 
+    from src.utils.local_media import MediaInputRefused, local_media_input
+
     try:
-        y, sr = librosa.load(media_path, sr=sample_rate, mono=True)
+        source = local_media_input(media_path, "media path")
+    except MediaInputRefused as exc:
+        return {"success": False, "error": str(exc), "code": exc.code}
+    try:
+        y, sr = librosa.load(source, sr=sample_rate, mono=True)
     except Exception as exc:
         return {"success": False, "error": f"could not read audio from {media_path}: {exc}"}
     if y is None or len(y) == 0:

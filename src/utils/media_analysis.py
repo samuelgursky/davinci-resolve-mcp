@@ -34,7 +34,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from src.utils import analysis_caps as _analysis_caps
 from src.utils import transcription_names as _transcription_names
-from src.utils.proc import OPTION_LIKE_PATH_REFUSED, option_like_path_error
+from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input, local_media_input
 
 # A caller's transcription.model or .language was not on the allowed lists.
 TRANSCRIPTION_OPTION_REFUSED = "TRANSCRIPTION_OPTION_REFUSED"
@@ -2864,9 +2864,10 @@ def _parse_float(value: Any) -> Optional[float]:
 
 
 def _ffprobe(path: str) -> Dict[str, Any]:
-    refused = option_like_path_error(path)
-    if refused:
-        return {"success": False, "code": OPTION_LIKE_PATH_REFUSED, "error": refused}
+    try:
+        source = ffprobe_input(path)
+    except MediaInputRefused as exc:
+        return {"success": False, "code": exc.code, "error": str(exc)}
     code, stdout, stderr = _run_command([
         "ffprobe",
         "-v",
@@ -2876,7 +2877,7 @@ def _ffprobe(path: str) -> Dict[str, Any]:
         "-show_format",
         "-show_streams",
         "-show_chapters",
-        path,
+        *source,
     ])
     if code != 0:
         return {"success": False, "error": stderr.strip() or "ffprobe failed"}
@@ -2971,7 +2972,10 @@ def _ffmpeg_stderr_filter(
     frames: Optional[int] = None,
     timeout: int = COMMAND_TIMEOUT_SECONDS,
 ) -> Tuple[int, str]:
-    args = ["ffmpeg", "-hide_banner", "-nostats", "-i", path]
+    try:
+        args = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", *ffmpeg_input(path)]
+    except MediaInputRefused as exc:
+        return 1, str(exc)
     if video_filter:
         args.extend(["-vf", video_filter])
     if audio_filter:
@@ -3683,15 +3687,19 @@ def _sample_times(
 
 
 def _raw_frame(path: str, time_seconds: float, width: int = 96, height: int = 54) -> Optional[bytes]:
+    try:
+        source = ffmpeg_input(path)
+    except MediaInputRefused:
+        return None
     args = [
         "ffmpeg",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
         "-ss",
         f"{time_seconds:.3f}",
-        "-i",
-        path,
+        *source,
         "-frames:v",
         "1",
         "-vf",
@@ -3741,16 +3749,20 @@ def _frame_delta(raw_a: Optional[bytes], raw_b: Optional[bytes]) -> Optional[flo
 
 
 def _export_analysis_frame(path: str, time_seconds: float, output_path: str) -> bool:
+    try:
+        source = ffmpeg_input(path)
+    except MediaInputRefused:
+        return False
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     code, _, _ = _run_command([
         "ffmpeg",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
         "-ss",
         f"{time_seconds:.3f}",
-        "-i",
-        path,
+        *source,
         "-frames:v",
         "1",
         "-q:v",
@@ -4461,11 +4473,11 @@ def _transcribe_with_whisper_cli(path: str, artifacts: Dict[str, Any], transcrip
     whisper = shutil.which("whisper")
     if not whisper:
         return {"success": False, "status": "skipped", "backend": "whisper_cli", "reason": "whisper CLI not found"}
-    refused = option_like_path_error(path)
-    if refused:
-        # The path is whisper's bare first operand, so argparse would read it
-        # as an option (#350).
-        return {"success": False, "backend": "whisper_cli", "code": OPTION_LIKE_PATH_REFUSED, "error": refused}
+    try:
+        # Whisper's bare first operand, which it hands on to its own ffmpeg.
+        source = local_media_input(path)
+    except MediaInputRefused as exc:
+        return {"success": False, "backend": "whisper_cli", "code": exc.code, "error": str(exc)}
     work_dir = os.path.join(os.path.dirname(artifacts.get("transcript_json") or artifacts["analysis_json"]), "transcript-work")
     os.makedirs(work_dir, exist_ok=True)
     # Default to capturing per-word timestamps so editor / word-snap features
@@ -4473,7 +4485,7 @@ def _transcribe_with_whisper_cli(path: str, artifacts: Dict[str, Any], transcrip
     want_words = _coerce_bool(transcription.get("word_timestamps", True), default=True)
     cmd = [
         whisper,
-        path,
+        source,
         "--model",
         str(transcription.get("model") or "base"),
         "--output_format",
@@ -4523,12 +4535,16 @@ def _transcribe_with_mlx_whisper(path: str, artifacts: Dict[str, Any], transcrip
         import mlx_whisper  # type: ignore[import-not-found]
     except ImportError:
         return {"success": False, "status": "skipped", "backend": "mlx_whisper", "reason": "mlx_whisper module not found"}
+    try:
+        source = local_media_input(path)
+    except MediaInputRefused as exc:
+        return {"success": False, "backend": "mlx_whisper", "code": exc.code, "error": str(exc)}
     model = transcription.get("model") or _transcription_names.MLX_WHISPER_DEFAULT_MODEL
     kwargs = {}
     if transcription.get("language"):
         kwargs["language"] = transcription["language"]
     raw = mlx_whisper.transcribe(
-        path,
+        source,
         path_or_hf_repo=model,
         word_timestamps=_coerce_bool(transcription.get("word_timestamps", True), default=True),
         verbose=False,

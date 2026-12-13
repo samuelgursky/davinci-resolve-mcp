@@ -273,6 +273,10 @@ logs a one-line "needs setup" summary to stderr at startup.
 > host needs `postgres.password` in the call; without one it is refused (`PG_PASSWORD_HOST_MISMATCH`).
 > For a library on another machine, set `PGHOST` next to `PGPASSWORD`, spelled the way calls name the host.
 
+> **Media inputs are local files.** ffmpeg and ffprobe open only an existing regular file: a URL or an
+> ffmpeg protocol is refused (`MEDIA_INPUT_REFUSED`), and so is a missing file, a device, or a playlist
+> that points at other files (`MEDIA_FILE_UNUSABLE`). Names with spaces or colons work.
+
 > **Pinning the AAF interpreter.** `aaf_probe.py` runs under `AAF_PROBE_PYTHON`, falling back to
 > `PYTHON` and then plain `python3` on PATH. `install.py` sets that pin **only inside the `mcpServers`
 > JSON entry it writes**, so a host that spawns this advanced server some other way must pin it itself —

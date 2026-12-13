@@ -28,6 +28,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils import analysis_store, timeline_brain_db
+from src.utils.local_media import MediaInputRefused, ffmpeg_input
 
 DEEP_SHOT_SCHEMA_REFERENCE = "davinci_resolve_mcp.shot_deep_analysis.v1"
 DEEP_SOURCE = "vision_deep_v1"
@@ -169,9 +170,13 @@ def _frames_for_shot(shot: Dict[str, Any], frames: List[Dict[str, Any]]) -> List
 def _extract_frame(source: str, time_seconds: float, out_path: str) -> Optional[str]:
     """Extract one frame with ffmpeg (read-only on source). None on failure."""
     ma = _ma()
+    try:
+        media = ffmpeg_input(source)
+    except MediaInputRefused:
+        return None
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     code, _out, _err = ma._run_command([
-        "ffmpeg", "-y", "-ss", f"{max(0.0, time_seconds):.3f}", "-i", source,
+        "ffmpeg", "-nostdin", "-y", "-ss", f"{max(0.0, time_seconds):.3f}", *media,
         "-frames:v", "1", "-q:v", "3", out_path,
     ])
     if code != 0 or not os.path.isfile(out_path):

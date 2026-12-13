@@ -57,6 +57,7 @@ import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import delivery_targets, loudness_parse
+from .local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
 from .proc import option_like_path_error
 
 try:
@@ -122,13 +123,21 @@ def _run(args: Sequence[str], *, stdin_bytes: Optional[bytes] = None) -> Tuple[i
     return process.returncode, process.stdout, process.stderr.decode("utf-8", "replace")
 
 
+def _stem(build: Any, path: str) -> List[str]:
+    """Input arguments for one stem, refused in this module's own error type."""
+    try:
+        return build(path, "stem path")
+    except MediaInputRefused as exc:
+        raise MixPlanError(str(exc)) from exc
+
+
 def measure(path: str) -> Dict[str, Any]:
     """Integrated LUFS, loudness range, and true peak for one file."""
     _require()
     if not os.path.isfile(path):
         raise MixPlanError(f"file not found: {path}")
     code, _, stderr = _run(
-        ["ffmpeg", "-v", "info", "-nostats", "-i", path,
+        ["ffmpeg", "-nostdin", "-v", "info", "-nostats", *_stem(ffmpeg_input, path),
          "-filter_complex", "ebur128=peak=true", "-f", "null", "-"]
     )
     parsed = parse_loudness(stderr)
@@ -143,7 +152,7 @@ def measure(path: str) -> Dict[str, Any]:
 def _speech_regions(path: str, duration: float) -> List[Dict[str, float]]:
     """Regions where the dialogue stem is NOT silent — the complement of silencedetect."""
     _, _, stderr = _run(
-        ["ffmpeg", "-v", "info", "-nostats", "-i", path, "-af",
+        ["ffmpeg", "-nostdin", "-v", "info", "-nostats", *_stem(ffmpeg_input, path), "-af",
          f"silencedetect=noise={SILENCE_NOISE_DB}dB:d={SILENCE_MIN_S}", "-f", "null", "-"]
     )
     starts = [float(value) for value in re.findall(r"silence_start:\s*(-?[0-9.]+)", stderr)]
@@ -180,12 +189,9 @@ def probe_duration(path: str) -> float:
     """Duration in seconds via ffprobe, or 0.0 when it cannot be read."""
     if not shutil.which("ffprobe"):
         raise MixPlanError("ffprobe is required to read stem durations")
-    refused = option_like_path_error(path, "stem path")
-    if refused:
-        raise MixPlanError(refused)
     code, stdout, _ = _run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=nw=1:nk=1", path]
+         "-of", "default=nw=1:nk=1", *_stem(ffprobe_input, path)]
     )
     try:
         return float(stdout.decode("utf-8", "replace").strip())
@@ -325,7 +331,7 @@ def plan(
 def _decode(path: str) -> "Any":
     """Decode to float32 interleaved stereo at SAMPLE_RATE. Shape (n, CHANNELS)."""
     code, raw, stderr = _run(
-        ["ffmpeg", "-v", "error", "-i", path, "-map", "0:a:0",
+        ["ffmpeg", "-nostdin", "-v", "error", *_stem(ffmpeg_input, path), "-map", "0:a:0",
          "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE),
          "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"]
     )

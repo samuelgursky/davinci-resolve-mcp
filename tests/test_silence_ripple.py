@@ -32,7 +32,7 @@ class SilenceRippleLogicTests(unittest.TestCase):
 
     def test_build_args_single_stream_uses_af(self) -> None:
         args = silence_ripple.build_silencedetect_args(
-            "/media/a.mov", 2.0, 10.0,
+            __file__, 2.0, 10.0,
             threshold_db=-30.0, min_duration_sec=0.4, audio_streams=1,
         )
         self.assertIn("-af", args)
@@ -44,7 +44,7 @@ class SilenceRippleLogicTests(unittest.TestCase):
         """Production MXF: one mono stream per channel — a dead scratch channel
         must not read as all-silence, so every stream is merged first."""
         args = silence_ripple.build_silencedetect_args(
-            "/media/a.mxf", 0.0, 20.0,
+            __file__, 0.0, 20.0,
             threshold_db=-30.0, min_duration_sec=0.4, audio_streams=5,
         )
         idx = args.index("-filter_complex")
@@ -64,10 +64,10 @@ class CalibrationArgsTests(unittest.TestCase):
         # A gate measured on stream 0 while detection runs on the merge would be
         # calibrated against the wrong signal — the MXF regression this guards.
         cal = silence_ripple.build_audio_filter_args(
-            "/media/a.mxf", 0.0, 20.0, "astats", audio_streams=5
+            __file__, 0.0, 20.0, "astats", audio_streams=5
         )
         det = silence_ripple.build_silencedetect_args(
-            "/media/a.mxf", 0.0, 20.0,
+            __file__, 0.0, 20.0,
             threshold_db=-30.0, min_duration_sec=0.4, audio_streams=5,
         )
         cal_graph = cal[cal.index("-filter_complex") + 1]
@@ -77,7 +77,7 @@ class CalibrationArgsTests(unittest.TestCase):
         self.assertTrue(det_graph.startswith(merge), det_graph)
 
     def test_astats_pass_skips_video_decode(self) -> None:
-        args = silence_ripple.build_audio_filter_args("/media/a.mxf", 0.0, 20.0, "astats", audio_streams=1)
+        args = silence_ripple.build_audio_filter_args(__file__, 0.0, 20.0, "astats", audio_streams=1)
         self.assertIn("-vn", args)
 
 

@@ -80,7 +80,7 @@ class ImageQcLutPathTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 1, b"", b"")
 
         with mock.patch.object(image_qc.subprocess, "run", side_effect=fake_run):
-            image_qc._decode_frame("/media/src.png", 0.0, lut_path=lut_path)
+            image_qc._decode_frame(__file__, 0.0, lut_path=lut_path)
         return seen["vf"]
 
     def test_a_lut_path_cannot_add_a_filter(self):
@@ -111,10 +111,10 @@ class SilenceDetectArgsTests(unittest.TestCase):
                    {"threshold_db": math.nan}, {"min_duration_sec": -1.0}):
             args = {"threshold_db": -40.0, "min_duration_sec": 0.3, **kw}
             with self.assertRaises(ValueError, msg=repr(kw)):
-                silence_ripple.build_silencedetect_args("/m.wav", 0.0, 5.0, audio_streams=1, **args)
+                silence_ripple.build_silencedetect_args(__file__, 0.0, 5.0, audio_streams=1, **args)
 
     def test_control_normal_values_build_the_same_filter_as_before(self):
-        args = silence_ripple.build_silencedetect_args("/m.wav", 0.0, 5.0, threshold_db=-40.0,
+        args = silence_ripple.build_silencedetect_args(__file__, 0.0, 5.0, threshold_db=-40.0,
                                                        min_duration_sec=0.3, audio_streams=1)
         self.assertEqual(args[args.index("-af") + 1], "silencedetect=noise=-40.0dB:d=0.3")
 

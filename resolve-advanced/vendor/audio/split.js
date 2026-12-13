@@ -16,6 +16,7 @@ const path = require('path');
 const os = require('os');
 
 const ff = require('../ffmpeg-filter.js');
+const { localMediaInput, ffmpegInput, ffprobeInput } = require('../local-media.js');
 
 const execFileAsync = promisify(execFile);
 
@@ -41,8 +42,8 @@ try {
 async function getDuration(inputPath) {
   const { stdout } = await execFileAsync(ffprobePath, [
     '-v', 'quiet', '-show_entries', 'format=duration',
-    '-of', 'csv=p=0', inputPath,
-  ]);
+    '-of', 'csv=p=0', ...ffprobeInput(inputPath, 'input'),
+  ], { timeout: 30000 });
   return parseFloat(stdout.trim());
 }
 
@@ -67,7 +68,7 @@ async function detectSilencePoints(inputPath, options = {}) {
   });
 
   const { stderr } = await execFileAsync(ffmpegPath, [
-    '-i', inputPath,
+    '-nostdin', ...ffmpegInput(inputPath, 'input'),
     '-af', ff.filter('silencedetect', { noise: ff.text(`${threshold}dB`), d: minDuration }),
     '-f', 'null', '-',
   ], { maxBuffer: 50 * 1024 * 1024, timeout: 120000 });
@@ -114,6 +115,7 @@ async function split(inputPath, outputDir, options = {}) {
     onProgress = () => {},
   } = options;
 
+  localMediaInput(inputPath, 'input'); // before the output folder is made
   await fs.mkdir(outputDir, { recursive: true });
 
   const baseName = options.prefix || path.basename(inputPath, path.extname(inputPath));
@@ -163,7 +165,7 @@ async function split(inputPath, outputDir, options = {}) {
     const segPath = path.join(outputDir, `${baseName}_${String(i + 1).padStart(3, '0')}${ext}`);
 
     await execFileAsync(ffmpegPath, [
-      '-y', '-i', inputPath,
+      '-nostdin', '-y', ...ffmpegInput(inputPath, 'input'),
       '-ss', String(start),
       '-t', String(duration),
       '-c:a', codec,

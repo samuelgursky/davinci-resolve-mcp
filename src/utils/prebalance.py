@@ -190,6 +190,8 @@ def measure_frame_levels(media_path: str, at_seconds: float = 0.0) -> Dict[str, 
     import shutil
     import subprocess
 
+    from src.utils.local_media import MediaInputRefused, ffmpeg_input
+
     if not shutil.which("ffmpeg"):
         return {"success": False, "error": "ffmpeg not found on PATH — cannot measure levels"}
     try:
@@ -202,9 +204,13 @@ def measure_frame_levels(media_path: str, at_seconds: float = 0.0) -> Dict[str, 
         }
 
     width = height = 128  # enough for percentiles, cheap to decode
+    try:
+        source = ffmpeg_input(media_path, "media path")
+    except MediaInputRefused as exc:
+        return {"success": False, "error": str(exc), "code": exc.code}
     cmd = [
-        "ffmpeg", "-v", "error", "-ss", str(max(0.0, float(at_seconds))),
-        "-i", media_path, "-frames:v", "1",
+        "ffmpeg", "-nostdin", "-v", "error", "-ss", str(max(0.0, float(at_seconds))),
+        *source, "-frames:v", "1",
         "-vf", f"scale={width}:{height}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
     try:

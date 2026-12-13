@@ -20,6 +20,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const metrics = require('../vendor/conform-qc/compare/metrics.js');
 const ff = require('../vendor/ffmpeg-filter.js');
+const { ffmpegInput, MEDIA_FILE_UNUSABLE } = require('../vendor/local-media.js');
 
 // Shared with the conform.qc schema, which checks the same ranges before anything runs.
 export const DIMENSION = Object.freeze({ min: 1, max: 32768, integer: true });
@@ -27,8 +28,8 @@ export const FPS = Object.freeze({ min: 1, max: 1000 });
 export const REF_OFFSET = Object.freeze({ min: -10_000_000, max: 10_000_000, integer: true });
 const MAX_SCALED = 4 * DIMENSION.max;
 
-function grab(src, sec, out, vf, ffmpegPath) {
-  const a = ['-v', 'error', '-y', '-ss', sec.toFixed(3), '-i', src, '-frames:v', '1'];
+function grab(src, label, sec, out, vf, ffmpegPath) {
+  const a = ['-nostdin', '-v', 'error', '-y', '-ss', sec.toFixed(3), ...ffmpegInput(src, label), '-frames:v', '1'];
   if (vf) a.push('-vf', vf);
   a.push(out);
   return spawnSync(ffmpegPath || 'ffmpeg', a, { timeout: 60000 }).status === 0 && fs.existsSync(out);
@@ -60,7 +61,13 @@ export function makeSamplers(opts = {}) {
     if (recFrame == null) return null;
     const frame = recFrame + refOffset;
     const p = path.join(tmp, `ref-${n}.png`);
-    if (!grab(opts.referenceMovie, frame / fps, p, ff.filter('scale', [DW, DH]), opts.ffmpegPath)) return null;
+    try {
+      if (!grab(opts.referenceMovie, 'referenceMovie', frame / fps, p, ff.filter('scale', [DW, DH]), opts.ffmpegPath)) return null;
+    } catch (e) {
+      // A URL here would otherwise read as "no reference frame" on every cut.
+      if (e.code !== MEDIA_FILE_UNUSABLE) throw e;
+      return null;
+    }
     // classify()/referenceIsBlank() consume a raw Float64Array — unwrap the decode result.
     return (await decodeGrayNormalized(p, { width: DW, height: DH })).data;
   };
@@ -80,7 +87,11 @@ export function makeSamplers(opts = {}) {
       ff.filter('scale', [DW, DH]),
     ]);
     const p = path.join(tmp, `conf-${n++}.png`);
-    if (!grab(src, srcFrame / fps, p, vf, opts.ffmpegPath)) return null;
+    try {
+      if (!grab(src, 'source', srcFrame / fps, p, vf, opts.ffmpegPath)) return null;
+    } catch {
+      return null; // not a usable local file: this cut has no source picture
+    }
     // classify() consumes a raw Float64Array — unwrap the decode result.
     return (await decodeGrayNormalized(p, { width: DW, height: DH })).data;
   };

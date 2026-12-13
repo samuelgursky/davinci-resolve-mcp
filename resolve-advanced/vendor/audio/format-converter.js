@@ -14,6 +14,8 @@ const fs = require('fs').promises;
 const path = require('path');
 const os = require('os');
 
+const { ffmpegInput, ffprobeInput } = require('../local-media.js');
+
 const execFileAsync = promisify(execFile);
 
 // ── Conversion Presets ────────────────────────────────────────────────────
@@ -152,8 +154,8 @@ async function probeAudio(inputPath) {
     '-print_format', 'json',
     '-show_streams',
     '-show_format',
-    inputPath,
-  ]);
+    ...ffprobeInput(inputPath, 'input'),
+  ], { timeout: 30000 });
 
   const info = JSON.parse(stdout);
   const stream = info.streams?.find(s => s.codec_type === 'audio');
@@ -219,7 +221,7 @@ async function convert(inputPath, outputPath, options = {}) {
   onProgress(10);
 
   // Build FFmpeg args
-  const args = ['-y', '-i', inputPath];
+  const args = ['-nostdin', '-y', ...ffmpegInput(inputPath, 'input')];
 
   // Codec
   args.push('-acodec', codec);

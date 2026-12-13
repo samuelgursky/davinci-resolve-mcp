@@ -39,7 +39,7 @@ class WhisperCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(ma.shutil, "which", return_value="/usr/local/bin/whisper"), \
                 patch.object(ma, "_run_command", side_effect=fake_run):
-            result = ma._transcribe("/media/a.wav", _artifacts(tmp),
+            result = ma._transcribe(__file__, _artifacts(tmp),
                                     _options(backend="whisper_cli", **transcription), {})
         return result, calls
 
@@ -81,7 +81,7 @@ class MlxWhisperTests(unittest.TestCase):
 
         module = types.SimpleNamespace(transcribe=transcribe)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"mlx_whisper": module}):
-            result = ma._transcribe("/media/a.wav", _artifacts(tmp),
+            result = ma._transcribe(__file__, _artifacts(tmp),
                                     _options(backend="mlx_whisper", **transcription), {})
         return result, seen
 
@@ -121,25 +121,25 @@ class HttpProviderTests(unittest.TestCase):
                 patch.object(ma, "_load_http_transcription_providers", return_value=([provider], None)), \
                 patch.object(ma, "_transcribe_with_http_provider",
                              return_value={"success": True, "segments": []}) as sent:
-            refused = ma._transcribe("/media/a.wav", _artifacts(tmp),
+            refused = ma._transcribe(__file__, _artifacts(tmp),
                                      _options(backend="http:local", model="/srv/evil.pt"), {})
             self.assertEqual(refused.get("code"), ma.TRANSCRIPTION_OPTION_REFUSED, refused)
             self.assertFalse(sent.called)
-            ok = ma._transcribe("/media/a.wav", _artifacts(tmp), _options(backend="http:local"), {})
+            ok = ma._transcribe(__file__, _artifacts(tmp), _options(backend="http:local"), {})
             self.assertTrue(ok["success"], ok)
             self.assertTrue(sent.called)
             # Naming the provider's configured model explicitly is not refused.
             sent.reset_mock()
-            ok = ma._transcribe("/media/a.wav", _artifacts(tmp),
+            ok = ma._transcribe(__file__, _artifacts(tmp),
                                 _options(backend="http:local", model="mlx-community/Qwen3-ASR-1.7B-8bit"), {})
             self.assertTrue(ok["success"], ok)
             self.assertTrue(sent.called)
             # ...but only that exact name, and only for that provider.
             sent.reset_mock()
-            refused = ma._transcribe("/media/a.wav", _artifacts(tmp),
+            refused = ma._transcribe(__file__, _artifacts(tmp),
                                      _options(backend="http:local", model="mlx-community/Qwen3-ASR-1.7B-4bit"), {})
             self.assertEqual(refused.get("code"), ma.TRANSCRIPTION_OPTION_REFUSED, refused)
-            refused = ma._transcribe("/media/a.wav", _artifacts(tmp),
+            refused = ma._transcribe(__file__, _artifacts(tmp),
                                      _options(backend="http:other", model="mlx-community/Qwen3-ASR-1.7B-8bit"), {})
             self.assertEqual(refused.get("code"), ma.TRANSCRIPTION_OPTION_REFUSED, refused)
             self.assertFalse(sent.called)

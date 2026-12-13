@@ -16,6 +16,7 @@ from array import array
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
 from src.utils.multicam import exact_frame_rate, frames_to_timecode, timecode_to_frames
 
 
@@ -175,6 +176,10 @@ def _run_json(args: List[str], timeout: int) -> Tuple[int, Dict[str, Any], str]:
 
 
 def _probe_media(path: str, ffprobe_path: str, timeout: int) -> Dict[str, Any]:
+    try:
+        source = ffprobe_input(path, "media path")
+    except MediaInputRefused as exc:
+        return _err(str(exc), code=exc.code)
     code, raw, stderr = _run_json(
         [
             ffprobe_path,
@@ -184,7 +189,7 @@ def _probe_media(path: str, ffprobe_path: str, timeout: int) -> Dict[str, Any]:
             "json",
             "-show_format",
             "-show_streams",
-            path,
+            *source,
         ],
         timeout,
     )
@@ -371,6 +376,10 @@ def _decode_audio_window(
     sample_rate: int,
     timeout: int,
 ) -> Tuple[Optional[array], Optional[str]]:
+    try:
+        source = ffmpeg_input(path, "media path")
+    except MediaInputRefused as exc:
+        return None, str(exc)
     args = [
         ffmpeg_path,
         "-hide_banner",
@@ -381,8 +390,7 @@ def _decode_audio_window(
     if window["start"] > 0:
         args.extend(["-ss", f"{window['start']:.6f}"])
     args.extend([
-        "-i",
-        path,
+        *source,
         "-t",
         f"{window['duration']:.6f}",
         "-map",

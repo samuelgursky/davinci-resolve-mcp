@@ -54,7 +54,7 @@ except ImportError:  # pragma: no cover - exercised on minimal installs
 
 from src.utils import colorimetry as _cm
 from src.utils import ffmpeg_filter
-from src.utils.proc import option_like_path_error
+from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
 
 #: Every public entry point calls `_require()` before touching numpy, so the
 #: internals below treat `_np` as present. Declared machine-readably rather
@@ -162,10 +162,15 @@ def _decode_frame(
         filters.append(ffmpeg_filter.filter("lut3d", file=ffmpeg_filter.Text(lut_path)))
     filters.append("format=rgb24")
     chain = ",".join(filters)
+    try:
+        source = ffmpeg_input(path)
+    except MediaInputRefused as exc:
+        logger.debug("frame decode refused: %s", exc)
+        return None
     args = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
         "-ss", f"{max(0.0, float(time_seconds)):.3f}",
-        "-i", path,
+        *source,
         "-frames:v", "1",
         "-vf", chain,
         "-f", "rawvideo", "-",
@@ -185,13 +190,15 @@ def _decode_frame(
 def _probe_color_transfer(path: str) -> Optional[str]:
     if not shutil.which("ffprobe"):
         return None
-    if option_like_path_error(path):
-        # Not spawned: ffprobe would read it as an option (#350). The transfer
-        # is then unknown, the same answer as ffprobe being absent.
+    try:
+        source = ffprobe_input(path)
+    except MediaInputRefused:
+        # Not spawned. The transfer is then unknown, the same answer as
+        # ffprobe being absent.
         return None
     args = [
         "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=color_transfer", "-of", "default=nw=1:nk=1", path,
+        "-show_entries", "stream=color_transfer", "-of", "default=nw=1:nk=1", *source,
     ]
     try:
         proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",

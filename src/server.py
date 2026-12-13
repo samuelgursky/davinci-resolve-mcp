@@ -100,6 +100,7 @@ from src.utils.page_lock import (
     restoring_page as _restoring_page,
     page_lock as _page_lock,
 )
+from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
 from src.utils.proc import (
     OPTION_LIKE_PATH_REFUSED, launch_detached, option_like_path_error, process_identity, safe_run,
     terminate_recorded_process, windows_pid_alive,
@@ -2774,7 +2775,7 @@ def _still_luma_signature(data: bytes) -> Tuple[Optional[bytes], Optional[str]]:
         return None, "ffmpeg not found on PATH"
     try:
         proc = subprocess.run(
-            [ffmpeg, "-loglevel", "error", "-i", "pipe:0", "-vf", "scale=64:-2,format=gray",
+            [ffmpeg, "-loglevel", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0", "-vf", "scale=64:-2,format=gray",
              "-frames:v", "1", "-f", "rawvideo", "pipe:1"],
             input=data, capture_output=True, timeout=60,
         )
@@ -11292,6 +11293,10 @@ def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
         src = None
     if not src or not os.path.isfile(src):
         return _err("Clip has no readable source file (File Path)")
+    try:
+        source_args = ffmpeg_input(src, "source file")
+    except MediaInputRefused as exc:
+        return _err(str(exc), code=exc.code, category="invalid_input", retryable=False)
     timestamps = p.get("timestamps")
     if not isinstance(timestamps, list) or not timestamps:
         return _err("extract_frames requires 'timestamps' (a non-empty list of seconds)")
@@ -11324,7 +11329,7 @@ def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
         out_path = os.path.join(out_dir, f"frame_{i:04d}.jpg")
         try:
             safe_run(
-                ["ffmpeg", "-y", "-ss", str(float(ts)), "-i", src,
+                ["ffmpeg", "-nostdin", "-y", "-ss", str(float(ts)), *source_args,
                  "-frames:v", "1", "-q:v", "2", out_path],
                 capture_output=True, timeout=60,
             )
@@ -16378,14 +16383,15 @@ def _ffprobe_media_summary(path: str) -> Optional[Dict[str, Any]]:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return None
-    refused = option_like_path_error(path)
-    if refused:
-        return {"error": refused, "code": OPTION_LIKE_PATH_REFUSED}
+    try:
+        source_args = ffprobe_input(path)
+    except MediaInputRefused as exc:
+        return {"error": str(exc), "code": exc.code}
     try:
         proc = subprocess.run(
             [ffprobe, "-v", "error", "-show_entries",
              "format=duration,size:stream=codec_type,codec_name",
-             "-of", "json", path],
+             "-of", "json", *source_args],
             capture_output=True, encoding="utf-8", errors="replace",
             timeout=20,
             stdin=subprocess.DEVNULL,
@@ -16421,9 +16427,10 @@ def _probe_media_file(path: str):
             "error": "ffprobe is not installed or not on PATH",
             "path": path,
         }
-    refused = option_like_path_error(path)
-    if refused:
-        return {"success": False, "code": OPTION_LIKE_PATH_REFUSED, "error": refused, "path": path}
+    try:
+        source_args = ffprobe_input(path)
+    except MediaInputRefused as exc:
+        return {"success": False, "code": exc.code, "error": str(exc), "path": path}
     try:
         proc = subprocess.run(
             [
@@ -16433,7 +16440,7 @@ def _probe_media_file(path: str):
                 "-show_streams",
                 "-of",
                 "json",
-                path,
+                *source_args,
             ],
             capture_output=True,
             encoding="utf-8",
@@ -17613,11 +17620,15 @@ def _ffmpeg_scale_to_bytes(src_path: str, max_width: Optional[int], out_format: 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return None, "ffmpeg not found on PATH"
+    try:
+        source_args = ffmpeg_input(src_path, "still")
+    except MediaInputRefused as exc:
+        return None, str(exc)
     suffix = ".jpg" if out_format in ("jpg", "jpeg") else ".png"
     fd, tmp_out = tempfile.mkstemp(suffix=suffix)
     os.close(fd)
     try:
-        args = [ffmpeg, "-y", "-loglevel", "error", "-i", src_path]
+        args = [ffmpeg, "-nostdin", "-y", "-loglevel", "error", *source_args]
         if max_width:
             # -2 keeps the height even (required by some encoders) and preserves AR.
             args += ["-vf", f"scale='min({int(max_width)},iw)':-2:flags=lanczos"]
@@ -28739,7 +28750,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     - setup_sheet(timeline_name?, track_index?) — one representative frame per
       camera setup, ordered by first appearance.
     - sound_density_audit(track_media, stream_limit?, duration_seconds?) — the
-      two-and-a-half rule over a set of audio stems. Read-only.
+      two-and-a-half rule over a set of audio stems (local files). Read-only.
     - first_impression(op, log_id?, timeline_name?, viewer?, time_seconds?,
       text?, first_log_id?, later_log_id?) — first-viewing logs. Opening a log
       fails rather than overwrite an existing one.
@@ -28750,7 +28761,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       levels per item and proposes a neutral pre-balance. Dry run.
     - plan_reference_match(reference_media, timeline_name?,
       reference_at_seconds?, max_items?, track_index?) — matches timeline clips
-      to a graded reference still. Dry run.
+      to a graded reference still (a local file). Dry run.
     - plan_beat_cuts(timeline_fps, clip_ref | media_path, mode?, beats_per_bar?,
       bars_per_phrase?, beat_offset?, min_shot_seconds?) — cut points from the
       music's pulse, for footage with no speech. Dry run.

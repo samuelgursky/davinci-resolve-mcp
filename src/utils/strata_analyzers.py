@@ -24,6 +24,7 @@ import subprocess
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from src.utils import strata, timeline_brain_db
+from src.utils.local_media import MediaInputRefused, ffmpeg_input
 from src.utils.proc import safe_run
 
 logger = logging.getLogger("resolve-mcp.strata-analyzers")
@@ -141,8 +142,8 @@ def decode_audio(path: str, sample_rate: int = AUDIO_SAMPLE_RATE, timeout: int =
     """Decode a media file's audio to mono float32 PCM via ffmpeg."""
     cmd = [
         shutil.which("ffmpeg") or "ffmpeg",
-        "-v", "error",
-        "-i", path,
+        "-nostdin", "-v", "error",
+        *ffmpeg_input(path),
         "-map", "0:a:0",
         "-ac", "1",
         "-ar", str(sample_rate),
@@ -178,7 +179,7 @@ def _audio_context(
     if samples is None:
         try:
             samples = decode_audio(clip["file_path"])
-        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        except (RuntimeError, MediaInputRefused, subprocess.TimeoutExpired) as exc:
             return None, None, {"success": False, "error": str(exc), "clip_uuid": clip["clip_uuid"]}
     if samples.size == 0:
         return None, None, {
@@ -569,10 +570,14 @@ def run_motion_energy(project_root: str, clip_ref: Any, timeout: int = 1800) -> 
     if err:
         return err
 
+    try:
+        source = ffmpeg_input(clip["file_path"])
+    except MediaInputRefused as exc:
+        return {"success": False, "error": str(exc), "code": exc.code, "clip_uuid": clip["clip_uuid"]}
     cmd = [
         shutil.which("ffmpeg") or "ffmpeg",
-        "-v", "error",
-        "-i", clip["file_path"],
+        "-nostdin", "-v", "error",
+        *source,
         "-map", "0:v:0",
         "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YDIF:file=-",
         "-f", "null", "-",

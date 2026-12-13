@@ -205,6 +205,8 @@ def measure_track_levels(
     import shutil
     import subprocess
 
+    from src.utils.local_media import MediaInputRefused, ffmpeg_input
+
     if not shutil.which("ffmpeg"):
         return {"success": False, "error": "ffmpeg not found on PATH — cannot measure levels"}
     try:
@@ -216,13 +218,13 @@ def measure_track_levels(
     per_stream: Dict[str, Any] = {}
     length = 0
     for name, path in media_paths.items():
-        cmd = ["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1",
-               "-ar", str(rate), "-f", "f32le", "-"]
-        if duration_seconds:
-            # Before "-i", so it limits the input read. Index 4 is the path:
-            # inserting there left "-i -t <dur> <path>", which made "-t" the
-            # input and the caller's path a bare output filename (#350).
-            cmd[3:3] = ["-t", str(duration_seconds)]
+        # Before "-i", so it limits the input read.
+        limit = ["-t", str(duration_seconds)] if duration_seconds else []
+        try:
+            cmd = ["ffmpeg", "-nostdin", "-v", "error", *limit, *ffmpeg_input(path, f"media path for {name}"),
+                   "-vn", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"]
+        except MediaInputRefused as exc:
+            return {"success": False, "error": str(exc), "code": exc.code}
         try:
             proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
         except (subprocess.SubprocessError, OSError) as exc:

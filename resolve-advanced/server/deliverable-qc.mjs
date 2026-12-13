@@ -22,6 +22,7 @@ import { probeMedia } from './ffprobe-media.mjs';
 import { requireFfmpeg, optionalDepMessage } from './capabilities.mjs';
 
 const require = createRequire(import.meta.url);
+const { ffmpegInput } = require('../vendor/local-media.js');
 
 // ── deliverable_qc ─────────────────────────────────────────────────────
 const eq = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
@@ -166,9 +167,10 @@ export function parseEbur128(stderr) {
  * @param {{integrated?:number, integratedTol?:number, truePeakMax?:number, lraMax?:number, ffmpeg?:string}} target
  */
 export function loudnessQc(file, target = {}) {
+  const input = ffmpegInput(file, 'file');
   requireFfmpeg();
   const ffmpeg = target.ffmpeg || 'ffmpeg';
-  const r = spawnSync(ffmpeg, ['-nostats', '-i', file, '-af', 'ebur128=peak=true', '-f', 'null', '-'], {
+  const r = spawnSync(ffmpeg, ['-nostdin', '-nostats', ...input, '-af', 'ebur128=peak=true', '-f', 'null', '-'], {
     encoding: 'utf8',
     timeout: 120000,
     maxBuffer: 32 * 1024 * 1024,

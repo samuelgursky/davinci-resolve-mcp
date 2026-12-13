@@ -34,6 +34,7 @@ import urllib.request
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src.utils import timeline_brain_db
+from src.utils.local_media import MediaInputRefused, ffmpeg_input
 
 OLLAMA_URL = os.environ.get("DAVINCI_RESOLVE_MCP_OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_TEXT_MODEL = os.environ.get("DAVINCI_RESOLVE_MCP_EMBED_MODEL", "nomic-embed-text")
@@ -358,11 +359,15 @@ def _extract_audio_window(file_path: str, start_seconds: float, duration_seconds
 
     import numpy as np
 
+    try:
+        source = ffmpeg_input(file_path)
+    except MediaInputRefused:
+        return None
     command = [
-        "ffmpeg", "-v", "error",
+        "ffmpeg", "-nostdin", "-v", "error",
         "-ss", f"{max(0.0, float(start_seconds)):.3f}",
         "-t", f"{max(0.1, float(duration_seconds)):.3f}",
-        "-i", file_path,
+        *source,
         "-vn", "-ac", "1", "-ar", str(CLAP_SAMPLE_RATE),
         "-f", "f32le", "-",
     ]

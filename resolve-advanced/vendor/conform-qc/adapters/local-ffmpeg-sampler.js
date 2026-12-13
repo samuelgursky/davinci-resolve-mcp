@@ -13,6 +13,7 @@ const { spawn } = require('child_process');
 const { FrameSampler } = require('./frame-sampler');
 const { decodeGrayNormalized } = require('../compare/decode');
 const { selectFrame } = require('../../ffmpeg-filter.js');
+const { ffmpegInput } = require('../../local-media.js');
 
 /** Run ffmpeg, capture stdout (the extracted PNG) as a Buffer. */
 function runFfmpeg(args, ffmpegPath) {
@@ -47,8 +48,8 @@ class LocalFfmpegFrameSampler extends FrameSampler {
     }
     // Select exactly the requested frame, emit one PNG to stdout.
     const args = [
-      '-v', 'error',
-      '-i', mediaRef,
+      '-nostdin', '-v', 'error',
+      ...ffmpegInput(mediaRef, 'mediaRef'),
       '-vf', selectFrame(Math.round(frame)),
       '-vframes', '1',
       '-f', 'image2pipe',
