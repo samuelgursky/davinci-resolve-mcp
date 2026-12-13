@@ -228,7 +228,7 @@ async function convert(inputPath, outputPath, options = {}) {
   if (sampleRate !== inputInfo.sampleRate) {
     args.push('-ar', String(sampleRate));
     // Use high-quality resampling
-    args.push('-af', `aresample=resampler=soxr:precision=28:dither_method=triangular`);
+    args.push('-af', 'aresample=resampler=soxr:precision=28:dither_method=triangular');
   } else if (dither && preset.bitDepth && inputInfo.bitDepth && preset.bitDepth < inputInfo.bitDepth) {
     // Apply dithering when reducing bit depth without sample rate change
     args.push('-af', 'aresample=dither_method=triangular');

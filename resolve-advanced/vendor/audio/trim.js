@@ -13,6 +13,8 @@ const path = require('path');
 const os = require('os');
 const { parseSilenceStarts } = require('./split');
 
+const ff = require('../ffmpeg-filter.js');
+
 const execFileAsync = promisify(execFile);
 
 let ffmpegPath = 'ffmpeg';
@@ -37,18 +39,18 @@ try {
  * @returns {Promise<{pops: Array<{time: number, duration: number, level: number}>, count: number}>}
  */
 async function detectPops(inputPath, options = {}) {
-  const freq = options.frequency || 1000;
-  const minDur = options.minDuration || 0.02;
+  const freq = ff.number(options.frequency === undefined ? 1000 : options.frequency, { field: 'frequency', min: 20, max: 96000 });
+  const minDur = ff.number(options.minDuration === undefined ? 0.02 : options.minDuration, { field: 'minDuration', min: 0.001, max: 60 });
   const maxDur = options.maxDuration || 0.1;
-  const threshold = options.threshold || -30;
+  const threshold = ff.number(options.threshold === undefined ? -30 : options.threshold, { field: 'threshold', min: -120, max: 0 });
 
   // Bandpass around 1kHz, then detect tone bursts
   const { stderr } = await execFileAsync(ffmpegPath, [
     '-i', inputPath,
-    '-af', [
-      `bandpass=f=${freq}:width_type=h:w=200`,
-      `silencedetect=noise=${threshold}dB:d=${minDur}`,
-    ].join(','),
+    '-af', ff.chain([
+      ff.filter('bandpass', { f: freq, width_type: ff.text('h'), w: 200 }),
+      ff.filter('silencedetect', { noise: ff.text(`${threshold}dB`), d: minDur }),
+    ]),
     '-f', 'null', '-',
   ], { maxBuffer: 50 * 1024 * 1024, timeout: 120000 });
 
@@ -143,18 +145,18 @@ async function trim(inputPath, outputPath, options = {}) {
 
   // Build filter chain for fades
   const filters = [];
-  if (fadeIn > 0) {
-    filters.push(`afade=t=in:st=0:d=${fadeIn}`);
+  if (ff.number(fadeIn, { field: 'fadeIn', min: 0 }) > 0) {
+    filters.push(ff.filter('afade', { t: ff.text('in'), st: 0, d: fadeIn }));
   }
-  if (fadeOut > 0) {
+  if (ff.number(fadeOut, { field: 'fadeOut', min: 0 }) > 0) {
     const dur = options.duration || (endTime !== undefined ? endTime - startTime : 0);
     if (dur > 0) {
-      filters.push(`afade=t=out:st=${dur - fadeOut}:d=${fadeOut}`);
+      filters.push(ff.filter('afade', { t: ff.text('out'), st: ff.number(dur - fadeOut, { field: 'fade-out start' }), d: fadeOut }));
     }
   }
 
   if (filters.length > 0) {
-    args.push('-af', filters.join(','));
+    args.push('-af', ff.chain(filters));
   }
 
   args.push('-c:a', 'pcm_s24le', outputPath);

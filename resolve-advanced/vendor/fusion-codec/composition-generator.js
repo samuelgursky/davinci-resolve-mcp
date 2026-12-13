@@ -219,7 +219,9 @@ function generateComp(spec, options = {}) {
 function generateFromTemplate(templateName, params = {}, options = {}) {
   const template = loadTemplate(templateName);
   if (!template) {
-    throw new Error(`Template "${templateName}" not found. Use listTemplates() for available templates.`);
+    throw new Error(
+      `${JSON.stringify(String(templateName))} is not a built-in template. Available: ${Object.keys(BUILT_IN_TEMPLATES).join(', ')}.`,
+    );
   }
 
   const spec = template.generate(params);
@@ -339,41 +341,38 @@ function specToApiCalls(spec) {
 
 // ─── Template Registry ──────────────────────────────────────────────────
 
-const TEMPLATES = {};
+const TEMPLATES = new Map();
+
+// The shipped templates. A name is looked up here and never handed to require()
+// as a path: a caller-chosen name would otherwise load any .js file on disk.
+const BUILT_IN_TEMPLATES = Object.freeze({
+  'lower-third': () => require('./templates/lower-third.js'),
+  'title-card': () => require('./templates/title-card.js'),
+  'text-overlay': () => require('./templates/text-overlay.js'),
+  'vignette': () => require('./templates/vignette.js'),
+  'watermark': () => require('./templates/watermark.js'),
+  'blur-region': () => require('./templates/blur-region.js'),
+  'picture-in-picture': () => require('./templates/picture-in-picture.js'),
+  'film-grain': () => require('./templates/film-grain.js'),
+  'color-correct': () => require('./templates/color-correct.js'),
+});
 
 function registerTemplate(name, template) {
-  TEMPLATES[name] = template;
+  TEMPLATES.set(name, template);
 }
 
 function loadTemplate(name) {
-  // Lazy-load from templates directory
-  if (!TEMPLATES[name]) {
-    try {
-      const template = require(`./templates/${name}`);
-      TEMPLATES[name] = template;
-    } catch {
-      return null;
-    }
+  if (typeof name !== 'string') return null;
+  if (!TEMPLATES.has(name)) {
+    if (!Object.prototype.hasOwnProperty.call(BUILT_IN_TEMPLATES, name)) return null;
+    TEMPLATES.set(name, BUILT_IN_TEMPLATES[name]());
   }
-  return TEMPLATES[name];
+  return TEMPLATES.get(name);
 }
 
 function listTemplates() {
-  // Load all templates
-  const templateFiles = [
-    'lower-third',
-    'title-card',
-    'text-overlay',
-    'vignette',
-    'watermark',
-    'blur-region',
-    'picture-in-picture',
-    'film-grain',
-    'color-correct',
-  ];
-
   const templates = [];
-  for (const name of templateFiles) {
+  for (const name of Object.keys(BUILT_IN_TEMPLATES)) {
     const t = loadTemplate(name);
     if (t) {
       templates.push({

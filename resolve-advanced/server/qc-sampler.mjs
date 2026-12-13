@@ -19,6 +19,13 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const metrics = require('../vendor/conform-qc/compare/metrics.js');
+const ff = require('../vendor/ffmpeg-filter.js');
+
+// Shared with the conform.qc schema, which checks the same ranges before anything runs.
+export const DIMENSION = Object.freeze({ min: 1, max: 32768, integer: true });
+export const FPS = Object.freeze({ min: 1, max: 1000 });
+export const REF_OFFSET = Object.freeze({ min: -10_000_000, max: 10_000_000, integer: true });
+const MAX_SCALED = 4 * DIMENSION.max;
 
 function grab(src, sec, out, vf, ffmpegPath) {
   const a = ['-v', 'error', '-y', '-ss', sec.toFixed(3), '-i', src, '-frames:v', '1'];
@@ -33,10 +40,16 @@ function grab(src, sec, out, vf, ffmpegPath) {
  * Returns { sampleConform, sampleReference, mask, width, height }.
  */
 export function makeSamplers(opts = {}) {
+  const dim = (field, fallback) => ff.number(opts[field] === undefined ? fallback : opts[field], { field, ...DIMENSION });
+  const DW = dim('decodeW', 1200);
+  const DH = dim('decodeH', 720);
+  const seqW = dim('seqW');
+  const seqH = dim('seqH');
+  const hrW = dim('hrW');
+  const hrH = dim('hrH');
+  const fps = ff.number(opts.fps === undefined ? 24 : opts.fps, { field: 'fps', ...FPS });
+  const refOffset = ff.number(opts.refOffset === undefined ? 0 : opts.refOffset, { field: 'refOffset', ...REF_OFFSET });
   const { decodeGrayNormalized } = require('../vendor/conform-qc/compare/decode.js'); // lazy → sharp
-  const DW = opts.decodeW || 1200;
-  const DH = opts.decodeH || 720;
-  const fps = opts.fps || 24;
   // Absolute, so the output path ffmpeg reads positionally can never start with '-'.
   const tmp = path.resolve(opts.tmpDir || fs.mkdtempSync(path.join(os.tmpdir(), 'qc-sample-')));
   const mask = metrics.buildBurnInMask(DW, DH, opts.burnInRegions);
@@ -45,9 +58,9 @@ export function makeSamplers(opts = {}) {
   const sampleReference = async (cut) => {
     const recFrame = cut.qc_record_frame ?? cut.record_start;
     if (recFrame == null) return null;
-    const frame = recFrame + (opts.refOffset || 0);
+    const frame = recFrame + refOffset;
     const p = path.join(tmp, `ref-${n}.png`);
-    if (!grab(opts.referenceMovie, frame / fps, p, `scale=${DW}:${DH}`, opts.ffmpegPath)) return null;
+    if (!grab(opts.referenceMovie, frame / fps, p, ff.filter('scale', [DW, DH]), opts.ffmpegPath)) return null;
     // classify()/referenceIsBlank() consume a raw Float64Array — unwrap the decode result.
     return (await decodeGrayNormalized(p, { width: DW, height: DH })).data;
   };
@@ -57,9 +70,15 @@ export function makeSamplers(opts = {}) {
     const srcFrame = cut.qc_source_frame ?? cut.oracle_source_frame;
     if (!src || srcFrame == null) return null;
     const zoom = cut.scale_corrected != null ? cut.scale_corrected / 100 : 1;
-    const H = Math.round(opts.seqH * zoom);
-    const W = Math.round(H * (opts.hrW / opts.hrH));
-    const vf = `scale=${W}:${H},crop=${opts.seqW}:${opts.seqH}:(iw-${opts.seqW})/2:(ih-${opts.seqH})/2,scale=${DW}:${DH}`;
+    const H = Math.round(seqH * zoom);
+    const W = Math.round(H * (hrW / hrH));
+    // A scale read from the lineage db that is not a usable zoom cannot be sampled.
+    if (!(H >= 1 && W >= 1 && H <= MAX_SCALED && W <= MAX_SCALED)) return null;
+    const vf = ff.chain([
+      ff.filter('scale', [W, H]),
+      ff.filter('crop', [seqW, seqH, ff.text(`(iw-${seqW})/2`), ff.text(`(ih-${seqH})/2`)]),
+      ff.filter('scale', [DW, DH]),
+    ]);
     const p = path.join(tmp, `conf-${n++}.png`);
     if (!grab(src, srcFrame / fps, p, vf, opts.ffmpegPath)) return null;
     // classify() consumes a raw Float64Array — unwrap the decode result.

@@ -54,6 +54,7 @@ import shutil
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
+from src.utils import ffmpeg_filter
 from src.utils.media_analysis import _parse_silencedetect
 
 DEFAULT_THRESHOLD_DB = -30.0
@@ -277,11 +278,13 @@ def build_silencedetect_args(
     audio_streams: int,
 ) -> List[str]:
     """ffmpeg argv for silence detection over a source slice."""
+    threshold = ffmpeg_filter.number(threshold_db, field="threshold_db", lo=-200.0, hi=0.0)
+    min_duration = ffmpeg_filter.number(min_duration_sec, field="min_duration_sec", lo=0.0, hi=86400.0)
     return build_audio_filter_args(
         media_path,
         start_sec,
         duration,
-        f"silencedetect=noise={threshold_db}dB:d={min_duration_sec}",
+        ffmpeg_filter.filter("silencedetect", noise=ffmpeg_filter.Text(f"{threshold}dB"), d=min_duration),
         audio_streams=audio_streams,
     )
 

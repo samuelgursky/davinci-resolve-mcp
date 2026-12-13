@@ -22,6 +22,9 @@ import path from 'node:path';
 import { requireFfmpeg } from './capabilities.mjs';
 import { assertNotOption } from './spawn-guard.mjs';
 import { fileInside, isSafeFileComponent } from './safe-path.mjs';
+import { createRequire } from 'node:module';
+
+const { selectFrame } = createRequire(import.meta.url)('../vendor/ffmpeg-filter.js');
 
 // color_transfer values that are DISPLAY-referred (SDR + HDR display). Camera log
 // (SLog3/LogC/RedLog) is NOT in ffmpeg's enum — it shows as 'unknown' → we refuse unless asserted.
@@ -186,8 +189,8 @@ export async function extractFrames(clips, opts = {}) {
       skipped.push({ id: c.id, reason: 'id is not a safe file name: use letters, digits, spaces, ".", "_" or "-" only' });
       continue;
     }
-    const args = ['-v', 'error', '-i', src, '-vf', `select=eq(n\\,${frameIdx})`, '-vframes', '1', '-y', outPng];
     try {
+      const args = ['-v', 'error', '-i', src, '-vf', selectFrame(frameIdx), '-vframes', '1', '-y', outPng];
       await runFfmpegToFile(args, ffmpeg);
     } catch (e) {
       skipped.push({ id: c.id, reason: `extract failed: ${e.message}` });

@@ -20,7 +20,7 @@
  */
 
 import fs from 'node:fs/promises';
-import { writeToolOutput } from '../output-root.mjs';
+import { resolveOutputPath, writeToolOutput } from '../output-root.mjs';
 import path from 'node:path';
 import { z } from 'zod';
 import { createRequire } from 'node:module';
@@ -145,7 +145,7 @@ export const conformTool = {
     'analyze_media', 'relink_scalefix', 'verify', 'fix_reverse_clip', 'snapshot', 'qc',
   ],
   description:
-    "Conform/relink QC engine (offline core). Actions: parse_geometry, oracle_derive, list_targets, repair_ladder, build_manifest, analyze_media (ffprobe target media → res/aspect/codec/bitdepth/fps + quality rank), relink_scalefix (surgical: repoint proxy→highres pathurls + fix the scale double-count per clip, preserving retimes/tracks/audio byte-for-byte; index MULTIPLE footage roots via footageDirs, PROXY excluded; returns warnings.leftOnProxyOrTest + unresolvedSources so a source stuck on its proxy cannot slip through), report; verify (gated on optional sharp); fix_reverse_clip (LIVE DB patch — restore a reversed clip dropped on import: copy a generic reverse MediaTimemapBA blob + set the mirrored \"In\"; SQLite or PostgreSQL; project must be CLOSED; locate→probe→calibrate K→apply); snapshot (sequence LINEAGE store — ingest_xml/ingest_live an editorial-or-conform XML or a live timeline into one content-hashed schema, then list/diff/show/rollback_plan; the diff is the incremental frame-QC worklist; ingest_xml reads Resolve's OWN FCP7 export: `-1` clip edges resolve to the adjacent transition's junction in record order, each cut records the transition windows its edges sit in, and a missing pproTicksIn (Resolve writes none — measured) falls back to `<in>` for the oracle frame instead of losing it, reported as resolvedEdges/unresolvedEdges/ticksAbsent); qc (comprehensive per-cut frame diff vs the reference render → MATCH/OFFSET/WRONG/REF_OFFLINE/UNREADABLE cached per snapshot; each cut is compared at the first frame CLEAR of its transition windows — inside a window the reference is a blend, or black for a fade — with the source frame advanced at the cut's speed, and the result says where it sampled (sample_note); a flat/untextured frame is UNREADABLE (review), never a fake MATCH; a cut that is a FLATTENED COMPOUND (Resolve's XML writer leaves a media-less clipitem named after the compound — ingest tags is_compound) is never sampled: review with a note pointing at the OTIO export, never a false WRONG; conform frame is sampled at the oracle source frame AND scale-corrected to the edit framing before diffing, so reversed/scaled clips compare apples-to-apples; REF_OFFLINE = the reference is black/flat at that record position because the shot was offline upstream in editorial — inconclusive, NOT a conform error; op run [ffmpeg+sharp] / markers [red conform / yellow turnover / blue ref-offline / cyan review marker plan] / propagate [carry unchanged verdicts to a new snapshot]). Frame-math is the truth, not filename matches.",
+    "Conform/relink QC engine (offline core). Actions: parse_geometry, oracle_derive, list_targets, repair_ladder, build_manifest, analyze_media (ffprobe target media → res/aspect/codec/bitdepth/fps + quality rank), relink_scalefix (surgical: repoint proxy→highres pathurls + fix the scale double-count per clip, preserving retimes/tracks/audio byte-for-byte; index MULTIPLE footage roots via footageDirs, PROXY excluded; returns warnings.leftOnProxyOrTest + unresolvedSources so a source stuck on its proxy cannot slip through), report; verify (gated on optional sharp); fix_reverse_clip (LIVE DB patch — restore a reversed clip dropped on import: copy a generic reverse MediaTimemapBA blob + set the mirrored \"In\"; SQLite or PostgreSQL; project must be CLOSED; locate→probe→calibrate K→apply); snapshot (sequence LINEAGE store — ingest_xml/ingest_live an editorial-or-conform XML or a live timeline into one content-hashed schema, then list/diff/show/rollback_plan; the diff is the incremental frame-QC worklist; ingest_xml reads Resolve's OWN FCP7 export: `-1` clip edges resolve to the adjacent transition's junction in record order, each cut records the transition windows its edges sit in, and a missing pproTicksIn (Resolve writes none — measured) falls back to `<in>` for the oracle frame instead of losing it, reported as resolvedEdges/unresolvedEdges/ticksAbsent); qc (comprehensive per-cut frame diff vs the reference render → MATCH/OFFSET/WRONG/REF_OFFLINE/UNREADABLE cached per snapshot; each cut is compared at the first frame CLEAR of its transition windows — inside a window the reference is a blend, or black for a fade — with the source frame advanced at the cut's speed, and the result says where it sampled (sample_note); a flat/untextured frame is UNREADABLE (review), never a fake MATCH; a cut that is a FLATTENED COMPOUND (Resolve's XML writer leaves a media-less clipitem named after the compound — ingest tags is_compound) is never sampled: review with a note pointing at the OTIO export, never a false WRONG; conform frame is sampled at the oracle source frame AND scale-corrected to the edit framing before diffing, so reversed/scaled clips compare apples-to-apples; REF_OFFLINE = the reference is black/flat at that record position because the shot was offline upstream in editorial — inconclusive, NOT a conform error; op run [ffmpeg+sharp; seqW/seqH/hrW/hrH/decodeW/decodeH are whole numbers 1–32768, fps 1–1000; tmpDir, when given, must be inside the output root] / markers [red conform / yellow turnover / blue ref-offline / cyan review marker plan] / propagate [carry unchanged verdicts to a new snapshot]). Frame-math is the truth, not filename matches.",
   async handler({ action, args }) {
     if (action === 'parse_geometry') {
       const p = parseSchema.parse(args);
@@ -311,14 +311,22 @@ export const conformTool = {
       if (op === 'markers') return { markers: qc.markerPlan(a.lineageDb, a.snapshotId, a.referenceRef ?? null) };
       if (op === 'propagate') return qc.propagateVerdicts(a.lineageDb, a.fromSnapshotId, a.toSnapshotId, a.referenceRef ?? null);
       // op === 'run' — comprehensive per-cut frame diff vs the reference (ffmpeg + sharp).
-      if (!hasSharp()) throw new Error(optionalDepMessage('sharp', 'conform.qc run (frame decode)'));
-      const { makeSamplers } = await import('../qc-sampler.mjs');
+      const { makeSamplers, DIMENSION, FPS, REF_OFFSET } = await import('../qc-sampler.mjs');
       const need = ['lineageDb', 'snapshotId', 'referenceMovie', 'seqW', 'seqH', 'hrW', 'hrH'];
       for (const k of need) if (a[k] == null) throw new Error(`conform.qc run needs ${k}`);
+      // These numbers end up in an ffmpeg filter graph: numbers in range only.
+      const num = (r) => z.number().finite().min(r.min).max(r.max).refine((v) => !r.integer || Number.isInteger(v), 'expected a whole number');
+      z.object({
+        seqW: num(DIMENSION), seqH: num(DIMENSION), hrW: num(DIMENSION), hrH: num(DIMENSION),
+        decodeW: num(DIMENSION).optional(), decodeH: num(DIMENSION).optional(),
+        fps: num(FPS).optional(), refOffset: num(REF_OFFSET).optional(),
+      }).passthrough().parse(a);
+      const tmpDir = a.tmpDir === undefined ? undefined : resolveOutputPath(a.tmpDir, { field: 'tmpDir', kind: 'dir' });
+      if (!hasSharp()) throw new Error(optionalDepMessage('sharp', 'conform.qc run (frame decode)'));
       // Never hand the raw tool arguments to a helper that spawns: makeSamplers
       // reads opts.ffmpegPath as the program to run (GHSA-h2fm-rcfg-jch9).
       const { ffmpegPath: _callerFfmpeg, ...samplerOpts } = a;
-      const s = makeSamplers(samplerOpts);
+      const s = makeSamplers({ ...samplerOpts, tmpDir });
       // basic satisfiability: a sampled-null conform = source can't deliver → handled as turnover upstream
       const satisfiability = (cut) => {
         const src = (a.mediaMap && a.mediaMap[cut.source_basename]) || cut.source_path;

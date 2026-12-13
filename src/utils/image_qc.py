@@ -53,6 +53,7 @@ except ImportError:  # pragma: no cover - exercised on minimal installs
     _np = None
 
 from src.utils import colorimetry as _cm
+from src.utils import ffmpeg_filter
 from src.utils.proc import option_like_path_error
 
 #: Every public entry point calls `_require()` before touching numpy, so the
@@ -156,12 +157,11 @@ def _decode_frame(
     # pixel values through unchanged, and preserves noise amplitude too (an
     # averaging downscale attenuates noise by ~sqrt of the ratio, which would
     # quietly deflate the amplification ratios).
-    chain = f"scale={width}:{height}:flags=neighbor"
+    filters = [ffmpeg_filter.filter("scale", width, height, flags=ffmpeg_filter.Text("neighbor"))]
     if lut_path:
-        # ffmpeg filter syntax: ':' and '\' are separators inside a filter arg.
-        escaped = lut_path.replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
-        chain += f",lut3d='{escaped}'"
-    chain += ",format=rgb24"
+        filters.append(ffmpeg_filter.filter("lut3d", file=ffmpeg_filter.Text(lut_path)))
+    filters.append("format=rgb24")
+    chain = ",".join(filters)
     args = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-ss", f"{max(0.0, float(time_seconds)):.3f}",
