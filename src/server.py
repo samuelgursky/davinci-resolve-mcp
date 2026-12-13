@@ -167,6 +167,7 @@ from src.utils.media_analysis import (
     short_hash,
     slugify,
     summarize_reports as summarize_media_analysis_reports,
+    use_session_root as use_media_analysis_session_root,
 )
 from src.utils.sync_detection import detect_sync_events_for_records as detect_media_sync_events
 from src.utils import actor_identity, background_jobs, client_session, resolve_busy, timeline_locks
@@ -14995,6 +14996,8 @@ async def _publish_clip_metadata_from_analysis(
         }
         plan = {"success": True, "pre_resolved": True, "clip_count": len(records)}
     else:
+        if _media_analysis_bool(analysis_params.get("session_only"), False):
+            use_media_analysis_session_root(analysis_params)
         plan = build_media_analysis_plan(
             project_name=project_name,
             project_id=project_id,
@@ -26289,11 +26292,11 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
       review_timeline_markers(max_samples?, analysis_root?, vision?) -> {path, samples, vision_review?}
       summarize(analysis_root?) -> project summary from existing clip reports
       get_report(report_path?) -> load manifest or a report under the analysis root
-      build_index(analysis_root?) -> rebuild the single-user SQLite index from existing reports
+      build_index(analysis_root?) -> rebuild the single-user SQLite index from existing reports (never replaces an index.sqlite it did not build)
       index_status(analysis_root?) -> summarize index path, size, and row counts
       query_index(query, limit?, result_types?) -> search clips, markers, and transcripts
       start_batch_job(target, depth?, ...) -> create a durable slice-runnable analysis job; target may be selected, bin, project, sequence, file, or {type:"clips", clip_ids:[...]}
-      run_batch_job_slice(job_id, max_clips?, max_seconds?) -> process a bounded job slice and refresh the index after successful clips
+      run_batch_job_slice(job_id, max_clips?, max_seconds?) -> process a bounded job slice and refresh the index after successful clips (refused as job_paths_mismatch if the saved output paths differ from the recomputed ones)
       batch_job_status(job_id) -> progress, recent events, and clip states
       list_batch_jobs() -> recent durable analysis jobs
       cancel_batch_job(job_id) -> stop future slices
@@ -27413,11 +27416,7 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
             p["session_only"] = False
         if p["session_only"] and not p["dry_run"]:
             p["cleanup_frames"] = _media_analysis_bool(p.get("cleanup_frames"), True)
-            if not p.get("analysis_root"):
-                p["_reuse_default_analysis_root"] = True
-                session_root = tempfile.mkdtemp(prefix="davinci-resolve-mcp-analysis-session-")
-                p["analysis_root"] = session_root
-                p["_session_temp_base_root"] = session_root
+            use_media_analysis_session_root(p)
 
         target = _media_analysis_target_dict(p.get("target"), p)
         if target.get("_invalid_target"):

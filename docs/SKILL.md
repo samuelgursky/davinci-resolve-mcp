@@ -1373,10 +1373,15 @@ Executed Resolve-target analysis defaults to running, persisting inspectable
 artifacts, and publishing metadata plus Media Pool clip markers. Use
 `dry_run=true`, `publish_metadata=false`, `timed_markers=no`, or
 `session_only=true` with `keep_artifacts=false` to disable those defaults for a
-run. A session-only run deletes its folder when it ends, so it is refused if
-`analysis_root` already holds files. Persisted analysis refreshes the local SQLite search index automatically unless
+run. A session-only run writes into a fresh temporary session folder the server
+makes for it and deletes only that folder when it ends; an `analysis_root` you pass
+is searched for reusable reports but never written to or deleted (with
+`keep_artifacts=true` the run writes there and deletes nothing). Persisted analysis refreshes the local SQLite search index automatically unless
 `auto_build_index=false` is set; `build_index` remains the manual rebuild action
-for existing reports and always writes `index.sqlite` (a custom `index_path` is refused). `quick` uses ffprobe metadata; `standard` adds ffmpeg
+for existing reports and always writes `index.sqlite` (a custom `index_path` is
+refused, and so is an existing `index.sqlite` that is not an index it built).
+A resumed batch job recomputes its output paths and refuses to run if the ones
+saved in `jobs.sqlite` differ. `quick` uses ffprobe metadata; `standard` adds ffmpeg
 read-through checks,
 cut-boundary analysis from full-stream scene detection, flash-frame candidates,
 motion/variance scoring, analysis keyframes, and sidecar reports.

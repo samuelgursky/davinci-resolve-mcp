@@ -16,11 +16,13 @@ import math
 import os
 import platform as _platform
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -2331,7 +2333,7 @@ def build_plan(
         reuse_root_payload = resolve_output_root(
             project_name=project_name,
             project_id=project_id,
-            analysis_root=None,
+            analysis_root=params.get("_reuse_analysis_root"),
             source_paths=source_paths,
             create=False,
         )
@@ -2675,51 +2677,130 @@ def _drop_brain_db_and_rmtree(project_root: str, cleanup_root: str) -> bool:
     return not os.path.isdir(cleanup_root)
 
 
-def _session_cleanup_root(params: Dict[str, Any], output_root: str) -> str:
-    """The folder a session-only run deletes when it ends."""
-    session_temp_base = params.get("_session_temp_base_root")
-    if session_temp_base:
-        candidate = normalize_path(session_temp_base)
-        if (
-            os.path.basename(candidate).startswith("davinci-resolve-mcp-analysis-session-")
-            and _is_relative_to(output_root, candidate)
-        ):
-            return candidate
-    return output_root
+SESSION_ROOT_PREFIX = "davinci-resolve-mcp-analysis-session-"
+SESSION_ROOT_MARKER = ".davinci-resolve-mcp-session-root.json"
+_SESSION_ROOT_KIND = "davinci-resolve-mcp-analysis-session"
 
 
-def _refuse_session_run_over_saved_files(cleanup_root: str) -> Optional[Dict[str, Any]]:
-    """A session-only run deletes its folder at the end. Refuse one that already holds files."""
-    for _, _, files in os.walk(cleanup_root):
-        if files:
-            return {
-                "success": False,
-                "status": "session_root_in_use",
-                "error": (
-                    f"Session-only analysis deletes its output folder when it finishes, and {cleanup_root} "
-                    "already holds files. Nothing was run or changed. Pass persist=true (session_only=false) "
-                    "to add to the saved analysis, or use a new, empty analysis_root."
-                ),
-                "project_root": cleanup_root,
-            }
-    return None
+def create_session_root() -> str:
+    """Make a fresh folder for one session-only run: random name, marker file inside.
+
+    Session-only runs delete their folder when they finish, and only a folder
+    made here can be deleted that way (see `_session_root_token`).
+    """
+    root = normalize_path(tempfile.mkdtemp(prefix=SESSION_ROOT_PREFIX))
+    marker = {"kind": _SESSION_ROOT_KIND, "token": secrets.token_hex(16),
+              "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    with open(os.path.join(root, SESSION_ROOT_MARKER), "x", encoding="utf-8") as handle:
+        json.dump(marker, handle)
+    return root
+
+
+def use_session_root(params: Dict[str, Any]) -> None:
+    """Point a session-only run that will delete its output at a fresh session root.
+
+    A caller's analysis_root is still searched for reusable reports, but the run
+    never writes into it: the folder it writes into is the one it deletes.
+    """
+    caller_root = params.get("analysis_root")
+    if caller_root and _coerce_bool(params.get("keep_artifacts"), default=False):
+        return
+    root = create_session_root()
+    params["_reuse_default_analysis_root"] = True
+    params["_reuse_analysis_root"] = caller_root or None
+    params["analysis_root"] = root
+    params["_session_temp_base_root"] = root
+
+
+def _session_root_token(cleanup_root: Any, output_root: str) -> Tuple[Optional[str], str]:
+    """The marker token of a session root made by `create_session_root`, or why it is not one."""
+    if not cleanup_root:
+        return None, "the run has no session root of its own"
+    raw = os.path.abspath(str(cleanup_root))
+    if os.path.islink(raw) or normalize_path(raw) != raw:
+        return None, f"{raw} is, or is reached through, a symbolic link"
+    if not os.path.basename(raw).startswith(SESSION_ROOT_PREFIX):
+        return None, f"{raw} is not named as a session root"
+    if os.path.dirname(raw) != normalize_path(tempfile.gettempdir()):
+        return None, f"{raw} is not in the temporary folder"
+    if not _is_relative_to(normalize_path(output_root), raw):
+        return None, f"the output folder {output_root} is outside {raw}"
+    marker_path = os.path.join(raw, SESSION_ROOT_MARKER)
+    if os.path.islink(marker_path) or not os.path.isfile(marker_path):
+        return None, f"{raw} has no session marker"
+    try:
+        marker = _read_json(marker_path)
+    except (OSError, ValueError):
+        return None, f"{raw} has an unreadable session marker"
+    if not isinstance(marker, dict):
+        marker = {}
+    token = marker.get("token")
+    if marker.get("kind") != _SESSION_ROOT_KIND or not isinstance(token, str) or not token:
+        return None, f"{raw} has an invalid session marker"
+    return token, ""
+
+
+def _session_root_refusal(params: Dict[str, Any], output_root: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Before a session-only run: its root must be a fresh session root, holding only its marker."""
+    cleanup_root = params.get("_session_temp_base_root")
+    token, reason = _session_root_token(cleanup_root, output_root)
+    if token:
+        for base, _, files in os.walk(str(cleanup_root)):
+            if any(os.path.join(base, name) != os.path.join(str(cleanup_root), SESSION_ROOT_MARKER) for name in files):
+                token, reason = None, f"{cleanup_root} already holds files"
+                break
+    if token:
+        return token, None
+    return None, {
+        "success": False,
+        "status": "session_root_refused",
+        "error": (
+            "Session-only analysis deletes its output folder when it finishes, so it runs only in a fresh "
+            f"session folder the server made for it. Refused: {reason}. Nothing was run or changed. "
+            "Pass persist=true (session_only=false) to keep the analysis, or keep_artifacts=true."
+        ),
+        "project_root": output_root,
+    }
 
 
 def _release_session_root(manifest: Dict[str, Any], project_root: str,
-                          cleanup_root: str) -> bool:
-    """Session-only artifact cleanup: same rule as `cleanup_artifacts`.
+                          cleanup_root: str, token: str) -> bool:
+    """Delete a session root, only if it is still the one this run started in.
 
-    A session-only run ingests every report into the brain DB under
-    `project_root` and then throws the root away, and each run gets a fresh
-    temp root -- so without the release the cache accumulates one dead
-    connection per run.
+    The marker must still carry the run's token, and no database may remain
+    inside once the run's own brain DB (`project_root`'s, created during this
+    run because the root started empty) is released and removed. rmtree does
+    not follow symbolic links inside the root.
     """
-    removed = _drop_brain_db_and_rmtree(project_root, cleanup_root)
-    if not removed:
+    def refuse(reason: str) -> bool:
         manifest.setdefault("memory_layer_warnings", []).append(
-            f"Could not fully remove the session analysis root: {cleanup_root}"
+            f"Kept the session analysis root {cleanup_root}: {reason}"
         )
-    return removed
+        return False
+
+    current, reason = _session_root_token(cleanup_root, project_root)
+    if current != token:
+        return refuse(reason or "its session marker changed during the run")
+    from src.utils import timeline_brain_db as _brain_db
+
+    _brain_db.close(project_root)
+    own_db = _brain_db.db_path_for_project(project_root)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.remove(own_db + suffix)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return refuse(f"could not remove the run's database: {exc}")
+    for base, _, files in os.walk(cleanup_root):
+        for name in files:
+            path = os.path.join(base, name)
+            if not os.path.islink(path) and _is_sqlite_file(path):
+                return refuse(f"it holds a database this run did not make: {path}")
+    shutil.rmtree(cleanup_root, ignore_errors=True)
+    if os.path.isdir(cleanup_root):
+        return refuse("it could not be fully removed")
+    return True
 
 
 def _ingest_report_into_db(project_root: str, report: Dict[str, Any], clip_dir: Optional[str]) -> Dict[str, Any]:
@@ -5821,9 +5902,10 @@ async def execute_plan_async(
             "install_guidance": plan.get("install_guidance"),
         }
     output_root = plan["output_root"]["project_root"]
-    cleanup_root = _session_cleanup_root(params, output_root)
+    cleanup_root = normalize_path(params.get("_session_temp_base_root") or output_root)
+    session_token: Optional[str] = None
     if session_only and not keep_artifacts:
-        refusal = _refuse_session_run_over_saved_files(cleanup_root)
+        session_token, refusal = _session_root_refusal(params, output_root)
         if refusal:
             return refusal
     os.makedirs(output_root, exist_ok=True)
@@ -6182,9 +6264,9 @@ async def execute_plan_async(
         manifest["reports"] = reports
         manifest["project_summary"] = summarize_reports(output_root)
         manifest["artifacts_cleaned_up"] = False
-        if not keep_artifacts:
+        if not keep_artifacts and session_token:
             manifest["artifacts_cleaned_up"] = _release_session_root(
-                manifest, output_root, cleanup_root
+                manifest, output_root, cleanup_root, session_token
             )
             manifest["artifact_cleanup_root"] = cleanup_root
 
@@ -7982,6 +8064,34 @@ def _insert_analysis_report_into_index(conn: sqlite3.Connection, report_path: st
     }
 
 
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def _is_sqlite_file(path: str) -> bool:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    except OSError:
+        return False
+
+
+def _is_analysis_index_file(path: str) -> bool:
+    """Whether `path` is an index build_analysis_index wrote, judged by its contents."""
+    if os.path.islink(path) or not os.path.isfile(path) or not _is_sqlite_file(path):
+        return False
+    # immutable=1: read the main file only, so a stray -wal/-shm beside it is neither replayed nor rewritten.
+    uri = Path(path).as_uri() + "?mode=ro&immutable=1"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            keys = {row[0] for row in conn.execute("SELECT key FROM index_metadata")}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return {"schema_version", "image_blob_policy", "built_at"} <= keys
+
+
 def build_analysis_index(project_root: str, *, index_path: Optional[Any] = None) -> Dict[str, Any]:
     """Build a single-user SQLite index derived from media analysis JSON reports."""
     root = normalize_path(project_root)
@@ -7998,6 +8108,16 @@ def build_analysis_index(project_root: str, *, index_path: Optional[Any] = None)
                 "build_index does not accept a custom index_path: it replaces the file at that path, which "
                 f"could be the analysis database. Omit index_path to write {ANALYSIS_INDEX_FILENAME}."
             ),
+        }
+    if os.path.lexists(db_path) and not _is_analysis_index_file(db_path):
+        return {
+            "success": False,
+            "status": "index_file_not_ours",
+            "error": (
+                f"{db_path} exists and is not an analysis index this server built, so build_index will not "
+                "replace it. Nothing was changed. Move or rename that file, then build the index again."
+            ),
+            "index_path": db_path,
         }
 
     os.makedirs(os.path.dirname(db_path), exist_ok=True)

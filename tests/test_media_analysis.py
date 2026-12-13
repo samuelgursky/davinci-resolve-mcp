@@ -88,6 +88,7 @@ from src.utils.media_analysis import (
     _load_http_transcription_providers,
     _transcribe_with_http_provider,
     update_analysis_registry,
+    use_session_root,
     vision_is_pending_host_analysis,
 )
 from src.utils.media_analysis_jobs import (
@@ -3361,6 +3362,13 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             self.assertTrue(cleanup["success"])
             self.assertEqual(sorted(os.listdir(source_dir)), ["synthetic_motion.mp4"])
 
+    def _use_session_root(self, tmp, params):
+        """Make the session root the way the server's entry points do, under this test's tmp."""
+        patcher = mock.patch.object(tempfile, "tempdir", os.path.realpath(tmp))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        use_session_root(params)
+
     def test_execute_session_pipeline_returns_reports_and_cleans_artifacts(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not installed")
@@ -3391,6 +3399,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                 },
                 "vision": {"enabled": True, "provider": "mock"},
             }
+            self._use_session_root(tmp, params)
             caps = detect_capabilities(env={"DAVINCI_RESOLVE_MCP_VISION_PROVIDER": "mock"})
             plan = build_plan(
                 project_name="Example Project",
@@ -3442,6 +3451,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                 "transcription": {"enabled": False},
                 "vision": {"enabled": True, "provider": HOST_CHAT_PATHS_PROVIDER},
             }
+            self._use_session_root(tmp, params)
             caps = detect_capabilities(env={})
             plan = build_plan(
                 project_name="Example Project",
@@ -3497,6 +3507,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                 "transcription": {"enabled": False},
                 "vision": {"enabled": True, "provider": HOST_CHAT_PATHS_PROVIDER},
             }
+            self._use_session_root(tmp, params)
             caps = detect_capabilities(env={})
             plan = build_plan(
                 project_name="Example Project",
@@ -4461,16 +4472,17 @@ class CleanupArtifactsTests(unittest.TestCase):
         # After the rmtree registration, so it runs first (LIFO): the test
         # reopens the DB after cleanup, and Windows cannot remove an open file.
         self.addCleanup(timeline_brain_db.close_all)
-        output_root = os.path.join(tmp, "davinci-resolve-mcp-analysis-session-abc")
-        os.makedirs(output_root)
-        db_path = timeline_brain_db.db_path_for_project(output_root)
-        self._log_one_edit(output_root, "run-before-cleanup")
-        self.assertTrue(os.path.isfile(db_path))
+        with mock.patch.object(tempfile, "tempdir", os.path.realpath(tmp)):
+            output_root = _media_analysis_module.create_session_root()
+            token, _ = _media_analysis_module._session_root_token(output_root, output_root)
+            db_path = timeline_brain_db.db_path_for_project(output_root)
+            self._log_one_edit(output_root, "run-before-cleanup")
+            self.assertTrue(os.path.isfile(db_path))
 
-        manifest = {"clips": [], "artifacts_cleaned_up": False}
-        removed = _media_analysis_module._release_session_root(
-            manifest, output_root, output_root
-        )
+            manifest = {"clips": [], "artifacts_cleaned_up": False}
+            removed = _media_analysis_module._release_session_root(
+                manifest, output_root, output_root, token
+            )
 
         self.assertTrue(removed, manifest)
         self.assertFalse(
