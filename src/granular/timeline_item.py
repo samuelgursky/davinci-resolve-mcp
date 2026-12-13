@@ -1,6 +1,7 @@
 """Timeline item property, keyframe, and clip-level tools."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.utils.property_values import coerce_property_value
 from src.utils.clip_colors import clip_color_refusal
 
 
@@ -641,7 +642,8 @@ def set_timeline_item_audio(timeline_item_id: str,
     Args:
         timeline_item_id: The ID of the timeline item to modify
         volume: Optional volume level (usually 0.0 to 2.0, where 1.0 is unity gain)
-        pan: Optional pan value (-1.0 to 1.0, where -1.0 is left, 0 is center, 1.0 is right)
+        pan: Not supported -- returns an error without writing anything, because
+            TimelineItem 'Pan' is the video transform pan, not audio pan
         eq_enabled: Optional boolean to enable/disable EQ
     """
     pm, current_project = get_current_project()
@@ -659,8 +661,18 @@ def set_timeline_item_audio(timeline_item_id: str,
     if volume is not None and volume < 0.0:
         return "Error: Volume must be greater than or equal to 0.0"
     
-    if pan is not None and (pan < -1.0 or pan > 1.0):
-        return "Error: Pan must be between -1.0 and 1.0"
+    if pan is not None:
+        # TimelineItem "Pan" is the *video* transform pan, not audio pan. The
+        # write succeeds, so forwarding an audio pan value here would silently
+        # shift the picture sideways while reporting success. Refuse before
+        # writing anything (including volume/EQ) so the call stays atomic.
+        return (
+            "Error: Audio pan cannot be set from the scripting API. "
+            "TimelineItem 'Pan' is the video transform pan, so writing it would "
+            "move the picture, not the audio. Set audio pan on the Fairlight "
+            "page, or (Resolve 20.2.2+) save a Fairlight preset in the UI and "
+            "apply it with project_settings apply_fairlight_preset."
+        )
     
     try:
         # Find the timeline item by ID
@@ -1428,7 +1440,7 @@ def ti_set_property(property_name: str, property_value: Any, item_index: int = 0
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    result = item.SetProperty(property_name, property_value)
+    result = item.SetProperty(property_name, coerce_property_value(property_value))
     return {"success": bool(result)}
 
 

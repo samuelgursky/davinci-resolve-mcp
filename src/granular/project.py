@@ -182,73 +182,25 @@ def create_project(name: str, media_location_path: Optional[str] = None) -> str:
 @mcp.tool()
 def save_project() -> str:
     """Save the current project.
-    
+
     Note that DaVinci Resolve typically auto-saves projects, so this may not be necessary.
     """
     pm, current_project = get_current_project()
     if not current_project:
         return "Error: No project currently open"
-    
+
     project_name = current_project.GetName()
-    success = False
-    error_message = None
-    
-    # Try multiple approaches to save the project
+
+    # SaveProject() exists only on ProjectManager. The previous fallback chain
+    # tried Project.SaveProject() (no such method) and then referenced an
+    # undefined module-level `project_manager`, so every path raised NameError
+    # and the tool never saved.
     try:
-        # Method 1: Try direct save method if available
-        try:
-            if _has_method(current_project, "SaveProject"):
-                result = current_project.SaveProject()
-                if result:
-                    logger.info(f"Project '{project_name}' saved using SaveProject method")
-                    success = True
-        except Exception as e:
-            logger.error(f"Error in SaveProject method: {str(e)}")
-            error_message = str(e)
-            
-        # Method 2: Try project manager save method
-        if not success:
-            try:
-                if _has_method(project_manager, "SaveProject"):
-                    result = project_manager.SaveProject()
-                    if result:
-                        logger.info(f"Project '{project_name}' saved using ProjectManager.SaveProject method")
-                        success = True
-            except Exception as e:
-                logger.error(f"Error in ProjectManager.SaveProject method: {str(e)}")
-                if not error_message:
-                    error_message = str(e)
-        
-        # Method 3: Try the export method as a backup approach
-        if not success:
-            try:
-                # Get a temporary file path that Resolve can access
-                temp_dir = _resolve_safe_dir(tempfile.gettempdir())
-                os.makedirs(temp_dir, exist_ok=True)
-                temp_file = os.path.join(temp_dir, f"{project_name}_temp.drp")
-                
-                # Try to export the project, which should trigger a save
-                result = project_manager.ExportProject(project_name, temp_file)
-                if result:
-                    logger.info(f"Project '{project_name}' saved via temporary export to {temp_file}")
-                    # Try to clean up temp file
-                    try:
-                        if os.path.exists(temp_file):
-                            os.remove(temp_file)
-                    except OSError:
-                        logger.debug("Could not remove temporary project export %s", temp_file, exc_info=True)
-                    success = True
-            except Exception as e:
-                logger.error(f"Error in export method: {str(e)}")
-                if not error_message:
-                    error_message = str(e)
-                    
-        # If all else fails, rely on auto-save
-        if not success:
-            return f"Automatic save likely in effect for project '{project_name}'. Manual save attempts failed: {error_message if error_message else 'Unknown error'}"
-        else:
+        if pm.SaveProject():
+            logger.info(f"Project '{project_name}' saved")
             return f"Successfully saved project '{project_name}'"
-            
+        return (f"Error: Resolve declined to save project '{project_name}' "
+                "(ProjectManager.SaveProject returned False)")
     except Exception as e:
         logger.error(f"Error saving project: {str(e)}")
         return f"Error saving project: {str(e)}"
