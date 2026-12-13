@@ -2396,6 +2396,44 @@ Fusion parameter that reads back correctly has proven nothing about the output,
 so confirm any Fusion look with a rendered frame (`gallery_stills
 grab_and_export` or a frame from a delivered render), never with `get_input`.
 
+CALLER TEXT IS DATA, NEVER CODE. Fusion runs Lua from expressions (a leading
+`:` makes one a full script), from every tool's Frame/Start/End Render Scripts
+and from user-control buttons (`BTNCS_Execute`), and a Saver writes files. The
+rule: text that can only compute a value passes; text that runs a script or
+calls anything unlisted is refused with `FUSION_CALLER_CODE_REFUSED`, the
+reason, and a position or line:
+- expressions (`bulk_set_expressions`, `Expression` keys in loaded files) may
+  use numbers, `+ - * / % ^`, parentheses, comparisons (`== ~= < <= > >=`),
+  `and` / `or` / `not`, `iif(cond, a, b)`, `Point(x, y)`, the functions
+  `abs acos asin atan atan2 ceil cos cosh deg dist dist3d exp floor log log10
+  max min pow rad sin sinh sqrt tan tanh`, bare names (another input on the same
+  tool, `time`, `pi`), and reads through plain names such as
+  `Tool1.Center.X` or `Rig1.Transform3DOp.Translate.X`. The first name of a
+  read may not be a Lua library or function (`os`, `math`, `self`, `comp`, ...)
+  and no name may start with `__`. Strings, `..`, indexing, `Text()`, other
+  calls, `:` method calls, assignment and comments are refused; so is anything
+  longer than 4096 characters or nested more than 40 levels;
+- text on a Custom Tool / Expression modifier input uses Fusion's own maths
+  language: the same, plus `if(c, a, b)` and the pixel reads
+  `get[rgbaz][1-3][bdw]?(x, y)` (`getr1b`, `getg2w`, ...);
+- tools `Saver`, `uSaver`, `RunCommand` and `ExporterFBX` cannot be added,
+  copied, given as a modifier, or have inputs written. Installed Fuses
+  (`Fuse.<name>`) are allowed: their code was installed through the
+  confirm-gated `fuse_plugin` workflow (install, restart, add);
+- inputs and attributes named like `*Script*` or `*Execute*`
+  (`FrameRenderScript`, `FrameRenderScriptNest`, `StartEndRenderScripts`,
+  `BTNCS_Execute`, ...) cannot be written directly;
+- `group_settings_load` and `timeline_item_fusion import_comp` load only a file
+  that is plain data (a UTF-8 BOM is fine): constructors (including
+  `Fuse.<name>` and `ofx.<id>.<id>...`), tables, strings, numbers and booleans.
+  Every expression must pass the rules above, an expression string with a
+  backslash escape is refused, and a script key may hold only an empty toggle
+  (`Input { }`, `Input { Value = 0 }`): any text under it, including a
+  connection or an `Expression`, is refused. Calls, operators, other dotted
+  names and long strings are refused with their line and column.
+
+Comps that already contain these can still be read, rendered and deleted from.
+
 Key actions:
 - `add_tool(tool_type, x?, y?, name?)` — common types: `Merge`, `Background`,
   `TextPlus`, `Transform`, `Blur`, `ColorCorrector`, `RectangleMask`,
@@ -2430,7 +2468,8 @@ Key actions:
   one call; each op requires timeline scope plus `tool_name`, `input_name`, `value`
 - `bulk_set_expressions(ops)` — batch attach expressions across multiple timeline
   item comps in one call; each op requires timeline scope plus `tool_name`,
-  `input_name`, `expression`
+  `input_name`, `expression` (in the expression language above, e.g.
+  `Transform1.Size * 2 + sin(time / 10)` or `Count > 0 and 1/Count or 0`)
 - `group_settings_export(group_name, path, include_advisory?)` — write a
   `GroupOperator` to disk and return a parsed published-input summary
 - `group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?)` —
@@ -2439,7 +2478,7 @@ Key actions:
   balanced-brace parser handles nested `UserControls`
 - `group_settings_load(group_name, settings_path, backup_path?, undo_name?)` —
   apply a `.setting` to a live group with an auto backup and an undo wrap so
-  Ctrl+Z reverses the change
+  Ctrl+Z reverses the change; the file must be plain data (see above)
 
 Fusion Composition kernel actions (v2.12.0+) add safer graph inspection and
 mutation wrappers around the raw Fusion API:

@@ -33,7 +33,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from src.utils import analysis_caps as _analysis_caps
+from src.utils import transcription_names as _transcription_names
 from src.utils.proc import OPTION_LIKE_PATH_REFUSED, option_like_path_error
+
+# A caller's transcription.model or .language was not on the allowed lists.
+TRANSCRIPTION_OPTION_REFUSED = "TRANSCRIPTION_OPTION_REFUSED"
 
 # Caps preference reader — server.py registers a provider that reads the
 # media-analysis prefs file. Until then, the default preset is used.
@@ -4519,7 +4523,7 @@ def _transcribe_with_mlx_whisper(path: str, artifacts: Dict[str, Any], transcrip
         import mlx_whisper  # type: ignore[import-not-found]
     except ImportError:
         return {"success": False, "status": "skipped", "backend": "mlx_whisper", "reason": "mlx_whisper module not found"}
-    model = transcription.get("model") or "mlx-community/whisper-large-v3-turbo"
+    model = transcription.get("model") or _transcription_names.MLX_WHISPER_DEFAULT_MODEL
     kwargs = {}
     if transcription.get("language"):
         kwargs["language"] = transcription["language"]
@@ -4629,6 +4633,19 @@ def _transcribe(path: str, artifacts: Dict[str, Any], options: Dict[str, Any], c
     if not backend:
         backends = capabilities.get("transcription", {}).get("backends") or []
         backend = backends[0] if backends else None
+    if backend not in {"mock", "local_mock"}:
+        configured = None
+        if isinstance(backend, str) and backend.startswith(HTTP_TRANSCRIPTION_BACKEND_PREFIX):
+            providers, _ = _load_http_transcription_providers(os.environ)
+            provider_id = backend[len(HTTP_TRANSCRIPTION_BACKEND_PREFIX):]
+            configured = next((item.get("model") for item in providers if item["id"] == provider_id), None)
+        refused = _transcription_names.model_refusal(backend, transcription.get("model"), configured)
+        code, language_refused = _transcription_names.language_code(transcription.get("language"))
+        if refused or language_refused:
+            return {"success": False, "status": "refused", "backend": backend,
+                    "code": TRANSCRIPTION_OPTION_REFUSED, "error": refused or language_refused}
+        if code and backend in {"whisper_cli", "mlx_whisper"}:
+            transcription = {**transcription, "language": code}
 
     # Pre-call refusal: transcription token cost roughly scales with audio
     # duration. We don't always know duration upfront, but if the caller

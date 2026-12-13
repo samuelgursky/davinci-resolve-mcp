@@ -63,6 +63,7 @@ from src.utils.subtitle_live import write_captions_live as _write_live_captions
 from src.utils.title_library import list_title_presets as _list_installed_title_presets
 from src.utils.title_controls import title_text_targets as _title_text_targets
 from src.utils.title_controls import title_text_keys as _title_text_keys
+from src.utils import fusion_input_policy as _fusion_policy
 from src.utils.resolve211_edits import validate_edit_options, validate_transition_options, transition_result
 from src.utils.film_cues import export_cue_sheet as _export_film_cue_sheet
 
@@ -31846,7 +31847,11 @@ def timeline_item_fusion(action: str, params: Optional[Dict[str, Any]] = None) -
       get_comp_by_name(name, ...) -> {available}
       get_comp_by_index(index, ...) -> {available}
       export_comp(path, index, ...) -> {success}
-      import_comp(path, ...) -> {success}
+      import_comp(path, ...) -> {success}  — the file must be plain data: no Lua
+        calls, text in script keys, Saver/uSaver/RunCommand/ExporterFBX tools,
+        or expressions outside fusion_comp's expression language
+        (FUSION_CALLER_CODE_REFUSED with line and column). Fuse.<name> and
+        ofx.<id> tools are fine
       delete_comp(name, ...) -> {success}
       load_comp(name, ...) -> {success}
       rename_comp(old_name, new_name, ...) -> {success}
@@ -31879,6 +31884,9 @@ def timeline_item_fusion(action: str, params: Optional[Dict[str, Any]] = None) -
     elif action == "export_comp":
         return {"success": bool(item.ExportFusionComp(p["path"], p["index"]))}
     elif action == "import_comp":
+        refusal = _fusion_policy.settings_file_refusal(p["path"])
+        if refusal:
+            return _fusion_refused(refusal)
         comp = item.ImportFusionComp(p["path"])
         return _ok() if comp else _err("Failed to import comp")
     elif action == "delete_comp":
@@ -34695,6 +34703,27 @@ _FUSION_GROUP_KERNEL_ACTIONS = [
 ]
 
 
+def _fusion_refused(refusal: Dict[str, Any]) -> Dict[str, Any]:
+    """The error for a write _fusion_policy refused (caller text that would run as code)."""
+    state = {k: v for k, v in refusal.items() if k not in ("code", "reason")}
+    return _err(
+        _fusion_policy.describe(refusal),
+        code=_fusion_policy.REFUSAL_CODE, category="invalid_input", retryable=False,
+        reason="This server never runs caller-supplied code, and Fusion runs Lua from "
+               "expressions, script inputs and loaded settings, and writes files "
+               "from Savers.",
+        remediation="Use a plain value, or an expression that only computes a value: numbers, "
+                    "+ - * / % ^, parentheses, comparisons, and/or/not, iif(), Point(), the "
+                    "math functions listed in the error, bare input names, and reads like "
+                    "Tool1.Center.X.",
+        state=state or None,
+    )
+
+
+def _fusion_write_refusal(tool, input_name: Any, value: Any) -> Optional[Dict[str, Any]]:
+    return _fusion_policy.input_write_refusal(_fusion_policy.tool_reg_id(tool), input_name, value)
+
+
 def _find_fusion_group(comp, group_name: str):
     tool = comp.FindTool(group_name)
     if tool:
@@ -34842,6 +34871,9 @@ def _fusion_group_settings_load(comp, p: Dict[str, Any]) -> Dict[str, Any]:
         return path_err
     if not os.path.isfile(settings_path):
         return _err(f"settings_path not found: {settings_path}")
+    refusal = _fusion_policy.settings_file_refusal(settings_path)
+    if refusal:
+        return _fusion_refused(refusal)
     group = _find_fusion_group(comp, str(group_name))
     if not group:
         return _err(f"GroupOperator {group_name!r} not found in comp")
@@ -34933,6 +34965,11 @@ def _fusion_comp_bulk_set_expressions(p: Dict[str, Any]) -> Dict[str, Any]:
         if missing:
             results.append({"index": index, "error": f"missing required field(s): {', '.join(missing)}"})
             continue
+        refusal = _fusion_policy.expression_refusal(op["expression"]) or _fusion_policy.code_name_refusal(op["input_name"])
+        if refusal:
+            results.append({"index": index, "error": _fusion_policy.describe(refusal),
+                             "code": _fusion_policy.REFUSAL_CODE})
+            continue
         comp, comp_err = _resolve_fusion_comp(op, require_timeline_scope=True)
         if comp_err:
             results.append({"index": index, "error": comp_err.get("error", str(comp_err))})
@@ -34940,6 +34977,11 @@ def _fusion_comp_bulk_set_expressions(p: Dict[str, Any]) -> Dict[str, Any]:
         tool = comp.FindTool(op["tool_name"])
         if not tool:
             results.append({"index": index, "error": f"Tool {op['tool_name']!r} not found"})
+            continue
+        refusal = _fusion_policy.tool_type_refusal(_fusion_policy.tool_reg_id(tool))
+        if refusal:
+            results.append({"index": index, "error": _fusion_policy.describe(refusal),
+                             "code": _fusion_policy.REFUSAL_CODE})
             continue
         undo_name = op.get("undo_name", f"MCP bulk_set_expressions #{index}")
         undo_started = False
@@ -34956,7 +34998,7 @@ def _fusion_comp_bulk_set_expressions(p: Dict[str, Any]) -> Dict[str, Any]:
             inp = tool[op["input_name"]]
             if not inp:
                 raise ValueError(f"Input {op['input_name']!r} not found on {op['tool_name']!r}")
-            inp.SetExpression(str(op["expression"]), time)
+            inp.SetExpression(op["expression"], time)
             keep_undo = True
         except Exception as exc:
             error_message = str(exc)
@@ -35064,6 +35106,11 @@ def _fusion_comp_bulk_set_inputs(p: Dict[str, Any]) -> Dict[str, Any]:
         tool = comp.FindTool(op["tool_name"])
         if not tool:
             results.append({"index": index, "error": f"Tool {op['tool_name']!r} not found"})
+            continue
+        refusal = _fusion_write_refusal(tool, op["input_name"], op["value"])
+        if refusal:
+            results.append({"index": index, "error": _fusion_policy.describe(refusal),
+                             "code": _fusion_policy.REFUSAL_CODE})
             continue
 
         undo_name = op.get("undo_name", f"MCP bulk_set_inputs #{index}")
@@ -35217,6 +35264,9 @@ def _safe_add_fusion_tool(comp, p: Dict[str, Any]):
     tool_type = p.get("tool_type")
     if not tool_type:
         return _err("tool_type is required")
+    refusal = _fusion_policy.tool_type_refusal(tool_type)
+    if refusal:
+        return _fusion_refused(refusal)
     if _coerce_bool(p.get("dry_run")):
         return _ok(tool_type=tool_type, name=p.get("name"), would_add=True)
     comp.Lock()
@@ -35251,6 +35301,10 @@ def _safe_set_fusion_inputs(comp, p: Dict[str, Any]):
     tool = comp.FindTool(tool_name)
     if not tool:
         return _err(f"Tool '{tool_name}' not found")
+    for input_name, value in inputs.items():
+        refusal = _fusion_write_refusal(tool, input_name, value)
+        if refusal:
+            return _fusion_refused(refusal)
     if _coerce_bool(p.get("dry_run")):
         return _ok(tool_name=tool_name, inputs=inputs, would_set=True)
     results = {}
@@ -35430,6 +35484,13 @@ def _fusion_add_mask(comp, p: Dict[str, Any]) -> Dict[str, Any]:
             f"(got {p.get('mask_type')!r})"
         )
 
+    raw_inputs = p.get("inputs")
+    if isinstance(raw_inputs, dict):
+        for k, v in raw_inputs.items():
+            refusal = _fusion_policy.input_write_refusal(tool_type, k, v)
+            if refusal:
+                return _fusion_refused(refusal)
+
     x = p.get("x", -1)
     y = p.get("y", -1)
     readback = _coerce_bool(p.get("readback"), True)
@@ -35480,7 +35541,6 @@ def _fusion_add_mask(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     for friendly, fusion_id in _MASK_INPUT_ALIASES.items():
         if friendly in p:
             to_set.append((fusion_id, p[friendly]))
-    raw_inputs = p.get("inputs")
     if isinstance(raw_inputs, dict):
         for k, v in raw_inputs.items():
             to_set.append((str(k), v))
@@ -35584,6 +35644,9 @@ def _fusion_set_text_plus(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     if err:
         return err
     input_id = p.get("input_name", "StyledText")
+    refusal = _fusion_write_refusal(tool, input_id, text)
+    if refusal:
+        return _fusion_refused(refusal)
     readback = _coerce_bool(p.get("readback"), True)
     # No comp.Lock() around a value write — see _FUSION_VALUE_WRITE_NOTE.
     try:
@@ -35930,7 +35993,24 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
 
     Common tool_type values: Merge, Background, TextPlus, Transform, Blur,
       ColorCorrector, RectangleMask, EllipseMask, Tracker, MediaIn, MediaOut,
-      Loader, Saver, Glow, FilmGrain, CornerPositioner, DeltaKeyer, UltraKeyer
+      Loader, Glow, FilmGrain, CornerPositioner, DeltaKeyer, UltraKeyer
+
+    Caller text may compute a value, never run code (FUSION_CALLER_CODE_REFUSED):
+      - expressions (bulk_set_expressions) use numbers, + - * / % ^,
+        parentheses, comparisons, and/or/not, iif(c, a, b), Point(x, y), the
+        math functions abs acos asin atan atan2 ceil cos cosh deg dist dist3d
+        exp floor log log10 max min pow rad sin sinh sqrt tan tanh, bare names
+        (same-tool inputs, time, pi) and reads like Tool1.Center.X. No Lua
+        library as a read's first name, no '__' names, no strings, indexing,
+        other calls, ':' or assignment; at most 4096 chars / 40 levels deep;
+      - Custom Tool / Expression modifier text: the same plus if(c, a, b) and
+        get[rgbaz][1-3][bdw]?(x, y) pixel reads;
+      - Saver, uSaver, RunCommand, ExporterFBX cannot be added, copied, given
+        as a modifier, or have inputs written. Installed Fuse.<name> tools are
+        allowed;
+      - inputs/attrs named *Script* or *Execute* cannot be written;
+      - group_settings_load only loads a plain-data .setting: script keys may
+        hold only empty toggles, expressions must pass the rules above.
     """
     p = _params(params)
 
@@ -35978,6 +36058,9 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tool_type = p.get("tool_type")
         if not tool_type:
             return _err("tool_type is required (e.g. 'Merge', 'Transform', 'TextPlus', 'Background')")
+        refusal = _fusion_policy.tool_type_refusal(tool_type)
+        if refusal:
+            return _fusion_refused(refusal)
         x = p.get("x", -1)
         y = p.get("y", -1)
         comp.Lock()
@@ -36100,6 +36183,9 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tool = comp.FindTool(p["tool_name"])
         if not tool:
             return _err(f"Tool '{p['tool_name']}' not found")
+        refusal = _fusion_write_refusal(tool, p["input_name"], p["value"])
+        if refusal:
+            return _fusion_refused(refusal)
         # No comp.Lock() around a value write — see _FUSION_VALUE_WRITE_NOTE.
         if "time" in p:
             tool.SetInput(p["input_name"], p["value"], p["time"])
@@ -36121,6 +36207,9 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tool = comp.FindTool(p["tool_name"])
         if not tool:
             return _err(f"Tool '{p['tool_name']}' not found")
+        refusal = _fusion_policy.attrs_refusal(p["attrs"])
+        if refusal:
+            return _fusion_refused(refusal)
         tool.SetAttrs(p["attrs"])
         return _ok()
 
@@ -36135,6 +36224,10 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tool = comp.FindTool(p["tool_name"])
         if not tool:
             return _err(f"Tool '{p['tool_name']}' not found")
+        refusal = (_fusion_write_refusal(tool, p["input_name"], p.get("value"))
+                   or _fusion_policy.tool_type_refusal(p.get("modifier")))
+        if refusal:
+            return _fusion_refused(refusal)
         # No comp.Lock() here — see _FUSION_VALUE_WRITE_NOTE. The keyframe
         # assignment below is a value write, and under a lock it reads back
         # (GetKeyFrames lists both keys) while the RENDER ignores it: measured
@@ -36217,6 +36310,10 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         if not input_name or not requested:
             return _err("add_modifier requires input_name and modifier",
                         category="invalid_input")
+        refusal = (_fusion_policy.tool_type_refusal(_fusion_modifier_id(requested))
+                   or _fusion_write_refusal(tool, input_name, None))
+        if refusal:
+            return _fusion_refused(refusal)
         inp = tool[input_name]
         if not inp:
             return _err(f"Input '{input_name}' not found on tool '{p['tool_name']}'")
@@ -36391,6 +36488,9 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         regid = src.GetAttrs().get("TOOLS_RegID")
         if not regid:
             return _err(f"Could not determine the tool type of '{p['tool_name']}'")
+        refusal = _fusion_policy.tool_type_refusal(regid)
+        if refusal:
+            return _fusion_refused(refusal)
         # Duplicate by adding a same-type tool and loading the source's settings
         # through a temp .setting FILE. Passing SaveSettings()'s in-memory table
         # back into Paste/LoadSettings fails across the Python bridge; a file path

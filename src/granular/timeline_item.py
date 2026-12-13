@@ -3,6 +3,7 @@
 from src.granular.common import *  # noqa: F401,F403
 from src.utils.property_values import coerce_property_value
 from src.utils.clip_colors import clip_color_refusal
+from src.utils import fusion_input_policy
 
 
 def _keyframe_api_missing(timeline_item, method_name):
@@ -1715,10 +1716,20 @@ def ti_add_fusion_comp(item_index: int = 0, track_type: str = "video", track_ind
 def ti_import_fusion_comp(file_path: str, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Import a Fusion composition from file.
 
+    The file must be plain data: a comp carrying Lua calls, render or button
+    script text, Saver/uSaver/RunCommand/ExporterFBX tools, or expressions
+    outside fusion_comp's expression language is refused
+    (FUSION_CALLER_CODE_REFUSED). Fuse.<name> and ofx.<id> tools are fine.
+
     Args:
         file_path: Path to the .comp file.
         item_index: 0-based item index. Default: 0.
     """
+    refusal = fusion_input_policy.settings_file_refusal(file_path)
+    if refusal:
+        return {"success": False, "error": {
+            "message": fusion_input_policy.describe(refusal), "code": fusion_input_policy.REFUSAL_CODE,
+            "category": "invalid_input", "retryable": False}}
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err

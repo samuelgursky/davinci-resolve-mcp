@@ -36,7 +36,7 @@ export const fusionTool = {
     'generate', 'generate_from_template', 'list_templates', 'to_api_calls',
   ],
   description:
-    'Declarative Fusion composition (.comp) authoring — offline, no Resolve required. Actions: generate, generate_from_template, list_templates, to_api_calls.',
+    'Declarative Fusion composition (.comp) authoring — offline, no Resolve required. Actions: generate, generate_from_template, list_templates, to_api_calls. Caller text is written as data: Saver/uSaver/RunCommand/ExporterFBX tools, script inputs (*Script*, *Execute*) and text on Custom Tool inputs are refused; node types are identifiers, Fuse.<name> (an installed Fuse) or ofx.<id>; names must be plain identifiers.',
   async handler({ action, args }) {
     const fx = fusion();
     if (action === 'generate') {

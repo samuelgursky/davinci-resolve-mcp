@@ -125,6 +125,21 @@ network, or cloud-backed adapters can be added through configuration without
 changing MCP source code. Model download behavior follows the existing
 `allow_model_download` transcription option.
 
+A caller's `transcription.model` is a name, never a path, URL or repo: a model
+file can carry code (openai-whisper loads a `.pt` path with `torch.load`, and
+mlx_whisper downloads and loads any Hugging Face repo it is given). Allowed
+names are the openai-whisper models (`tiny`, `tiny.en`, `base`, `base.en`,
+`small`, `small.en`, `medium`, `medium.en`, `large-v1`, `large-v2`, `large-v3`,
+`large`, `large-v3-turbo`, `turbo`) for `whisper_cli`, and these
+mlx-community repos for `mlx_whisper`: `whisper-tiny`, `whisper-tiny-mlx`,
+`whisper-base-mlx`, `whisper-small-mlx`, `whisper-medium-mlx`,
+`whisper-large-v2-mlx`, `whisper-large-v3-mlx` and `whisper-large-v3-turbo`
+(the default), each as `mlx-community/<name>`. An HTTP provider accepts either
+list or exactly its own configured `model`, which is also used when the caller
+names none. `transcription.language` must be a Whisper language code or
+name (`en`, `english`, `ja`, ...). Anything else returns
+`code: TRANSCRIPTION_OPTION_REFUSED` before a backend runs.
+
 FFprobe is required. If missing:
 - macOS: `brew install ffmpeg`
 - Linux: `sudo apt install ffmpeg` or `sudo dnf install ffmpeg`

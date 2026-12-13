@@ -13,6 +13,82 @@
 
 const RESOLVE_VERSION = '19.1';
 
+// ─── Caller-text rules ───────────────────────────────────────────────────
+//
+// A .comp is a Lua table Fusion evaluates on import, so everything a caller
+// supplies is emitted as data: strings escaped, numbers checked, names plain
+// identifiers. Tools and inputs that run code or write files are refused; the
+// table matches src/utils/fusion_input_policy.py on the live server, which
+// checks the file again when it is imported.
+
+const DENIED_TOOL_TYPES = Object.freeze(['Saver', 'uSaver', 'RunCommand', 'ExporterFBX']);
+const EXPRESSION_TOOL_TYPES = new Set(['custom', 'customtool', 'customvertex3d', 'pcustom', 'pcustomforce', 'expression']);
+// Case-sensitive: "Description" contains "script" and is harmless.
+const CODE_NAME_RE = /Script|Execute|(?:^|_)(?:script|execute)/;
+const IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// A plain tool ID, an installed Fuse (Fuse.<name>), or an OFX plugin (ofx.<id>.<id>...).
+const TOOL_TYPE_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*|Fuse\.[A-Za-z_][A-Za-z0-9_]*|ofx(?:\.[A-Za-z_][A-Za-z0-9_]*)+)$/;
+
+function identifier(value, what) {
+  if (typeof value !== 'string' || !IDENTIFIER_RE.test(value)) {
+    throw new Error(`${what} must be a Fusion identifier ([A-Za-z_][A-Za-z0-9_]*), got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function luaNumber(value, what) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`${what} must be a finite number, got ${JSON.stringify(value)}`);
+  }
+  return String(value);
+}
+
+function luaString(value) {
+  let out = '"';
+  for (const ch of String(value)) {
+    const code = ch.codePointAt(0);
+    if (ch === '\\') out += '\\\\';
+    else if (ch === '"') out += '\\"';
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else if (code < 0x20 || code === 0x7f) out += `\\${String(code).padStart(3, '0')}`;
+    else out += ch;
+  }
+  return `${out}"`;
+}
+
+function checkToolType(type) {
+  if (typeof type !== 'string' || !TOOL_TYPE_RE.test(type)) {
+    throw new Error(`node type must be a Fusion identifier, Fuse.<name> or ofx.<id>, got ${JSON.stringify(type)}`);
+  }
+  const lowered = type.toLowerCase();
+  if (DENIED_TOOL_TYPES.some((t) => t.toLowerCase() === lowered)) {
+    throw new Error(`node type ${JSON.stringify(type)} is refused: it writes files or runs commands`);
+  }
+  return type;
+}
+
+// The tool name Fusion would give: "Blur1", and "Wave1" for Fuse.Wave.
+function defaultName(node) {
+  return node.name || `${String(node.type).split('.').pop()}1`;
+}
+
+function checkInputName(name) {
+  identifier(name, 'input name');
+  if (CODE_NAME_RE.test(name)) {
+    throw new Error(`input ${JSON.stringify(name)} holds Lua that Fusion runs, so it is refused`);
+  }
+  return name;
+}
+
+// "Tool.Output" (or a bare "Tool") → [tool, output]; both must be identifiers.
+function sourceRef(ref, defaultOutput, what) {
+  const [tool, output = defaultOutput, ...rest] = String(ref).split('.');
+  if (rest.length) throw new Error(`${what} must be Tool or Tool.Output, got ${JSON.stringify(ref)}`);
+  return [identifier(tool, `${what} tool`), identifier(output, `${what} output`)];
+}
+
 // ─── Serialization Helpers ───────────────────────────────────────────────
 
 /**
@@ -21,17 +97,17 @@ const RESOLVE_VERSION = '19.1';
 function serializeValue(value, indent = 0) {
   if (value === null || value === undefined) return 'nil';
   if (typeof value === 'boolean') return value ? '1' : '0';
-  if (typeof value === 'number') return String(value);
-  if (typeof value === 'string') return `"${value.replace(/"/g, '\\"')}"`;
+  if (typeof value === 'number') return luaNumber(value, 'value');
+  if (typeof value === 'string') return luaString(value);
 
   // Point/XY table: { x: 0.5, y: 0.5 } → { 0.5, 0.5 }
   if (typeof value === 'object' && 'x' in value && 'y' in value && Object.keys(value).length === 2) {
-    return `{ ${value.x}, ${value.y} }`;
+    return `{ ${luaNumber(value.x, 'x')}, ${luaNumber(value.y, 'y')} }`;
   }
 
   // RGB table: { r: 1, g: 0.5, b: 0 } → { 1, 0.5, 0 }
   if (typeof value === 'object' && 'r' in value && 'g' in value && 'b' in value) {
-    return `{ ${value.r}, ${value.g}, ${value.b} }`;
+    return `{ ${luaNumber(value.r, 'r')}, ${luaNumber(value.g, 'g')}, ${luaNumber(value.b, 'b')} }`;
   }
 
   // Generic array
@@ -44,12 +120,12 @@ function serializeValue(value, indent = 0) {
   if (typeof value === 'object') {
     const pad = '\t'.repeat(indent + 1);
     const entries = Object.entries(value).map(
-      ([k, v]) => `${pad}${k} = ${serializeValue(v, indent + 1)}`
+      ([k, v]) => `${pad}${identifier(k, 'table key')} = ${serializeValue(v, indent + 1)}`
     );
     return `{\n${entries.join(',\n')}\n${'\t'.repeat(indent)}}`;
   }
 
-  return String(value);
+  throw new Error(`cannot write a ${typeof value} into a Fusion composition`);
 }
 
 /**
@@ -57,16 +133,19 @@ function serializeValue(value, indent = 0) {
  */
 function serializeInput(name, value, indent) {
   const pad = '\t'.repeat(indent);
+  checkInputName(name);
 
-  // Connection reference: "ToolName.Output" → special syntax
-  if (typeof value === 'string' && value.includes('.') && !value.startsWith('"')) {
-    return `${pad}${name} = Input { SourceOp = "${value.split('.')[0]}", Source = "${value.split('.')[1]}" },`;
+  // Connection reference: "ToolName.Output" → special syntax. Only when both
+  // halves are identifiers; other text with a dot ("Mr. Smith") is a value.
+  if (typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$/.test(value)) {
+    const [tool, output] = value.split('.');
+    return `${pad}${name} = Input { SourceOp = ${luaString(tool)}, Source = ${luaString(output)} },`;
   }
 
   // Keyframed value: { keyframes: [{time, value}, ...] }
   if (typeof value === 'object' && value !== null && value.keyframes) {
     const kfEntries = value.keyframes.map(kf =>
-      `\t\t\t\t[${kf.time}] = ${serializeValue(kf.value)}`
+      `\t\t\t\t[${luaNumber(kf.time, 'keyframe time')}] = ${serializeValue(kf.value)}`
     ).join(',\n');
     return `${pad}${name} = Input {\n${pad}\tSourceOp = "Path1",\n${pad}\tSource = "Value",\n${pad}\tKeyFrames = {\n${kfEntries}\n${pad}\t}\n${pad}},`;
   }
@@ -81,13 +160,20 @@ function serializeInput(name, value, indent) {
  * Generate the Fusion script text for a single tool/node
  */
 function serializeNode(node) {
-  const name = node.name || `${node.type}1`;
+  checkToolType(node.type);
+  const name = identifier(defaultName(node), 'node name');
   const lines = [];
+
+  if (EXPRESSION_TOOL_TYPES.has(String(node.type).toLowerCase())
+      && Object.values(node.inputs || {}).some((v) => typeof v === 'string')) {
+    throw new Error(`${node.type} evaluates its text inputs as expressions; set them with the live `
+      + "server's fusion_comp bulk_set_expressions, which checks them");
+  }
 
   lines.push(`\t${node.type} {`);
   lines.push(`\t\tCtrlWZoom = false,`);
   if (node.viewX !== undefined && node.viewY !== undefined) {
-    lines.push(`\t\tViewInfo = OperatorInfo { Pos = { ${node.viewX}, ${node.viewY} } },`);
+    lines.push(`\t\tViewInfo = OperatorInfo { Pos = { ${luaNumber(node.viewX, 'viewX')}, ${luaNumber(node.viewY, 'viewY')} } },`);
   }
   lines.push(`\t\tInputs = {`);
 
@@ -100,25 +186,21 @@ function serializeNode(node) {
 
   // Emit connections as inputs
   if (node.connections) {
-    for (const [inputName, sourceRef] of Object.entries(node.connections)) {
-      const [srcTool, srcOutput] = sourceRef.includes('.')
-        ? sourceRef.split('.')
-        : [sourceRef, 'Output'];
-      lines.push(`\t\t\t${inputName} = Input {`);
-      lines.push(`\t\t\t\tSourceOp = "${srcTool}",`);
-      lines.push(`\t\t\t\tSource = "${srcOutput}",`);
+    for (const [inputName, ref] of Object.entries(node.connections)) {
+      const [srcTool, srcOutput] = sourceRef(ref, 'Output', 'connection');
+      lines.push(`\t\t\t${checkInputName(inputName)} = Input {`);
+      lines.push(`\t\t\t\tSourceOp = ${luaString(srcTool)},`);
+      lines.push(`\t\t\t\tSource = ${luaString(srcOutput)},`);
       lines.push(`\t\t\t},`);
     }
   }
 
   // Effect mask connection
   if (node.effectMask) {
-    const [srcTool, srcOutput] = node.effectMask.includes('.')
-      ? node.effectMask.split('.')
-      : [node.effectMask, 'Mask'];
+    const [srcTool, srcOutput] = sourceRef(node.effectMask, 'Mask', 'effectMask');
     lines.push(`\t\t\tEffectMask = Input {`);
-    lines.push(`\t\t\t\tSourceOp = "${srcTool}",`);
-    lines.push(`\t\t\t\tSource = "${srcOutput}",`);
+    lines.push(`\t\t\t\tSourceOp = ${luaString(srcTool)},`);
+    lines.push(`\t\t\t\tSource = ${luaString(srcOutput)},`);
     lines.push(`\t\t\t},`);
   }
 
@@ -126,7 +208,7 @@ function serializeNode(node) {
 
   // Custom name via UserControls/NameSet
   if (node.name && node.name !== `${node.type}1`) {
-    lines.push(`\t\tName = "${node.name}",`);
+    lines.push(`\t\tName = ${luaString(node.name)},`);
   }
 
   lines.push(`\t},`);
@@ -178,7 +260,7 @@ function generateComp(spec, options = {}) {
   }
 
   // Build the tool name → node map for validation
-  const nodeNames = new Set(nodes.map(n => n.name || `${n.type}1`));
+  const nodeNames = new Set(nodes.map(defaultName));
 
   // Serialize all nodes
   const serializedNodes = nodes.map(n => serializeNode(n));
@@ -200,7 +282,7 @@ function generateComp(spec, options = {}) {
   // Active tool (last node before MediaOut, or last node)
   const lastNonOutput = nodes.filter(n => n.type !== 'MediaOut').pop();
   if (lastNonOutput) {
-    lines.push(`\tActiveTool = "${lastNonOutput.name || lastNonOutput.type + '1'}",`);
+    lines.push(`\tActiveTool = ${luaString(defaultName(lastNonOutput))},`);
   }
 
   lines.push(`}`);
@@ -389,6 +471,7 @@ function listTemplates() {
 // ─── Exports ────────────────────────────────────────────────────────────
 
 module.exports = {
+  DENIED_TOOL_TYPES,
   generateComp,
   generateFromTemplate,
   specToApiCalls,
