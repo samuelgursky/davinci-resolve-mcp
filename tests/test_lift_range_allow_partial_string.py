@@ -108,8 +108,13 @@ class AllowPartialItemDeleteStringTest(unittest.TestCase):
         self.assertEqual(tl.deleted, [])
         self.assertIn("blocked", res["results"][0]["result"])
 
-    def test_apply_cuts_default_still_allows_the_partial_delete(self):
+    def test_apply_cuts_default_blocks_the_partial_delete(self):
         res, tl = self._apply_cuts({})
+        self.assertEqual(tl.deleted, [])
+        self.assertIn("blocked", res["results"][0]["result"])
+
+    def test_apply_cuts_string_true_allows_the_partial_delete(self):
+        res, tl = self._apply_cuts({"allow_partial_item_delete": "true"})
         self.assertEqual(tl.deleted, ["a"])
 
     def test_apply_cuts_real_false_still_blocks(self):

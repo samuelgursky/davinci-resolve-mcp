@@ -84,7 +84,12 @@ explicit `start_frame`/`end_frame` values or the current mark in/out. The
 destination uses `record_frame` and optional track targeting.
 
 `overwrite_range` deletes whole destination items that overlap the destination
-range, then appends the copied range.
+range on the tracks the copies land on (pass `all_tracks=True` to clear every
+track of the copied types), then appends the copied range. A destination item
+only partly inside the range is refused unless `allow_partial_item_delete=True`,
+and a destination that overlaps the source range is refused; either way nothing
+changes. If the destination items cannot be confirmed removed, nothing is
+appended.
 
 `lift_range` deletes whole timeline items in a range. Partial overlaps are
 blocked by default because Resolve does not expose a public razor/split

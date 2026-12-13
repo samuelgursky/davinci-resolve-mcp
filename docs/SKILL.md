@@ -1922,9 +1922,14 @@ Key actions:
   text `{text, cue_count, has_subtitles, cues}`
 - `propose_cuts(cues?, long_pause_frames?)` — DRY-RUN: mechanically detect
   candidate cuts (fillers, long pauses, repeats) from the transcript; proposes only
-- `apply_cuts(cuts, dry_run?, confirm_token?)` — apply a CutList as lift/ripple
-  deletes. DRY-RUN by default; applying is destructive (confirm-token gated, a
-  timeline version is archived first). Cuts apply latest-first
+- `apply_cuts(cuts, dry_run?, confirm_token?, allow_partial_item_delete?)` — apply
+  a CutList as lift/ripple deletes. DRY-RUN by default; applying is destructive
+  (confirm-token gated, a timeline version is archived first). Cuts apply
+  latest-first. The preview lists `would_remove` (every item by name, track and
+  range) and `refused` (items a cut only partly covers; that cut removes
+  nothing). `allow_partial_item_delete` defaults to false; true deletes those
+  items whole. The token is bound to the listed items: if they differ at confirm
+  time the call is refused with `CONFIRM_TOKEN_STATE_CHANGED` and nothing changes
 - `add_track(track_type, sub_type?)` / `delete_track(track_type, index)`
 - `get_items(track_type, index)` — items on a track
 - `clip_where(track_type?, track_index?, name_contains?, duration_lt?, duration_gt?)` —
@@ -1970,10 +1975,14 @@ Key actions:
   or past the timeline start is refused as `AMBIGUOUS_RECORD_FRAME`.
 - `copy_range` / `duplicate_range` — copy exact video/audio source segments
   from `start_frame`/`end_frame` or mark in/out to `record_frame`
-- `overwrite_range` — delete whole destination overlaps, then copy the exact
-  range segment
-- `lift_range` — delete whole items in a range; partial overlaps require
-  `allow_partial_item_delete=True` because Resolve does not expose a safe
+- `overwrite_range` — delete whole destination overlaps on the destination
+  tracks only (`all_tracks=True` clears every track of the copied types), then
+  copy the exact range segment. A destination item only partly inside the range
+  needs `allow_partial_item_delete=True`; a destination that overlaps the source
+  is refused. `deleted_destination_items` names what was removed
+- `lift_range` — delete whole items in a range; partial overlaps are refused,
+  each named with track and range, unless `allow_partial_item_delete=True`
+  (which deletes the whole item) because Resolve does not expose a safe
   partial lift primitive here
 - `story_spine_report` — read markers, source ranges, and audio/video structure
   into an editor-facing beat report

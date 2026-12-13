@@ -671,6 +671,8 @@ def run_validation(server, keep_open: bool = False) -> int:
                     "record_frame": 980,
                     "track_types": ["video"],
                     "target_track_index": 2,
+                    # The occupant can run past the range; deleting it whole is the point here.
+                    "allow_partial_item_delete": True,
                 },
             ),
         )

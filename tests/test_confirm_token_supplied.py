@@ -162,6 +162,7 @@ CASES = {
     ("timeline_item_color", "safe_copy_grade"): ({}, []),
     ("timeline_item_color", "copy_grades"): ({}, []),
     ("timeline_item_color", "safe_apply_drx"): ({}, []),
+    ("timeline_item", "update_sidecar"): ({}, []),
     ("timeline_item_color", "propose_grade"): ({
         "target_id": "item-1", "evidence_base": "evidence base: test",
         "frame_paths": ["/a.png", "/b.png"], "operation_class": "opaque",

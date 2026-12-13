@@ -82,6 +82,14 @@ def _supplied_token(params: Any) -> Optional[str]:
     return values[0]
 
 
+def _state_fingerprint(state: Any) -> str:
+    try:
+        blob = json.dumps(state, sort_keys=True, default=str)
+    except Exception:
+        blob = repr(state)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
 def gate_required_from(preferences: Optional[Dict[str, Any]]) -> bool:
     """Read `destructive.require_confirm_token` out of a preferences payload.
 
@@ -113,6 +121,31 @@ def timeline_ref(tl: Any) -> Optional[Dict[str, str]]:
         return {"name": str(name) if name is not None else "?", "id": str(uid)}
     except Exception:
         return None
+
+
+def sidecar_target(item: Any) -> Dict[str, Optional[str]]:
+    """The timeline item and media file a RAW sidecar rewrite would touch.
+
+    Both servers preview `TimelineItem.UpdateSidecar` with this and bind the
+    token to it, so a confirmation names the file and cannot be spent on another.
+    """
+    def _read(fn: Callable[[], Any]) -> Optional[str]:
+        try:
+            value = fn()
+        except Exception:
+            return None
+        return None if value is None or str(value) == "" else str(value)
+
+    media = None
+    try:
+        media = item.GetMediaPoolItem()
+    except Exception:
+        media = None
+    return {
+        "timeline_item_id": _read(item.GetUniqueId),
+        "name": _read(item.GetName),
+        "file_path": _read(lambda: media.GetClipProperty("File Path")) if media is not None else None,
+    }
 
 
 def _normalized_timeline_ref(ref: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
@@ -204,12 +237,17 @@ class ConfirmTokenStore:
         preview: Dict[str, Any],
         target_timeline: Optional[Dict[str, Any]] = None,
         target_project: Optional[Dict[str, Any]] = None,
+        bound_state: Any = None,
     ) -> Dict[str, Any]:
         """Mint a token and return the pending_user_decision response shape.
 
         `target_project` ({name, id}) binds the token to the project that was open
         when it was issued: a token is a confirmation of one mutation in one
         project, and the same params can name a different object after a switch.
+
+        `bound_state` binds it to what the preview showed (for a delete, the list
+        of items it would remove). `consume` must be handed the same state,
+        recomputed then, or it refuses.
         """
         token = uuid.uuid4().hex
         expires_at = time.time() + self.ttl_seconds
@@ -221,6 +259,8 @@ class ConfirmTokenStore:
             "expires_at": expires_at,
             "issued_at": time.time(),
         }
+        if bound_state is not None:
+            rec["state_fingerprint"] = _state_fingerprint(bound_state)
         if bound_timeline is not None:
             rec["target_timeline"] = bound_timeline
         if bound_project is not None:
@@ -261,6 +301,7 @@ class ConfirmTokenStore:
         params: Optional[Dict[str, Any]],
         target_timeline: Optional[Dict[str, Any]] = None,
         target_project: Optional[Dict[str, Any]] = None,
+        bound_state: Any = None,
     ) -> Optional[Dict[str, Any]]:
         """Redeem a token.
 
@@ -347,6 +388,19 @@ class ConfirmTokenStore:
                     "Either re-issue the token with current params or roll back "
                     "the params change."
                 ),
+            )
+        expected_state = rec.get("state_fingerprint")
+        if expected_state is not None and expected_state != _state_fingerprint(bound_state):
+            return self._err(
+                "what this would change is no longer what the preview listed; nothing was changed",
+                code="CONFIRM_TOKEN_STATE_CHANGED",
+                category="destructive_blocked",
+                retryable=False,
+                remediation=(
+                    f"Re-call {action} without confirm_token to see a fresh preview "
+                    "of what it would change now."
+                ),
+                state={"stage": "confirm_token validation"},
             )
         return self._binding_refusal(action, rec, target_timeline, target_project)
 

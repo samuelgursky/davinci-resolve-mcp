@@ -2115,16 +2115,56 @@ def ti_set_clip_enabled(enabled: bool, item_index: int = 0, track_type: str = "v
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
 @granular_destructive_op()
-def ti_update_sidecar(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
-    """Update sidecar file for a timeline item.
+def ti_update_sidecar(
+    item_index: int = 0,
+    track_type: str = "video",
+    track_index: int = 1,
+    confirm_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Rewrite the RAW sidecar file (.braw sidecar, R3D .RMD) for a timeline item. Gated.
+
+    The write lands next to the camera original, outside the project: no Resolve
+    undo restores it. The first call returns a preview naming the item and its
+    media file plus a `confirm_token`; call again with that token to write.
 
     Args:
         item_index: 0-based item index. Default: 0.
+        track_type: 'video' or 'audio'. Default: 'video'.
+        track_index: 1-based track index. Default: 1.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
+    _, tl, err = _get_timeline()
+    if err:
+        return err
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.UpdateSidecar())}
+    from src.utils.confirm_tokens import sidecar_target, timeline_ref as _timeline_ref
+    target = sidecar_target(item)
+    gate_params = {"item_index": item_index, "track_type": track_type, "track_index": track_index}
+    tl_ref = _timeline_ref(tl)
+    if confirm_token is None and CONFIRM_TOKENS.required():
+        return CONFIRM_TOKENS.issue(
+            action="ti_update_sidecar",
+            params=gate_params,
+            target_timeline=tl_ref,
+            bound_state=target,
+            preview={
+                "operation": "ti_update_sidecar",
+                "warning": "Rewrites the RAW sidecar file next to this camera original; "
+                           "no Resolve undo restores it.",
+                "item": target,
+            },
+        )
+    blocked = CONFIRM_TOKENS.consume(
+        action="ti_update_sidecar",
+        params={**gate_params, "confirm_token": confirm_token},
+        target_timeline=tl_ref,
+        bound_state=target,
+    )
+    if blocked:
+        return blocked
+    return {"success": bool(item.UpdateSidecar()), "item": target}
 
 
 @mcp.tool()

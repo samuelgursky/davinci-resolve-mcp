@@ -110,6 +110,7 @@ from src.utils.bool_params import (
 from src.utils.confirm_tokens import (
     ConfirmTokenStore as _ConfirmTokenStore,
     gate_required_from as _gate_required_from,
+    sidecar_target as _sidecar_target_summary,
     token_supplied as _token_supplied,
 )
 from src.utils.operation_result import (
@@ -1442,6 +1443,8 @@ _TOKEN_GATED_DESTRUCTIVE_ACTIONS = frozenset({
     ("timeline_item_color", "safe_apply_drx"),
     ("timeline_item_color", "propose_grade"),
     ("timeline_item_color", "copy_grades"),
+    # Rewrites a camera RAW sidecar next to the source file.
+    ("timeline_item", "update_sidecar"),
 })
 
 
@@ -2530,19 +2533,25 @@ def _confirm_target_project() -> Optional[Dict[str, Any]]:
 
 def _issue_confirm_token(
     *, action: str, params: Optional[Dict[str, Any]], preview: Dict[str, Any], timeline=None,
+    bound_state: Any = None,
 ) -> Dict[str, Any]:
-    """Mint a token. Returns the pending_user_decision response shape."""
+    """Mint a token. Returns the pending_user_decision response shape.
+
+    `bound_state` (e.g. the list of items a delete would remove) must be handed
+    to `_consume_confirm_token` recomputed, or the token is refused.
+    """
     return _CONFIRM_TOKEN_STORE.issue(
         action=action,
         params=params,
         preview=preview,
         target_timeline=_confirm_target_timeline(action, timeline),
         target_project=_confirm_target_project(),
+        bound_state=bound_state,
     )
 
 
 def _consume_confirm_token(
-    *, action: str, params: Optional[Dict[str, Any]], timeline=None,
+    *, action: str, params: Optional[Dict[str, Any]], timeline=None, bound_state: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """If a valid token is present, consume it and return None (proceed).
     If missing/expired/mismatched, return a destructive_blocked or TIMELINE_CHANGED error.
@@ -2553,6 +2562,7 @@ def _consume_confirm_token(
         params=params,
         target_timeline=_confirm_target_timeline(action, timeline),
         target_project=_confirm_target_project(),
+        bound_state=bound_state,
     )
 
 
@@ -7445,20 +7455,76 @@ def _timeline_copy_range_impl(proj, tl, p: Dict[str, Any], *, overwrite: bool = 
 
     duration = end - start
     deleted = None
+    removed_rows = []
     if overwrite:
         dest_end = dest_start + duration
+        # Only the tracks the copies land on, unless the caller asks for every
+        # track of the copied types.
+        all_tracks = _coerce_bool(p.get("all_tracks", p.get("allTracks")), False)
+        allow_partial = _coerce_bool(
+            p.get("allow_partial_item_delete", p.get("allowPartialItemDelete")), False)
+        dest_tracks = set()
+        for track_type, source_track, _, _, _ in items:
+            if all_tracks:
+                dest_tracks.update(
+                    (track_type, i) for i in range(1, _timeline_track_count(tl, track_type) + 1))
+                continue
+            dest_track, track_err = _resolve_duplicate_track_index(
+                source_track, "same_time", p, track_type=track_type)
+            if track_err:
+                return track_err
+            dest_tracks.add((track_type, dest_track))
+        source_ids = {str(_safe_timeline_item_id(item)) for _, _, item, _, _ in items
+                      if _safe_timeline_item_id(item) is not None}
         delete_targets = []
-        for track_type, _, _, _, _ in items:
-            for track_index in range(1, _timeline_track_count(tl, track_type) + 1):
-                for existing in (tl.GetItemListInTrack(track_type, track_index) or []):
-                    existing_start = _frame_int(existing.GetStart())
-                    existing_end = _frame_int(existing.GetEnd())
-                    if existing_start is None or existing_end is None:
-                        continue
-                    if existing_start < dest_end and existing_end > dest_start:
-                        delete_targets.append(existing)
+        refused = []
+        sources_hit = []
+        for track_type, track_index in sorted(dest_tracks):
+            for existing in (tl.GetItemListInTrack(track_type, track_index) or []):
+                existing_start = _frame_int(existing.GetStart())
+                existing_end = _frame_int(existing.GetEnd())
+                if existing_start is None or existing_end is None:
+                    continue
+                if not (existing_start < dest_end and existing_end > dest_start):
+                    continue
+                row = _range_removal_row(track_type, track_index, existing, dest_start, dest_end)
+                if str(row["timeline_item_id"]) in source_ids:
+                    sources_hit.append(row)
+                elif row["whole_item_beyond_range"] and not allow_partial:
+                    refused.append(row)
+                else:
+                    delete_targets.append(existing)
+                    removed_rows.append(row)
+        if sources_hit:
+            return {
+                "error": (
+                    f"The destination {dest_start}-{dest_end} overlaps the source range on "
+                    f"{_describe_removal_rows(sources_hit)}; overwriting would delete the "
+                    "material being copied. Nothing was changed."
+                ),
+                "blocked": sources_hit,
+            }
+        if refused:
+            return {
+                "error": (
+                    f"The destination {dest_start}-{dest_end} only partly covers "
+                    f"{_describe_removal_rows(refused)}. Resolve's API cannot split an item, so "
+                    "overwriting would delete all of it. Nothing was changed. Pass "
+                    "allow_partial_item_delete=True to delete whole overlapping items."
+                ),
+                "blocked": refused,
+            }
         if delete_targets:
             deleted = _timeline_delete_clips_verified(tl, delete_targets, False, resolve=resolve)
+            if not deleted:
+                return {
+                    "error": (
+                        "overwrite_range could not confirm the destination items were removed; "
+                        "nothing was copied"
+                    ),
+                    "deleted_destination_overlaps": False,
+                    "destination_items": removed_rows,
+                }
 
     results = []
     for track_type, source_track, item, overlap_start, overlap_end in items:
@@ -7504,6 +7570,7 @@ def _timeline_copy_range_impl(proj, tl, p: Dict[str, Any], *, overwrite: bool = 
     }
     if overwrite:
         out["deleted_destination_overlaps"] = bool(deleted)
+        out["deleted_destination_items"] = removed_rows
     return out
 
 
@@ -7521,32 +7588,130 @@ def _apply_cuts_skip_reason(cut):
     return None
 
 
-def _timeline_lift_range_impl(tl, p: Dict[str, Any], *, resolve=None):
+def _track_label(track_type: str, track_index: int) -> str:
+    prefix = {"video": "V", "audio": "A", "subtitle": "S"}.get(track_type, track_type)
+    return f"{prefix}{track_index}"
+
+
+def _range_removal_row(track_type: str, track_index: int, item, range_start: int, range_end: int):
+    """One timeline item a range edit would remove, as a preview shows it."""
+    item_start = _frame_int(item.GetStart())
+    item_end = _frame_int(item.GetEnd())
+    return {
+        "timeline_item_id": _safe_timeline_item_id(item),
+        "name": _safe_timeline_item_name(item),
+        "track": _track_label(track_type, track_index),
+        "track_type": track_type,
+        "track_index": track_index,
+        "item_start": item_start,
+        "item_end": item_end,
+        "range_start": range_start,
+        "range_end": range_end,
+        "overlap_start": max(item_start, range_start),
+        "overlap_end": min(item_end, range_end),
+        # The API has no razor: an item the range only partly covers can only be
+        # deleted whole, frames outside the range included.
+        "whole_item_beyond_range": item_start < range_start or item_end > range_end,
+    }
+
+
+def _describe_removal_rows(rows, limit: int = 5) -> str:
+    shown = [
+        f"{row.get('name')!r} on {row.get('track')} ({row.get('item_start')}-{row.get('item_end')})"
+        for row in rows[:limit]
+    ]
+    if len(rows) > limit:
+        shown.append(f"and {len(rows) - limit} more")
+    return ", ".join(shown)
+
+
+def _timeline_lift_range_plan(tl, p: Dict[str, Any], *, exclude_ids=()):
+    """What lift_range would remove and refuse, read-only.
+
+    Returns ({start, end, remove: [(row, item)], refused: [row]}, None) or
+    (None, error). `exclude_ids` drops items an earlier step already claims.
+    """
     start, end, items, err = _collect_timeline_items_in_range(tl, p)
     if err:
-        return err
-    allow_partial = _coerce_bool(p.get("allow_partial_item_delete", p.get("allowPartialItemDelete")))
-    delete_items = []
-    blocked = []
-    for _, _, item, overlap_start, overlap_end in items:
-        item_start = _frame_int(item.GetStart())
-        item_end = _frame_int(item.GetEnd())
-        if not allow_partial and (overlap_start != item_start or overlap_end != item_end):
-            blocked.append({
-                "timeline_item_id": _safe_timeline_item_id(item),
-                "name": _safe_timeline_item_name(item),
-                "item_start": item_start,
-                "item_end": item_end,
-                "overlap_start": overlap_start,
-                "overlap_end": overlap_end,
-            })
+        return None, err
+    allow_partial = _coerce_bool(p.get("allow_partial_item_delete", p.get("allowPartialItemDelete")), False)
+    excluded = {str(x) for x in exclude_ids}
+    remove = []
+    refused = []
+    for track_type, track_index, item, _overlap_start, _overlap_end in items:
+        row = _range_removal_row(track_type, track_index, item, start, end)
+        if row["timeline_item_id"] is not None and str(row["timeline_item_id"]) in excluded:
             continue
-        delete_items.append(item)
-    if blocked:
+        if row["whole_item_beyond_range"] and not allow_partial:
+            refused.append(row)
+        else:
+            remove.append((row, item))
+    return {"start": start, "end": end, "remove": remove, "refused": refused}, None
+
+
+def _apply_cuts_removal_plan(tl, applicable, allow_partial: bool):
+    """Per cut, in apply order: the items it would remove and the items it refuses.
+
+    Read-only. A cut that refuses any item removes nothing. An item an earlier
+    cut already removes is not listed again. The confirm token is bound to this.
+    """
+    claimed = set()
+    plan = []
+    for c in applicable:
+        sp = c["span"]
+        step = {"action": c["action"], "span": sp, "kind": c.get("kind"),
+                "would_remove": [], "refused": []}
+        lift_plan, err = _timeline_lift_range_plan(tl, {
+            "start_frame": sp["start"],
+            "end_frame": sp["end"],
+            "allow_partial_item_delete": allow_partial,
+        }, exclude_ids=claimed)
+        if err:
+            step["error"] = err.get("error") if isinstance(err, dict) else str(err)
+        elif lift_plan["refused"]:
+            step["refused"] = lift_plan["refused"]
+        else:
+            step["would_remove"] = [row for row, _ in lift_plan["remove"]]
+            claimed.update(str(row["timeline_item_id"]) for row in step["would_remove"]
+                           if row["timeline_item_id"] is not None)
+        plan.append(step)
+    return plan
+
+
+def _timeline_lift_range_impl(tl, p: Dict[str, Any], *, resolve=None, expected_ids=None):
+    """Delete the items inside a range.
+
+    `expected_ids` is the list a preview showed; when the items found now differ,
+    nothing is deleted.
+    """
+    plan, err = _timeline_lift_range_plan(tl, p)
+    if err:
+        return err
+    start, end = plan["start"], plan["end"]
+    if plan["refused"]:
         return {
-            "error": "Range partially overlaps timeline items; pass allow_partial_item_delete=True to delete whole overlapping items",
-            "blocked": blocked,
+            "error": (
+                f"Range {start}-{end} only partly covers {len(plan['refused'])} timeline item(s): "
+                f"{_describe_removal_rows(plan['refused'])}. Resolve's API cannot split an item, so "
+                "removing one deletes all of it. Nothing was deleted. Pass "
+                "allow_partial_item_delete=True to delete whole overlapping items."
+            ),
+            "blocked": plan["refused"],
         }
+    rows = [row for row, _ in plan["remove"]]
+    delete_items = [item for _, item in plan["remove"]]
+    if expected_ids is not None:
+        found = sorted(str(row["timeline_item_id"]) for row in rows)
+        if found != sorted(str(x) for x in expected_ids):
+            return {
+                "success": False,
+                "error": (
+                    f"Range {start}-{end} no longer holds the items the preview listed; "
+                    "nothing was deleted"
+                ),
+                "expected_ids": list(expected_ids),
+                "found": rows,
+            }
     if not delete_items:
         return {"success": True, "deleted": 0, "range": {"start": start, "end": end}}
     deleted_ids = _timeline_item_ids(delete_items)
@@ -7554,6 +7719,7 @@ def _timeline_lift_range_impl(tl, p: Dict[str, Any], *, resolve=None):
         "success": _timeline_delete_clips_verified(tl, delete_items, _coerce_bool(p.get("ripple")), resolve=resolve),
         "deleted": len(delete_items),
         "deleted_ids": deleted_ids,
+        "removed": rows,
         "range": {"start": start, "end": end},
     }
 
@@ -7576,7 +7742,7 @@ def _timeline_edit_kernel_capabilities():
             "range_operations": [
                 "copy_range",
                 "duplicate_range",
-                "overwrite_range by deleting whole destination overlaps",
+                "overwrite_range by deleting whole destination overlaps on the destination tracks",
                 "lift_range by deleting whole matching items",
             ],
             "copy_properties": list(_DUPLICATE_COPY_ALL) + ["transitions"],
@@ -28169,6 +28335,69 @@ def _edit_engine_find_slot_item(tl, track_index: int, slot_start: int, slot_end:
     return None
 
 
+def _edit_engine_swap_lifts(tl, item_block: Dict[str, Any]) -> Dict[str, Any]:
+    """The lifts execute_swap will run and the items they remove, read-only.
+
+    The video lift takes only items wholly inside the slot. The linked-audio
+    lift deletes whole items, since linked audio may run past the slot (a
+    split edit); those rows carry whole_item_beyond_range for the preview.
+    None when the plan's slot frames cannot be read.
+    """
+    try:
+        slot_start = int(item_block.get("timeline_start_frame"))
+        slot_end = int(item_block.get("timeline_end_frame"))
+        target_track = int(item_block.get("track_index") or 1)
+    except (TypeError, ValueError):
+        return None
+    # Capture the target's linked audio BEFORE the lift so the audio lift
+    # is scoped to exactly those tracks (the replacement appends linked
+    # video+audio, so both sides of the swap stay symmetric).
+    target_item = _edit_engine_find_slot_item(tl, target_track, slot_start, slot_end)
+    linked_audio_indices, audio_note = _edit_engine_linked_audio_tracks(
+        tl, target_item, slot_start, slot_end,
+    )
+    video_params = {
+        "start_frame": slot_start,
+        "end_frame": slot_end,
+        "track_types": ["video"],
+        "track_indices": [target_track],
+        "allow_partial_item_delete": False,
+        "ripple": False,
+    }
+    audio_params = None
+    if linked_audio_indices:
+        audio_params = {
+            "start_frame": slot_start,
+            "end_frame": slot_end,
+            "track_types": ["audio"],
+            "track_indices": linked_audio_indices,
+            "allow_partial_item_delete": True,
+            "ripple": False,
+        }
+    would_remove: List[Dict[str, Any]] = []
+    refused: List[Dict[str, Any]] = []
+    ids: Dict[str, List[Any]] = {"video": [], "audio": []}
+    for kind, params in (("video", video_params), ("audio", audio_params)):
+        if not params:
+            continue
+        lift_plan, _lift_err = _timeline_lift_range_plan(tl, params)
+        if lift_plan is None:
+            continue
+        rows = [row for row, _ in lift_plan["remove"]]
+        would_remove.extend(rows)
+        refused.extend(lift_plan["refused"])
+        ids[kind] = [row["timeline_item_id"] for row in rows]
+    return {
+        "video_params": video_params,
+        "audio_params": audio_params,
+        "audio_note": audio_note,
+        "would_remove": would_remove,
+        "refused": refused,
+        "video_ids": ids["video"],
+        "audio_ids": ids["audio"],
+    }
+
+
 def _edit_engine_linked_audio_tracks(
     tl, target_item, slot_start: int, slot_end: int,
 ) -> Tuple[List[int], str]:
@@ -29263,6 +29492,14 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err(f"alternate_index out of range (0-{len(alternates) - 1})")
         alternate = alternates[alt_index]
         item_block = plan.get("item") or {}
+        # Read-only: the timeline is looked up before the token is spent so the
+        # token can be checked against the exact items the preview listed.
+        tl, _tl_index = _find_timeline_by_name(proj, plan.get("timeline_name"))
+        swap_lifts = _edit_engine_swap_lifts(tl, item_block) if tl else None
+        removal_state = (
+            {"would_remove": swap_lifts["would_remove"], "refused": swap_lifts["refused"]}
+            if swap_lifts else {"timeline_found": bool(tl), "slot_readable": False}
+        )
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_swap", params=p,
@@ -29272,7 +29509,8 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                         "Replaces one timeline item in place (lift + positioned append). "
                         "The timeline that is current when you confirm is archived first, then "
                         "the plan's timeline is made current and edited: make the plan's "
-                        "timeline current before confirming, or the archive will not cover it."
+                        "timeline current before confirming, or the archive will not cover it. "
+                        "Linked audio that runs past the slot is removed whole (see would_remove)."
                     ),
                     "timeline_name": plan.get("timeline_name"),
                     "slot": [item_block.get("timeline_start_frame"), item_block.get("timeline_end_frame")],
@@ -29281,14 +29519,18 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                         "shot_index": alternate.get("shot_index"),
                         "score": alternate.get("score"),
                     },
+                    **removal_state,
                 },
+                bound_state=removal_state,
             )
-        blocked = _consume_confirm_token(action="edit_engine.execute_swap", params=p)
-        if blocked:
-            return blocked
-        tl, _tl_index = _find_timeline_by_name(proj, plan.get("timeline_name"))
         if not tl:
             return _err(f"Timeline '{plan.get('timeline_name')}' not found")
+        blocked = _consume_confirm_token(
+            action="edit_engine.execute_swap", params=p, bound_state=removal_state)
+        if blocked:
+            return blocked
+        if swap_lifts is None:
+            return _err("The swap plan's item has no readable slot frames — re-plan")
         # The lift is handle-based and hits the right timeline; the append that
         # puts the replacement back is current-timeline-based. A failed switch
         # here punches a hole in the target and drops the alternate on whatever
@@ -29299,36 +29541,17 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return switch_err
         before = _edit_engine_capture(tl)
         before["track_counts"] = _edit_engine_track_counts(tl)
-        slot_start = int(item_block.get("timeline_start_frame"))
-        slot_end = int(item_block.get("timeline_end_frame"))
-        target_track = int(item_block.get("track_index") or 1)
-        # Capture the target's linked audio BEFORE the lift so the audio lift
-        # is scoped to exactly those tracks (the replacement appends linked
-        # video+audio, so both sides of the swap stay symmetric).
-        target_item = _edit_engine_find_slot_item(tl, target_track, slot_start, slot_end)
-        linked_audio_indices, audio_note = _edit_engine_linked_audio_tracks(
-            tl, target_item, slot_start, slot_end,
-        )
-        lift = _timeline_lift_range_impl(tl, {
-            "start_frame": slot_start,
-            "end_frame": slot_end,
-            "track_types": ["video"],
-            "track_indices": [target_track],
-            "allow_partial_item_delete": True,
-            "ripple": False,
-        }, resolve=_r)
+        audio_note = swap_lifts["audio_note"]
+        # The video lift must find exactly the slot's item: a slot that now sits
+        # inside a longer item is refused, never widened to the whole item.
+        lift = _timeline_lift_range_impl(
+            tl, swap_lifts["video_params"], resolve=_r, expected_ids=swap_lifts["video_ids"])
         if not lift.get("success"):
             return {"success": False, "error": f"lift failed: {lift.get('error')}", "lift": lift}
         audio_lift = None
-        if linked_audio_indices:
-            audio_lift = _timeline_lift_range_impl(tl, {
-                "start_frame": slot_start,
-                "end_frame": slot_end,
-                "track_types": ["audio"],
-                "track_indices": linked_audio_indices,
-                "allow_partial_item_delete": True,
-                "ripple": False,
-            }, resolve=_r)
+        if swap_lifts["audio_params"]:
+            audio_lift = _timeline_lift_range_impl(
+                tl, swap_lifts["audio_params"], resolve=_r, expected_ids=swap_lifts["audio_ids"])
             if not audio_lift.get("success"):
                 return {
                     "success": False,
@@ -29389,7 +29612,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         })
         readback: Dict[str, Any] = {"before": before, "after": after}
         readback["audio_accounting"] = {
-            "linked_audio_tracks_lifted": linked_audio_indices,
+            "linked_audio_tracks_lifted": (swap_lifts["audio_params"] or {}).get("track_indices", []),
             "audio_items_lifted": (audio_lift or {}).get("deleted", 0),
             "video_items_lifted": lift.get("deleted", 0),
             **({"note": audio_note} if audio_note else {}),
@@ -29588,9 +29811,14 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         link state on shifted items are NOT preserved (the pre-mutation archive keeps them).
         # example: action_help(name='<action_name>')
       copy_range/duplicate_range(start_frame, end_frame, record_frame, ...) -> {results, count}
-      overwrite_range(start_frame, end_frame, record_frame, ...) -> {results, count}
-      lift_range(start_frame, end_frame, allow_partial_item_delete?, ripple?) -> {success, deleted}
+      overwrite_range(start_frame, end_frame, record_frame, all_tracks?, allow_partial_item_delete?, ...) -> {results, count, deleted_destination_items}
+        Clears only the destination tracks the copies land on (all_tracks=True: every
+        track of the copied types). A destination item only partly inside the range, or
+        a destination overlapping the source, is refused by name; nothing changes.
+      lift_range(start_frame, end_frame, allow_partial_item_delete?, ripple?) -> {success, deleted, removed}
         DESTRUCTIVE. Deletes timeline items whose record-frame range overlaps [start,end].
+        An item only partly inside is refused (named, with track and range) unless
+        allow_partial_item_delete=True, which deletes the WHOLE item — there is no razor.
         ripple=True closes the gap left by those deleted items (shifts later clips left). It
         does NOT close a pre-existing empty gap: if no item overlaps the range, deleted=0 and
         nothing moves. (frames here are TIMELINE/record frames.)
@@ -29648,11 +29876,15 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       propose_cuts(cues?, long_pause_frames?) -> {cuts, cut_count, basis_cue_count, pass, note}
         DRY-RUN. Mechanically detect candidate cuts (filler words, long pauses,
         repeated lines) from the subtitle transcript. Proposes only; applies nothing.
-      apply_cuts(cuts, dry_run?, confirm_token?, allow_partial_item_delete?) -> {applied, total, skipped, results}
+      apply_cuts(cuts, dry_run?, confirm_token?, allow_partial_item_delete?) -> {applied, total, skipped, results, refused?}
         skipped lists cuts that were not applicable, each with a reason.
         Apply a CutList (from propose_cuts) as lift/ripple deletes. DRY-RUN by
         default; applying is DESTRUCTIVE — confirm-token gated and a timeline
-        version is archived first. Cuts apply latest-first.
+        version is archived first. Cuts apply latest-first. The preview lists
+        would_remove (every item, by name, track and range) and refused (items a
+        cut only partly covers: that cut removes nothing). allow_partial_item_delete
+        defaults to false; true deletes such items WHOLE. The token is bound to the
+        list: if it differs at confirm time, CONFIRM_TOKEN_STATE_CHANGED, nothing changes.
       get_mark_in_out() -> {mark}
       set_mark_in_out(mark_in, mark_out, type?) -> {success}
       clear_mark_in_out(type?) -> {success}
@@ -30256,35 +30488,56 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
             else:
                 applicable.append(c)
         applicable.sort(key=lambda c: c["span"]["start"], reverse=True)
-        plan = [{"action": c["action"], "span": c["span"], "kind": c.get("kind")} for c in applicable]
+        # Off by default: the API has no razor, so a short cut inside a long clip
+        # can only remove the whole clip. The preview names every such item.
+        allow_partial = _coerce_bool(
+            p.get("allow_partial_item_delete", p.get("allowPartialItemDelete")), False)
+        plan = _apply_cuts_removal_plan(tl, applicable, allow_partial)
+        would_remove = [row for step in plan for row in step["would_remove"]]
+        refused = [row for step in plan for row in step["refused"]]
+        whole_beyond = [row for row in would_remove if row["whole_item_beyond_range"]]
+        summary = {
+            "would_apply": len(applicable),
+            "plan": plan,
+            "would_remove": would_remove,
+            "refused": refused,
+            "skipped": skipped,
+            "allow_partial_item_delete": allow_partial,
+        }
+        if refused:
+            summary["refused_note"] = (
+                f"{len(refused)} item(s) are only partly inside a cut: "
+                f"{_describe_removal_rows(refused)}. Resolve's API cannot split an item, so "
+                "those cuts remove nothing. Pass allow_partial_item_delete=true to delete "
+                "the whole items instead."
+            )
 
         if _coerce_bool(p.get("dry_run"), True):
             return {
                 "dry_run": True,
-                "would_apply": len(applicable),
-                "plan": plan,
-                "skipped": skipped,
+                **summary,
                 "note": "No edits made. Re-run with dry_run=false (and a confirm_token) to apply.",
             }
 
         if not _token_supplied(p) and _confirm_token_required():
+            warning = ("Applies lift/ripple deletes to the timeline; ripple closes "
+                       "gaps and cannot be selectively undone. A timeline version is "
+                       "archived first.")
+            if whole_beyond:
+                warning += (
+                    f" {len(whole_beyond)} item(s) extend beyond their cut and are deleted "
+                    f"WHOLE: {_describe_removal_rows(whole_beyond)}."
+                )
             return _issue_confirm_token(
                 action="timeline.apply_cuts", params=p, timeline=tl,
-                preview={
-                    "operation": "timeline.apply_cuts",
-                    "warning": "Applies lift/ripple deletes to the timeline; ripple closes "
-                               "gaps and cannot be selectively undone. A timeline version is "
-                               "archived first.",
-                    "would_apply": len(applicable),
-                    "plan": plan,
-                    "skipped": skipped,
-                },
+                preview={"operation": "timeline.apply_cuts", "warning": warning, **summary},
+                bound_state=plan,
             )
-        blocked = _consume_confirm_token(action="timeline.apply_cuts", params=p, timeline=tl)
+        blocked = _consume_confirm_token(
+            action="timeline.apply_cuts", params=p, timeline=tl, bound_state=plan)
         if blocked:
             return blocked
 
-        allow_partial = _coerce_bool(p.get("allow_partial_item_delete"), True)
         results = []
         resolve_obj = get_resolve()
         # Hold the Edit page once for the whole run. The per-delete guard nests
@@ -30292,19 +30545,24 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         # each cut would switch and restore on its own: from Fairlight, N cuts
         # cost 2N page flips instead of 2.
         with _edit_page_for_timeline_edits(resolve_obj):
-            for c in applicable:
+            for c, step in zip(applicable, plan):
                 sp = c["span"]
                 res = _timeline_lift_range_impl(tl, {
                     "start_frame": sp["start"],
                     "end_frame": sp["end"],
                     "ripple": c["action"] == "ripple_delete",
                     "allow_partial_item_delete": allow_partial,
-                }, resolve=resolve_obj)
+                }, resolve=resolve_obj,
+                    expected_ids=[row["timeline_item_id"] for row in step["would_remove"]])
                 results.append({"action": c["action"], "span": sp, "result": res})
         applied = sum(1 for r in results
                       if isinstance(r["result"], dict) and r["result"].get("success"))
-        return {"success": True, "applied": applied, "total": len(applicable),
-                "skipped": skipped, "results": results}
+        out = {"success": applied == len(applicable), "applied": applied, "total": len(applicable),
+               "skipped": skipped, "results": results}
+        if refused:
+            out["refused"] = refused
+            out["refused_note"] = summary["refused_note"]
+        return out
     elif action == "get_mark_in_out":
         return _ser(tl.GetMarkInOut())
     elif action == "set_mark_in_out":
@@ -31058,7 +31316,9 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       get_right_offset(...) -> {offset}
       set_clip_enabled(enabled, ...) -> {success}
       get_clip_enabled(...) -> {enabled}
-      update_sidecar(...) -> {success}
+      update_sidecar(..., confirm_token?) -> {success, item}
+        Rewrites the RAW sidecar beside the camera original (outside the project,
+        no undo). Confirm-token gated; the preview names the item and its file.
       get_unique_id(...) -> {id}
       get_media_pool_item(...) -> {name, id}
       get_stereo_convergence(...) -> {values}
@@ -31227,7 +31487,26 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
     elif action == "get_clip_enabled":
         return {"enabled": bool(item.GetClipEnabled())}
     elif action == "update_sidecar":
-        return {"success": bool(item.UpdateSidecar())}
+        # Writes outside the project, beside the camera original (.braw sidecar,
+        # R3D .RMD): no Resolve undo reaches it, so the preview names the file.
+        target = _sidecar_target_summary(item)
+        if not _token_supplied(p) and _confirm_token_required():
+            return _issue_confirm_token(
+                action="timeline_item.update_sidecar", params=p, timeline=tl,
+                preview={
+                    "operation": "timeline_item.update_sidecar",
+                    "warning": "Rewrites the RAW sidecar file next to this camera original; "
+                               "other applications that read the file see the change, and "
+                               "no Resolve undo or timeline version restores it.",
+                    "item": target,
+                },
+                bound_state=target,
+            )
+        blocked = _consume_confirm_token(
+            action="timeline_item.update_sidecar", params=p, timeline=tl, bound_state=target)
+        if blocked:
+            return blocked
+        return {"success": bool(item.UpdateSidecar()), "item": target}
     elif action == "get_unique_id":
         return {"id": item.GetUniqueId()}
     elif action == "get_media_pool_item":
