@@ -15888,6 +15888,20 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return payload if isinstance(payload, dict) else {}
 
+    def _discard_body(self) -> None:
+        """Read what a refused request still sends. Closing with it unread makes
+        Windows drop the connection, and the refusal with it."""
+        try:
+            left = min(int(self.headers.get("Content-Length") or 0), 1024 * 1024)
+            self.connection.settimeout(1)
+            while left > 0:
+                chunk = self.rfile.read1(min(left, 65536))
+                if not chunk:
+                    return
+                left -= len(chunk)
+        except (OSError, ValueError):
+            pass
+
     def _gate(self) -> bool:
         """Run the request through the panel security gate; False = already answered."""
         path = urlparse(self.path).path
@@ -15980,6 +15994,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             if not self._gate() or self._answered_loading():
+                self._discard_body()
                 return
             if urlparse(self.path).path == "/api/session":
                 self._set_session_cookie()

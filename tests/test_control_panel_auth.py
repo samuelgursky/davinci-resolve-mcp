@@ -16,6 +16,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import stat
 import sys
 import tempfile
@@ -247,6 +248,24 @@ class PanelGateTest(unittest.TestCase):
         self.assertNotIn("access-control-allow-origin", {k.lower() for k in headers})
 
     # ── session cookie: set only via bearer; then accepted on its own ──────
+    def test_a_refused_request_is_read_to_the_end(self):
+        # Unread bytes at close make the system reset the connection, refusal included.
+        body = "{" + " " * 300_000 + "}"
+        with mock.patch.object(dash.Handler, "_discard_body", autospec=True,
+                               side_effect=dash.Handler._discard_body) as discard:
+            status, _, _ = self.panel.request("POST", "/api/boot", headers={"Content-Type": "application/json"}, body=body)
+        self.assertEqual(status, 401)
+        discard.assert_called_once()
+
+    def test_a_refused_request_that_never_finishes_lets_go(self):
+        with socket.create_connection(("127.0.0.1", self.panel.port), timeout=10) as conn:
+            conn.sendall(f"POST /api/boot HTTP/1.0\r\nHost: 127.0.0.1:{self.panel.port}\r\n"
+                         "Content-Type: application/json\r\nContent-Length: 500\r\n\r\n{".encode())
+            received = b""
+            while chunk := conn.recv(65536):
+                received += chunk
+        self.assertIn(b" 401 ", received.split(b"\r\n", 1)[0])
+
     def test_session_cookie_flow(self):
         status, headers, _ = self.panel.request(
             "POST", "/api/session",
