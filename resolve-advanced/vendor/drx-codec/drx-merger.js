@@ -153,8 +153,9 @@ function applyMetadata(xml, metadata) {
 async function mergeFromContent(content, newNodes, metadata = {}) {
   const xml = String(content);
   const clipAt = Math.max(0, xml.search(/<pClipFullVer>/));
-  const body = /<Body>([^<]+)<\/Body>/.exec(xml.slice(clipAt));
-  if (!body) throw new Error('drx merge: no grade Body found in the .drx');
+  const clipEnd = xml.indexOf('</pClipFullVer>', clipAt);
+  const body = /<Body>([^<]+)<\/Body>/.exec(xml.slice(clipAt, clipEnd < 0 ? undefined : clipEnd));
+  if (!body) throw new Error('drx merge: no clip grade Body found in the .drx');
   const bodyAt = clipAt + body.index;
   const clip = xml.slice(clipAt, bodyAt);
   const version = [...clip.matchAll(/<ListMgt::LmVersion DbId="([^"]+)"/g)].pop();

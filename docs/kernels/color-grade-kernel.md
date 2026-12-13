@@ -131,12 +131,12 @@ silent no-op):
 | `white_balance_match` | WB from a known-neutral patch / gray card. |
 | `contrast_normalize` | Match black/white points to a hero (affine gain+offset). |
 | `saturation_match` / `black_balance` | Saturation cohesion / neutralize a shadow cast. |
-| `cdl_io` | Import ASC CDL (`.cc`/`.ccc`/`.cdl`) → `.drx`. |
+| `cdl_io` | Import ASC CDL (`.cc`/`.ccc`/`.cdl`) → `.drx`, per channel as `SetCDL` writes it; values Resolve cannot store are named in `warnings`. |
 | `grade_transfer` | Lossless Body copy — a `.drp` group / `.drx` look → apply-ready `.drx`. |
-| `lut_apply` | Attach a named `.cube` LUT to a node (round-trip asserted). Refused on a node that already has corrections. |
+| `lut_apply` | Attach a named `.cube` LUT to a node (round-trip asserted). The corrections already on the node are kept; a node whose primary corrections are keyframed or switched off is refused. |
 | `author_look` / `carry_look` | Version and carry an approved season/host look. |
 | `scope_read` / `intent_tags` / `gamut_legal` | Read frames: parade/vectorscope/clip%, shot-intent tags, broadcast-legal QC. |
-| `verify_grade` | Intended vs applied `.drx` → landed/drifted/missing/unverifiable. |
+| `verify_grade` | Intended vs applied `.drx` → landed/drifted/missing/unverifiable. Nothing compared, or a node it could not judge, is `unverifiable` (cannot tell), never `landed`. |
 
 Cross-server rules an agent must know:
 

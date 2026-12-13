@@ -8,7 +8,7 @@
  * CDL Format Reference:
  * - Slope: Multiplier applied to each color channel (equivalent to Gain in DaVinci Resolve)
  * - Offset: Value added to each color channel after slope
- * - Power: Exponent applied to each channel (inverse of Gamma: power = 1/gamma for non-zero gamma)
+ * - Power: Exponent applied to each channel (power = 1 / (1 + stored gamma))
  * - Saturation: Global saturation multiplier
  *
  * Supports both CDL and CCC (Color Correction Collection) formats.
@@ -17,110 +17,93 @@
  */
 
 const { checkXml } = require('../bounded-read');
+const { neutralStored, OFFSET_STORED_PER_NORM } = require('../drx-parameters/parameter-units');
 
-/**
- * Default CDL values (neutral grade)
- */
-const CDL_DEFAULTS = {
+/** A neutral CDL; a new object each time so no caller can edit another's. */
+const neutralCDL = () => ({
   slope: { r: 1.0, g: 1.0, b: 1.0 },
   offset: { r: 0.0, g: 0.0, b: 0.0 },
   power: { r: 1.0, g: 1.0, b: 1.0 },
   saturation: 1.0,
-};
+});
 
 /**
  * Convert DRX/Resolve parameters to CDL SOP+Sat values
  *
- * Mapping from Resolve to CDL:
- * - Gain R/G/B/Master -> Slope R/G/B (multiplied by master)
- * - Offset R/G/B -> Offset R/G/B (may need scaling depending on application)
- * - Gamma R/G/B -> Power R/G/B (inverse relationship for gamma values around 1.0)
- * - Saturation -> Saturation
+ * `params` holds STORED values, as drx-parser hands them out (not panel values):
+ * - Gain R/G/B x Master -> Slope
+ * - Offset -> Offset: stored 1.0 moves the picture by 0.2 of full scale
+ * - Gamma -> Power: 1 / (1 + gamma)
+ * - Saturation -> Saturation: the stored value is already the multiplier
+ * A missing or null value is neutral.
  *
- * Note: Lift in Resolve doesn't have a direct CDL equivalent. It affects
- * shadows and is partially captured by Offset, but the mapping is imperfect.
+ * Lift has no CDL equivalent: it is added to the offset number as it stands, which is an
+ * approximation. describeCDLLoss() says so, and names everything else a CDL cannot carry.
  *
- * @param {Object} params - DRX/Resolve grade parameters
+ * @param {Object} params - stored grade parameters
  * @returns {Object} - CDL SOP+Sat values
  */
 function drxToCDL(params) {
-  if (!params) {
-    return { ...CDL_DEFAULTS };
+  const cdl = neutralCDL();
+  if (!params) return cdl;
+
+  const { gain, offset, lift, gamma } = params;
+  for (const ch of ['r', 'g', 'b']) {
+    cdl.slope[ch] = (gain?.[ch] ?? 1) * (gain?.master ?? 1);
+    cdl.offset[ch] = (offset?.[ch] ?? 0) / OFFSET_STORED_PER_NORM + (lift?.[ch] ?? 0) + (lift?.master ?? 0);
+    cdl.power[ch] = gammaToPower((gamma?.[ch] ?? 0) + (gamma?.master ?? 0));
   }
-
-  const cdl = {
-    slope: { r: 1.0, g: 1.0, b: 1.0 },
-    offset: { r: 0.0, g: 0.0, b: 0.0 },
-    power: { r: 1.0, g: 1.0, b: 1.0 },
-    saturation: 1.0,
-  };
-
-  // Gain -> Slope
-  // Gain in Resolve is a multiplier, same as Slope in CDL
-  if (params.gain) {
-    const gainMaster = params.gain.master ?? 1.0;
-    cdl.slope.r = (params.gain.r ?? 1.0) * gainMaster;
-    cdl.slope.g = (params.gain.g ?? 1.0) * gainMaster;
-    cdl.slope.b = (params.gain.b ?? 1.0) * gainMaster;
-  }
-
-  // Offset -> Offset
-  // Resolve's offset is similar to CDL offset
-  // Note: Resolve's lift also contributes to shadow adjustments but isn't directly mappable
-  if (params.offset) {
-    cdl.offset.r = params.offset.r ?? 0.0;
-    cdl.offset.g = params.offset.g ?? 0.0;
-    cdl.offset.b = params.offset.b ?? 0.0;
-  }
-
-  // Include lift contribution to offset (approximate mapping)
-  // Lift primarily affects shadows but adds a baseline offset
-  if (params.lift) {
-    const liftMaster = params.lift.master ?? 0.0;
-    cdl.offset.r += (params.lift.r ?? 0.0) + liftMaster;
-    cdl.offset.g += (params.lift.g ?? 0.0) + liftMaster;
-    cdl.offset.b += (params.lift.b ?? 0.0) + liftMaster;
-  }
-
-  // Gamma -> Power (inverse relationship)
-  // In CDL: output = (input * slope + offset) ^ power
-  // In Resolve: gamma adjusts midtones, where gamma > 0 lightens and gamma < 0 darkens
-  // The relationship is: power = 1 / (1 + gamma) for small gamma values around 0
-  // For gamma values in Resolve centered around 0, power = 1/(1+gamma)
-  if (params.gamma) {
-    const gammaMaster = params.gamma.master ?? 0.0;
-    // Convert Resolve gamma (centered at 0) to CDL power (centered at 1)
-    // gamma > 0 -> power < 1 (lightens midtones)
-    // gamma < 0 -> power > 1 (darkens midtones)
-    cdl.power.r = gammaToPower((params.gamma.r ?? 0.0) + gammaMaster);
-    cdl.power.g = gammaToPower((params.gamma.g ?? 0.0) + gammaMaster);
-    cdl.power.b = gammaToPower((params.gamma.b ?? 0.0) + gammaMaster);
-  }
-
-  // Saturation -> Saturation
-  // Resolve Primaries: 0-100, unity=50. CDL: multiplier, unity=1.0.
-  // Convert: CDL = Resolve / 50
-  if (params.saturation !== undefined) {
-    cdl.saturation = params.saturation / 50;
-  }
-
+  cdl.saturation = params.saturation ?? 1;
   return cdl;
 }
 
+// Parameters a CDL carries, and the mode flag Resolve writes beside every plain grade.
+const CDL_PARAMS = /^(gain|gamma|offset|lift|lumMixSlider)\.|^saturation\.primary$|^qualifier\.mode$/;
+
 /**
- * Convert Resolve gamma value to CDL power
- *
- * Resolve gamma is centered at 0 (neutral), positive values lighten midtones
- * CDL power is centered at 1 (neutral), values < 1 lighten, values > 1 darken
- *
- * @param {number} gamma - Resolve gamma value (typically -1 to 1)
- * @returns {number} - CDL power value
+ * What a CDL made from this node leaves out or only approximates, in words.
+ * @param {Object} node - a node from drx-parser
+ * @param {number} [nodeCount] - nodes in the grade the node came from
+ * @returns {string[]}
+ */
+function describeCDLLoss(node, nodeCount = 1) {
+  const out = [];
+  if (nodeCount > 1) out.push(`The grade has ${nodeCount} nodes; the CDL holds the first one only.`);
+  if (!node) return out;
+  if (node.enabled === false) out.push('The exported node is switched off in the grade; the CDL applies its correction anyway.');
+  if (node.keyframed) out.push('The exported node is keyframed; the CDL holds its first value only.');
+
+  const params = (node.correctors || []).filter((c) => c.enabled !== false).flatMap((c) => c.parameters || []);
+  const value = (name) => params.find((p) => p.name === name)?.value ?? neutralStored(name);
+  const moved = (name) => Math.abs(value(name) - neutralStored(name)) > 1e-6;
+  const perChannel = (wheel) => ['r', 'g', 'b'].some((ch) => moved(`${wheel}.${ch}`));
+
+  if (perChannel('lift') || moved('lift.master')) {
+    out.push('Lift has no CDL equivalent; it was added to the CDL offset, which is only an approximation.');
+  }
+  const lumMix = value('lumMixSlider.master');
+  const wheels = ['lift', 'gamma', 'gain'].filter(perChannel);
+  if (lumMix > 0 && wheels.length) {
+    out.push(`Lum Mix is ${Math.round(lumMix * 100)}: Resolve holds back luma when ${wheels.join('/')} R/G/B move. A CDL has no such control, so it will look brighter or darker than the grade.`);
+  }
+  if (perChannel('gamma') && moved('gamma.master')) {
+    out.push('Gamma R/G/B and Gamma Master are both set; the CDL power adds them, which has not been measured against Resolve.');
+  }
+  const dropped = new Set();
+  for (const p of params) {
+    if (CDL_PARAMS.test(p.name)) continue;
+    if (typeof p.value === 'number' && neutralStored(p.name) !== undefined && Math.abs(p.value - neutralStored(p.name)) <= 1e-6) continue;
+    dropped.add(String(p.name).split('.')[0]);
+  }
+  if (dropped.size) out.push(`Not in the CDL: ${[...dropped].join(', ')}.`);
+  return out;
+}
+
+/**
+ * Convert a stored Resolve gamma to CDL power. 0 is neutral; below -1 there is no power.
  */
 function gammaToPower(gamma) {
-  // Clamp gamma to avoid division by zero or negative power
-  const clampedGamma = Math.max(-0.99, Math.min(0.99, gamma));
-  // power = 1 / (1 + gamma)
-  return 1.0 / (1.0 + clampedGamma);
+  return 1.0 / (1.0 + Math.max(-0.99, gamma));
 }
 
 /**
@@ -131,7 +114,7 @@ function gammaToPower(gamma) {
  */
 function powerToGamma(power) {
   // gamma = (1 / power) - 1
-  if (power <= 0) return 0;
+  if (!(power > 0)) throw new Error(`CDL power must be greater than 0, got ${power}`);
   return (1.0 / power) - 1.0;
 }
 
@@ -150,7 +133,7 @@ function generateColorCorrection(cdlValues, options = {}) {
     description = '',
   } = options;
 
-  const cdl = cdlValues || CDL_DEFAULTS;
+  const cdl = cdlValues || neutralCDL();
 
   // Format numbers to 6 decimal places for precision
   const fmt = (n) => n.toFixed(6);
@@ -312,6 +295,17 @@ function generateCCCFromVersions(versions, options = {}) {
   return generateCCC(corrections, options);
 }
 
+/** The numbers of one CDL element, or null when the element is absent or empty (= neutral). */
+function readNumbers(content, tag, count, id) {
+  const m = content.match(new RegExp(`<${tag}>([^<]+)</${tag}>`, 'i'));
+  if (!m || !m[1].trim()) return null;
+  const numbers = m[1].trim().split(/\s+/).map(Number);
+  if (numbers.length !== count || !numbers.every(Number.isFinite)) {
+    throw new Error(`CDL correction '${id}': ${tag} must hold ${count} number${count > 1 ? 's' : ''}, got "${m[1].trim()}"`);
+  }
+  return numbers;
+}
+
 /**
  * Parse a CDL file and extract SOP+Sat values
  *
@@ -332,46 +326,13 @@ function parseCDL(cdlContent) {
     const id = idMatch ? idMatch[1] : '';
     const content = match[2];
 
-    const cdlValues = {
-      slope: { r: 1.0, g: 1.0, b: 1.0 },
-      offset: { r: 0.0, g: 0.0, b: 0.0 },
-      power: { r: 1.0, g: 1.0, b: 1.0 },
-      saturation: 1.0,
-    };
-
-    // Extract Slope
-    const slopeMatch = content.match(/<Slope>([^<]+)<\/Slope>/i);
-    if (slopeMatch) {
-      const [r, g, b] = slopeMatch[1].trim().split(/\s+/).map(parseFloat);
-      if (!isNaN(r)) cdlValues.slope.r = r;
-      if (!isNaN(g)) cdlValues.slope.g = g;
-      if (!isNaN(b)) cdlValues.slope.b = b;
+    const cdlValues = neutralCDL();
+    for (const [tag, key] of [['Slope', 'slope'], ['Offset', 'offset'], ['Power', 'power']]) {
+      const numbers = readNumbers(content, tag, 3, id);
+      if (numbers) [cdlValues[key].r, cdlValues[key].g, cdlValues[key].b] = numbers;
     }
-
-    // Extract Offset
-    const offsetMatch = content.match(/<Offset>([^<]+)<\/Offset>/i);
-    if (offsetMatch) {
-      const [r, g, b] = offsetMatch[1].trim().split(/\s+/).map(parseFloat);
-      if (!isNaN(r)) cdlValues.offset.r = r;
-      if (!isNaN(g)) cdlValues.offset.g = g;
-      if (!isNaN(b)) cdlValues.offset.b = b;
-    }
-
-    // Extract Power
-    const powerMatch = content.match(/<Power>([^<]+)<\/Power>/i);
-    if (powerMatch) {
-      const [r, g, b] = powerMatch[1].trim().split(/\s+/).map(parseFloat);
-      if (!isNaN(r)) cdlValues.power.r = r;
-      if (!isNaN(g)) cdlValues.power.g = g;
-      if (!isNaN(b)) cdlValues.power.b = b;
-    }
-
-    // Extract Saturation
-    const satMatch = content.match(/<Saturation>([^<]+)<\/Saturation>/i);
-    if (satMatch) {
-      const sat = parseFloat(satMatch[1].trim());
-      if (!isNaN(sat)) cdlValues.saturation = sat;
-    }
+    const sat = readNumbers(content, 'Saturation', 1, id);
+    if (sat) [cdlValues.saturation] = sat;
 
     results.push({ id, cdlValues });
   }
@@ -380,48 +341,25 @@ function parseCDL(cdlContent) {
 }
 
 /**
- * Convert CDL values back to DRX/Resolve parameters
+ * Convert CDL values to DRX/Resolve parameters in STORED units (the reverse of drxToCDL).
  *
- * @param {Object} cdlValues - CDL SOP+Sat values
- * @returns {Object} - DRX/Resolve grade parameters
+ * @param {Object} cdlValues - CDL SOP+Sat values; missing or null = neutral
+ * @returns {Object} - stored grade parameters
  */
 function cdlToDRX(cdlValues) {
-  if (!cdlValues) {
-    return {
-      gain: { r: 1, g: 1, b: 1, master: 1 },
-      offset: { r: 0, g: 0, b: 0 },
-      gamma: { r: 0, g: 0, b: 0, master: 0 },
-      saturation: 50,  // Resolve Primaries unity
-    };
-  }
-
-  // CDL saturation: 0-2 range, 1.0 unity
-  // Resolve Primaries saturation: 0-100, 50 unity
-  const cdlSat = cdlValues.saturation ?? 1.0;
-  const resolveSat = cdlSat * 50;  // CDL 1.0 -> Resolve 50
-
+  const { slope, offset, power, saturation } = cdlValues || {};
+  const rgb = (read) => ({ r: read('r'), g: read('g'), b: read('b') });
   const params = {
-    gain: {
-      r: cdlValues.slope?.r ?? 1.0,
-      g: cdlValues.slope?.g ?? 1.0,
-      b: cdlValues.slope?.b ?? 1.0,
-      master: 1.0,
-    },
-    offset: {
-      r: cdlValues.offset?.r ?? 0.0,
-      g: cdlValues.offset?.g ?? 0.0,
-      b: cdlValues.offset?.b ?? 0.0,
-    },
-    gamma: {
-      r: powerToGamma(cdlValues.power?.r ?? 1.0),
-      g: powerToGamma(cdlValues.power?.g ?? 1.0),
-      b: powerToGamma(cdlValues.power?.b ?? 1.0),
-      master: 0.0,
-    },
-    saturation: resolveSat,
     lift: { r: 0, g: 0, b: 0, master: 0 },
+    gamma: { ...rgb((ch) => powerToGamma(power?.[ch] ?? 1)), master: 0 },
+    gain: { ...rgb((ch) => slope?.[ch] ?? 1), master: 1 },
+    offset: rgb((ch) => (offset?.[ch] ?? 0) * OFFSET_STORED_PER_NORM),
+    saturation: saturation ?? 1,
   };
-
+  // A CDL acts on each channel by itself. Resolve's own SetCDL writes Lum Mix 0 beside the gain
+  // for that; at the default Lum Mix the channels would be luma-compensated.
+  const perChannel = ['r', 'g', 'b'].some((ch) => params.gain[ch] !== 1 || params.gamma[ch] !== 0);
+  if (perChannel) params.lumMixSlider = 0;
   return params;
 }
 
@@ -464,6 +402,7 @@ module.exports = {
   // Conversion utilities
   drxToCDL,
   cdlToDRX,
+  describeCDLLoss,
   gammaToPower,
   powerToGamma,
 
@@ -471,5 +410,5 @@ module.exports = {
   parseCDL,
 
   // Constants
-  CDL_DEFAULTS,
+  CDL_DEFAULTS: neutralCDL(),
 };

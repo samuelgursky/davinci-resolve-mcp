@@ -17,7 +17,8 @@
  *   gradient     ct65554: ROTATION −UI°/180, HANDLE_1/2 ±4096 px,
  *                SOFTNESS UI × 100, OPACITY UI / 100
  *
- * SOFT_REF and SOFT_1 both surface as soft1 (prefer SOFT_REF when both).
+ * SOFT_REF and SOFT_1 both surface as soft1 (prefer SOFT_REF when both, unless it is 0: the
+ * Resolve 21 form always writes SOFT_REF, as 0 on a linear window).
  *
  * @module drx-codec/extract-power-window
  */
@@ -54,7 +55,7 @@ function drxToTilt(v) { return drxToPanTilt(v); }
  * circle/linear/gradient/polygon/curve fixtures), so it cannot discriminate
  * shape. We disambiguate by sibling params:
  *   - gradient params (0x08F0xxxx) present → UI 5 (Gradient)
- *   - SOFT_2..4 present (linear-only mask) → UI 2 (Linear)
+ *   - SOFT_1..4 present (linear-only mask) → UI 2 (Linear)
  *   - otherwise → UI 1 (Circle)
  * Values 3 (Polygon) and 4 (Curve) never appear in this flag; their shape is
  * carried by the ct6 vertex ring (node.params.polygonVertices).
@@ -74,6 +75,8 @@ function drxToUiType(drxType, hasLinearSoftness = false) {
  */
 function extractPowerWindow(parameters) {
   if (!Array.isArray(parameters)) return null;
+  // Sat-vs-sat shares its ids with the gradient window; the parser names them by corrector type.
+  parameters = parameters.filter((p) => !String(p.name).startsWith('satVsSat.'));
 
   const out = {};
   let foundAny = false;
@@ -84,7 +87,7 @@ function extractPowerWindow(parameters) {
   let hasLinearSoftness = false;
   let hasGradient = false;
   for (const p of parameters) {
-    if (p.id === PW.SOFT_2 || p.id === PW.SOFT_3 || p.id === PW.SOFT_4) hasLinearSoftness = true;
+    if (p.id === PW.SOFT_1 || p.id === PW.SOFT_2 || p.id === PW.SOFT_3 || p.id === PW.SOFT_4) hasLinearSoftness = true;
     if (GW && (p.id === GW.SOFTNESS || p.id === GW.ROTATION || p.id === GW.HANDLE_1_POS)) hasGradient = true;
   }
 
@@ -141,7 +144,10 @@ function extractPowerWindow(parameters) {
         break;
       default:
         // Gradient window (ct65554) params.
-        if (GW && param.id === GW.SOFTNESS) {
+        if (GW && param.id === GW.TYPE) {
+          out.type = 5;
+          foundAny = true;
+        } else if (GW && param.id === GW.SOFTNESS) {
           out.type = 5;
           out.soft1 = drxSoftToUi(v, 100);
           foundAny = true;
@@ -167,10 +173,8 @@ function extractPowerWindow(parameters) {
   }
 
   // Reconcile SOFT_REF / SOFT_1 if either was present (circle/linear), UI × 16.
-  if (softRefVal !== undefined) {
-    out.soft1 = drxSoftToUi(softRefVal, 16);
-  } else if (soft1Val !== undefined) {
-    out.soft1 = drxSoftToUi(soft1Val, 16);
+  if (softRefVal !== undefined || soft1Val !== undefined) {
+    out.soft1 = drxSoftToUi(softRefVal || (soft1Val ?? softRefVal), 16);
   }
 
   return foundAny ? out : null;

@@ -12,6 +12,7 @@
  * PURE + deterministic. No Resolve, no LLM.
  */
 import { drxTool } from './tools/drx.mjs';
+import { drxCdl } from './libs.mjs';
 import { parseProvenanceLabel } from './node-provenance.mjs';
 
 // ── gallery_lineage ────────────────────────────────────────────────────
@@ -35,7 +36,7 @@ export function validateStillLabel(label) {
 export function galleryLineage(stills, opts = {}) {
   const labels = [];
   const nextVersions = {};
-  const albums = {};
+  const albums = new Map(); // album names are free text, "constructor" included
   for (const s of stills) {
     let label = s.label;
     if (!label && s.scene != null) label = makeStillLabel({ scene: s.scene, status: s.status || 'wip', version: s.version || 1 });
@@ -43,14 +44,15 @@ export function galleryLineage(stills, opts = {}) {
     labels.push({ id: s.id, label, ...v });
     if (v.valid) nextVersions[v.scene] = Math.max(nextVersions[v.scene] || 0, v.version + 1);
     const album = s.album || 'default';
-    (albums[album] ||= []).push(s.id);
+    if (!albums.has(album)) albums.set(album, []);
+    albums.get(album).push(s.id);
   }
   // TIFF-for-VFX export: approved stills only.
   const exportPlan = labels
     .filter((l) => l.valid && l.status === 'approved')
     .map((l) => ({ id: l.id, filename: `${l.label}.tif`, format: opts.exportFormat || 'tiff' }));
   const invalid = labels.filter((l) => l.label && !l.valid).map((l) => ({ id: l.id, label: l.label }));
-  return { labels, albums, nextVersions, exportPlan, invalidLabels: invalid, gate: 'review' };
+  return { labels, albums: Object.fromEntries(albums), nextVersions, exportPlan, invalidLabels: invalid, gate: 'review' };
 }
 
 // ── grade_provenance ───────────────────────────────────────────────────
@@ -98,25 +100,27 @@ export async function gradeProvenance(ref) {
 
 // ── cdl_export (+ diff) ────────────────────────────────────────────────
 /**
- * Export ASC CDL from a DRX with a round-trip assert: the exported slope/offset must reflect
- * the DRX's decoded gain/offset (guards the silent-identity-CDL lie).
+ * Export ASC CDL from a DRX with a round-trip assert: all ten numbers of the CDL text must match
+ * the parameters decoded from the exported (first) node (guards the silent-identity-CDL lie).
  * @param {{drxPath?:string, content?:string}} ref
  */
 export async function cdlExport(ref, opts = {}) {
   const content = ref.content != null ? ref.content : undefined;
   const exportArgs = content != null ? { content, format: opts.format || 'cdl' } : { drxPath: ref.drxPath, format: opts.format || 'cdl' };
   const out = await drxTool.handler({ action: 'export_cdl', args: exportArgs });
-  const cdl = out.cdl;
-  // Decode the DRX primaries to verify the CDL isn't a silent identity.
+  // Work the ten numbers out again from the parameters as decoded, and compare them with the CDL
+  // text that was written.
   const parsed = await drxTool.handler({ action: 'parse', args: content != null ? { content } : { drxPath: ref.drxPath } });
-  const params = {};
-  for (const n of parsed.nodes || [])
-    for (const c of n.correctors || []) for (const p of c.parameters || []) if (typeof p.value === 'number') params[p.name] = p.value;
-  const gainNonUnity = ['gain.r', 'gain.g', 'gain.b'].some((k) => params[k] != null && Math.abs(params[k] - 1) > 0.005);
-  const slopeNonUnity = cdl && cdl.slope && ['r', 'g', 'b'].some((k) => Math.abs((cdl.slope[k] ?? 1) - 1) > 0.005);
-  if (gainNonUnity && !slopeNonUnity)
-    throw new Error('cdl_export: DRX has a non-unity gain but the exported CDL slope is identity — refusing a silent-identity CDL (round-trip assert failed)');
-  return { format: out.format, cdl, verified: true, valueFidelity: out.valueFidelity };
+  const stored = {};
+  for (const c of parsed.nodes?.[0]?.correctors || [])
+    for (const p of c.parameters || []) if (typeof p.value === 'number') stored[p.name] = p.value;
+  const wheel = (name) => Object.fromEntries(['r', 'g', 'b', 'master'].map((ch) => [ch, stored[`${name}.${ch}`]]));
+  const codec = drxCdl();
+  const want = codec.drxToCDL({ gain: wheel('gain'), offset: wheel('offset'), lift: wheel('lift'), gamma: wheel('gamma'), saturation: stored['saturation.primary'] });
+  const { deltas } = cdlDiff(want, codec.parseCDL(out.xml)[0].cdlValues, { tol: 1e-5 });
+  if (deltas.length)
+    throw new Error(`cdl_export: the CDL does not match the grade (round-trip assert failed): ${JSON.stringify(deltas)}`);
+  return { format: out.format, cdl: out.cdl, xml: out.xml, warnings: out.warnings, verified: true, valueFidelity: out.valueFidelity };
 }
 
 /** Diff two ASC CDL objects (slope/offset/power/saturation) → per-param deltas. */

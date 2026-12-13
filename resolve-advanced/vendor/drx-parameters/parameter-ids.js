@@ -130,11 +130,12 @@ const CUSTOM_CURVES = {
   G_META:  2248147134,  // 0x860000be - Green curve point count
   B_META:  2248147135,  // 0x860000bf - Blue curve point count
 
-  // Spline data (actual curve points as nested protobuf)
-  Y_SPLINE: 2248148230,  // 0x86000506 - Y (luma) curve spline data
-  R_SPLINE: 2248148231,  // 0x86000507 - Red curve spline data
-  G_SPLINE: 2248148232,  // 0x86000508 - Green curve spline data
-  B_SPLINE: 2248148233,  // 0x86000509 - Blue curve spline data
+  // Spline data (actual curve points as nested protobuf). Unlike the metadata ids, Y comes last:
+  // corrected 2026-03-18 by applying one curve per channel in Resolve and reading it back.
+  R_SPLINE: 2248148230,  // 0x86000506 - Red curve spline data
+  G_SPLINE: 2248148231,  // 0x86000507 - Green curve spline data
+  B_SPLINE: 2248148232,  // 0x86000508 - Blue curve spline data
+  Y_SPLINE: 2248148233,  // 0x86000509 - Y (luma) curve spline data
 };
 
 // ============================================================================
@@ -980,6 +981,8 @@ const PARAM_ID_MAP = {
   [HSL_QUALIFIER.HUE_WIDTH]: { control: 'qualifier', channel: 'hueWidth', correctorType: 2 },
   [HSL_QUALIFIER.HUE_SYM]: { control: 'qualifier', channel: 'hueSymmetry', correctorType: 2 },
   [HSL_QUALIFIER.HUE_SOFT]: { control: 'qualifier', channel: 'hueSoft', correctorType: 2 },
+  [HSL_QUALIFIER.HUE_WIDTH_DUP]: { control: 'qualifier', channel: 'hueWidthDup', correctorType: 2 },
+  [HSL_QUALIFIER.HUE_SOFT_DUP]: { control: 'qualifier', channel: 'hueSoftDup', correctorType: 2 },
   [HSL_QUALIFIER.SAT_HIGH]: { control: 'qualifier', channel: 'satHigh', correctorType: 2 },
   [HSL_QUALIFIER.SAT_LOW]: { control: 'qualifier', channel: 'satLow', correctorType: 2 },
   [HSL_QUALIFIER.SAT_HIGH_SOFT]: { control: 'qualifier', channel: 'satHighSoft', correctorType: 2 },
@@ -1195,6 +1198,20 @@ const PARAM_ID_MAP = {
   [ADDITIONAL.LUM_MIX_SLIDER]: { control: 'lumMixSlider', channel: 'master', correctorType: 1 },
   [ADDITIONAL.HIGHLIGHTS]: { control: 'highlights', channel: 'master', correctorType: 1 },
   [ADDITIONAL.SHADOWS]: { control: 'shadows', channel: 'master', correctorType: 1 },
+
+  // Soft clip, per channel (captured 2026-03-17/18/24). Low: B comes before R.
+  100663346: { control: 'softClipLow', channel: 'b', correctorType: 1 },       // 0x06000032
+  100663347: { control: 'softClipLow', channel: 'r', correctorType: 1 },       // 0x06000033
+  100663348: { control: 'softClipLow', channel: 'g', correctorType: 1 },       // 0x06000034
+  100663350: { control: 'softClipHigh', channel: 'r', correctorType: 1 },      // 0x06000036
+  100663351: { control: 'softClipHigh', channel: 'g', correctorType: 1 },      // 0x06000037
+  100663352: { control: 'softClipHigh', channel: 'b', correctorType: 1 },      // 0x06000038
+  100663354: { control: 'softClipLowSoft', channel: 'r', correctorType: 1 },   // 0x0600003A
+  100663355: { control: 'softClipLowSoft', channel: 'g', correctorType: 1 },   // 0x0600003B
+  100663356: { control: 'softClipLowSoft', channel: 'b', correctorType: 1 },   // 0x0600003C
+  100663358: { control: 'softClipHighSoft', channel: 'r', correctorType: 1 },  // 0x0600003E
+  100663359: { control: 'softClipHighSoft', channel: 'g', correctorType: 1 },  // 0x0600003F
+  100663360: { control: 'softClipHighSoft', channel: 'b', correctorType: 1 },  // 0x06000040
 
   // ColorSlice global controls — CALIBRATED 2026-06-22 (automated harness, design note §16a).
   [COLORSLICE.DENSITY]:       { control: 'colorSlice', channel: 'density', correctorType: 1 },

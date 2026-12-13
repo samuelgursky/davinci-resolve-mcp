@@ -68,7 +68,7 @@ from src.utils.resolve211_edits import validate_edit_options, validate_transitio
 from src.utils.film_cues import export_cue_sheet as _export_film_cue_sheet
 
 # Platform-specific Resolve paths
-from src.utils.cdl import canonicalize_cdl_keys, normalize_cdl_payload
+from src.utils.cdl import check_cdl_payload, normalize_cdl_payload
 from src.utils.media_paths import media_exists as _media_exists
 from src.utils.preset_files import preset_export_file as _preset_export_file
 from src.utils import magic_mask_scan as _magic_mask_scan
@@ -32239,41 +32239,7 @@ def _validate_cdl_payload(cdl):
             category="invalid_input",
             remediation="Pass cdl as a dict with NodeIndex, Slope, Offset, Power, Saturation.",
         )
-    cdl = canonicalize_cdl_keys(cdl)
-    errors = []
-    node_index = cdl.get("NodeIndex", 1)
-    if isinstance(node_index, bool):
-        errors.append("NodeIndex must be an integer")
-    else:
-        try:
-            node_index = int(node_index)
-            if node_index < 1:
-                errors.append("NodeIndex must be >= 1")
-        except (TypeError, ValueError):
-            errors.append("NodeIndex must be an integer")
-    normalized = dict(cdl)
-    normalized["NodeIndex"] = node_index
-    for key in ("Slope", "Offset", "Power"):
-        value = cdl.get(key, [1.0, 1.0, 1.0] if key != "Offset" else [0.0, 0.0, 0.0])
-        if isinstance(value, str):
-            parts = value.split()
-        elif isinstance(value, (list, tuple)):
-            parts = list(value)
-        else:
-            errors.append(f"{key} must be a 3-value list or space-separated string")
-            continue
-        if len(parts) != 3:
-            errors.append(f"{key} must contain exactly 3 values")
-            continue
-        try:
-            normalized[key] = [float(part) for part in parts]
-        except (TypeError, ValueError):
-            errors.append(f"{key} values must be numeric")
-    saturation = cdl.get("Saturation", 1.0)
-    try:
-        normalized["Saturation"] = float(saturation)
-    except (TypeError, ValueError):
-        errors.append("Saturation must be numeric")
+    errors, normalized = check_cdl_payload(cdl)
     return {"valid": not errors, "errors": errors, "cdl": normalized}, None
 
 
@@ -32487,7 +32453,11 @@ def _apply_drx_with_readback(graph, source, path, grade_mode, candidates):
             state={"targeted": source, "changed_graphs": changed},
         )
         return {**result, **err, "success": False}
-    if native and not changed:
+    if native and not changed and source in unreadable:
+        result["warning"] = (
+            f"The {source} graph could not be read before and after the apply, so this check cannot "
+            "tell whether the grade landed; confirm with a rendered frame or the scopes.")
+    elif native and not changed:
         result["warning"] = (
             "No graph changed its node count, labels or LUTs. Either the grade has the same node "
             "structure as before (only parameters changed, which the API cannot read back) or "

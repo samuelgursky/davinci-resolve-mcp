@@ -1912,11 +1912,15 @@ def ti_set_cdl(cdl: Dict[str, Any], item_index: int = 0, track_type: str = "vide
 
     Args:
         cdl: Dict with CDL values: {'NodeIndex': str, 'Slope': str, 'Offset': str, 'Power': str, 'Saturation': str}.
+            A null or a value that is not a finite number is refused; leave a key out to keep it neutral.
         item_index: 0-based item index. Default: 0.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
+    errors, _ = check_cdl_payload(cdl)
+    if errors:
+        return {"error": "Invalid CDL: " + "; ".join(errors)}
     return {"success": bool(item.SetCDL(_normalize_cdl(cdl)))}
 
 

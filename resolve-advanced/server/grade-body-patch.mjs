@@ -152,58 +152,67 @@ export async function patchGradeBody(bodyHex, nodeIndex, { label, color } = {}) 
 
 // ── LUT-node WRITE path (P3, RE'd 2026-07-01 from the p5-1 fixtures) ─────────────
 // A node's F9 holds [F1 corrector?][F2 5-byte tail]. A LUT attaches an F1 corrector whose nested
-// params carry SLOT_META (varint) + LUT_PATH (F5 string). Byte-exact reconstruction of the captured
+// params carry SLOT_META (varint) + LUT_PATH (F5 string); on a node with primary corrections they join that corrector's
+// own parameter list. Byte-exact reconstruction of the captured
 // with-LUT fixture confirmed the encoding (see lut-apply round-trip test). Constant wire shape:
 //   corrector = F1{ 08 01, 18 01, F6{ F2{ 08 01, F3{SLOT_META param}, F3{LUT_PATH param} } } }
 //   SLOT_META param = 08 <id> 12{ 10 <slot> }        (value envelope F2 = varint slot)
 //   LUT_PATH  param = 08 <id> 12{ 2a <len> <path> }  (value envelope F5 = string)
-function buildLutCorrector(lutPath, slotMeta) {
-  const slotEnv = encodeLenDelimField(2, Buffer.concat([Buffer.from([0x10]), encodeVarint(slotMeta)]));
-  const slotParam = Buffer.concat([Buffer.from([0x08]), encodeVarint(NODE_LUT_REF.SLOT_META), slotEnv]);
-  const pathEnv = encodeLenDelimField(2, encodeLenDelimField(5, Buffer.from(lutPath, 'utf8')));
-  const pathParam = Buffer.concat([Buffer.from([0x08]), encodeVarint(NODE_LUT_REF.LUT_PATH), pathEnv]);
-  const paramsList = Buffer.concat([Buffer.from([0x08, 0x01]), encodeLenDelimField(3, slotParam), encodeLenDelimField(3, pathParam)]);
+function buildLutParams(lutPath, slotMeta) {
+  const param = (id, envelope) => encodeLenDelimField(3, Buffer.concat([Buffer.from([0x08]), encodeVarint(id), encodeLenDelimField(2, envelope)]));
+  return [
+    param(NODE_LUT_REF.SLOT_META, Buffer.concat([Buffer.from([0x10]), encodeVarint(slotMeta)])),
+    param(NODE_LUT_REF.LUT_PATH, encodeLenDelimField(5, Buffer.from(lutPath, 'utf8'))),
+  ];
+}
+function buildLutCorrector(lutParams) {
+  const paramsList = Buffer.concat([Buffer.from([0x08, 0x01]), ...lutParams]);
   const f6 = encodeLenDelimField(6, encodeLenDelimField(2, paramsList));
-  const corrector = Buffer.concat([Buffer.from([0x08, 0x01, 0x18, 0x01]), f6]);
-  return encodeLenDelimField(1, corrector); // the F9-inner F1 field bytes
+  return encodeLenDelimField(1, Buffer.concat([Buffer.from([0x08, 0x01, 0x18, 0x01]), f6]));
 }
 
-// Parameter ids in an F9-inner F1 corrector, or null if its shape is not the one we know.
-function correctorParamIds(correctorContent) {
-  // Nested messages of one field number; null if any other nested message sits beside them.
-  const only = (buf, num) => {
-    const nested = parseContent(buf)._fields.filter((f) => f.wireType === 2);
-    return nested.every((f) => f.fieldNum === num) ? nested.map((f) => asBuf(f.rawValue)) : null;
+const PRIMARY_CORRECTOR = 1;
+const LUT_PARAM_IDS = [NODE_LUT_REF.SLOT_META, NODE_LUT_REF.LUT_PATH];
+const varintOf = (parsed, num) => parsed._fields.find((f) => f.fieldNum === num && f.wireType === 0)?.value;
+
+// Put the LUT parameters into an existing primary corrector. Resolve keeps them in the same list
+// as the wheels, ordered by id, so every other parameter stays where it is, byte for byte.
+function addLutToCorrector(corrector, lutParams, nodeIndex) {
+  const refuse = (why) => {
+    throw new Error(`lut_apply refused: node ${nodeIndex} ${why}. Nothing was written. Use another node for the LUT, or set it in Resolve (graph set_lut).`);
   };
-  let level = [correctorContent];
-  for (const num of [6, 2, 3]) {
-    const next = level.map((buf) => only(buf, num));
-    if (next.includes(null)) return null;
-    level = next.flat();
-  }
-  const ids = level.map((buf) => parseContent(buf)._fields.find((x) => x.fieldNum === 1 && x.wireType === 0));
-  return ids.includes(undefined) ? null : ids.map((id) => Number(id.value));
-}
+  const parsed = parseContent(corrector);
+  if (Number(varintOf(parsed, 3)) !== 1) refuse('has its primary corrections switched off, and the LUT would be off with them');
+  const blocks = parsed._fields.filter((f) => f.fieldNum === 6);
+  if (blocks.length > 1) refuse('has keyframed primary corrections, which hold the LUT once per keyframe');
+  const block = blocks[0] && asBuf(blocks[0].rawValue);
+  const blockParsed = block && parseContent(block);
+  const lists = blockParsed ? blockParsed._fields.filter((f) => f.fieldNum === 2 && f.wireType === 2) : [];
+  if (lists.length !== 1) refuse('stores its corrections in a form this writer does not know');
 
-// Replacing F9.F1 removes every corrector on the node. Only a LUT-only (or empty) node is safe.
-function assertNodeHoldsOnlyLut(f9Parsed, nodeIndex) {
-  const lutIds = new Set([NODE_LUT_REF.SLOT_META, NODE_LUT_REF.LUT_PATH]);
-  for (const f of f9Parsed._fields) {
-    if (f.fieldNum !== 1 || f.wireType !== 2) continue;
-    const ids = correctorParamIds(asBuf(f.rawValue));
-    if (ids && ids.every((id) => lutIds.has(id))) continue;
-    throw new Error(
-      `lut_apply refused: node ${nodeIndex} already has corrections, and attaching a LUT here would remove them. `
-      + 'Nothing was written. Use an empty node for the LUT, or set it in Resolve (graph set_lut).',
-    );
-  }
+  const list = asBuf(lists[0].rawValue);
+  const { _fields } = parseContent(list);
+  const parts = [];
+  let at = null; // where the LUT goes: before the first parameter with a higher id, else last
+  _fields.forEach((f, i) => {
+    const bytes = list.subarray(f.pos, i + 1 < _fields.length ? _fields[i + 1].pos : list.length);
+    if (f.fieldNum === 3 && f.wireType === 2) {
+      const id = Number(varintOf(parseContent(asBuf(f.rawValue)), 1));
+      if (LUT_PARAM_IDS.includes(id)) return;
+      if (at === null && id > LUT_PARAM_IDS[0]) at = parts.length;
+    }
+    parts.push(bytes);
+  });
+  parts.splice(at ?? parts.length, 0, ...lutParams);
+  const newBlock = rebuildContainer(block, blockParsed._fields, { replaceMap: new Map([[lists[0], encodeLenDelimField(2, Buffer.concat(parts))]]) });
+  return rebuildContainer(corrector, parsed._fields, { replaceMap: new Map([[blocks[0], encodeLenDelimField(6, newBlock)]]) });
 }
 
 const DEFAULT_F9_TAIL = Buffer.from('12050304050612', 'hex'); // the F2 common tail all nodes carry
 
 /**
- * Inject a per-node LUT reference (LUT_PATH + SLOT_META) into a grade Body, replacing any existing
- * LUT corrector on that node. Returns the new Body hex. Everything else is preserved byte-for-byte.
+ * Attach a LUT (LUT_PATH + SLOT_META) to a node of a grade Body, replacing any LUT already on that
+ * node. Returns the new Body hex. Everything else is preserved byte-for-byte.
  * @param {string} bodyHex
  * @param {number} nodeIndex
  * @param {{lutPath:string, slotMeta?:number}} opts
@@ -222,17 +231,20 @@ export async function injectNodeLut(bodyHex, nodeIndex, { lutPath, slotMeta = 6 
   const nodeContent = asBuf(nodeEntry.rawValue);
   const nodeParsed = parseContent(nodeContent);
 
-  const corrector = buildLutCorrector(lutPath, slotMeta);
-  // Keep the existing F9 TAIL (F2), drop any prior F1 LUT corrector, prepend the new one.
+  const lutParams = buildLutParams(lutPath, slotMeta);
   const f9Entry = nodeParsed._fields.find((f) => f.fieldNum === 9 && f.wireType === 2);
-  let tail = DEFAULT_F9_TAIL;
+  let f9 = Buffer.concat([buildLutCorrector(lutParams), DEFAULT_F9_TAIL]);
   if (f9Entry) {
     const f9Content = asBuf(f9Entry.rawValue);
-    const f9Parsed = parseContent(f9Content);
-    assertNodeHoldsOnlyLut(f9Parsed, nodeIndex);
-    tail = rebuildContainer(f9Content, f9Parsed._fields, { removeFieldNums: new Set([1]) });
+    const f9Fields = parseContent(f9Content)._fields;
+    const primaries = f9Fields.filter((f) => f.fieldNum === 1 && f.wireType === 2
+      && Number(varintOf(parseContent(asBuf(f.rawValue)), 1)) === PRIMARY_CORRECTOR);
+    if (primaries.length > 1) throw new Error(`lut_apply refused: node ${nodeIndex} has ${primaries.length} primary correctors. Nothing was written.`);
+    f9 = primaries.length
+      ? rebuildContainer(f9Content, f9Fields, { replaceMap: new Map([[primaries[0], encodeLenDelimField(1, addLutToCorrector(asBuf(primaries[0].rawValue), lutParams, nodeIndex))]]) })
+      : Buffer.concat([buildLutCorrector(lutParams), f9Content]);
   }
-  const newF9 = encodeLenDelimField(9, Buffer.concat([corrector, tail]));
+  const newF9 = encodeLenDelimField(9, f9);
   const newNodeContent = rebuildNodeSorted(nodeContent, nodeParsed._fields, new Set([9]), [{ fieldNum: 9, buf: newF9 }]);
   const newF7 = encodeLenDelimField(7, newNodeContent);
   const newF1Content = rebuildContainer(f1Content, f1Parsed._fields, { replaceMap: new Map([[nodeEntry, newF7]]) });

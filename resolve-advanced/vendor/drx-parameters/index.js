@@ -31,6 +31,7 @@
 const correctorTypes = require('./corrector-types');
 const parameterIds = require('./parameter-ids');
 const parameterRanges = require('./parameter-ranges');
+const parameterUnits = require('./parameter-units');
 const parameterCodec = require('./parameter-codec');
 const parameterValidator = require('./parameter-validator');
 
@@ -99,6 +100,14 @@ module.exports = {
   formatValue: parameterRanges.formatValue,
   getAllDefaults: parameterRanges.getAllDefaults,
   getVisualImpactWeight: parameterRanges.getVisualImpactWeight,
+
+  // ========================================================================
+  // Stored (.drx) <-> panel units
+  // ========================================================================
+  toPanel: parameterUnits.toPanel,
+  toStored: parameterUnits.toStored,
+  neutralStored: parameterUnits.neutralStored,
+  OFFSET_STORED_PER_NORM: parameterUnits.OFFSET_STORED_PER_NORM,
 
   // ========================================================================
   // Parameter Codec

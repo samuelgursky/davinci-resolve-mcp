@@ -329,7 +329,7 @@ const PARAMETER_RANGES = {
   // Color Boost (already implemented)
   // ========================================================================
   colorBoost: {
-    master: { min: 0, max: 100, default: 0, precision: 0 },
+    master: { min: -100, max: 100, default: 0, precision: 0 },
   },
 
   // ========================================================================

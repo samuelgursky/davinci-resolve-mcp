@@ -49,9 +49,10 @@ function drxToUi(v) {
 }
 
 /**
- * Convert a varint value (possibly BigInt) to a plain number.
+ * Convert a varint value (possibly BigInt, or the parser's `{ F2: n }` envelope) to a plain number.
  */
 function varintToNumber(v) {
+  if (v && typeof v === 'object') v = v.F2;
   if (typeof v === 'bigint') return Number(v);
   if (typeof v === 'number') return v;
   return 0;

@@ -1042,51 +1042,6 @@ function encodeLUTReference(lut) {
   return parts.join('');
 }
 
-/**
- * Encode ASC CDL values as inline LUT equivalent
- *
- * @param {Object} cdl - CDL values
- * @param {Array} cdl.slope - [r, g, b] slope values
- * @param {Array} cdl.offset - [r, g, b] offset values
- * @param {Array} cdl.power - [r, g, b] power values
- * @param {number} cdl.saturation - Saturation value
- * @returns {Object} Corrector object with CDL as primary adjustments
- */
-function createCDLCorrector(cdl) {
-  const { slope = [1, 1, 1], offset = [0, 0, 0], power = [1, 1, 1], saturation = 1 } = cdl;
-
-  return {
-    typeId: CORRECTOR_TYPE.PRIMARY,
-    enabled: true,
-    values: {
-      wheels: {
-        // Map CDL to primary wheels
-        // Slope → Gain
-        GAIN_R: slope[0] - 1,
-        GAIN_G: slope[1] - 1,
-        GAIN_B: slope[2] - 1,
-        GAIN_MASTER: 1.0,
-        // Offset → Offset
-        OFFSET_R: offset[0],
-        OFFSET_G: offset[1],
-        OFFSET_B: offset[2],
-        OFFSET_MASTER: 0,
-        // Power → Gamma (inverted)
-        GAMMA_R: 1 / power[0] - 1,
-        GAMMA_G: 1 / power[1] - 1,
-        GAMMA_B: 1 / power[2] - 1,
-        GAMMA_MASTER: 1.0,
-        // Lift at neutral
-        LIFT_R: 0,
-        LIFT_G: 0,
-        LIFT_B: 0,
-        LIFT_MASTER: 1.0,
-      },
-      SATURATION: saturation * 50, // Convert to 0-100 scale
-    },
-  };
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 // HIGH-LEVEL BUILDERS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1233,7 +1188,6 @@ module.exports = {
 
   // LUT encoding
   encodeLUTReference,
-  createCDLCorrector,
 
   // High-level builders
   buildCompleteGradeBody,

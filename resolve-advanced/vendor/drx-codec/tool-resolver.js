@@ -202,6 +202,22 @@ const EXPOSURE_TOOLS = {
   },
 
   /**
+   * Lift Master - Shadow-focused brightness
+   */
+  liftMaster: {
+    id: 'liftMaster',
+    name: 'Lift Master',
+    description: 'Shadow-focused brightness adjustment',
+    whenToUse: [
+      'Opening up or deepening shadows',
+      'When highlights should remain stable',
+    ],
+    mapping: (value, options = {}) => ({
+      liftMaster: value * (options.intensity || 1.0) * 0.3,  // same scale as shadowLift in resolve()
+    }),
+  },
+
+  /**
    * Lift/Gamma/Gain Combo - Balanced exposure
    * Distributes exposure change across all tonal ranges
    */
@@ -441,7 +457,7 @@ const SATURATION_TOOLS = {
       const intensity = options.intensity || 1.0;
       const scaled = value * intensity;
       return {
-        colorBoost: Math.max(0, scaled * 50),  // 0-100 range
+        colorBoost: scaled * 0.5,  // semantic: parseAdjustments converts (x100) to the panel's -100..100
       };
     },
   },
@@ -744,7 +760,8 @@ class ToolResolver {
    * @returns {Object} Resolved DRX parameters
    */
   resolve(input) {
-    const { adjustments = {}, intent = {} } = input;
+    const { intent = {} } = input;
+    const adjustments = input.adjustments || {};
     const resolved = {
       params: {},
       tools: {},
@@ -891,7 +908,7 @@ class ToolResolver {
    * Pass through HDR zone adjustments
    */
   _passHdrZoneAdjustments(adjustments, resolved) {
-    const hdrZones = ['hdrDark', 'hdrShadow', 'hdrLight', 'hdrHighlight', 'hdrGlobal'];
+    const hdrZones = ['hdrBlack', 'hdrDark', 'hdrShadow', 'hdrLight', 'hdrHighlight', 'hdrSpecular', 'hdrGlobal'];
 
     for (const zone of hdrZones) {
       if (adjustments[zone] !== undefined) {

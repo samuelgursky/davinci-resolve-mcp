@@ -275,16 +275,62 @@ const NEUTRAL_GRADE = {
   softClipLow: drxParams.getDefault('softClipLow', 'master'),
 };
 
+// Every grade key the encoder writes, with the channels it reads where they are a fixed set
+// (null: a structure with its own shape). A key outside this list has no effect on the file.
+const HDR_ZONE_CHANNELS = ['exposure', 'saturation', 'colorBalanceX', 'colorBalanceY', 'falloff', 'hueAngle', 'hueSat'];
+const GRADE_KEYS = {
+  lift: ['r', 'g', 'b', 'master'],
+  gamma: ['r', 'g', 'b', 'master'],
+  gain: ['r', 'g', 'b', 'master'],
+  offset: ['r', 'g', 'b'],
+  logShadow: ['r', 'g', 'b'],
+  logMid: ['r', 'g', 'b'],
+  logHigh: ['r', 'g', 'b'],
+  rgbMixer: ['rr', 'gr', 'br', 'rg', 'gg', 'bg', 'rb', 'gb', 'bb'],
+  hdrBlack: HDR_ZONE_CHANNELS,
+  hdrDark: HDR_ZONE_CHANNELS,
+  hdrShadow: HDR_ZONE_CHANNELS,
+  hdrLight: HDR_ZONE_CHANNELS,
+  hdrHighlight: HDR_ZONE_CHANNELS,
+  hdrSpecular: HDR_ZONE_CHANNELS,
+  hdrGlobal: HDR_ZONE_CHANNELS,
+  ...Object.fromEntries([
+    'saturation', 'contrast', 'pivot', 'hueRotate', 'temperature', 'tint', 'midtoneDetail', 'colorBoost',
+    'highlights', 'shadows', 'lumMixSlider', 'blackOffset', 'contrastHighRange', 'contrastLowRange',
+    'softClipHigh', 'softClipLow', 'softClipHighSoft', 'softClipLowSoft', 'customCurves', 'hslCurves',
+    'hslCurveMeta', 'hdrZoneDefinitions', 'colorSlice', 'colorWarper', 'qualifier', 'rgbQualifier',
+    'lumaQualifier', 'window', 'key', 'matteFinesse', 'blur', 'motionEffects', 'satVsSat', 'hue', 'lumMix', 'ofx',
+  ].map((k) => [k, null])),
+};
+
+/** Drop null/undefined keys at every level: "not set" must never reach the arithmetic as 0. */
+function dropUnset(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Buffer.isBuffer(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== null && v !== undefined).map(([k, v]) => [k, dropUnset(v)]));
+}
+
+function requireFinite(value, what) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`DRX: ${what} must be a finite number, got ${typeof value === 'string' ? JSON.stringify(value) : String(value)}`);
+  }
+  return value;
+}
+
+/** Text content of an XML element. */
+const escapeXml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
 /**
  * Encode a varint (variable-length integer) for protobuf
  */
 function encodeVarint(value) {
+  let n = Math.trunc(Number(value));
+  if (!Number.isSafeInteger(n) || n < 0) throw new Error(`DRX: cannot encode ${String(value)} as a whole number`);
   const bytes = [];
-  while (value > 0x7f) {
-    bytes.push((value & 0x7f) | 0x80);
-    value >>>= 7;
+  while (n > 0x7f) {
+    bytes.push((n % 128) | 0x80);
+    n = Math.floor(n / 128);
   }
-  bytes.push(value & 0x7f);
+  bytes.push(n);
   return Buffer.from(bytes);
 }
 
@@ -293,7 +339,7 @@ function encodeVarint(value) {
  */
 function encodeFloat32(value) {
   const buf = Buffer.alloc(4);
-  buf.writeFloatLE(value, 0);
+  buf.writeFloatLE(requireFinite(value, 'a stored value'), 0);
   return buf;
 }
 
@@ -343,6 +389,7 @@ function createParameterEntry(paramId, value) {
   // Qualifier, Windows, ResolveFX) with zero per-builder code.
   // Unknown param IDs pass through unchanged (future-proof).
   const paramInfo = drxParams.getParamInfo(paramId);
+  requireFinite(value, paramInfo ? `${paramInfo.control}.${paramInfo.channel}` : `parameter ${paramId}`);
   if (paramInfo) {
     const range = drxParams.getRange(paramInfo.control, paramInfo.channel);
     if (range) {
@@ -549,6 +596,7 @@ function buildHSLCurveParams(colorParams) {
  */
 function createNode(nodeId, xPos, yPos, colorParams = null, options = {}) {
   const { label = '', enabled = true, nodeIndex = nodeId, resolveVersion } = options;
+  colorParams = dropUnset(colorParams);
 
   // Build node header with fields in order: F1, F2, F4, F5, F6, F7?, F8
   // Native Resolve analysis shows: id(F1), index(F2), pos(F4,F5), label?(F6), F8=44
@@ -639,20 +687,19 @@ function createNode(nodeId, xPos, yPos, colorParams = null, options = {}) {
     // (the CURRENT values) affect rendering.
     if (colorParams && Array.isArray(colorParams.hdrZoneDefinitions) && colorParams.hdrZoneDefinitions.length) {
       const STOCK = { Black: [-4.0, 0.2], Dark: [-1.5, 0.2], Shadow: [0.0, 0.22], Light: [0.0, 0.22], Highlight: [2.0, 0.25], Specular: [4.0, 0.25] };
-      const f32 = (tag, v) => { const b = Buffer.alloc(5); b[0] = tag; b.writeFloatLE(v, 1); return b; };
       const zoneMsgs = [];
       for (const z of colorParams.hdrZoneDefinitions) {
         if (!z || !z.name) continue;
-        const stock = STOCK[z.name] || [z.boundary ?? 0, z.falloff ?? 0.2];
+        const stock = (Object.prototype.hasOwnProperty.call(STOCK, z.name) && STOCK[z.name]) || [z.boundary ?? 0, z.falloff ?? 0.2];
         const defB = z.defaultBoundary ?? stock[0];
         const defF = z.defaultFalloff ?? stock[1];
         const name = Buffer.from(String(z.name), 'utf8');
         const rec = Buffer.concat([
-          Buffer.from([0x0a, name.length]), name,
-          f32(0x15, defB),
-          f32(0x1d, z.boundary ?? defB),
-          f32(0x25, defF),
-          f32(0x2d, z.falloff ?? defF),
+          protoBytes(1, name),
+          protoFloat32(2, defB),
+          protoFloat32(3, z.boundary ?? defB),
+          protoFloat32(4, defF),
+          protoFloat32(5, z.falloff ?? defF),
         ]);
         zoneMsgs.push(protoBytes(17, protoBytes(1, rec)));
       }
@@ -941,8 +988,7 @@ function createNode(nodeId, xPos, yPos, colorParams = null, options = {}) {
  * every existing caller and has only been measured on Studio 21.0.4.5.
  */
 function resolveLumMix(colorParams) {
-  return typeof colorParams.lumMixSlider === 'number' && Number.isFinite(colorParams.lumMixSlider)
-    ? colorParams.lumMixSlider : undefined;
+  return colorParams.lumMixSlider ?? undefined;
 }
 
 /**
@@ -1075,14 +1121,14 @@ function buildPrimaryCorrectorParams(colorParams) {
   }
 
   // Contrast High Range (default 0.550 in UI, INVERTED encoding: DRX = 1.0 - UI)
-  if (colorParams.contrastHighRange !== undefined && Math.abs(colorParams.contrastHighRange - 0.55) > 0.001) {
+  if (colorParams.contrastHighRange !== undefined && Math.abs(requireFinite(colorParams.contrastHighRange, 'contrastHighRange') - 0.55) > 0.001) {
     const drxVal = 1.0 - colorParams.contrastHighRange;
     debugLog('[DRX] Adding contrastHighRange to Primary block: UI', colorParams.contrastHighRange, '→ DRX', drxVal);
     paramEntries.push(createParameterEntry(PARAM_IDS.CONTRAST_HIGH_RANGE_PRIMARY, drxVal));
   }
 
   // Contrast Low Range (default 0.333)
-  if (colorParams.contrastLowRange !== undefined && Math.abs(colorParams.contrastLowRange - 0.333) > 0.001) {
+  if (colorParams.contrastLowRange !== undefined && Math.abs(requireFinite(colorParams.contrastLowRange, 'contrastLowRange') - 0.333) > 0.001) {
     debugLog('[DRX] Adding contrastLowRange to Primary block:', colorParams.contrastLowRange);
     paramEntries.push(createParameterEntry(PARAM_IDS.CONTRAST_LOW_RANGE_PRIMARY, colorParams.contrastLowRange));
   }
@@ -1661,6 +1707,7 @@ function generateProtobuf(gradeParams, options = {}) {
     height = 1080,
     label = '',
     resolveVersion,
+    clipVersionId,
   } = options;
 
   const timestamp = generateTimestamp();
@@ -1693,6 +1740,7 @@ function generateProtobuf(gradeParams, options = {}) {
         label: nodeConfig.label || `Node ${nodeId}`,
         enabled: nodeConfig.enabled !== false,
         resolveVersion,
+        clipVersionId,
       });
       containerParts.push(node);
     });
@@ -1713,6 +1761,7 @@ function generateProtobuf(gradeParams, options = {}) {
     const node = createNode(1, 500, 300, gradeParams, {
       label: label,
       resolveVersion,
+      clipVersionId,
     });
     containerParts.push(node);
     // firstNodeId and lastNodeId both stay 1
@@ -1936,12 +1985,12 @@ async function generateMultiNodeDRX(nodes, connections, metadata = {}) {
 <!--DbAppVer="19.1.3.0007" DbPrjVer="14"-->
 <Gallery::GyStill DbId="${stillId}">
  <FieldsBlob/>
- <SrcHint>${sourceTimeline}</SrcHint>
+ <SrcHint>${escapeXml(sourceTimeline)}</SrcHint>
  <SrcType>1</SrcType>
  <GalleryPath/>
- <Label>${label}</Label>
- <RecTC>${recordTC}</RecTC>
- <SrcTC>${sourceTC}</SrcTC>
+ <Label>${escapeXml(label)}</Label>
+ <RecTC>${escapeXml(recordTC)}</RecTC>
+ <SrcTC>${escapeXml(sourceTC)}</SrcTC>
  <DpxDescriptor>50</DpxDescriptor>
  <Width>${width}</Width>
  <Height>${height}</Height>
@@ -2013,13 +2062,16 @@ async function generateDRX(gradeParams, metadata = {}) {
     throw new Error(`target must be 'clip' or 'timeline', got ${JSON.stringify(target)}`);
   }
 
-  // Generate the body (pass label for single-node mode)
-  const body = await generateDRXBody(gradeParams, { width, height, label, resolveVersion });
-  const bodyHex = body.toString('hex');
-
-  // Generate UUIDs
+  // Generate UUIDs. The id of the version that carries the grade also keys its OFX nodes.
   const stillId = uuidv4();
   const versionId = uuidv4();
+  const trackVersionId = uuidv4();
+
+  // Generate the body (pass label for single-node mode)
+  const clipVersionId = target === 'timeline' ? trackVersionId : versionId;
+  const body = await generateDRXBody(gradeParams, { width, height, label, resolveVersion, clipVersionId });
+  const bodyHex = body.toString('hex');
+
   const thumbnailId = uuidv4();
 
   // Current timestamp
@@ -2035,7 +2087,7 @@ async function generateDRX(gradeParams, metadata = {}) {
   const trackSection = forTimeline
     ? `
  <pTrackVer>
-  <ListMgt::LmVersion DbId="${uuidv4()}">
+  <ListMgt::LmVersion DbId="${trackVersionId}">
    <FieldsBlob/>
    <Name/>
    <HasCorrection>true</HasCorrection>
@@ -2055,12 +2107,12 @@ async function generateDRX(gradeParams, metadata = {}) {
 <!--DbAppVer="19.1.3.0007" DbPrjVer="14"-->
 <Gallery::GyStill DbId="${stillId}">
  <FieldsBlob/>
- <SrcHint>${sourceTimeline}</SrcHint>
+ <SrcHint>${escapeXml(sourceTimeline)}</SrcHint>
  <SrcType>1</SrcType>
  <GalleryPath/>
- <Label>${label}</Label>
- <RecTC>${recordTC}</RecTC>
- <SrcTC>${sourceTC}</SrcTC>
+ <Label>${escapeXml(label)}</Label>
+ <RecTC>${escapeXml(recordTC)}</RecTC>
+ <SrcTC>${escapeXml(sourceTC)}</SrcTC>
  <DpxDescriptor>50</DpxDescriptor>
  <Width>${width}</Width>
  <Height>${height}</Height>
@@ -2179,7 +2231,14 @@ function clampAllParams(params) {
   }
 }
 
+function copyHdrZones(adjustments, params) {
+  for (const key of Object.keys(GRADE_KEYS)) {
+    if (GRADE_KEYS[key] === HDR_ZONE_CHANNELS && adjustments[key]) params[key] = adjustments[key];
+  }
+}
+
 function parseAdjustments(adjustments) {
+  adjustments = dropUnset(adjustments);
   // Deep copy to avoid mutating NEUTRAL_GRADE
   const params = {
     lift: { ...NEUTRAL_GRADE.lift },
@@ -2282,6 +2341,8 @@ function parseAdjustments(adjustments) {
     if (adjustments.customCurves) params.customCurves = adjustments.customCurves;
     // HSL Curves
     if (adjustments.hslCurves) params.hslCurves = adjustments.hslCurves;
+
+    copyHdrZones(adjustments, params);
 
     // Hard clamp all values to valid DRX ranges (same as SIMPLE mode)
     clampAllParams(params);
@@ -2411,6 +2472,11 @@ function parseAdjustments(adjustments) {
     params.colorBoost = adjustments.colorBoost * 100;
   }
 
+  // Soft clip (absolute, 0-1) and HDR zones are already in the encoder's units
+  if (adjustments.softClipHigh !== undefined) params.softClipHigh = adjustments.softClipHigh;
+  if (adjustments.softClipLow !== undefined) params.softClipLow = adjustments.softClipLow;
+  copyHdrZones(adjustments, params);
+
   // Contrast range controls
   if (adjustments.contrastHighRange !== undefined) {
     params.contrastHighRange = adjustments.contrastHighRange;
@@ -2524,7 +2590,7 @@ function encodeHDRZoneData(zoneName, zoneParams) {
   if (zoneParams.exposure !== undefined && zoneParams.exposure !== 0) {
     const expBuf = Buffer.alloc(5);
     expBuf[0] = HDR_ZONE.WIRE.EXPOSURE;
-    expBuf.writeFloatLE(zoneParams.exposure, 1);
+    expBuf.writeFloatLE(requireFinite(zoneParams.exposure, `HDR ${zoneName} exposure`), 1);
     parts.push(expBuf);
   }
 
@@ -2534,7 +2600,7 @@ function encodeHDRZoneData(zoneName, zoneParams) {
   if (cbY !== undefined && cbY !== 0) {
     const cbYBuf = Buffer.alloc(5);
     cbYBuf[0] = HDR_ZONE.WIRE.COLOR_BALANCE_Y;
-    cbYBuf.writeFloatLE(cbY, 1);
+    cbYBuf.writeFloatLE(requireFinite(cbY, `HDR ${zoneName} colorBalanceY`), 1);
     parts.push(cbYBuf);
   }
 
@@ -2544,7 +2610,7 @@ function encodeHDRZoneData(zoneName, zoneParams) {
   if (cbX !== undefined && cbX !== 0) {
     const cbXBuf = Buffer.alloc(5);
     cbXBuf[0] = HDR_ZONE.WIRE.COLOR_BALANCE_X;
-    cbXBuf.writeFloatLE(cbX, 1);
+    cbXBuf.writeFloatLE(requireFinite(cbX, `HDR ${zoneName} colorBalanceX`), 1);
     parts.push(cbXBuf);
   }
 
@@ -2553,7 +2619,7 @@ function encodeHDRZoneData(zoneName, zoneParams) {
   if (zoneParams.falloff !== undefined) {
     const falloffBuf = Buffer.alloc(5);
     falloffBuf[0] = 0x2d; // Field 5, wire type 5 (fixed32)
-    falloffBuf.writeFloatLE(zoneParams.falloff, 1);
+    falloffBuf.writeFloatLE(requireFinite(zoneParams.falloff, `HDR ${zoneName} falloff`), 1);
     parts.push(falloffBuf);
   }
 
@@ -2562,7 +2628,7 @@ function encodeHDRZoneData(zoneName, zoneParams) {
   const satValue = zoneParams.saturation !== undefined ? zoneParams.saturation : 1.0;
   const satBuf = Buffer.alloc(5);
   satBuf[0] = HDR_ZONE.WIRE.SATURATION;
-  satBuf.writeFloatLE(satValue, 1);
+  satBuf.writeFloatLE(requireFinite(satValue, `HDR ${zoneName} saturation`), 1);
   parts.push(satBuf);
 
   return Buffer.concat(parts);
@@ -3347,7 +3413,7 @@ function createNeutralNodeParams() {
     gamma: { r: 0, g: 0, b: 0, master: 0 },
     gain: { r: 1, g: 1, b: 1, master: 1 },
     offset: { r: 0, g: 0, b: 0 },
-    saturation: 1.0,
+    saturation: 50, // the encoder takes panel saturation
     contrast: 1.0,
     pivot: 0.435,
   };
@@ -3364,6 +3430,7 @@ function createNeutralNodeParams() {
  * @returns {Array} - Array of node definitions for multi-node DRX
  */
 function parseAdjustmentsToNodes(adjustments, options = {}) {
+  adjustments = dropUnset(adjustments);
   const { forceNeutralIfEmpty = false } = options;
   debugLog('[DRX] parseAdjustmentsToNodes input:', JSON.stringify(adjustments, null, 2));
   debugLog('[DRX] parseAdjustmentsToNodes options:', { forceNeutralIfEmpty });
@@ -4124,7 +4191,7 @@ function buildOFXToolEntry(pluginId, params, options = {}) {
   // "OfxImageEffectContextFilter_06aff833-..._5", Resolve Studio 21.0 CST capture),
   // while the container's F3 keeps the bare context. With the bare name in both
   // slots the node applies but the plugin's stored params do not bind, so it runs on
-  // defaults. generateMultiNodeDRX supplies the keyed form via options.instanceKey.
+  // defaults. The .drx writers supply the keyed form via options.instanceKey.
   // Version scope: the unbound-params failure was reported on Studio 21.0.0.48
   // (PR #267). On Studio 19.1.3.7 both forms bind: generated CSTs exported
   // bit-identical 33-pt LUTs with the bare and the keyed id (measured 2026-09-23).
@@ -4257,6 +4324,8 @@ module.exports = {
   createOutsideNode,
   // Helper for professional node structures
   createNeutralNodeParams,
+  GRADE_KEYS,
+  dropUnset,
   // CR3: CDL export functionality
   ...cdlExporter,
   // Stub encoding functions (awaiting DRX training)

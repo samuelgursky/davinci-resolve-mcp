@@ -207,10 +207,10 @@ a silent no-op.
 | `grade_transfer` | lossless Body copy — a `.drp` group / `.drx` look → an apply-ready `.drx` |
 | `relayout` | programmatic "Cleanup Node Graph" (the UI command has no API) — rewrite node x/y to Resolve's clean row, grade byte-preserved. Live recipe: grab → `relayout` → reset grade → apply (same-structure applies keep the old layout). Bulk whole-project sweep: `project_db` `relayout_node_graphs` |
 | `author_look` / `carry_look` | version an approved season/host look + plan carrying it across episodes |
-| `lut_apply` | attach a named `.cube` LUT to a node (Body-LUT write path, round-trip asserted). Refused on a node that already has corrections |
+| `lut_apply` | attach a named `.cube` LUT to a node (Body-LUT write path, round-trip asserted). The corrections already on the node are kept; a node whose primary corrections are keyframed or switched off is refused |
 | `scope_read` | frame readouts: parade balance, vectorscope skin-line, black-balance, %clip/%crush + intent signals |
 | `intent_tags` | derive L1 shot-intent tags (low_key, monochromatic, motivated_warm) to exclude from neutralize |
-| `verify_grade` | intended vs applied `.drx` → landed/drifted/missing/unverifiable |
+| `verify_grade` | intended vs applied `.drx` → landed/drifted/missing/unverifiable (= cannot tell: nothing compared, or a node it could not judge) |
 | `extract_frames` | ffmpeg display-referred frame extraction (hard log-refuse) |
 | `gamut_legal` | broadcast-legal + hard-clip QC (measurement only, no grade emitted) |
 

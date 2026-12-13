@@ -531,6 +531,11 @@ Operating rules an agent must know:
   (e.g. re-encoding decoded values). Decoded values are ground truth only for
   the calibrated native set — check the `valueFidelity` marker on `parse`
   results; per-control status is `resolve-advanced/vendor/drx-parameters/CALIBRATION-STATUS.md`.
+  `null` means not set; a key the encoder does not know comes back in `warnings`.
+- **CDL and LUT files.** `export_cdl` returns the numbers (`cdl`), the file text (`xml`) and
+  `warnings` naming what a CDL cannot carry (lift, contrast, Lum Mix, further nodes). `lut_apply`
+  keeps the corrections already on the node.
+- **`verify_grade`.** `unverifiable` means it cannot tell; only `landed` means the grade matched.
 - **Hue-axis curves.** Naive `[0,1]` point lists are canonicalized into the
   verified bezier cage automatically. Pre-wrapped lists (x outside `[0,1]`) are
   REFUSED unless `allowWrappedHueCage:true` (malformed cages can crash Resolve
@@ -3008,7 +3013,7 @@ first.
 
 **CDL value format** — `set_cdl` accepts Slope/Offset/Power as arrays `[R, G, B]`,
 tuples, or space-separated strings like `"1.0 1.0 1.0"`. All forms are normalized
-internally.
+internally. `null` and non-finite values are refused; leave a key out to keep it neutral.
 
 **`GetNodeGraph(0)`** — Passing `0` as `layer_index` to `GetNodeGraph` on a
 timeline item returns `False` in Resolve. Use `get_node_graph` without a

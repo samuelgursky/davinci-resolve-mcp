@@ -1,18 +1,18 @@
 /** Route A — group-grade read path: DRX->UI scaling + group discovery.
- * Validates scaleParam against DRX-VALUE-SCALING.md and listGroupNames against the
+ * Validates scaleParam against the panel-verified units (CALIBRATION-STATUS.md) and listGroupNames against the
  * project.xml <Sm2Group><Name> shape. The decoder itself is covered by
  * group-grade-calibration.test.mjs / drx-value-fidelity.test.mjs. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { scaleParam, listGroupNames, groupSegment, groupBodies } from '../server/group-grade-read.mjs';
 
-test('scaleParam matches DRX-VALUE-SCALING.md', () => {
+test('scaleParam reports panel values', () => {
   assert.equal(scaleParam('lift.r', 0.5), 0.25); // lift /2
   assert.equal(scaleParam('gamma.master', 1.0), 0.25); // gamma /4
   assert.equal(scaleParam('gain.b', 1.5), 1.5); // gain 1:1
-  assert.equal(scaleParam('offset.r', 0.004), 10); // offset *2500
-  assert.equal(scaleParam('saturation.primary', 1.5), 150); // sat *100 (%)
-  assert.equal(scaleParam('contrast', 1.5), 150); // contrast *100
+  assert.equal(scaleParam('offset.r', 0.04), 1); // offset /0.04 (panel delta)
+  assert.equal(scaleParam('saturation.primary', 1.5), 75); // sat *50 (50 = neutral)
+  assert.equal(scaleParam('contrast.master', 1.5), 1.5); // contrast 1:1
   assert.equal(scaleParam('logHighlight.r', -0.671), -0.671); // log wheel raw
 });
 

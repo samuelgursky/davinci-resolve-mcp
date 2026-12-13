@@ -164,7 +164,7 @@ export const CATALOG = [
   {
     id: 'verify_grade',
     summary: 'Compare an intended .drx vs the applied grade read back from Resolve → drift verdict',
-    when_to_use: 'after applying a grade, prove it landed (landed/drifted/missing/unverifiable)',
+    when_to_use: 'after applying a grade, prove it landed (landed/drifted/missing/unverifiable = cannot tell)',
     inputs: ['intended', 'applied'],
     gate: 'none',
     not_for: 'judging OFX/keyframed nodes (flagged unverifiable — use live scopes)',
@@ -196,7 +196,7 @@ export const CATALOG = [
   },
   {
     id: 'lut_apply',
-    summary: 'Attach a named .cube LUT to a node (Body-LUT write path, round-trip asserted)',
+    summary: 'Attach a named .cube LUT to a node, keeping its corrections (Body-LUT write path, round-trip asserted)',
     when_to_use: 'apply a film/print LUT (e.g. Kodak 5219) to a grade node offline',
     inputs: ['drxPath', 'lutPath'],
     gate: 'review',

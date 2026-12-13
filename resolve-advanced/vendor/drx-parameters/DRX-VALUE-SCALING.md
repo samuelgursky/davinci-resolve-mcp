@@ -62,13 +62,14 @@ DaVinci Resolve's DRX format stores parameter values with different scaling fact
 
 | UI Value | DRX Value | Scaling |
 |----------|-----------|---------|
-| 0% | 0.0 | **÷100** |
-| 50% | 0.5 | **÷100** |
-| 100% (default) | 1.0 | **÷100** |
-| 150% | 1.5 | **÷100** |
-| 200% | 2.0 | **÷100** |
+| 0 | 0.0 | **÷50** |
+| 25 | 0.5 | **÷50** |
+| 50 (default) | 1.0 | **÷50** |
+| 75 | 1.5 | **÷50** |
+| 100 | 2.0 | **÷50** |
 
-**Formula**: `DRX = UI / 100`
+**Formula**: `DRX = UI / 50`   *(panel 0–100, 50 neutral; the stored value is the multiplier an ASC
+CDL calls Saturation)*
 
 ### Color Boost
 

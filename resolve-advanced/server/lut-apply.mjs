@@ -2,7 +2,7 @@
  * lut_apply (Phase-3) — the Body-LUT WRITE path. RE'd 2026-07-01 from the paired p5-1 fixtures
  * (no-lut vs with-lut): a node's F9 gains an F1 corrector carrying SLOT_META (varint) + LUT_PATH
  * (F5 string). The encoder in grade-body-patch.mjs (injectNodeLut) reproduces the captured
- * with-LUT corrector BYTE-EXACT, so a named `.cube` (e.g. a Kodak 5219 film look) can be attached
+ * with-LUT corrector BYTE-EXACT and leaves the node's own corrections in place, so a named `.cube` (e.g. a Kodak 5219 film look) can be attached
  * to a node offline — no Resolve, no generator (which drops LUT refs).
  *
  * Every write is ROUND-TRIP ASSERTED: decode the patched Body and confirm lutPath + slotMeta come
@@ -18,7 +18,7 @@ import { injectNodeLut } from './grade-body-patch.mjs';
 import { drxParser } from './libs.mjs';
 
 const require = createRequire(import.meta.url);
-const { extractDrxLutRefs } = require('../vendor/drx-codec/extract-lut-refs.js');
+const { extractNodeLutRef } = require('../vendor/drx-codec/extract-lut-refs.js');
 
 const BODY_RE = /<Body>([0-9a-fA-F\s]*)<\/Body>/;
 
@@ -42,12 +42,12 @@ export async function applyLut(ref, opts = {}) {
   const xml = ref.content != null ? ref.content : await fs.readFile(ref.drxPath, 'utf8');
   const bodyHex = extractBodyHex(xml);
   const newBodyHex = await injectNodeLut(bodyHex, nodeIndex, { lutPath: opts.lutPath, slotMeta });
-  const newXml = xml.replace(BODY_RE, () => `<Body>${newBodyHex}</Body>`);
+  // A grade written for the timeline holds the same Body twice (clip and timeline version).
+  const newXml = xml.replace(new RegExp(BODY_RE, 'g'), (whole, hex) => (hex.replace(/\s+/g, '') === bodyHex ? `<Body>${newBodyHex}</Body>` : whole));
 
   // ROUND-TRIP ASSERT: decode the patched grade and confirm the LUT ref survives.
   const parsed = await drxParser().parseDRXContent(newXml);
-  const refs = extractDrxLutRefs(parsed);
-  const got = refs.find((r) => r.nodeIndex === nodeIndex) || refs[0];
+  const got = extractNodeLutRef(parsed.nodes[nodeIndex]);
   if (!got || got.lutPath !== opts.lutPath)
     throw new Error(`lut_apply round-trip assert FAILED: wrote '${opts.lutPath}' but decoded ${got ? `'${got.lutPath}'` : 'nothing'}`);
   if (got.slotMeta !== slotMeta) throw new Error(`lut_apply round-trip assert FAILED: slotMeta wrote ${slotMeta} but decoded ${got.slotMeta}`);

@@ -32,8 +32,8 @@ for (const [paramId, info] of Object.entries(drxParams.PARAM_ID_MAP)) {
 // Re-export corrector types from shared library for backwards compatibility
 const CORRECTOR_TYPES = drxParams.CORRECTOR_NAMES;
 
-// P4A: LRU cache for parsed DRX content (keyed by SHA-256 hash of input)
-// Avoids re-decompression + re-parsing for identical DRX data
+// P4A: LRU cache of decompressed DRX bodies (keyed by SHA-256 hash of input).
+// The bytes are cached, not the parsed result: callers edit the nodes they are given.
 const DRX_PARSE_CACHE_MAX = 50;
 const drxParseCache = new Map();
 
@@ -579,13 +579,14 @@ function extractNodes(parsed, rawBody) {
       enabled: nodeData.F7 === 1,
       keyframed: false,  // set true when a corrector carries a repeated F6 (keyframe relocation, §16a OPEN ITEM 2)
       correctors: [],
-      // Structured parameters for easy merging
+      // Structured parameters for easy merging, in STORED units like every decoded value
+      // (parameter-units.js converts to panel units).
       params: {
         lift: { r: 0, g: 0, b: 0, master: 0 },
         gamma: { r: 0, g: 0, b: 0, master: 0 },
         gain: { r: 1, g: 1, b: 1, master: 1 },
         offset: { r: 0, g: 0, b: 0 },
-        saturation: 50,   // Resolve Primaries: 0-100, unity=50
+        saturation: 1,
         contrast: 1.0,
         pivot: 0.435,
       },
@@ -813,6 +814,8 @@ function extractNodes(parsed, rawBody) {
                 node.params.contrast = paramValue;
               } else if (paramInfo.control === 'pivot') {
                 node.params.pivot = paramValue;
+              } else if (paramInfo.control === 'temperature' || paramInfo.control === 'tint') {
+                node.params[paramInfo.control] = paramValue;
               }
             }
           }
@@ -901,6 +904,8 @@ async function parseDRX(filePath) {
   return parseDRXContent(xml);
 }
 
+const unescapeXml = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+
 /**
  * Parse DRX XML content (without reading from file)
  *
@@ -908,12 +913,6 @@ async function parseDRX(filePath) {
  * @returns {Promise<Object>} - Parsed DRX structure
  */
 async function parseDRXContent(xml) {
-  // P4A: Check LRU cache by SHA-256 of input XML
-  const cacheKey = crypto.createHash('sha256').update(xml).digest('hex');
-  const cached = drxCacheGet(cacheKey);
-  if (cached) {
-    return cached;
-  }
   checkXml(xml, 'the .drx document');
 
   // Extract XML metadata
@@ -935,6 +934,9 @@ async function parseDRXContent(xml) {
   }
 
   const hexBody = bodyMatch[1];
+  // P4A: Check LRU cache by SHA-256 of the body
+  const cacheKey = crypto.createHash('sha256').update(hexBody).digest('hex');
+  const cached = drxCacheGet(cacheKey);
   const buf = Buffer.from(hexBody, 'hex');
 
   // Verify magic byte. 0x81 = zstd-compressed body; 0x80 = STORED (uncompressed
@@ -945,9 +947,10 @@ async function parseDRXContent(xml) {
   }
 
   // Decompress (or use the stored bytes directly for 0x80)
-  const decompressed = buf[0] === 0x80
+  const decompressed = cached || (buf[0] === 0x80
     ? buf.slice(1)
-    : zstdDecompress(buf.subarray(1), 'DRX body');
+    : Buffer.from(zstdDecompress(buf.subarray(1), 'DRX body')));
+  if (!cached) drxCacheSet(cacheKey, decompressed);
 
   // Parse protobuf
   const parser = new ProtobufParser(decompressed);
@@ -958,12 +961,12 @@ async function parseDRXContent(xml) {
   const connections = extractConnections(parsed);
   const metadata = extractMetadata(parsed);
 
-  const result = {
+  return {
     // XML metadata
-    label: labelMatch ? labelMatch[1] : '',
+    label: labelMatch ? unescapeXml(labelMatch[1]) : '',
     width: widthMatch ? parseInt(widthMatch[1], 10) : metadata.width || 1920,
     height: heightMatch ? parseInt(heightMatch[1], 10) : metadata.height || 1080,
-    sourceTimeline: srcHintMatch ? srcHintMatch[1] : 'Timeline 1',
+    sourceTimeline: srcHintMatch ? unescapeXml(srcHintMatch[1]) : 'Timeline 1',
     recordTC: recTCMatch ? recTCMatch[1] : '01:00:00:00',
     sourceTC: srcTCMatch ? srcTCMatch[1] : '00:00:00:00',
 
@@ -978,10 +981,6 @@ async function parseDRXContent(xml) {
     // Raw parsed data (for debugging)
     _raw: parsed,
   };
-
-  // P4A: Store in LRU cache
-  drxCacheSet(cacheKey, result);
-  return result;
 }
 
 /**
@@ -1029,7 +1028,7 @@ const DEFAULT_PARAMS = {
   offset: drxParams.PARAMETER_RANGES.offset
     ? { r: drxParams.getDefault('offset', 'r'), g: drxParams.getDefault('offset', 'g'), b: drxParams.getDefault('offset', 'b') }
     : { r: 0, g: 0, b: 0 },
-  saturation: drxParams.getDefault('saturation', 'master') ?? 50,  // Resolve Primaries: 0-100, unity=50
+  saturation: drxParams.neutralStored('saturation.primary'),
   contrast: drxParams.getDefault('contrast', 'master') ?? 1.0,
   pivot: drxParams.getDefault('pivotFine', 'master') ?? 0.435,
   temperature: drxParams.getDefault('temperature', 'master') ?? 0,
@@ -1192,7 +1191,7 @@ function extractToolBreakdown(params) {
       gamma: { r: 0, g: 0, b: 0, master: 0 },
       gain: { r: 1, g: 1, b: 1, master: 1 },
       offset: { r: 0, g: 0, b: 0 },
-      saturation: 50,     // Resolve Primaries: 0-100, unity=50
+      saturation: 1,
       contrast: 1.0,
       pivot: 0.435,
       temperature: 0,
@@ -1230,7 +1229,7 @@ function extractToolBreakdown(params) {
       g: params.offset?.g ?? 0,
       b: params.offset?.b ?? 0,
     },
-    saturation: params.saturation ?? 50,  // Resolve Primaries: unity=50
+    saturation: params.saturation ?? 1,
     contrast: params.contrast ?? 1.0,
     pivot: params.pivot ?? 0.435,
     temperature: params.temperature ?? 0,
@@ -1265,7 +1264,7 @@ function extractToolBreakdown(params) {
 
   // Format scalar controls
   if (Math.abs(breakdown.saturation - d.saturation) > PARAM_TOLERANCE) {
-    breakdown.formatted.Saturation = `Sat: ${formatValue(breakdown.saturation, 50)}`;
+    breakdown.formatted.Saturation = `Sat: ${formatValue(breakdown.saturation, 1)}`;
     breakdown.activeTools.push('Saturation');
   }
 
@@ -1315,7 +1314,7 @@ function extractToolBreakdownFromDRX(parsedDRX) {
     gamma: { r: 0, g: 0, b: 0, master: 0 },
     gain: { r: 1, g: 1, b: 1, master: 1 },
     offset: { r: 0, g: 0, b: 0 },
-    saturation: 50,   // Resolve Primaries: 0-100, unity=50
+    saturation: 1,
     contrast: 1.0,
     pivot: 0.435,
     temperature: 0,
@@ -1331,7 +1330,7 @@ function extractToolBreakdownFromDRX(parsedDRX) {
         mergedParams[control].r += node.params[control].r || 0;
         mergedParams[control].g += node.params[control].g || 0;
         mergedParams[control].b += node.params[control].b || 0;
-        if (node.params[control].master !== undefined) {
+        if (mergedParams[control].master !== undefined) {
           mergedParams[control].master += node.params[control].master || 0;
         }
       }
@@ -1441,7 +1440,7 @@ function compareGradeParameters(paramsA, paramsB, options = {}) {
 
   // Compare scalar controls
   const scalars = [
-    { name: 'saturation', default: 50 },  // Resolve Primaries: 0-100, unity=50
+    { name: 'saturation', default: 1 },
     { name: 'contrast', default: 1 },
     { name: 'pivot', default: 0.435 },
     { name: 'temperature', default: 0 },
@@ -1491,7 +1490,7 @@ function normalizeSemanticParams(params) {
     gamma: { r: 0, g: 0, b: 0, master: 0 },
     gain: { r: 1, g: 1, b: 1, master: 1 },
     offset: { r: 0, g: 0, b: 0 },
-    saturation: 50,    // Resolve Primaries: 0-100, unity=50
+    saturation: 1,
     contrast: 1,
     pivot: params.pivot ?? 0.435,
   };
@@ -1552,15 +1551,12 @@ function normalizeSemanticParams(params) {
     console.log('[drx-parser] Contrast (via lift/gain) applied:', c, '→ lift.r:', result.lift.r, 'gain.r:', result.gain.r);
   }
 
-  // Apply saturation - ALWAYS convert semantic (-1 to 1) to Resolve Primaries (0 to 100)
+  // Apply saturation - ALWAYS convert semantic (-1 to 1) to the stored multiplier a parsed grade holds
   // Semantic model: -1 = desaturated, 0 = neutral, 1 = oversaturated
-  // Resolve Primaries: 0 = desaturated, 50 = neutral (unity), 100 = oversaturated
-  // Formula matches drx-generator.js: params.saturation = 50 + (adjustments.saturation * 50)
+  // Same move as drx-generator.js, which writes the panel value (semantic 1 = panel 100 = stored 2)
   // NOTE: cumulativeState always stores semantic values from applyTweak() which clamps to -1..1
   if (params.saturation !== undefined) {
-    // Always convert from semantic -1..1 to Resolve 0..100
-    // semantic 0 -> actual 50, semantic -1 -> actual 0, semantic 1 -> actual 100
-    result.saturation = 50 + (params.saturation * 50);
+    result.saturation = 1 + params.saturation;
     console.log('[drx-parser] Saturation converted: semantic', params.saturation, '→ actual', result.saturation);
   } else {
     console.log('[drx-parser] Saturation undefined, using default:', result.saturation);

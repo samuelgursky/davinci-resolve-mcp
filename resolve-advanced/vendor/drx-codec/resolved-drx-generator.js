@@ -99,10 +99,12 @@ function convertResolvedToFlat(resolved) {
   // HDR Zones
   // ═══════════════════════════════════════════════════════════════════════════
 
+  if (params.hdrBlack !== undefined) flat.hdrBlack = params.hdrBlack;
   if (params.hdrDark !== undefined) flat.hdrDark = params.hdrDark;
   if (params.hdrShadow !== undefined) flat.hdrShadow = params.hdrShadow;
   if (params.hdrLight !== undefined) flat.hdrLight = params.hdrLight;
   if (params.hdrHighlight !== undefined) flat.hdrHighlight = params.hdrHighlight;
+  if (params.hdrSpecular !== undefined) flat.hdrSpecular = params.hdrSpecular;
   if (params.hdrGlobal !== undefined) flat.hdrGlobal = params.hdrGlobal;
 
   return flat;
@@ -111,6 +113,14 @@ function convertResolvedToFlat(resolved) {
 // ═══════════════════════════════════════════════════════════════════════════════
 // MAIN INTERFACE
 // ═══════════════════════════════════════════════════════════════════════════════
+
+// Preferences passed with a request hold for that request only; the shared resolver keeps its own.
+function resolverFor(userPreferences) {
+  if (!userPreferences) return toolResolver.defaultResolver;
+  const resolver = new toolResolver.ToolResolver(toolResolver.defaultResolver.preferences);
+  resolver.setUserPreferences(userPreferences);
+  return resolver;
+}
 
 /**
  * Generate a DRX file with tool-aware parameter resolution
@@ -132,13 +142,8 @@ async function generateResolvedDRX(options) {
     userPreferences = null,
   } = options;
 
-  // Apply user preferences if provided
-  if (userPreferences) {
-    toolResolver.setUserPreferences(userPreferences);
-  }
-
   // Resolve tools based on adjustments and intent
-  const resolved = toolResolver.resolve({ adjustments, intent });
+  const resolved = resolverFor(userPreferences).resolve({ adjustments, intent });
 
   // Log resolution for debugging
   console.log('[ResolvedDRX] Tool resolution:', {
@@ -222,13 +227,11 @@ async function generateMultiNodeResolvedDRX(options) {
     userPreferences = null,
   } = options;
 
-  if (userPreferences) {
-    toolResolver.setUserPreferences(userPreferences);
-  }
+  const resolver = resolverFor(userPreferences);
 
   // Resolve each node
   const resolvedNodes = nodes.map((node, idx) => {
-    const resolved = toolResolver.resolve({
+    const resolved = resolver.resolve({
       adjustments: node.adjustments || {},
       intent: node.intent || {},
     });

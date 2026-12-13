@@ -78,7 +78,7 @@ export async function measureBWPoints(pngPath, opts = {}) {
  * YRGB / Rec709 render): wire offset −0.1 shifts output by exactly −0.02 normalized
  * (−5/255), i.e. norm = wire × 0.2. Recalibrate for other color sciences (ACEScct) on
  * real-footage validation before trusting large offsets there. */
-export const OFFSET_WIRE_PER_NORM = 5;
+export const OFFSET_WIRE_PER_NORM = require('../vendor/drx-parameters').OFFSET_STORED_PER_NORM;
 
 /** Generate a gain+offset DRX and THROW if a non-identity affine decodes empty.
  * `gain`/`offset` are INTENT in display-normalized units: out = gain·in + offset (0..1).

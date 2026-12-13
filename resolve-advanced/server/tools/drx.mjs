@@ -180,7 +180,7 @@ const lutApplySchema = z
     drxPath: z.string().optional(),
     content: z.string().optional(),
     lutPath: z.string().describe('The .cube name/path to attach (e.g. "Kodak_5219.cube")'),
-    nodeIndex: z.number().optional().describe('Node to attach the LUT to (default 0). Refused when the node already has corrections'),
+    nodeIndex: z.number().optional().describe('Node to attach the LUT to, counted from 0 (default 0). The corrections already on it are kept; a node whose primary corrections are keyframed or switched off is refused'),
     slotMeta: z.number().optional().describe('LUT slot metadata (default 6)'),
     outPath: z.string().optional().describe('Write the LUT-attached .drx here'),
   })
@@ -249,9 +249,9 @@ const generateSchema = z.object({
         '(lift/gamma ~+/-0.05, gain ~0.90-1.10, offset panel-delta, saturation 0-100/50=neutral); scaled ' +
         "internally (lift x2, gamma x4, gain x1, offset x0.04, sat /50). space:'drx' = raw DRX-internal " +
         'units (wheels raw, saturation ~1.0 neutral) for lossless/programmatic callers. lumMixSlider ' +
-        '(panel 0-100): unset = 0 whenever a wheel R/G/B channel moves, so R/G/B act per channel; at ' +
-        "Resolve's default 100 they preserve luminance and equal R/G/B renders unchanged. Use the " +
-        'wheel master to brighten or darken.'
+        "(panel 0-100): unset = Resolve's default 100, where lift/gamma/gain R/G/B preserve luminance and an " +
+        'equal R/G/B move renders unchanged; 0 = R/G/B act per channel. Use the ' +
+        'wheel master to brighten or darken. null = not set. Keys the encoder does not know are named in `warnings`.'
     ),
   metadata: z.object({}).passthrough().optional().describe('Optional { label, width, height } metadata'),
   target: z
@@ -283,7 +283,7 @@ const exportCdlSchema = z
   .object({
     drxPath: z.string().optional(),
     content: z.string().optional(),
-    params: z.object({}).passthrough().optional().describe('Primary-corrector params (alternative to drx content)'),
+    params: z.object({}).passthrough().optional().describe('Grade params in the same form and units as generate (alternative to drx content)'),
     format: z.enum(['cdl', 'ccc']).optional().describe('Output format (default cdl)'),
   })
   .refine((a) => a.drxPath || a.content || a.params, { message: 'provide drxPath, content, or params' });
@@ -313,7 +313,7 @@ async function readContent(path, content) {
 // F3: the generator wants color wheels as { r, g, b, master } objects. Accept the
 // ergonomic [r, g, b, master] array form too and normalize, so primary lift/gamma/
 // gain/offset aren't silently dropped (the cause of the "no round-trip" finding).
-const WHEEL_MASTER_DEFAULT = { lift: 0, gamma: 0, offset: 0, gain: 1 };
+const WHEEL_NEUTRAL = { lift: 0, gamma: 0, offset: 0, gain: 1 };
 // UI (Resolve on-screen panel) → DRX-internal scaling, calibrated live against
 // Resolve 19 Studio (2026-07): a known DRX value was applied to a node and the
 // Primaries panel readout compared. lift 0.10→0.05, gamma 0.20→0.05, gain 1.10→1.10,
@@ -477,19 +477,24 @@ function canonicalizeHueAxisPoints(points) {
 export { canonicalizeHueAxisPoints };
 
 function normalizeGradeParams(gp = {}, warnings = null) {
+  gp = drxGenerator().dropUnset(gp || {}); // null = not set, never 0
   const out = { ...gp };
   const space = String(gp.space || 'ui').toLowerCase();
+  if (space !== 'ui' && space !== 'drx') throw new Error(`space must be 'ui' or 'drx', got '${gp.space}'`);
   delete out.space;
   for (const w of ['lift', 'gamma', 'gain', 'offset']) {
     const v = gp[w];
     if (Array.isArray(v)) {
-      out[w] = { r: v[0] ?? 0, g: v[1] ?? 0, b: v[2] ?? 0, master: v[3] ?? WHEEL_MASTER_DEFAULT[w] };
+      const d = WHEEL_NEUTRAL[w];
+      out[w] = { r: v[0] ?? d, g: v[1] ?? d, b: v[2] ?? d, master: v[3] ?? d };
+    } else if (v !== undefined && typeof v !== 'object') {
+      throw new Error(`${w} must be {r,g,b,master} or [r,g,b,master], got ${JSON.stringify(v)}`);
     } else {
       // Fold the flat <wheel>R/<wheel>G/<wheel>B/<wheel>Master ergonomic form into the
       // nested object — otherwise the generator silently dropped it (empty correctors).
       const flat = ['R', 'G', 'B', 'Master'].some((c) => gp[w + c] !== undefined);
-      if (flat && (v === undefined || typeof v !== 'object')) {
-        const d = WHEEL_MASTER_DEFAULT[w];
+      if (flat && v === undefined) {
+        const d = WHEEL_NEUTRAL[w];
         out[w] = { r: gp[w + 'R'] ?? d, g: gp[w + 'G'] ?? d, b: gp[w + 'B'] ?? d, master: gp[w + 'Master'] ?? d };
         for (const c of ['R', 'G', 'B', 'Master']) delete out[w + c];
       }
@@ -505,8 +510,8 @@ function normalizeGradeParams(gp = {}, warnings = null) {
       out[w] = scaled;
     }
   }
-  // Lum Mix: panel 0–100, stored /100. Left unset, the encoder writes 0 whenever a lift/gamma/
-  // gain R/G/B channel moves, so the channels act as per-channel multipliers. Render-measured on
+  // Lum Mix: panel 0–100, stored /100. Left unset it is not written, and Resolve uses 100;
+  // at 0 the R/G/B channels act as per-channel multipliers. Render-measured on
   // Studio 21.0.4.5 (2026-10-19): Lum Mix cancels that share of an equal R/G/B move on luma,
   // linearly (gain R=G=B 1.6 on grey 127.6: Lum Mix 0 → 204.1, 50 → 165.9, 100 → 127.6), so
   // say so when a caller asks for that combination.
@@ -517,7 +522,7 @@ function normalizeGradeParams(gp = {}, warnings = null) {
       if (v && typeof v.r === 'number' && v.r === v.g && v.g === v.b && Math.abs(v.r - neutral) > 1e-6) {
         const pct = Math.round(out.lumMixSlider * 100);
         warnings.push(`${w} R=G=B=${v.r} with Lum Mix ${pct}: Resolve cancels ${pct}% of an equal R/G/B move ` +
-          `on luma (100 renders unchanged); use ${w}.master, or leave lumMixSlider unset for per-channel ${w}.`);
+          `on luma (100 renders unchanged); use ${w}.master, or lumMixSlider 0 for per-channel ${w}.`);
       }
     }
   }
@@ -549,30 +554,30 @@ function normalizeGradeParams(gp = {}, warnings = null) {
   // see canonicalizeHueAxisPoints) and default the per-curve meta to the {F2:2} value both
   // live "edited curve" fixtures carry (the vendor generator's bare default is the legacy
   // 6, which live Resolve ignores). Opt out with hslCanonicalize:false.
+  const canon = out.hslCanonicalize !== false;
+  delete out.hslCanonicalize;
+  const allowWrapped = out.allowWrappedHueCage === true;
+  delete out.allowWrappedHueCage;
   if (out.hslCurves && typeof out.hslCurves === 'object') {
-    const canon = out.hslCanonicalize !== false;
-    delete out.hslCanonicalize;
-    const allowWrapped = out.allowWrappedHueCage === true;
-    delete out.allowWrappedHueCage;
+    const isWrapped = (points) => points.some((p) => p && (p.x < 0 || p.x > 1));
+    for (const k of HUE_AXIS_CURVES) {
+      // CRASH GUARD: a pre-wrapped list (x outside [0,1]) is encoded VERBATIM, and a
+      // malformed hue-axis cage can crash Resolve 19 outright (live-bisected 2026-07-02).
+      // Refuse by default; allowWrappedHueCage:true is the explicit escape hatch for
+      // re-encoding a cage that Resolve itself serialized (decode → verbatim re-encode).
+      if (!allowWrapped && Array.isArray(out.hslCurves[k]) && isWrapped(out.hslCurves[k])) {
+        throw new Error(
+          `${k}: pre-wrapped hue-axis point list (x outside [0,1]) is passed to Resolve verbatim, ` +
+            'and a malformed cage can CRASH Resolve 19. Pass naive [0,1] points (they are ' +
+            'canonicalized automatically), or set allowWrappedHueCage:true ONLY to re-encode a ' +
+            'cage decoded from Resolve itself.',
+        );
+      }
+    }
     if (canon) {
       const curves = { ...out.hslCurves };
       for (const k of HUE_AXIS_CURVES) {
-        if (!Array.isArray(curves[k])) continue;
-        // CRASH GUARD: a pre-wrapped list (x outside [0,1]) is encoded VERBATIM, and a
-        // malformed hue-axis cage can crash Resolve 19 outright (live-bisected 2026-07-02).
-        // Refuse by default; allowWrappedHueCage:true is the explicit escape hatch for
-        // re-encoding a cage that Resolve itself serialized (decode → verbatim re-encode).
-        if (curves[k].some((p) => p && (p.x < 0 || p.x > 1))) {
-          if (!allowWrapped) {
-            throw new Error(
-              `${k}: pre-wrapped hue-axis point list (x outside [0,1]) is passed to Resolve verbatim, ` +
-                'and a malformed cage can CRASH Resolve 19. Pass naive [0,1] points (they are ' +
-                'canonicalized automatically), or set allowWrappedHueCage:true ONLY to re-encode a ' +
-                'cage decoded from Resolve itself.',
-            );
-          }
-          continue; // explicitly allowed — verbatim passthrough
-        }
+        if (!Array.isArray(curves[k]) || isWrapped(curves[k])) continue;
         const canonized = canonicalizeHueAxisPoints(curves[k]);
         if (canonized === curves[k] && curves[k].some((p) => p && p.y !== 0.5)) {
           // Canonicalizer declined (unsupported geometry: center outside [1/8,7/8], bumps
@@ -592,7 +597,22 @@ function normalizeGradeParams(gp = {}, warnings = null) {
     }
     out.hslCurveMeta = meta;
   }
+  if (out.offset?.master === 0) { // filled in by the array and flat forms; offset has no master
+    const { master: _none, ...rgb } = out.offset;
+    out.offset = rgb;
+  }
+  warnings?.push(...unknownGradeKeys(out).map((k) => `${k}: not a grade parameter this encoder writes; it was left out.`));
   return out;
+}
+
+// Keys that would otherwise vanish without a word: misspelt ones, and channels a wheel does not have.
+function unknownGradeKeys(params) {
+  const { GRADE_KEYS } = drxGenerator();
+  return Object.entries(params).flatMap(([key, value]) => {
+    if (!Object.prototype.hasOwnProperty.call(GRADE_KEYS, key)) return [key];
+    const channels = GRADE_KEYS[key];
+    return channels && value && typeof value === 'object' ? Object.keys(value).filter((ch) => !channels.includes(ch)).map((ch) => `${key}.${ch}`) : [];
+  });
 }
 
 // merge()'s newNodes may carry grade values under `params` OR as top-level wheel keys
@@ -610,12 +630,6 @@ function normalizeNewNode(node = {}, warnings = null) {
       : Object.fromEntries(Object.entries(node).filter(([k]) => !NODE_META_KEYS.has(k) && k !== 'params'));
   if (node.space !== undefined && rawParams.space === undefined) rawParams.space = node.space;
   return { ...meta, params: normalizeGradeParams(rawParams, warnings) };
-}
-
-// Pull the first node's params out of a parsed DRX (for CDL export from content).
-function firstNodeParams(parsed) {
-  if (parsed?.nodes?.length) return parsed.nodes[0].params || parsed.nodes[0];
-  return parsed;
 }
 
 // ── value-fidelity flag ────────────────────────────────────
@@ -739,7 +753,7 @@ export const drxTool = {
           }
         }
       }
-      const toolBreakdown = drxParser().extractToolBreakdown ? drxParser().extractToolBreakdown(result.nodes) : undefined;
+      const toolBreakdown = drxParser().extractToolBreakdownFromDRX(result);
       // _raw is the parser's debug tree; on large grades it makes the reply too big to serialize.
       return { ...result, _raw: undefined, toolBreakdown, valueFidelity: computeValueFidelity(result.nodes) };
     }
@@ -764,32 +778,38 @@ export const drxTool = {
 
     if (action === 'generate_from_request') {
       const p = generateFromRequestSchema.parse(args);
-      const out = await drxCodec().generateFromRequest(p.request);
-      const content = typeof out === 'string' ? out : out?.content || out?.drxContent;
-      if (p.outputPath && content) {
+      const { buffer, resolved } = await drxCodec().generateFromRequest(p.request);
+      const content = buffer.toString('utf8');
+      if (p.outputPath) {
         p.outputPath = await writeToolOutput(p.outputPath, content, { field: 'outputPath', args });
-        return { outputPath: p.outputPath, bytes: Buffer.byteLength(content) };
+        return { outputPath: p.outputPath, bytes: Buffer.byteLength(content), resolved };
       }
-      return typeof out === 'string' ? { content: out } : out;
+      return { content, resolved };
     }
 
     if (action === 'export_cdl') {
       const p = exportCdlSchema.parse(args);
-      let params = p.params;
-      let parsedNodes = null;
-      if (!params) {
-        const xml = await readContent(p.drxPath, p.content);
-        const parsed = await drxParser().parseDRXContent(xml);
-        parsedNodes = parsed?.nodes || null;
-        params = firstNodeParams(parsed);
-      }
-      const cdl = drxCdl();
-      const result = p.format === 'ccc' ? cdl.generateCCC(params) : cdl.drxToCDL ? cdl.drxToCDL(params) : cdl.generateCDL(params);
-      const valueFidelity = parsedNodes ? computeValueFidelity(parsedNodes) : { level: 'calibrated-subset-only', note: VALUE_FIDELITY_NOTE };
+      const warnings = [];
+      const format = p.format || 'cdl';
+      // `params` go through the encoder, so both inputs are read back in the same units.
+      const xml = p.drxPath || p.content
+        ? await readContent(p.drxPath, p.content)
+        : await drxGenerator().generateDRX(normalizeGradeParams(p.params, warnings), {});
+      const { nodes } = await drxParser().parseDRXContent(xml);
+      const node = nodes[0];
+      const codec = drxCdl();
+      warnings.push(...codec.describeCDLLoss(node, nodes.length));
+      const valueFidelity = computeValueFidelity(nodes);
       // CDL of a primary grade is a non-identity model conversion — call it out.
       valueFidelity.cdlNote =
         'ASC CDL is a model conversion of the primary corrector (slope/offset/power/sat); it is approximate by design, not a 1:1 readout of the grade.';
-      return { format: p.format || 'cdl', cdl: result, valueFidelity };
+      return {
+        format,
+        cdl: codec.drxToCDL(node?.params),
+        xml: format === 'ccc' ? codec.generateCCC([{ params: node?.params, id: 'grade_001' }]) : codec.generateCDL(node?.params),
+        warnings,
+        valueFidelity,
+      };
     }
 
     if (action === 'merge') {
@@ -918,8 +938,8 @@ export const drxTool = {
     if (action === 'lut_apply') {
       const p = lutApplySchema.parse(args);
       const r = await applyLut({ drxPath: p.drxPath, content: p.content }, { lutPath: p.lutPath, nodeIndex: p.nodeIndex, slotMeta: p.slotMeta, outPath: p.outPath });
-      // Don't echo the whole XML unless it wasn't written to disk.
-      return { lutPath: r.lutPath, slotMeta: r.slotMeta, nodeIndex: r.nodeIndex, verified: r.verified, liveConfirm: r.liveConfirm, outPath: r.outPath, ...(r.outPath ? {} : { bytes: Buffer.byteLength(r.content) }) };
+      // Echo the whole XML only when it wasn't written to disk.
+      return { lutPath: r.lutPath, slotMeta: r.slotMeta, nodeIndex: r.nodeIndex, verified: r.verified, liveConfirm: r.liveConfirm, outPath: r.outPath, ...(r.outPath ? {} : { content: r.content }) };
     }
 
     if (action === 'author_look') {
