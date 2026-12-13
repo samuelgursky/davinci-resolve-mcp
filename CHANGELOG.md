@@ -2,6 +2,25 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.60 — changing Start TC on a clip in use asks first
+
+### Added
+
+- **`set_clip_property` asks before changing Start TC on a clip that is already in use** (part of #447, requested by @sfingali). Clips already cut into timelines or multicams were reported to go offline after such a change, and relinking does not repair them.
+  - The first call changes nothing. It returns a `confirm_token` and the timelines that use the clip; call again with the token to apply it.
+  - Clips that are not in use are written straight away, as before.
+  - The reply now gives Start TC before and after the change.
+  - This applies to both the main and granular servers.
+
+### Limits
+
+- Uses inside compound or multicam clips are not listed.
+- The timeline list stops after 10 seconds on large projects and says when it is incomplete.
+
+### Validation
+
+- 17 new tests across both servers. On a Studio 19.1.3.7 project with 2,168 clips, `Usage` was above zero for every clip a timeline uses directly. The offline effect itself is as reported on 21.2.1.7 and was not reproduced here.
+
 ## What's New in v5.14.59 — OTIO files from Resolve keep their media names and paths
 
 ### Fixes
