@@ -279,6 +279,20 @@ class InstallConfigTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][1:], ["install", "--omit=dev", "--omit=optional", "--no-audit", "--no-fund"])
         self.assertEqual(run.call_args.kwargs["cwd"], str(advanced))
 
+    def test_provision_keeps_optional_packages_the_user_added(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        advanced = root / "resolve-advanced"
+        (advanced / "node_modules" / "sharp").mkdir(parents=True)
+        (advanced / "package.json").write_text(
+            '{"dependencies": {"zod": "1"}, "optionalDependencies": {"sharp": "1"}}', encoding="utf-8")
+        with patch.object(install.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+            install.provision_advanced_node_deps(root)
+        # npm removes an installed package that its command line omits.
+        self.assertNotIn("--omit=optional", run.call_args.args[0])
+
     def test_advanced_entry_omits_env_without_python_path(self):
         # No interpreter known → no AAF_PROBE_PYTHON pin (falls back to `python3` on PATH).
         entry = install.build_advanced_entry(self._bootable_tree())

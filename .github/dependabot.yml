@@ -1,5 +1,14 @@
 version: 2
 updates:
+  # Keeps the pinned action commits in .github/workflows current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns:
+          - "*"
   - package-ecosystem: npm
     directories:
       - /

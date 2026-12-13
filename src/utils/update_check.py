@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -19,6 +21,9 @@ DEFAULT_REPO = "samuelgursky/davinci-resolve-mcp"
 DEFAULT_INTERVAL_HOURS = 24.0
 DEFAULT_TIMEOUT_SECONDS = 3.0
 DEFAULT_SNOOZE_HOURS = 24.0
+# A failed check is tried again sooner than a good answer is refreshed.
+ERROR_RETRY_HOURS = 1.0
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_CHANNEL = "stable"
 VALID_CHANNELS = ("stable", "beta", "dev")
 
@@ -35,8 +40,15 @@ _FALSE_VALUES = {"0", "false", "no", "off", "disabled"}
 _TRUE_VALUES = {"1", "true", "yes", "on", "enabled"}
 _UPDATE_MODES = {"prompt", "auto", "notify", "never"}
 _SUCCESS_STATUSES = {"up_to_date", "update_available", "current_ahead"}
+# What the state file holds besides the last answer: the user's settings, which
+# every write has to carry over.
 _PERSISTENT_STATE_KEYS = (
     "update_mode",
+    "updated_at",
+    "updated_at_iso",
+    "check_interval_hours",
+    "snooze_hours",
+    "setup_defaults_updated_at",
     "ignored_version",
     "ignored_tag",
     "ignored_at",
@@ -44,10 +56,20 @@ _PERSISTENT_STATE_KEYS = (
     "snooze_until",
     "snooze_until_iso",
 )
+# Held across every read-change-write of the state file in this process.
+_state_lock = threading.RLock()
 _started_lock = threading.Lock()
 _started = False
 _cached_lock = threading.Lock()
 _cached_status: Dict[str, Any] = {"status": "unknown"}
+
+
+def _with_state_lock(function):
+    @functools.wraps(function)
+    def locked(*args, **kwargs):
+        with _state_lock:
+            return function(*args, **kwargs)
+    return locked
 
 
 def update_check_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -91,6 +113,9 @@ def get_update_mode(
     return "prompt"
 
 
+_VERSION_RE = re.compile(r"\d+(?:\.\d+)*(?:-(?P<pre>[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*))?")
+
+
 def parse_version(value: Any) -> Tuple[int, ...]:
     """Parse a release tag or version string into comparable integer parts."""
     match = re.search(r"\d+(?:\.\d+)*", str(value or ""))
@@ -99,8 +124,20 @@ def parse_version(value: Any) -> Tuple[int, ...]:
     return tuple(int(part) for part in match.group(0).split("."))
 
 
+def _prerelease_key(value: Any) -> Tuple[Any, ...]:
+    """Sort key for what follows the numbers: rc.2 < rc.10 < (a final release)."""
+    match = _VERSION_RE.search(str(value or ""))
+    suffix = match.group("pre") if match else None
+    if not suffix:
+        return (1,)
+    return (0, tuple((0, int(part), "") if part.isdigit() else (1, 0, part) for part in suffix.split(".")))
+
+
 def compare_versions(current: Any, latest: Any) -> Optional[int]:
-    """Compare two version strings, returning -1, 0, 1, or None if unknown."""
+    """Compare two version strings, returning -1, 0, 1, or None if unknown.
+
+    A prerelease comes before its own final release.
+    """
     left = parse_version(current)
     right = parse_version(latest)
     if not left or not right:
@@ -108,6 +145,8 @@ def compare_versions(current: Any, latest: Any) -> Optional[int]:
     width = max(len(left), len(right), 3)
     left = left + (0,) * (width - len(left))
     right = right + (0,) * (width - len(right))
+    if left == right:
+        left, right = _prerelease_key(current), _prerelease_key(latest)
     if left < right:
         return -1
     if left > right:
@@ -143,8 +182,7 @@ def get_cached_update_status(
     state = _read_state(update_state_path(project_dir, env))
     if state:
         state = _reclassify_cached_status(state, current_version)
-        if "update_mode" not in state:
-            state["update_mode"] = get_update_mode(project_dir, env)
+        state["update_mode"] = get_update_mode(project_dir, env)
         return state
     result = {"status": "unknown"}
     if current_version:
@@ -161,11 +199,13 @@ def check_for_updates(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     now: Optional[float] = None,
     force: bool = False,
+    persist: bool = True,
 ) -> Dict[str, Any]:
     """Check GitHub releases for a newer MCP version.
 
     This function never installs or modifies code. Network failures are returned
-    as structured status so startup can continue normally.
+    as structured status so startup can continue normally. `persist=False` also
+    leaves the state file as it is, for callers that promise to change nothing.
     """
     values = os.environ if env is None else env
     checked_at = time.time() if now is None else float(now)
@@ -181,26 +221,18 @@ def check_for_updates(
             "checked_at": checked_at,
             "checked_at_iso": _format_timestamp(checked_at),
         }
-        result = _merge_persistent_state(previous, result)
-        if update_check_enabled(values):
-            _write_state(state_path, result)
-        _set_cached_status(result)
-        return result
+        return _store_result(state_path, result, persist=persist and update_check_enabled(values))
 
     interval_seconds = _interval_seconds(values)
-    if (
-        not force
-        and previous
-        and checked_at - float(previous.get("checked_at", 0)) < interval_seconds
-    ):
+    if previous.get("status") == "error":
+        interval_seconds = min(interval_seconds, ERROR_RETRY_HOURS * 60 * 60)
+    if not force and _answers_this_check(previous, checked_at, interval_seconds, get_update_channel(values)):
         cached = _reclassify_cached_status(previous, current_version)
         cached["cached"] = True
         cached["update_mode"] = update_mode
-        cached["next_check_at"] = float(previous.get("checked_at", 0)) + interval_seconds
+        cached["next_check_at"] = float(previous["checked_at"]) + interval_seconds
         cached["next_check_at_iso"] = _format_timestamp(cached["next_check_at"])
-        _write_state(state_path, cached)
-        _set_cached_status(cached)
-        return cached
+        return _store_result(state_path, cached, persist=persist)
 
     try:
         release = _fetch_latest_release(values, timeout)
@@ -227,11 +259,47 @@ def check_for_updates(
                 if key in previous
             }
 
+        elif previous.get("last_success"):
+            result["last_success"] = previous["last_success"]
+
     result["update_mode"] = update_mode
-    result = _merge_persistent_state(previous, result)
-    _write_state(state_path, result)
-    _set_cached_status(result)
-    return result
+    return _store_result(state_path, result, persist=persist)
+
+
+def _answers_this_check(
+    previous: Mapping[str, Any], now: float, interval_seconds: float, channel: str
+) -> bool:
+    """Whether the saved result can stand in for a new request.
+
+    Not when checks were off at the time, when it is about another channel, or
+    when its time is unreadable or in the future.
+    """
+    if previous.get("status") not in _SUCCESS_STATUSES | {"error", "unknown"}:
+        return False
+    if previous.get("channel") not in (None, channel):
+        return False
+    checked_at = _float_or_none(previous.get("checked_at"))
+    return checked_at is not None and 0 <= now - checked_at < interval_seconds
+
+
+@_with_state_lock
+def _store_result(state_path: Path, result: Mapping[str, Any], *, persist: bool) -> Dict[str, Any]:
+    """Save a check's result and return it with the saved preferences.
+
+    The preferences are read again here: one saved while the request was in
+    flight must not be undone. The policy in `result` is the one in effect,
+    which may come from this process's environment; the file keeps the one the
+    user saved, or a variable set for one client would change every other.
+    """
+    saved = _read_state(state_path)
+    if persist:
+        on_disk = {key: value for key, value in result.items() if key not in _PERSISTENT_STATE_KEYS}
+        _write_state(state_path, _merge_persistent_state(saved, on_disk))
+    merged = {key: value for key, value in result.items()
+              if key == "update_mode" or key not in _PERSISTENT_STATE_KEYS}
+    merged = _merge_persistent_state(saved, merged)
+    _set_cached_status(merged)
+    return merged
 
 
 def start_background_update_check(
@@ -333,6 +401,7 @@ def stored_update_mode(
     return _normalize_update_mode(_read_state(update_state_path(project_dir, env)).get("update_mode"))
 
 
+@_with_state_lock
 def set_update_mode(
     project_dir: os.PathLike[str] | str,
     mode: str,
@@ -359,6 +428,7 @@ def set_update_mode(
     return state
 
 
+@_with_state_lock
 def ignore_update_version(
     project_dir: os.PathLike[str] | str,
     result: Mapping[str, Any],
@@ -383,6 +453,7 @@ def ignore_update_version(
     return state
 
 
+@_with_state_lock
 def snooze_update_prompt(
     project_dir: os.PathLike[str] | str,
     *,
@@ -404,6 +475,7 @@ def snooze_update_prompt(
     return state
 
 
+@_with_state_lock
 def clear_update_prompt_preferences(
     project_dir: os.PathLike[str] | str,
     *,
@@ -529,6 +601,8 @@ def _release_api_url(env: Mapping[str, str], *, channel: Optional[str] = None) -
 def _fetch_latest_release(env: Mapping[str, str], timeout: float) -> Dict[str, Any]:
     channel = get_update_channel(env)
     url = _release_api_url(env, channel=channel)
+    if not url.lower().startswith(("https://", "http://")):
+        raise RuntimeError(f"{ENV_URL} must be an http or https address")
     request = urllib.request.Request(
         url,
         headers={
@@ -538,12 +612,14 @@ def _fetch_latest_release(env: Mapping[str, str], timeout: float) -> Dict[str, A
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = response.read().decode("utf-8")
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"GitHub update check failed with HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"GitHub update check failed: {exc.reason}") from exc
-    payload = json.loads(data)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise RuntimeError("GitHub update check returned an unexpectedly large response")
+    payload = json.loads(raw.decode("utf-8"))
 
     if channel == "stable":
         if not isinstance(payload, dict):
@@ -568,7 +644,7 @@ def _fetch_latest_release(env: Mapping[str, str], timeout: float) -> Dict[str, A
             selected = entry
             break
     if selected is None:
-        selected = payload[0]
+        raise RuntimeError(f"No recent release is on the {channel} channel")
     selected["_channel"] = channel
     return selected
 
@@ -611,7 +687,7 @@ def _result_from_release(
 
 
 _BREAKING_RE = re.compile(
-    r"(?:^|\n)\s*(?:[-*]\s*)?"
+    r"(?:^|\n)[^\S\n]*(?:[-*][^\S\n]*)?"
     r"(?:\*\*)?(?:BREAKING(?:\s+CHANGE)?[: ]|⚠️|:warning:|MIGRATION\s+REQUIRED[: ])(?:\*\*)?"
     r"(?P<rest>[^\n]+)",
     re.IGNORECASE,
@@ -631,7 +707,7 @@ def _scan_for_breaking_changes(body: str) -> list:
 
 
 def _version_text(value: Any) -> str:
-    match = re.search(r"\d+(?:\.\d+)*", str(value or ""))
+    match = _VERSION_RE.search(str(value or ""))
     return match.group(0) if match else str(value or "").strip()
 
 
@@ -668,7 +744,7 @@ def _read_state(path: Path) -> Dict[str, Any]:
 def _write_state(path: Path, result: Mapping[str, Any]) -> None:
     # Atomic replace: _read_state resets to {} on a corrupt file, so a crash
     # mid-write would silently drop snooze/ignore preferences.
-    tmp_path = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp_path = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex}")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tmp_path.open("w", encoding="utf-8") as handle:

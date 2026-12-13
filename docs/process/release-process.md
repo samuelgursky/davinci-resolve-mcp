@@ -343,6 +343,13 @@ should say that no behavior changed.
    vX.Y.Z`): the checks are loaded from the dispatching ref, and `main`'s are
    not guaranteed to pass against an older tree. `tests.test_publish_gate` fails the suite if either half
    of that link is removed.
+
+   After CI, the `build` job packs the tarball once and tests that file, and the
+   `publish` job uploads it. Only `publish` has `id-token: write`, so it checks
+   out nothing and installs nothing: add a new check to `build`, never there. If
+   `publish` fails, dispatch the workflow again rather than re-running the job.
+   Versions already on npm are skipped, with a warning when the registry's
+   tarball is not the one this commit packs to.
    The npm package should use trusted publishing/OIDC and provenance, not a
    long-lived npm token.
 

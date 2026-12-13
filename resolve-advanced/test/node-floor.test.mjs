@@ -65,6 +65,22 @@ test('candidateNodeBinaries: a Windows layout is described in Windows paths, wha
   ]);
 });
 
+test('candidateNodeBinaries: nvm-windows keeps its versions in NVM_HOME, with no versions/node below it', () => {
+  const nvm = 'C:\\Users\\ed\\AppData\\Roaming\\nvm';
+  const fsMap = new Set([nvm, `${nvm}\\v20.20.2\\node.exe`, `${nvm}\\v22.22.3\\node.exe`]);
+  const ask = (platform) =>
+    candidateNodeBinaries({
+      env: { NVM_HOME: nvm },
+      home: 'C:\\Users\\ed',
+      platform,
+      execPath: 'C:\\old\\node.exe',
+      exists: (p) => fsMap.has(p),
+      readdir: () => ['settings.txt', 'v20.20.2', 'v22.22.3'],
+    });
+  assert.deepEqual(ask('win32'), [`${nvm}\\v22.22.3\\node.exe`, `${nvm}\\v20.20.2\\node.exe`]);
+  assert.deepEqual(ask('linux'), []);
+});
+
 test('findReplacementNode: first candidate that probes >= floor wins; failures recorded', () => {
   const versions = { '/a': '18.20.8', '/b': null, '/c': '20.19.0', '/d': '23.10.0' };
   const probed = [];

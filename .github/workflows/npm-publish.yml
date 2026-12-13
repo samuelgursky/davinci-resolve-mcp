@@ -24,9 +24,9 @@ on:
         required: false
         type: string
 
+# Only the publish job below can ask for the publishing identity.
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   commit:
@@ -39,7 +39,7 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Empty on a tag push, which checkout treats as "use the triggering ref".
           ref: ${{ inputs.ref || '' }}
@@ -63,26 +63,51 @@ jobs:
     with:
       ref: ${{ needs.commit.outputs.sha }}
 
-  publish:
+  build:
+    # Packs the tarball once and checks that exact file. This job runs the
+    # package's own code and what pip and npm download, so it holds no
+    # publishing identity.
     needs: [commit, ci]
     runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.pack.outputs.name }}
+      version: ${{ steps.pack.outputs.version }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+      shasum: ${{ steps.pack.outputs.shasum }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # The commit CI just passed on, not whatever the ref points at now.
           ref: ${{ needs.commit.outputs.sha }}
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.11"
 
       - name: Set up Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
+
+      - name: Pack the tarball
+        # First, from the untouched checkout: nothing a later step runs can
+        # change what is published.
+        id: pack
+        shell: bash
+        run: |
+          mkdir "${RUNNER_TEMP}/package"
+          npm pack --json --ignore-scripts --pack-destination "${RUNNER_TEMP}/package" > "${RUNNER_TEMP}/pack.json"
+          node -e '
+            const [packed] = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            for (const file of packed.files) console.error(file.path);
+            console.log(`name=${packed.name}\nversion=${packed.version}\ntarball=${packed.filename}\nshasum=${packed.shasum}`);
+          ' "${RUNNER_TEMP}/pack.json" >> "$GITHUB_OUTPUT"
+          cd "${RUNNER_TEMP}/package"
+          echo "sha256=$(sha256sum -- *.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Run Python smoke tests
         run: python tests/test_import.py
@@ -158,39 +183,71 @@ jobs:
         # The tarball about to be published, installed with no checkout in
         # reach: a path missing from package.json `files` or from the launcher's
         # sync list fails here instead of on a user's machine.
-        run: python scripts/packed_install_smoke.py
+        env:
+          TARBALL: ${{ runner.temp }}/package/${{ steps.pack.outputs.tarball }}
+        run: python scripts/packed_install_smoke.py --tarball "${TARBALL}"
 
-      - name: Check npm package contents
-        run: npm pack --dry-run
+      - name: Hand the tarball to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/package/${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+          # A "re-run all jobs" packs again under the same name.
+          overwrite: true
+
+  publish:
+    # Uploads the tarball `build` tested and does nothing else. Whatever runs
+    # here can publish the package, so it checks out nothing and installs
+    # nothing. npm's trusted publisher is tied to this workflow file.
+    needs: [commit, ci, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PACKAGE_NAME: ${{ needs.build.outputs.name }}
+      PACKAGE_VERSION: ${{ needs.build.outputs.version }}
+      TARBALL: ${{ needs.build.outputs.tarball }}
+      SHASUM: ${{ needs.build.outputs.shasum }}
+      SHA256: ${{ needs.build.outputs.sha256 }}
+    steps:
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Fetch the tested tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-package
+
+      - name: Check it is the file that was tested
+        shell: bash
+        run: echo "${SHA256}  ${TARBALL}" | sha256sum --check -
 
       - name: Check npm version availability
         id: npm_version
         shell: bash
         run: |
-          package_name="$(node -p "require('./package.json').name")"
-          package_version="$(node -p "require('./package.json').version")"
-          if npm view "${package_name}@${package_version}" version >/dev/null 2>&1; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "${package_name}@${package_version} is already published; skipping npm publish."
-          else
+          published="$(npm view "${PACKAGE_NAME}@${PACKAGE_VERSION}" dist.shasum 2>/dev/null || true)"
+          if [ -z "${published}" ]; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
-            echo "${package_name}@${package_version} is not published yet."
+            echo "${PACKAGE_NAME}@${PACKAGE_VERSION} is not published yet."
+            exit 0
           fi
-
-      - name: Compute expected tarball checksum
-        id: pack_meta
-        if: steps.npm_version.outputs.publish == 'true'
-        shell: bash
-        run: |
-          shasum="$(npm pack --dry-run --json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8'))[0].shasum")"
-          echo "shasum=${shasum}" >> "$GITHUB_OUTPUT"
-          echo "Expected tarball shasum: ${shasum}"
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          echo "${PACKAGE_NAME}@${PACKAGE_VERSION} is already published; skipping npm publish."
+          if [ "${published}" != "${SHASUM}" ]; then
+            echo "::warning::the published ${PACKAGE_NAME}@${PACKAGE_VERSION} has shasum ${published}, but this commit packs to ${SHASUM}: the registry holds different files under this version."
+          fi
 
       - name: Publish to npm
         id: npm_publish
         if: steps.npm_version.outputs.publish == 'true'
         continue-on-error: true
-        run: npm publish --provenance --access public
+        run: npm publish "./${TARBALL}" --provenance --access public --ignore-scripts
 
       - name: Verify publish landed
         if: steps.npm_version.outputs.publish == 'true' && steps.npm_publish.outcome == 'failure'
@@ -200,23 +257,21 @@ jobs:
           # the PUT: a retried request re-presents the consumed single-use OIDC
           # exchange token and gets 401 "token is invalid" (observed on the
           # v2.37.0 run). Only fail the job if the exact tarball is not live.
-          package_name="$(node -p "require('./package.json').name")"
-          package_version="$(node -p "require('./package.json').version")"
-          expected="${{ steps.pack_meta.outputs.shasum }}"
+          expected="${SHASUM}"
           for attempt in 1 2 3 4 5 6; do
-            published="$(npm view "${package_name}@${package_version}" dist.shasum 2>/dev/null || true)"
+            published="$(npm view "${PACKAGE_NAME}@${PACKAGE_VERSION}" dist.shasum 2>/dev/null || true)"
             if [ -n "${published}" ]; then
               if [ "${published}" = "${expected}" ]; then
-                echo "npm publish reported failure, but ${package_name}@${package_version} is live with the expected shasum ${expected}. Treating as success."
+                echo "npm publish reported failure, but ${PACKAGE_NAME}@${PACKAGE_VERSION} is live with the expected shasum ${expected}. Treating as success."
                 exit 0
               fi
-              echo "::error::${package_name}@${package_version} exists on the registry with shasum ${published}, expected ${expected}. Refusing to mask the publish failure."
+              echo "::error::${PACKAGE_NAME}@${PACKAGE_VERSION} exists on the registry with shasum ${published}, expected ${expected}. Refusing to mask the publish failure."
               exit 1
             fi
-            echo "Attempt ${attempt}: ${package_name}@${package_version} not visible on the registry yet; retrying in 10s."
+            echo "Attempt ${attempt}: ${PACKAGE_NAME}@${PACKAGE_VERSION} not visible on the registry yet; retrying in 10s."
             sleep 10
           done
-          echo "::error::npm publish failed and ${package_name}@${package_version} never appeared on the registry."
+          echo "::error::npm publish failed and ${PACKAGE_NAME}@${PACKAGE_VERSION} never appeared on the registry."
           exit 1
 
       - name: Keep the latest dist-tag on the highest published version
@@ -226,9 +281,10 @@ jobs:
         # so `npm install davinci-resolve-mcp` resolved to 4.6.0 while 4.6.2 was
         # the GitHub Release marked latest. This step re-points `latest` when it
         # lags the highest published version. The version this run carries is
-        # always a candidate, because `npm view` can serve a document that is
-        # minutes stale right after a publish — without that, a stale read could
-        # move `latest` BACK to the previous version. The step never fails the
+        # always a candidate, and so is the one `latest` points at, because
+        # `npm view` can serve a document that is minutes stale right after a
+        # publish — without that, a stale read could move `latest` BACK to an
+        # earlier version. The step never fails the
         # job: the publish above already landed, and if the trusted-publishing
         # token cannot edit dist-tags the log says so and a maintainer runs
         # `npm dist-tag add <pkg>@<version> latest` by hand.
@@ -236,11 +292,10 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          package_name="$(node -p "require('./package.json').name")"
-          package_version="$(node -p "require('./package.json').version")"
-          highest="$(npm view "${package_name}" versions --json 2>/dev/null | PKG_VERSION="${package_version}" node -p '
+          latest="$(npm view "${PACKAGE_NAME}" dist-tags.latest 2>/dev/null || true)"
+          highest="$(npm view "${PACKAGE_NAME}" versions --json 2>/dev/null | LATEST="${latest}" node -p '
             const seen = JSON.parse(require("fs").readFileSync(0, "utf8"));
-            const all = (Array.isArray(seen) ? seen : [seen]).concat([process.env.PKG_VERSION]);
+            const all = (Array.isArray(seen) ? seen : [seen]).concat([process.env.PACKAGE_VERSION, process.env.LATEST]);
             const stable = all.filter((v) => /^\d+\.\d+\.\d+$/.test(v));
             const cmp = (a, b) => {
               const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
@@ -248,7 +303,6 @@ jobs:
               return 0;
             };
             stable.sort(cmp).pop()')"
-          latest="$(npm view "${package_name}" dist-tags.latest 2>/dev/null || true)"
           echo "highest published (incl. this run): ${highest}; latest currently: ${latest:-<unknown>}"
           if [ -z "${highest}" ]; then
             echo "::warning::could not determine the highest published version; leaving latest alone"
@@ -258,8 +312,8 @@ jobs:
             echo "latest already points at ${highest}; nothing to do"
             exit 0
           fi
-          if npm dist-tag add "${package_name}@${highest}" latest; then
+          if npm dist-tag add "${PACKAGE_NAME}@${highest}" latest; then
             echo "re-pointed latest to ${highest}"
           else
-            echo "::warning::could not re-point latest to ${highest} (token may not allow dist-tag edits); run: npm dist-tag add ${package_name}@${highest} latest"
+            echo "::warning::could not re-point latest to ${highest} (token may not allow dist-tag edits); run: npm dist-tag add ${PACKAGE_NAME}@${highest} latest"
           fi

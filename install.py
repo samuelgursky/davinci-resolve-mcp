@@ -24,6 +24,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import uuid
 from pathlib import Path
 
 from src.utils.operator_settings import operator_context
@@ -281,52 +282,49 @@ def find_resolve_paths():
     candidates = RESOLVE_PATHS.get(SYSTEM, RESOLVE_PATHS["Linux"])
     username = os.environ.get("USER", os.environ.get("USERNAME", ""))
 
-    api_path = None
-    lib_path = None
+    # An explicit override wins over the default locations: on a machine with
+    # two installs it is the only way to say which one is meant.
+    env_api = os.environ.get("RESOLVE_SCRIPT_API")
+    env_lib = os.environ.get("RESOLVE_SCRIPT_LIB")
+    api_path = env_api if env_api and os.path.isdir(env_api) else None
+    lib_path = env_lib if env_lib and os.path.isfile(env_lib) else None
 
-    for p in candidates["api"]:
+    for p in candidates["api"] if api_path is None else ():
         expanded = p.replace("{user}", username)
         if os.path.isdir(expanded):
             api_path = expanded
             break
 
-    for p in candidates["lib"]:
+    for p in candidates["lib"] if lib_path is None else ():
         expanded = p.replace("{user}", username)
         if os.path.isfile(expanded):
             lib_path = expanded
             break
 
     if lib_path is None:
-        # The literal candidates above only cover a default install. An explicit
-        # override wins outright; failing that, ask where Resolve actually is.
-        # Skipping this is what wrote an empty RESOLVE_SCRIPT_LIB into working
-        # configs and left the server importing a DLL that was never there.
-        env_lib = os.environ.get("RESOLVE_SCRIPT_LIB")
-        if env_lib and os.path.isfile(env_lib):
-            lib_path = env_lib
-        else:
-            # Narrow except: an ImportError here means the helper is absent,
-            # which is a real answer. Anything else raised *inside* discovery is
-            # a defect and must not be laundered into "no library found".
-            try:
-                from src.utils.platform import discover_scripting_lib
-            except ImportError:
-                discover_scripting_lib = None
-            lib_path = discover_scripting_lib() if discover_scripting_lib else None
+        # The literal candidates above only cover a default install, so ask
+        # where Resolve actually is. Skipping this is what wrote an empty
+        # RESOLVE_SCRIPT_LIB into working configs and left the server importing
+        # a DLL that was never there.
+        #
+        # Narrow except: an ImportError here means the helper is absent, which
+        # is a real answer. Anything else raised *inside* discovery is a defect
+        # and must not be laundered into "no library found".
+        try:
+            from src.utils.platform import discover_scripting_lib
+        except ImportError:
+            discover_scripting_lib = None
+        lib_path = discover_scripting_lib() if discover_scripting_lib else None
 
     if api_path is None:
         # The same for the scripting directory: the table names the default
         # layouts, and the server's own lookup also follows the library to
         # wherever this install keeps the rest.
-        env_api = os.environ.get("RESOLVE_SCRIPT_API")
-        if env_api and os.path.isdir(env_api):
-            api_path = env_api
-        else:
-            try:
-                from src.utils.platform import discover_scripting_api
-            except ImportError:
-                discover_scripting_api = None
-            api_path = discover_scripting_api(lib_path=lib_path) if discover_scripting_api else None
+        try:
+            from src.utils.platform import discover_scripting_api
+        except ImportError:
+            discover_scripting_api = None
+        api_path = discover_scripting_api(lib_path=lib_path) if discover_scripting_api else None
 
     return api_path, lib_path
 
@@ -360,13 +358,22 @@ def check_resolve_running():
 def home():
     return Path.home()
 
+def _folder_variable(name, default):
+    """The folder an environment variable names, or `default`.
+
+    Set but empty means unset, and a relative value would put a client's config
+    in whatever directory setup happened to be started from.
+    """
+    value = Path(os.environ.get(name) or default).expanduser()
+    return value if value.is_absolute() else Path(default)
+
 def appdata():
     """Windows %APPDATA% equivalent."""
-    return Path(os.environ.get("APPDATA", home() / "AppData" / "Roaming"))
+    return _folder_variable("APPDATA", home() / "AppData" / "Roaming")
 
 def localappdata():
     """Windows %LOCALAPPDATA% equivalent."""
-    return Path(os.environ.get("LOCALAPPDATA", home() / "AppData" / "Local"))
+    return _folder_variable("LOCALAPPDATA", home() / "AppData" / "Local")
 
 def windows_claude_desktop_config():
     """Resolve the Claude Desktop config path on Windows, MSIX-aware (issue #93).
@@ -397,7 +404,7 @@ def windows_claude_desktop_config():
 
 def xdg_config():
     """Linux XDG_CONFIG_HOME or default."""
-    return Path(os.environ.get("XDG_CONFIG_HOME", home() / ".config"))
+    return _folder_variable("XDG_CONFIG_HOME", home() / ".config")
 
 def codex_config():
     """OpenAI Codex CLI config path (issue #39).
@@ -407,7 +414,7 @@ def codex_config():
     and users found no ``davinci-resolve`` entry after a successful install.
     ``scripts/doctor.py`` already probes this exact path.
     """
-    return Path(os.environ.get("CODEX_HOME", home() / ".codex")).expanduser() / "config.toml"
+    return _folder_variable("CODEX_HOME", home() / ".codex") / "config.toml"
 
 def vscode_global_storage():
     """VS Code global storage path per platform."""
@@ -475,6 +482,7 @@ MCP_CLIENTS = [
         "name": "Claude Code",
         "get_path": lambda: Path.cwd() / ".mcp.json",
         "config_key": "mcpServers",
+        "project_scoped": True,
         "notes": "Project-scoped config (committed to repo)",
     },
     {
@@ -493,6 +501,7 @@ MCP_CLIENTS = [
         "name": "VS Code (GitHub Copilot)",
         "get_path": lambda: Path.cwd() / ".vscode" / "mcp.json",
         "config_key": "servers",
+        "project_scoped": True,
         "notes": "Workspace-scoped config for Copilot agent mode",
     },
     {
@@ -685,47 +694,23 @@ def _toml_basic_string(value):
     return '"' + "".join(out) + '"'
 
 
+def _toml_key(name):
+    return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else _toml_basic_string(name)
+
+
 CODEX_TABLE_HEADER = "[mcp_servers.davinci-resolve]"
 
-# A line that opens a new TOML table/array-of-tables: `[foo]`, `[foo.bar]`,
-# `[[foo]]`, optionally quoted, optionally trailed by a comment. Deliberately
-# stricter than "starts with [" so a line inside a multi-line array value is not
-# mistaken for the end of our table.
-_TOML_TABLE_LINE = re.compile(r"""^\s*\[\[?\s*[A-Za-z0-9_."'\- ]+\s*\]\]?\s*(#.*)?$""")
+# Enough of TOML's grammar to find statements in a file without rewriting it.
+# Names are matched with their quoting, because Codex writes tables such as
+# [projects."/Users/me/film"]: one that is not recognised as a table looks like
+# more of ours, and would be deleted with it.
+_TOML_STRING = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')"""
+_TOML_KEY = rf"""(?:[A-Za-z0-9_-]+|{_TOML_STRING})"""
+_TOML_DOTTED = rf"{_TOML_KEY}(?:\s*\.\s*{_TOML_KEY})*"
+_TOML_HEADER = re.compile(rf"^\s*\[\[?\s*({_TOML_DOTTED})\s*\]\]?\s*(?:#.*)?$")
+_TOML_ASSIGNMENT = re.compile(rf"^\s*({_TOML_DOTTED})\s*=(.*)$", re.S)
 
-# `[mcp_servers.davinci-resolve]` in any of TOML's equivalent spellings.
-_CODEX_TABLE_LINE = re.compile(
-    r"""^\s*\[\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*"""
-    r"""(?:davinci-resolve|"davinci-resolve"|'davinci-resolve')\s*\]\s*(#.*)?$"""
-)
-
-# Inline spellings we can read but must not try to rewrite line-by-line:
-#   mcp_servers.davinci-resolve = { ... }        (dotted key at top level)
-#   davinci-resolve = { ... }                    (key inside [mcp_servers])
-#   mcp_servers = { "davinci-resolve" = ... }    (inline table at top level)
-_CODEX_DOTTED_KEY = re.compile(
-    r"""^\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*"""
-    r"""(?:davinci-resolve|"davinci-resolve"|'davinci-resolve')\s*="""
-)
-_CODEX_BARE_KEY = re.compile(r"""^\s*(?:davinci-resolve|"davinci-resolve"|'davinci-resolve')\s*=""")
-_MCP_SERVERS_INLINE = re.compile(r"""^\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*=""")
-_MCP_SERVERS_TABLE = re.compile(
-    r"""^\s*\[\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\]\s*(#.*)?$"""
-)
-
-# A sub-table of ours: `[mcp_servers.davinci-resolve.env]`,
-# `[mcp_servers.davinci-resolve.tools.timeline]`, and so on. Hand-written Codex
-# configs use these for per-tool approval modes, so they must survive a rewrite.
-_CODEX_CHILD_TABLE = re.compile(
-    r"""^\s*\[\[?\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*"""
-    r"""(?:davinci-resolve|"davinci-resolve"|'davinci-resolve')\s*\.\s*"""
-    r"""[A-Za-z0-9_."'\- ]+\s*\]\]?\s*(#.*)?$"""
-)
-_CODEX_ENV_TABLE = re.compile(
-    r"""^\s*\[\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*"""
-    r"""(?:davinci-resolve|"davinci-resolve"|'davinci-resolve')\s*\.\s*"""
-    r"""(?:env|"env"|'env')\s*\]\s*(#.*)?$"""
-)
+_CODEX_SERVER = ("mcp_servers", "davinci-resolve")
 
 
 def build_codex_entry(python_path, server_path, api_path, lib_path, system=SYSTEM, python_home=None):
@@ -739,33 +724,26 @@ def build_codex_entry(python_path, server_path, api_path, lib_path, system=SYSTE
     }
 
 
-def render_codex_table(entry, env_as_subtable=False):
+def render_codex_table(entry):
     """Render a Codex entry as a ``[mcp_servers.davinci-resolve]`` table.
 
-    ``env`` goes in an inline table by default -- the shape ``codex mcp add``
-    writes. When the config being edited already spells env out as an
-    ``[mcp_servers.davinci-resolve.env]`` sub-table, pass ``env_as_subtable`` so
-    the rewrite keeps that shape: TOML forbids defining ``env`` both ways, and a
-    file with both is rejected in full.
+    ``env`` goes in an inline table -- the shape ``codex mcp add`` writes.
     """
-    args = ", ".join(_toml_basic_string(arg) for arg in entry["args"])
-    lines = [
-        CODEX_TABLE_HEADER,
-        f"command = {_toml_basic_string(entry['command'])}",
-        f"args = [{args}]",
-    ]
+    lines = [CODEX_TABLE_HEADER, *_codex_launch_lines([entry["command"], *entry["args"]])]
     env = entry.get("env") or {}
-    if env and not env_as_subtable:
-        inner = ", ".join(f"{key} = {_toml_basic_string(value)}" for key, value in env.items())
-        lines.append("env = { " + inner + " }")
+    if env:
+        lines.append(_codex_inline_env({key: _toml_basic_string(value) for key, value in env.items()}))
     return "\n".join(lines) + "\n"
 
 
-def render_codex_env_table(env):
-    """Render the ``[mcp_servers.davinci-resolve.env]`` sub-table form."""
-    lines = [CODEX_TABLE_HEADER[:-1] + ".env]"]
-    lines += [f"{key} = {_toml_basic_string(value)}" for key, value in env.items()]
-    return "\n".join(lines) + "\n"
+def _codex_launch_lines(argv):
+    args = ", ".join(_toml_basic_string(arg) for arg in argv[1:])
+    return [f"command = {_toml_basic_string(argv[0])}", f"args = [{args}]"]
+
+
+def _codex_inline_env(rendered):
+    """``env = { ... }`` from values that are already TOML text."""
+    return "env = { " + ", ".join(f"{_toml_key(key)} = {value}" for key, value in rendered.items()) + " }"
 
 
 def build_codex_block(python_path, server_path, api_path, lib_path, system=SYSTEM, python_home=None):
@@ -798,58 +776,122 @@ class ConfigParseError(Exception):
     """
 
 
-_CODEX_MANAGED_KEY = re.compile(
-    r"""^\s*(?:command|"command"|'command'|args|"args"|'args'|env|"env"|'env')\s*="""
-)
+def _unquote_toml(text):
+    """The string a TOML name or string literal stands for; None if unreadable."""
+    if text.startswith("'"):
+        return text[1:-1]
+    if not text.startswith('"'):
+        return text
+    try:
+        return json.loads(text, strict=False)
+    except ValueError:
+        return None  # an escape TOML has and JSON does not
 
 
-def _toml_open_delimiters(line):
-    """Net count of unclosed ``[``/``{`` on a line, ignoring quoted text."""
-    depth = 0
-    quote = None
-    escape = False
-    for ch in line:
-        if quote:
-            if escape:
-                escape = False
-            elif ch == "\\" and quote == '"':
-                escape = True
-            elif ch == quote:
-                quote = None
-            continue
-        if ch in "\"'":
-            quote = ch
-        elif ch in "[{":
-            depth += 1
-        elif ch in "]}":
-            depth -= 1
-        elif ch == "#":
-            break
-    return depth
+def _toml_names(dotted):
+    return tuple(_unquote_toml(part) for part in re.findall(_TOML_KEY, dotted))
 
 
-def _drop_managed_codex_keys(direct_lines):
-    """Return the table's own lines minus the command/args/env we regenerate.
+def _toml_statement_starts(lines):
+    """For each line, whether a statement can begin there.
 
-    Anything else in the table is the user's -- Codex's per-server knobs
-    (``startup_timeout_sec``, ``tool_timeout_sec``), comments, blank lines -- and
-    an installer has no business dropping it during an update.
+    False inside a multi-line string or array, where text may look exactly like
+    a table header or an assignment without being one.
     """
-    kept = []
-    i = 0
-    while i < len(direct_lines):
-        line = direct_lines[i]
-        if not _CODEX_MANAGED_KEY.match(line):
-            kept.append(line)
-            i += 1
+    string = re.compile(_TOML_STRING)
+    starts = []
+    quote = None  # the delimiter of an open multi-line string
+    depth = 0
+    for line in lines:
+        fresh = quote is None and depth == 0
+        starts.append(fresh)
+        if fresh and _TOML_HEADER.match(line):
             continue
-        # Skip the assignment, including a value spread over several lines.
-        depth = _toml_open_delimiters(line)
-        i += 1
-        while i < len(direct_lines) and depth > 0:
-            depth += _toml_open_delimiters(direct_lines[i])
+        i = 0
+        while i < len(line):
+            if quote:
+                if quote == '"""' and line[i] == "\\":
+                    i += 2
+                elif line.startswith(quote, i):
+                    quote = None
+                    i += 3
+                else:
+                    i += 1
+                continue
+            if line.startswith(('"""', "'''"), i):
+                quote = line[i:i + 3]
+                i += 3
+                continue
+            found = string.match(line, i)
+            if found:
+                i = found.end()
+                continue
+            if line[i] == "#":
+                break
+            if line[i] in "[{":
+                depth += 1
+            elif line[i] in "]}":
+                depth = max(0, depth - 1)
             i += 1
-    return kept
+    return starts
+
+
+def _toml_statements(lines):
+    """Split into ``(table, names, lines)`` triples, in file order.
+
+    ``table`` is the table a statement belongs to and ``names`` the full path it
+    defines. A header has ``names == table``; comments and blank lines have
+    ``names`` None.
+    """
+    starts = _toml_statement_starts(lines)
+    statements = []
+    table = ()
+    i = 0
+    while i < len(lines):
+        end = i + 1
+        while end < len(lines) and not starts[end]:
+            end += 1
+        header = _TOML_HEADER.match(lines[i])
+        assignment = None if header else _TOML_ASSIGNMENT.match(lines[i])
+        names = None
+        if header:
+            table = names = _toml_names(header.group(1))
+        elif assignment:
+            names = table + _toml_names(assignment.group(1))
+        statements.append((table, names, lines[i:end]))
+        i = end
+    return statements
+
+
+def _toml_value(statement):
+    """The value text of an assignment, without comments outside its strings."""
+    text = _TOML_ASSIGNMENT.match("\n".join(statement)).group(2)
+    return re.sub(rf"({_TOML_STRING})|#[^\n]*", lambda m: m.group(1) or "", text).strip()
+
+
+def _toml_string_list(text):
+    """Decode an array of strings; None when it is anything else."""
+    if not re.fullmatch(rf"\[\s*(?:{_TOML_STRING}\s*(?:,\s*{_TOML_STRING}\s*)*,?)?\s*\]", text):
+        return None
+    values = [_unquote_toml(part) for part in re.findall(_TOML_STRING, text)]
+    return None if None in values else values
+
+
+def _toml_inline_table(text):
+    """``{key: value text}`` for a flat inline table; None when it is not one."""
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    pair = re.compile(rf"\s*({_TOML_KEY})\s*=\s*({_TOML_STRING}|[A-Za-z0-9_.+:-]+)\s*(?:,|$)")
+    body = text[1:-1].strip()
+    values = {}
+    at = 0
+    while at < len(body):
+        found = pair.match(body, at)
+        if not found:
+            return None
+        values[_unquote_toml(found.group(1))] = found.group(2)
+        at = found.end()
+    return None if None in values else values
 
 
 def merge_codex_toml(existing_text, entry):
@@ -858,97 +900,83 @@ def merge_codex_toml(existing_text, entry):
     This is a text-level merge on purpose: Python has no TOML writer in the
     standard library, and a parse-and-rewrite would silently strip the user's
     comments and formatting. An existing ``[mcp_servers.davinci-resolve]`` table
-    has its ``command``/``args``/``env`` replaced in place; otherwise the table is
-    appended.
+    has its launch command and our environment values replaced in place;
+    otherwise the table is appended.
 
-    Sub-tables of that entry survive untouched -- hand-written Codex configs put
-    per-tool approval modes in ``[mcp_servers.davinci-resolve.tools.<tool>]``, and
-    an installer that dropped them would quietly widen what the agent may do
-    without asking. An ``[mcp_servers.davinci-resolve.env]`` sub-table is
-    regenerated in place rather than replaced with an inline ``env``, since TOML
+    Everything else in the entry is the user's and stays: Codex's own
+    per-server knobs, extra environment variables and arguments, comments, and
+    sub-tables. Hand-written Codex configs put per-tool approval modes in
+    ``[mcp_servers.davinci-resolve.tools.<tool>]``, and an installer that dropped
+    them would quietly widen what the agent may do without asking. An
+    ``[mcp_servers.davinci-resolve.env]`` sub-table keeps its shape, since TOML
     rejects a file that spells the same key both ways.
 
-    Raises :class:`ConfigParseError` when the server is defined in an inline form
-    this splice cannot safely rewrite -- appending anyway would produce a
-    duplicate key and make Codex reject the entire file.
+    Raises :class:`ConfigParseError` when the entry is written in a form this
+    splice cannot safely rewrite.
     """
-    lines = existing_text.splitlines()
+    lines = existing_text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    statements = _toml_statements(lines)
+    env_table = (*_CODEX_SERVER, "env")
 
-    in_mcp_servers_table = False
-    for line in lines:
-        if _CODEX_DOTTED_KEY.match(line):
-            raise ConfigParseError(
-                "davinci-resolve is already defined as a dotted key (mcp_servers.davinci-resolve)"
-            )
-        if _MCP_SERVERS_INLINE.match(line):
+    launch = {"command": "", "args": []}
+    env = {}  # what is there now, as TOML value text
+    for table, names, text in statements:
+        if names is None or names == table:
+            continue
+        if names == _CODEX_SERVER[:1]:
             # TOML forbids extending an inline table, so no table header we
             # append could attach to this mcp_servers definition.
-            raise ConfigParseError(
-                "mcp_servers is defined as an inline table, which cannot be extended"
-            )
-        if _MCP_SERVERS_TABLE.match(line):
-            in_mcp_servers_table = True
+            raise ConfigParseError("mcp_servers is defined as an inline table, which cannot be extended")
+        if names[:2] != _CODEX_SERVER:
             continue
-        if _TOML_TABLE_LINE.match(line):
-            in_mcp_servers_table = False
+        if table[:2] != _CODEX_SERVER:
+            raise ConfigParseError("davinci-resolve is already defined as an inline or dotted key")
+        value = _toml_value(text)
+        if names == (*_CODEX_SERVER, "command"):
+            launch["command"] = (_unquote_toml(value) if re.fullmatch(_TOML_STRING, value) else None) or ""
+        elif names == (*_CODEX_SERVER, "args"):
+            launch["args"] = _toml_string_list(value)
+            if launch["args"] is None:
+                raise ConfigParseError("its args are not a plain list of strings")
+        elif names == env_table:
+            inline = _toml_inline_table(value)
+            if inline is None:
+                raise ConfigParseError("its env is not a flat table of values")
+            env.update(inline)
+        elif names[:3] == env_table and len(names) == 4:
+            env[names[3]] = value
+
+    headers = {names for table, names, _ in statements if names is not None and names == table}
+    argv = merge_launch([launch["command"], *launch["args"]], [entry["command"], *entry["args"]])
+    ours = entry.get("env") or {}
+    readable = {key: _unquote_toml(value) for key, value in env.items() if re.fullmatch(_TOML_STRING, value)}
+    merged_env = merge_server_env({key: value for key, value in readable.items() if value is not None}, ours)
+    rendered = {**env, **{key: _toml_basic_string(merged_env[key]) for key in ours}}
+
+    launch_lines = _codex_launch_lines(argv)
+    if rendered and env_table not in headers:
+        launch_lines.append(_codex_inline_env(rendered))
+    env_lines = [f"{_toml_key(key)} = {rendered[key]}" for key in ours]
+
+    out = []
+    for table, names, text in statements:
+        if names == table == _CODEX_SERVER:
+            out += text + launch_lines
+        elif names == table == env_table:
+            out += text + env_lines
+        elif table == _CODEX_SERVER and names and names[2] in ("command", "args", "env"):
+            continue  # written again above
+        elif table == env_table and names and names[3] in ours:
             continue
-        if in_mcp_servers_table and _CODEX_BARE_KEY.match(line):
-            raise ConfigParseError(
-                "davinci-resolve is already defined as an inline key under [mcp_servers]"
-            )
-
-    start = next((i for i, line in enumerate(lines) if _CODEX_TABLE_LINE.match(line)), None)
-
-    if start is None:
-        prefix = existing_text
-        if prefix and not prefix.endswith("\n"):
-            prefix += "\n"
-        if prefix.strip():
-            prefix += "\n"
-        return prefix + render_codex_table(entry)
-
-    # Our region runs to the next table that is NOT one of our sub-tables.
-    end = len(lines)
-    for i in range(start + 1, len(lines)):
-        if _TOML_TABLE_LINE.match(lines[i]) and not _CODEX_CHILD_TABLE.match(lines[i]):
-            end = i
-            break
-
-    region = lines[start + 1:end]
-    first_child = next(
-        (i for i, line in enumerate(region) if _CODEX_CHILD_TABLE.match(line)), None
-    )
-    direct = region if first_child is None else region[:first_child]
-    children = [] if first_child is None else region[first_child:]
-
-    env_child = next((i for i, line in enumerate(children) if _CODEX_ENV_TABLE.match(line)), None)
-
-    rebuilt = render_codex_table(entry, env_as_subtable=env_child is not None).rstrip("\n").split("\n")
-    # Everything in the table that is not command/args/env stays: Codex's own
-    # per-server knobs (startup_timeout_sec, tool_timeout_sec, ...) plus the
-    # user's comments and blank lines.
-    rebuilt += _drop_managed_codex_keys(direct)
-
-    if env_child is not None:
-        env_end = len(children)
-        for i in range(env_child + 1, len(children)):
-            if _CODEX_CHILD_TABLE.match(children[i]):
-                env_end = i
-                break
-        env_tail = []
-        for line in reversed(children[env_child + 1:env_end]):
-            if line.strip():
-                break
-            env_tail.append("")
-        children = (
-            children[:env_child]
-            + render_codex_env_table(entry.get("env") or {}).rstrip("\n").split("\n")
-            + env_tail
-            + children[env_end:]
-        )
-
-    merged = lines[:start] + rebuilt + children + lines[end:]
-    return "\n".join(merged) + "\n"
+        else:
+            out += text
+    if _CODEX_SERVER not in headers:
+        if out and out[-1].strip():
+            out.append("")
+        out += [CODEX_TABLE_HEADER, *launch_lines]
+    return "\n".join(out) + "\n"
 
 
 def write_codex_config(config_path, entry, dry_run=False):
@@ -962,7 +990,7 @@ def write_codex_config(config_path, entry, dry_run=False):
     except (OSError, UnicodeDecodeError) as exc:
         return False, (
             f"{config_path} could not be read ({exc}). Refusing to overwrite it — "
-            f"add the entry manually (run with --manual)."
+            f"add the entry manually (run with --clients manual)."
         )
 
     # If this interpreter can parse TOML, refuse to touch a file that is already
@@ -976,7 +1004,7 @@ def write_codex_config(config_path, entry, dry_run=False):
             return False, (
                 f"{config_path} exists but is not valid TOML ({exc}). Refusing to "
                 f"overwrite to avoid data loss. Add the "
-                f'"{CODEX_TABLE_HEADER}" entry manually (run with --manual).'
+                f'"{CODEX_TABLE_HEADER}" entry manually (run with --clients manual).'
             )
 
     try:
@@ -984,7 +1012,7 @@ def write_codex_config(config_path, entry, dry_run=False):
     except ConfigParseError as exc:
         return False, (
             f"{config_path}: {exc}. Refusing to edit it — update that entry "
-            f"manually (run with --manual)."
+            f"manually (run with --clients manual)."
         )
 
     if parse_toml:
@@ -993,16 +1021,14 @@ def write_codex_config(config_path, entry, dry_run=False):
         except Exception as exc:  # pragma: no cover - guard against a bad splice
             return False, (
                 f"Merged Codex config would not parse ({exc}); left {config_path} "
-                f"untouched. Add the entry manually (run with --manual)."
+                f"untouched. Add the entry manually (run with --clients manual)."
             )
 
     if dry_run:
-        return True, f"Would write to {config_path}:\n{render_codex_table(entry)}"
+        kept = "Other settings already in this entry are kept.\n" if CODEX_TABLE_HEADER in existing_text else ""
+        return True, f"Would write to {config_path}:\n{render_codex_table(entry)}{kept}"
 
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    if config_path.exists():
-        shutil.copy2(config_path, config_path.with_suffix(config_path.suffix + ".backup"))
-    config_path.write_text(merged, encoding="utf-8")
+    _write_config_text(config_path, merged)
     return True, str(config_path)
 
 
@@ -1136,19 +1162,153 @@ def read_json(path):
         raise ConfigParseError(str(exc)) from exc
 
 
-def write_json(path, data):
-    """Write JSON to file, creating parent directories."""
+def _write_text_atomically(path, text):
+    """Replace `path` in one step, so a failure leaves the old file whole.
+
+    Written beside the target under a name nobody can have planted, then
+    renamed over it. Permissions of an existing file are kept.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    staged = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(staged, "x", encoding="utf-8") as handle:
+            handle.write(text)
+        if path.exists():
+            shutil.copymode(path, staged)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
-    # Backup existing file
+
+def _write_config_text(path, text):
+    """Write a client's config, keeping the previous one as ``<name>.backup``.
+
+    The backup is renamed into place rather than copied onto its name: a link
+    left there (a cloned project can carry one beside its .mcp.json) would
+    otherwise have its target overwritten. The config itself may be a link,
+    since people link dotfiles into place, so it is updated where it points.
+    """
+    path = Path(path)
     if path.exists():
+        if path.read_text(encoding="utf-8") == text:
+            return  # nothing to do, and the last real backup is worth keeping
         backup = path.with_suffix(path.suffix + ".backup")
-        shutil.copy2(path, backup)
+        staged = backup.with_name(f"{backup.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            shutil.copy2(path, staged)
+            os.replace(staged, backup)
+        finally:
+            staged.unlink(missing_ok=True)
+    _write_text_atomically(os.path.realpath(path), text)
 
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
+
+def write_json(path, data):
+    """Write JSON to file, creating parent directories."""
+    _write_config_text(path, json.dumps(data, indent=2) + "\n")
+
+
+# ─── Merging into an entry that is already there ─────────────────────────────
+
+_PYTHON_COMMAND = re.compile(r"python[\d.]*(?:\.exe)?", re.IGNORECASE)
+_SERVER_SCRIPTS = {"server.py", "main.py", "resolve_mcp_server.py"}
+
+
+def _last_part(path):
+    return re.split(r"[\\/]", str(path))[-1]
+
+
+def merge_launch(existing, new):
+    """The installer's ``[python, server script]`` plus the arguments the user added.
+
+    Arguments after the server script are the user's (``--full``), and so are
+    interpreter options in front of it when the command was a Python. A command
+    that does not run the script itself (``npx ...``) is replaced whole: its
+    arguments belong to the other program.
+    """
+    python, server = (str(part) for part in new)
+    scripts = _SERVER_SCRIPTS | {_last_part(server)}
+    at = next((i for i, arg in enumerate(existing) if i and _last_part(arg) in scripts), None)
+    if at is None:
+        return [python, server]
+    options = existing[1:at] if _PYTHON_COMMAND.fullmatch(_last_part(existing[0])) else []
+    return [python, *map(str, options), server, *map(str, existing[at + 1:])]
+
+
+def merge_server_env(existing, new):
+    """`existing` with the installer's own variables refreshed from `new`."""
+    merged = {**existing, **new}
+    if new.get("PYTHONPATH") and existing.get("PYTHONPATH"):
+        # A search path can carry the user's entries as well as ours. Only the
+        # one an earlier setup wrote is dropped.
+        previous = str(Path(existing.get("RESOLVE_SCRIPT_API") or "") / "Modules")
+        theirs = [part for part in str(existing["PYTHONPATH"]).split(os.pathsep)
+                  if part and part not in (previous, new["PYTHONPATH"])]
+        merged["PYTHONPATH"] = os.pathsep.join([new["PYTHONPATH"], *theirs])
+    return merged
+
+
+def merge_server_entry(existing, new):
+    """Refresh the installer's values in a client's server entry, keeping the rest.
+
+    Handles the three shapes the clients use: ``command`` + ``args``, Zed's
+    ``command: {path, args}`` and OpenCode's single ``command`` array.
+    """
+    if not isinstance(existing, dict):
+        raise ConfigParseError("the existing davinci-resolve entry is not an object")
+    merged = dict(existing)
+    command = existing.get("command")
+    if command is None:
+        # It described a server reached over the network, which a client would
+        # otherwise see alongside the command.
+        for key in ("url", "serverUrl", "httpUrl", "headers", "type", "transport"):
+            merged.pop(key, None)
+    nested = command if isinstance(command, dict) else {}
+    parts = [nested.get("args"), existing.get("args")]
+    if any(part is not None and not isinstance(part, list) for part in parts):
+        raise ConfigParseError("its args are not a list")
+    argv = list(command) if isinstance(command, list) else [nested.get("path") or "" if nested else command or ""]
+    for part in parts:
+        argv += part or []
+
+    shape = new["command"]
+    if isinstance(shape, dict):
+        launch = merge_launch(argv, [shape["path"], *shape["args"]])
+        merged["command"] = {**nested, "path": launch[0], "args": launch[1:]}
+        merged.pop("args", None)
+    elif isinstance(shape, list):
+        merged["command"] = merge_launch(argv, shape)
+        merged.pop("args", None)
+    else:
+        launch = merge_launch(argv, [shape, *new["args"]])
+        merged["command"], merged["args"] = launch[0], launch[1:]
+
+    for key, value in new.items():
+        if key in ("command", "args"):
+            continue
+        if key in ("env", "environment"):
+            current = existing.get(key) or {}
+            if not isinstance(current, dict):
+                raise ConfigParseError(f"its {key} is not an object")
+            merged[key] = merge_server_env(current, value)
+        elif key in ("settings", "enabled"):
+            merged.setdefault(key, value)  # the user's to change
+        else:
+            merged[key] = value
+    return merged
+
+
+def _kept_settings(existing, new):
+    """Names, never values, of what a merge keeps: this is printed."""
+    names = [key for key in existing if key not in new]
+    for key in ("env", "environment"):
+        if isinstance(existing.get(key), dict):
+            names += [name for name in existing[key] if name not in new.get(key, {})]
+    return names
+
+
+def _leads_outside_project(config_path):
+    return not Path(config_path).resolve().is_relative_to(Path.cwd().resolve())
 
 
 def write_client_config(client, python_path, server_path, api_path, lib_path, dry_run=False):
@@ -1159,37 +1319,58 @@ def write_client_config(client, python_path, server_path, api_path, lib_path, dr
 
     config_key = client["config_key"]
 
-    # Codex keeps its config in TOML, so it takes a text splice rather than a
-    # JSON merge (issue #39).
-    if client.get("format") == "toml":
-        entry = build_codex_entry(python_path, server_path, api_path, lib_path)
-        return write_codex_config(config_path, entry, dry_run=dry_run)
+    # These live in whatever project setup was started from, which may be
+    # someone else's. A link there must not decide which file gets written.
+    if client.get("project_scoped") and _leads_outside_project(config_path):
+        return False, (
+            f"{config_path} is a link to a place outside this project. Refusing to write "
+            f"through it. Replace the link with a file, or add the entry manually."
+        )
 
-    # Build the server entry (some clients use a non-standard schema)
-    server_entry = build_entry_for_client(client, python_path, server_path, api_path, lib_path)
+    try:
+        # Codex keeps its config in TOML, so it takes a text splice rather than
+        # a JSON merge (issue #39).
+        if client.get("format") == "toml":
+            entry = build_codex_entry(python_path, server_path, api_path, lib_path)
+            return write_codex_config(config_path, entry, dry_run=dry_run)
+        # Build the server entry (some clients use a non-standard schema)
+        server_entry = build_entry_for_client(client, python_path, server_path, api_path, lib_path)
+        return _write_json_client_config(config_path, config_key, server_entry, dry_run)
+    except (OSError, UnicodeDecodeError) as exc:
+        return False, f"{config_path} could not be updated ({exc})"
 
-    if dry_run:
-        preview = {config_key: {"davinci-resolve": server_entry}}
-        return True, f"Would write to {config_path}:\n{json.dumps(preview, indent=2)}"
 
+def _write_json_client_config(config_path, config_key, server_entry, dry_run):
     # Read existing config and merge. If the file exists but cannot be parsed,
     # refuse to overwrite it -- silently replacing it would wipe the user's
     # settings (issue #71, especially Zed's commented settings.json).
     try:
         existing = read_json(config_path)
+        if not isinstance(existing, dict):
+            raise ConfigParseError("it is not a JSON object")
+        servers = existing.get(config_key)
+        if servers is None:
+            servers = {}
+        if not isinstance(servers, dict):
+            raise ConfigParseError(f'"{config_key}" is not an object')
+        current = servers.get("davinci-resolve")
+        merged = server_entry if current is None else merge_server_entry(current, server_entry)
     except ConfigParseError as exc:
         return False, (
             f"{config_path} exists but could not be parsed ({exc}). "
             f"Refusing to overwrite to avoid data loss. Add the "
             f'"{config_key}" entry manually using the manual config output '
-            f"(run with --manual)."
+            f"(run with --clients manual)."
         )
 
-    if config_key not in existing:
-        existing[config_key] = {}
+    if dry_run:
+        preview = {config_key: {"davinci-resolve": server_entry}}
+        kept = _kept_settings(current, server_entry) if current else []
+        note = f"\nKept from the existing entry: {', '.join(kept)}" if kept else ""
+        return True, f"Would write to {config_path}:\n{json.dumps(preview, indent=2)}{note}"
 
-    existing[config_key]["davinci-resolve"] = server_entry
-
+    servers["davinci-resolve"] = merged
+    existing[config_key] = servers
     write_json(config_path, existing)
     return True, str(config_path)
 
@@ -1258,6 +1439,14 @@ def advanced_is_bootable(project_dir):
     return True
 
 
+def _optional_node_deps(advanced):
+    try:
+        with open(advanced / "package.json", "r", encoding="utf-8") as fh:
+            return list(json.load(fh).get("optionalDependencies", {}))
+    except Exception:
+        return []
+
+
 def provision_advanced_node_deps(project_dir, dry_run=False):
     """Install resolve-advanced runtime deps when the tree is present and they are not.
 
@@ -1272,19 +1461,26 @@ def provision_advanced_node_deps(project_dir, dry_run=False):
         return "advanced server tree is not present"
     if advanced_is_bootable(project_dir):
         return "already installed"
-    command = "npm install --omit=dev --omit=optional"
+    omit = ["--omit=dev", "--omit=optional"]
+    if any((advanced / "node_modules" / name).is_dir() for name in _optional_node_deps(advanced)):
+        omit.pop()  # npm would remove the optional packages the user added
+    command = " ".join(["npm install", *omit])
     if dry_run:
         return f"would run {command}"
     npm = "npm.cmd" if platform.system() == "Windows" else "npm"
     try:
         result = subprocess.run(
-            [npm, "install", "--omit=dev", "--omit=optional", "--no-audit", "--no-fund"],
+            [npm, "install", *omit, "--no-audit", "--no-fund"],
             cwd=str(advanced),
             capture_output=True,
             text=True,
+            # The control panel calls this while a request waits on it.
+            timeout=600,
         )
     except FileNotFoundError:
         return f"npm was not found; from {advanced} run: {command}"
+    except subprocess.TimeoutExpired:
+        return f"npm install did not finish in 10 minutes. From {advanced} run: {command}"
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip().splitlines()
         tail = detail[-1] if detail else f"exit {result.returncode}"
@@ -1371,11 +1567,13 @@ def resolve_node_command():
         ver = _node_version(on_path)
         if ver and ver >= NODE_MIN:
             return str(Path(on_path).resolve())
-    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    # nvm-windows keeps its versions directly in %NVM_HOME%.
+    nvm_home = os.environ.get("NVM_HOME") if is_windows() else None
+    nvm_dir = Path(nvm_home) if nvm_home else Path.home() / ".nvm" / "versions" / "node"
     if nvm_dir.is_dir():
         candidates = []
         for d in nvm_dir.iterdir():
-            node_bin = d / "bin" / "node"
+            node_bin = d / "node.exe" if nvm_home else d / "bin" / "node"
             if node_bin.exists():
                 ver = _node_version(str(node_bin))
                 if ver and ver >= NODE_MIN:
@@ -1435,7 +1633,7 @@ def create_venv(venv_path):
     print(f"\n  Creating virtual environment at {dim(str(venv_path))}...")
     subprocess.run(
         [sys.executable, "-m", "venv", str(venv_path)],
-        check=True
+        check=True, cwd=str(Path(venv_path).parent)
     )
 
 
@@ -1451,6 +1649,52 @@ def get_venv_pip(venv_path):
     if is_windows():
         return venv_path / "Scripts" / "pip.exe"
     return venv_path / "bin" / "pip"
+
+
+def supported_mcp_sdk(python_path):
+    """Whether that interpreter has an MCP SDK src/server.py can run on.
+
+    "import mcp" alone is no answer: it also succeeds on a 1.x too old for the
+    server and on 2.x, which dropped the module the server is built on. The
+    range is the one `install_dependencies` installs.
+    """
+    probe = "import importlib.metadata as m, mcp.server.fastmcp; print(m.version('mcp'))"
+    try:
+        # -I: not from the folder setup was started in, which may hold an mcp/ of its own.
+        result = subprocess.run([str(python_path), "-I", "-c", probe], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    found = re.match(r"(\d+)\.(\d+)", (result.stdout or "").strip())
+    return result.returncode == 0 and bool(found) and (1, 30) <= tuple(map(int, found.groups())) < (2, 0)
+
+
+def set_aside_unusable_venv(venv_path, python_path, dry_run=False):
+    """Move a venv whose Python cannot be used out of the way. True when it was.
+
+    Happens after the Python it was built on is upgraded or removed. Setup is
+    what every message tells the user to run then, so it has to get past it.
+    Moved, not deleted: it may hold packages the user added.
+    """
+    try:
+        usable = is_supported_python_version(_version_for_python(python_path))
+    except subprocess.TimeoutExpired:
+        return False  # a slow machine, not a broken venv
+    except (OSError, RuntimeError, ValueError):
+        usable = False
+    if usable:
+        return False
+    if venv_path.is_symlink():
+        print(f"  Venv:      {red('Not usable')}, and {venv_path} is a link. "
+              f"Repair what it points to, or remove the link and re-run setup.")
+        return False
+    kept = venv_path.with_name(f"venv.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    if dry_run:
+        print(f"  Venv:      {yellow('Not usable')} (would be moved to {kept.name} and rebuilt)")
+        return True
+    require_current_python("Virtual environment")
+    venv_path.rename(kept)
+    print(f"  Venv:      {yellow('Not usable')}; moved to {dim(str(kept))}")
+    return True
 
 
 def install_dependencies(venv_path, project_dir):
@@ -1640,9 +1884,9 @@ def print_step(num, total, text):
     print(f"  {'─' * 50}")
 
 
-def print_update_status(project_dir, *, force=False):
+def print_update_status(project_dir, *, force=False, dry_run=False):
     """Best-effort installer update notice."""
-    result = check_for_updates(VERSION, project_dir, timeout=2.0, force=force)
+    result = check_for_updates(VERSION, project_dir, timeout=2.0, force=force, persist=not dry_run)
     status = result.get("status")
     if status == "update_available":
         version_note = dim(
@@ -1679,6 +1923,11 @@ def _run_git(project_dir, args, timeout=45):
         return exc
 
 
+def _git_ok(result):
+    """Whether a `_run_git` result is a command that ran and succeeded."""
+    return getattr(result, "returncode", None) == 0
+
+
 def _git_failure_message(result, fallback):
     if result is None:
         return "git is not available on PATH"
@@ -1711,16 +1960,10 @@ def _record_update_history(project_dir, entry):
     if len(history["entries"]) > 200:
         history["entries"] = history["entries"][-200:]
     history["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    tmp_path = path + ".tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            _json.dump(history, fh, indent=2)
-        os.replace(tmp_path, path)
+        _write_text_atomically(path, _json.dumps(history, indent=2))
     except OSError:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+        pass
 
 
 def _read_current_version(project_dir):
@@ -1742,7 +1985,7 @@ def _record_attempt(project_dir, *, kind, success, reason=None, message=None,
     """Append a structured row to update_history.json. `extra` is merged in flat."""
     entry = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "kind": kind,  # "update" | "rollback" | "dry_run"
+        "kind": kind,  # "update" | "rollback"
         "success": bool(success),
         "reason": reason,
         "message": message,
@@ -1761,149 +2004,223 @@ def apply_safe_self_update(project_dir, dry_run=False, *, initiator="cli",
                            strategy="refuse_on_dirty"):
     """Apply a guarded git fast-forward update.
 
+    Moves to the release the update check advertises when its tag is on this
+    branch, and otherwise to the branch's upstream.
+
     `strategy` controls behavior when the working tree is dirty:
     - `"refuse_on_dirty"` (default) — return reason="local_changes" without
       touching anything.
-    - `"stash_if_needed"` — `git stash push`, apply the update, `git stash pop`.
-      If pop conflicts, leave the stash in place and return reason="stash_pop_conflict"
-      with the stash ref so the user can resolve.
+    - `"stash_if_needed"` — stash the changes, apply the update, and put them
+      back, whether or not the update went through. If they no longer apply,
+      leave them in the stash and return stash_pop_conflict=True with the stash
+      name so the user can resolve.
 
     Every attempt — success or failure — is recorded in
     `<project_dir>/logs/update_history.json` so the dashboard can show what
-    happened and rollback can find the prior SHA.
+    happened and rollback can find the prior SHA. A dry run changes nothing and
+    is not recorded.
     """
+    def record(result, **fields):
+        if not dry_run:
+            _record_attempt(project_dir, kind="update", success=result["success"],
+                            reason=result.get("reason"), message=result.get("message"),
+                            from_version=result.get("from_version"), to_version=result.get("to_version"),
+                            from_sha=result.get("from_sha"), to_sha=result.get("to_sha"),
+                            initiator=initiator, extra=fields)
+        return result
+
+    def failure(reason, message):
+        return {"success": False, "reason": reason, "message": message}
+
     inside = _run_git(project_dir, ["rev-parse", "--is-inside-work-tree"])
-    if inside is None or isinstance(inside, subprocess.TimeoutExpired) or inside.returncode != 0:
-        msg = _git_failure_message(inside, "not a git checkout")
-        _record_attempt(project_dir, kind="update", success=False, reason="not_git", message=msg, initiator=initiator)
-        return {"success": False, "reason": "not_git", "message": msg}
+    if not _git_ok(inside):
+        return record(failure("not_git", _git_failure_message(inside, "not a git checkout")))
 
     status = _run_git(project_dir, ["status", "--porcelain"])
-    if status is None or isinstance(status, subprocess.TimeoutExpired) or status.returncode != 0:
-        msg = _git_failure_message(status, "could not inspect git status")
-        _record_attempt(project_dir, kind="update", success=False, reason="status_failed", message=msg, initiator=initiator)
-        return {"success": False, "reason": "status_failed", "message": msg}
+    if not _git_ok(status):
+        return record(failure("status_failed", _git_failure_message(status, "could not inspect git status")))
 
-    stash_ref = None
-    if status.stdout.strip():
-        if strategy != "stash_if_needed":
-            msg = "local changes are present; continuing with the current build"
-            _record_attempt(project_dir, kind="update", success=False, reason="local_changes", message=msg, initiator=initiator)
-            return {"success": False, "reason": "local_changes", "message": msg}
-        # Auto-stash path: push the working tree onto the stash, remember the
-        # ref so we can pop (or surface) it after the update.
-        stash_msg = f"mcp-update-autostash-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
-        stash = _run_git(project_dir, ["stash", "push", "-u", "-m", stash_msg], timeout=30)
-        if stash is None or stash.returncode != 0 or "No local changes to save" in (stash.stdout or ""):
-            # If we got here `status` was dirty, so a stash failure means trouble.
-            msg = _git_failure_message(stash, "git stash push failed")
-            _record_attempt(project_dir, kind="update", success=False, reason="stash_failed", message=msg, initiator=initiator)
-            return {"success": False, "reason": "stash_failed", "message": msg}
-        stash_ref = stash_msg
+    dirty = bool(status.stdout.strip())
+    if dirty and strategy != "stash_if_needed":
+        return record(failure("local_changes", "local changes are present; continuing with the current build"))
 
+    if dry_run or not dirty:
+        result = _fast_forward(project_dir, dry_run=dry_run)
+        return record(result, integrity=result.get("integrity"))
+
+    stash_ref = f"mcp-update-autostash-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:6]}"
+    stash = _run_git(project_dir, ["stash", "push", "-u", "-m", stash_ref], timeout=30)
+    if not _git_ok(stash) or not _find_stash(project_dir, stash_ref):
+        # It may have been interrupted after saving and before reporting.
+        restored = _restore_stash(project_dir, stash_ref)
+        result = failure("stash_failed", _git_failure_message(stash, "git stash push failed"))
+        return record(result if restored else {**result, **_stash_left_behind(stash_ref)})
+
+    result = None
+    try:
+        result = _fast_forward(project_dir)
+    finally:
+        restored = _restore_stash(project_dir, stash_ref)
+    result.update(stash_ref=stash_ref, stash_pop_conflict=not restored)
+    if not restored:
+        left = _stash_left_behind(stash_ref)
+        result["remediation"] = left["remediation"]
+        if result["success"]:
+            # The update applied; only the changes did not go back on. Don't
+            # fail the overall update, but surface the conflict prominently.
+            result["reason"] = left["reason"]
+    return record(result, stash_ref=stash_ref, stash_pop_conflict=not restored,
+                  integrity=result.get("integrity"))
+
+
+def _stash_left_behind(stash_ref):
+    return {
+        "reason": "stash_pop_conflict",
+        "remediation": (
+            f"Your changes are safe in the git stash named {stash_ref}, but did not go back onto this "
+            "build. Find it with `git stash list`, then `git stash pop stash@{N}`; "
+            "use `git stash drop stash@{N}` if you want to discard them."
+        ),
+    }
+
+
+def _find_stash(project_dir, stash_ref):
+    """The name of the stash with that message: "" if there is none, None if git cannot say."""
+    listing = _run_git(project_dir, ["stash", "list", "--format=%gs"])
+    if not _git_ok(listing):
+        return None
+    return next((f"stash@{{{i}}}" for i, subject in enumerate(listing.stdout.splitlines())
+                 if subject.endswith(stash_ref)), "")
+
+
+def _restore_stash(project_dir, stash_ref):
+    """Put back the changes this run stashed. False when they are still stashed.
+
+    Found by name: another stash may have been pushed in the meantime, and a
+    plain `git stash pop` would apply that one.
+    """
+    stash = _find_stash(project_dir, stash_ref)
+    if stash == "":
+        return True
+    return stash is not None and _git_ok(_run_git(project_dir, ["stash", "pop", stash], timeout=60))
+
+
+def _advertised_release(project_dir, from_version):
+    """``(tag ref, sha)`` of the release the update check offers, if it is here.
+
+    (None, None) when the check has no answer, the tag was not fetched, or it is
+    not on the branch this checkout follows.
+    """
+    from src.utils.update_check import check_for_updates as _cfu
+
+    tag = str(_cfu(from_version or "0.0.0", project_dir, force=False).get("latest_tag") or "")
+    if not re.fullmatch(r"v?\d[0-9A-Za-z.+-]*", tag):
+        return None, None
+    ref = f"refs/tags/{tag}"
+    commit = _run_git(project_dir, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+    if not _git_ok(commit):
+        return None, None
+    if not _git_ok(_run_git(project_dir, ["merge-base", "--is-ancestor", ref, "@{u}"])):
+        return None, None
+    return ref, commit.stdout.strip()
+
+
+def _fast_forward(project_dir, dry_run=False):
+    """Fetch and fast-forward a clean checkout. Returns the update's result."""
     upstream = _run_git(project_dir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-    if upstream is None or isinstance(upstream, subprocess.TimeoutExpired) or upstream.returncode != 0:
-        msg = _git_failure_message(upstream, "current branch has no configured upstream")
-        _record_attempt(project_dir, kind="update", success=False, reason="no_upstream", message=msg, initiator=initiator)
-        return {"success": False, "reason": "no_upstream", "message": msg}
+    if not _git_ok(upstream):
+        return {"success": False, "reason": "no_upstream",
+                "message": _git_failure_message(upstream, "current branch has no configured upstream")}
 
     # Capture pre-update SHA + version so rollback knows where to revert to.
-    head_before = _run_git(project_dir, ["rev-parse", "HEAD"])
-    from_sha = head_before.stdout.strip() if head_before and head_before.returncode == 0 else None
+    from_sha = _head_sha(project_dir)
     from_version = _read_current_version(project_dir)
+    start = {"from_version": from_version, "from_sha": from_sha}
 
     if dry_run:
-        msg = f"would fast-forward from {upstream.stdout.strip()}"
-        _record_attempt(project_dir, kind="dry_run", success=True, message=msg,
-                        from_version=from_version, from_sha=from_sha, initiator=initiator)
-        return {"success": True, "changed": False, "dry_run": True, "message": msg}
+        return {"success": True, "changed": False, "dry_run": True,
+                "message": f"would fast-forward from {upstream.stdout.strip()}"}
 
     fetch = _run_git(project_dir, ["fetch", "--tags", "--prune"], timeout=90)
-    if fetch is None or isinstance(fetch, subprocess.TimeoutExpired) or fetch.returncode != 0:
-        msg = _git_failure_message(fetch, "git fetch failed")
-        _record_attempt(project_dir, kind="update", success=False, reason="fetch_failed", message=msg,
-                        from_version=from_version, from_sha=from_sha, initiator=initiator)
-        return {"success": False, "reason": "fetch_failed", "message": msg}
+    if not _git_ok(fetch):
+        return {"success": False, "reason": "fetch_failed", **start,
+                "message": _git_failure_message(fetch, "git fetch failed")}
 
-    pull = _run_git(project_dir, ["pull", "--ff-only"], timeout=120)
-    if pull is None or isinstance(pull, subprocess.TimeoutExpired) or pull.returncode != 0:
-        msg = _git_failure_message(pull, "git pull --ff-only failed")
-        _record_attempt(project_dir, kind="update", success=False, reason="pull_failed", message=msg,
-                        from_version=from_version, from_sha=from_sha, initiator=initiator)
-        return {"success": False, "reason": "pull_failed", "message": msg}
-
-    head_after = _run_git(project_dir, ["rev-parse", "HEAD"])
-    to_sha = head_after.stdout.strip() if head_after and head_after.returncode == 0 else None
-    to_version = _read_current_version(project_dir)
-
-    output = "\n".join(part.strip() for part in (pull.stdout, pull.stderr) if part and part.strip())
-    changed = "Already up to date." not in output
-
-    # Integrity verification: confirm our local HEAD matches what GitHub said
-    # was the target SHA. Mismatch could mean: (a) user pushed to a fork mid-
-    # update, (b) the release we resolved was different from the branch tip
-    # (force-pushed), (c) corruption. We don't roll back automatically — the
-    # user may have intentional reasons — but we log it loudly.
-    integrity = {"verified": None, "expected_sha": None, "actual_sha": to_sha}
+    # What gets installed is the release that was offered, not whatever has
+    # been pushed to the branch since it was made.
+    integrity = {"verified": None, "expected_sha": None, "actual_sha": None}
+    target, expected = None, None
     try:
-        from src.utils.update_check import check_for_updates as _cfu  # type: ignore
-        info = _cfu(from_version or "0.0.0", project_dir, force=False)
-        expected = info.get("release_target_sha")
-        if expected:
-            integrity["expected_sha"] = expected
-            # Compare prefixes (release SHA may be a tag name or short SHA).
-            ok = bool(to_sha) and (
-                expected == to_sha
-                or (len(expected) >= 7 and to_sha.startswith(expected[:7]))
-                or (len(to_sha) >= 7 and expected.startswith(to_sha[:7]))
-            )
-            integrity["verified"] = ok
+        target, expected = _advertised_release(project_dir, from_version)
     except Exception as exc:
         integrity["error"] = f"{type(exc).__name__}: {exc}"
 
-    # If we stashed changes earlier, try to reapply them now.
-    stash_pop_conflict = False
-    if stash_ref:
-        pop = _run_git(project_dir, ["stash", "pop"], timeout=60)
-        if pop is None or pop.returncode != 0:
-            stash_pop_conflict = True
+    pull = _run_git(project_dir, ["merge", "--ff-only", target or "@{u}"], timeout=120)
+    if not _git_ok(pull):
+        return {"success": False, "reason": "pull_failed", **start,
+                "message": _git_failure_message(pull, "git merge --ff-only failed")}
 
-    result = {
-        "success": True, "changed": changed,
+    to_sha = _head_sha(project_dir)
+    integrity["actual_sha"] = to_sha
+    if expected:
+        # A checkout already past the release keeps its place: the release is
+        # in it, which is what there is to confirm.
+        integrity["expected_sha"] = expected
+        integrity["verified"] = to_sha == expected or _git_ok(
+            _run_git(project_dir, ["merge-base", "--is-ancestor", expected, "HEAD"]))
+
+    output = "\n".join(part.strip() for part in (pull.stdout, pull.stderr) if part and part.strip())
+    return {
+        "success": True, "changed": to_sha != from_sha,
         "message": output or "update complete",
-        "from_version": from_version, "to_version": to_version,
-        "from_sha": from_sha, "to_sha": to_sha,
-        "stash_ref": stash_ref,
-        "stash_pop_conflict": stash_pop_conflict,
+        **start, "to_version": _read_current_version(project_dir), "to_sha": to_sha,
+        "stash_ref": None, "stash_pop_conflict": False,
         "integrity": integrity,
     }
-    if stash_pop_conflict:
-        # Update applied successfully but the stash pop hit a conflict; the
-        # user's changes are still in the stash. Don't fail the overall update,
-        # but surface the conflict prominently.
-        result["reason"] = "stash_pop_conflict"
-        result["remediation"] = (
-            f"Update applied, but your stashed changes ({stash_ref}) conflict with the new build. "
-            "Resolve via `git stash list` + `git stash pop` after restarting; "
-            "use `git stash drop` if you want to discard them."
-        )
 
-    _record_attempt(project_dir, kind="update", success=True,
-                    message=output or "update complete",
-                    from_version=from_version, to_version=to_version,
-                    from_sha=from_sha, to_sha=to_sha, initiator=initiator,
-                    extra={"stash_ref": stash_ref,
-                           "stash_pop_conflict": stash_pop_conflict,
-                           "integrity": integrity})
 
-    return result
+def _head_sha(project_dir):
+    head = _run_git(project_dir, ["rev-parse", "HEAD"])
+    return head.stdout.strip() if _git_ok(head) else None
+
+
+def _is_commit_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value) is not None
+
+
+def _rollback_target(entries, head):
+    """The build that was running before the one at `head`, from the history.
+
+    Only updates that moved the checkout count: a run that found nothing new
+    started and ended on the same build. Builds somebody already rolled back
+    from are passed over, since that is how they were found not to work.
+    """
+    done = [e for e in reversed(entries) if isinstance(e, dict) and e.get("success")]
+    moves = [(e["from_sha"], e.get("to_sha")) for e in done if e.get("kind") == "update"
+             and _is_commit_id(e.get("from_sha")) and e["from_sha"] != e.get("to_sha")]
+    abandoned = {e.get("from_sha") for e in done if e.get("kind") == "rollback"} - {None}
+    seen = {head}
+
+    def build_before(sha):
+        return next((before for before, after in moves if after == sha and before not in seen), None)
+
+    if any(after == head for _, after in moves):
+        target = build_before(head)
+    else:
+        # A head the history does not know (a manual pull): go back to where
+        # the newest recorded update started.
+        target = next((before for before, _ in moves if before != head), None)
+    while target in abandoned:
+        seen.add(target)
+        target = build_before(target)
+    return target
 
 
 def rollback_to_previous_build(project_dir, *, initiator="cli"):
-    """git reset --hard to the from_sha of the most recent successful update.
+    """git reset --hard to the build that was running before the current one.
 
-    Refuses if local changes exist (same guard as apply_safe_self_update) so we
-    never silently lose user work. Records a rollback row in update_history.
+    Refuses if local changes or local commits exist, so we never silently lose
+    user work. Records a rollback row in update_history.
     """
     import json as _json
     history_path = os.path.join(project_dir, "logs", "update_history.json")
@@ -1912,30 +2229,34 @@ def rollback_to_previous_build(project_dir, *, initiator="cli"):
     try:
         with open(history_path, "r", encoding="utf-8") as fh:
             history = _json.load(fh)
-    except (OSError, _json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         return {"success": False, "reason": "history_read_failed", "message": str(exc)}
+    entries = history.get("entries") if isinstance(history, dict) else None
+    entries = entries if isinstance(entries, list) else []
 
-    # Newest first; find the latest successful "update" entry with a from_sha.
-    candidates = [e for e in reversed(history.get("entries") or [])
-                  if e.get("kind") == "update" and e.get("success") and e.get("from_sha")]
-    if not candidates:
-        return {"success": False, "reason": "no_target", "message": "no prior successful update to roll back to"}
-    target = candidates[0]
-    from_sha = target["from_sha"]
+    pre_rollback_sha = _head_sha(project_dir)
+    from_sha = _rollback_target(entries, pre_rollback_sha)
+    # The ancestor check also covers a commit this repository does not have.
+    if from_sha is None or not _git_ok(
+            _run_git(project_dir, ["merge-base", "--is-ancestor", from_sha, "HEAD"])):
+        return {"success": False, "reason": "no_target",
+                "message": "no earlier build to roll back to is recorded for this checkout"}
 
     status = _run_git(project_dir, ["status", "--porcelain"])
-    if status is None or status.returncode != 0:
+    if not _git_ok(status):
         return {"success": False, "reason": "status_failed", "message": "could not inspect git status"}
     if status.stdout.strip():
         return {"success": False, "reason": "local_changes",
                 "message": "local changes are present; commit or stash before rolling back"}
+    if not _git_ok(_run_git(project_dir, ["merge-base", "--is-ancestor", "HEAD", "@{u}"])):
+        return {"success": False, "reason": "local_commits",
+                "message": "this checkout has commits its upstream does not; rolling back would drop them. "
+                           f"To go back anyway, keep them on a branch first, then: git reset --hard {from_sha}"}
 
-    head_before = _run_git(project_dir, ["rev-parse", "HEAD"])
-    pre_rollback_sha = head_before.stdout.strip() if head_before and head_before.returncode == 0 else None
     pre_rollback_version = _read_current_version(project_dir)
 
     reset = _run_git(project_dir, ["reset", "--hard", from_sha], timeout=60)
-    if reset is None or reset.returncode != 0:
+    if not _git_ok(reset):
         msg = _git_failure_message(reset, f"git reset --hard {from_sha} failed")
         _record_attempt(project_dir, kind="rollback", success=False, reason="reset_failed", message=msg,
                         from_version=pre_rollback_version, from_sha=pre_rollback_sha,
@@ -2042,8 +2363,8 @@ def maybe_prompt_for_update(project_dir, result, *, interactive, force_update=Fa
         snooze_note = f"Update reminder snoozed until {decision.get('snooze_until_iso')}."
         print(f"  {dim(snooze_note)}")
         return
-    if not interactive:
-        return
+    if not interactive or dry_run:
+        return  # every answer to the prompt below saves something
 
     latest = result.get("latest_version") or result.get("latest_tag") or "latest"
     print()
@@ -2208,10 +2529,13 @@ def main():
     project_dir = Path(__file__).resolve().parent
     total_steps = 5
 
-    if args.clear_update_preferences:
+    if args.dry_run:
+        if args.clear_update_preferences or args.update_policy:
+            print(f"  MCP Update: {dim('Dry run; update preferences are left as they are')}")
+    elif args.clear_update_preferences:
         clear_update_prompt_preferences(project_dir)
         print(f"  MCP Update: {green('Cleared ignored-version and snooze preferences')}")
-    if args.update_policy:
+    if args.update_policy and not args.dry_run:
         with operator_context():
             set_update_mode(project_dir, args.update_policy)
         print(f"  MCP Update: {green('Policy set')} {dim(args.update_policy)}")
@@ -2224,7 +2548,7 @@ def main():
         print_step(1, total_steps, "Detecting Platform & DaVinci Resolve")
 
     print(f"  Platform:  {bold(platform_name())} ({platform.machine()})")
-    update_result = print_update_status(project_dir, force=args.update_now)
+    update_result = print_update_status(project_dir, force=args.update_now, dry_run=args.dry_run)
     maybe_prompt_for_update(
         project_dir,
         update_result,
@@ -2289,26 +2613,23 @@ def main():
         python_path = Path(args.python) if args.python else Path(sys.executable)
         require_supported_python(python_path, "Selected Python")
         print(f"  Using:     {python_path}")
-    elif venv_path.exists() and venv_python.exists():
+    elif venv_path.exists() and venv_python.exists() and not set_aside_unusable_venv(
+            venv_path, venv_python, dry_run=args.dry_run):
         print(f"  Venv:      {green('Already exists')} at {dim(str(venv_path))}")
         python_path = venv_python
         require_supported_python(python_path, "Existing venv")
 
-        # Check if deps are installed
-        try:
-            result = subprocess.run(
-                [str(python_path), "-c", "import mcp; print('ok')"],
-                capture_output=True, text=True
-            )
-            if result.stdout.strip() == "ok":
-                print(f"  MCP SDK:   {green('Installed')}")
-            else:
-                print(f"  MCP SDK:   {yellow('Missing')} — installing...")
-                install_dependencies(venv_path, project_dir)
-                print(f"  MCP SDK:   {green('Installed')}")
-        except Exception:
+        if supported_mcp_sdk(python_path):
+            print(f"  MCP SDK:   {green('Installed')}")
+        elif args.dry_run:
+            print(f"  MCP SDK:   {yellow('Missing or unsupported')} (would be installed)")
+        else:
+            print(f"  MCP SDK:   {yellow('Missing or unsupported')} — installing...")
             install_dependencies(venv_path, project_dir)
             print(f"  MCP SDK:   {green('Installed')}")
+    elif args.dry_run:
+        print(f"  Venv:      {yellow('Would be created')} at {dim(str(venv_path))}")
+        python_path = venv_python
     else:
         if interactive:
             create_venv_ok = prompt_yes_no("Create virtual environment?")
@@ -2398,13 +2719,15 @@ def main():
     client_ids = [c for c in selected_ids if c != "manual"]
 
     configured = []
-    skipped = []
+    problems = []  # what this run was asked for and could not do
+    if not server_path.exists():
+        problems.append(f"server script not found: {server_path}")
 
     for client_id in client_ids:
         client = next((c for c in MCP_CLIENTS if c["id"] == client_id), None)
         if not client:
             print(f"  {yellow('Unknown client:')} {client_id}")
-            skipped.append(client_id)
+            problems.append(f"unknown client: {client_id}")
             continue
 
         success, message = write_client_config(
@@ -2422,7 +2745,9 @@ def main():
                 configured.append(client["name"])
         else:
             print(f"  {yellow('⊘')} {client['name']:<28}   {dim(message)}")
-            skipped.append(client["name"])
+            # "all" includes clients that do not exist on this platform.
+            if client["get_path"]() is not None:
+                problems.append(f"{client['name']} was not configured")
 
     # Show manual config
     if show_manual:
@@ -2471,9 +2796,11 @@ def main():
 
     verification_failed = False
     if api_path:
-        success, message = verify_resolve_connection(python_path, api_path, lib_path)
+        # A dry run may be previewing an environment that is not there yet.
+        probe_python = python_path if not args.dry_run or python_path.exists() else Path(sys.executable)
+        success, message = verify_resolve_connection(probe_python, api_path, lib_path)
         try:
-            py_abi_risk = is_abi_risk_python_version(_version_for_python(python_path))
+            py_abi_risk = is_abi_risk_python_version(_version_for_python(probe_python))
         except Exception:
             py_abi_risk = False
         if success:
@@ -2569,6 +2896,15 @@ def main():
             print(f"  {dim(f'API:    {api_path}')}")
         if lib_path:
             print(f"  {dim(f'Library: {lib_path}')}")
+        for problem in problems:
+            print(f"  {yellow('Also:')} {problem}")
+    elif problems:
+        print(f"  {yellow(bold('Setup incomplete — not everything could be done.'))}")
+        for problem in problems:
+            print(f"    - {problem}")
+        if configured:
+            print(f"  Configured: {', '.join(configured)}")
+        print(f"  Fix what is listed above, then re-run {cyan('python install.py')}.")
     elif configured or show_manual:
         print(f"  {green(bold('Setup complete!'))}")
         if configured:
@@ -2608,7 +2944,7 @@ def main():
     # Exit status has to agree with the summary line above. `npx
     # davinci-resolve-mcp setup` is run from scripts and CI, where a zero over a
     # dead install is the same lie as "Setup complete!" was.
-    return 1 if verification_failed else 0
+    return 1 if verification_failed or problems else 0
 
 
 if __name__ == "__main__":

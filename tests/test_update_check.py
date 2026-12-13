@@ -1,6 +1,7 @@
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -22,8 +23,8 @@ class _FakeResponse:
     def __exit__(self, exc_type, exc, tb):
         return False
 
-    def read(self):
-        return self._payload
+    def read(self, size=-1):
+        return self._payload if size < 0 else self._payload[:size]
 
 
 class UpdateCheckTests(unittest.TestCase):
@@ -282,6 +283,125 @@ class UpdateCheckTests(unittest.TestCase):
                 self.assertEqual(result["status"], status)
                 self.assertEqual(result["current_version"], "2.135.0")
                 self.assertEqual(result.get("error"), original["error"])
+
+    # ── what the state file keeps, and for how long an answer is reused ──
+
+    def _state(self, **state):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "update.json"
+        if state:
+            path.write_text(json.dumps(state), encoding="utf-8")
+        return path, {update_check.ENV_STATE_PATH: str(path)}
+
+    def _check(self, env, *, now=1000, payload=None, current="2.20.0", **kwargs):
+        with patch.object(update_check.urllib.request, "urlopen",
+                          return_value=_FakeResponse(payload or {"tag_name": "v2.21.0"})) as urlopen:
+            result = update_check.check_for_updates(current, "unused", env=env, now=now, **kwargs)
+        return result, urlopen.call_count
+
+    def _saved(self, path):
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_a_check_keeps_the_cadence_saved_in_setup(self):
+        path, env = self._state(check_interval_hours=6, snooze_hours=48, ignored_tag="v1")
+        self._check(env, now=1_000_000)
+        saved = self._saved(path)
+        self.assertEqual((saved.get("check_interval_hours"), saved.get("snooze_hours"), saved["ignored_tag"]),
+                         (6, 48, "v1"))
+
+    def test_a_policy_from_the_environment_is_used_but_not_saved(self):
+        for variable, value in ((update_check.ENV_MODE, "auto"), ("DAVINCI_RESOLVE_MCP_AUTO_UPDATE", "1")):
+            for stored in ({}, {"update_mode": "notify"}):
+                with self.subTest(variable=variable, stored=stored):
+                    path, env = self._state(**stored)
+                    for now in (1000, 1001):  # a fresh answer, then a reused one
+                        result, _ = self._check({**env, variable: value}, now=now)
+                        self.assertEqual(result["update_mode"], "auto")
+                        self.assertEqual(self._saved(path).get("update_mode"), stored.get("update_mode"))
+                    self.assertEqual(update_check.get_update_mode("unused", env), stored.get("update_mode", "prompt"))
+
+    def test_only_an_answer_to_this_question_is_reused(self):
+        good = {"status": "up_to_date", "latest_version": "2.20.0", "checked_at": 1000}
+        cases = {
+            "same question": (good, 0),
+            "checks were off": ({**good, "status": "disabled"}, 1),
+            "another channel": ({**good, "channel": "beta"}, 1),
+            "unreadable time": ({**good, "checked_at": "yesterday"}, 1),
+            "a time in the future": ({**good, "checked_at": 9e9}, 1),
+            "failed a minute ago": ({"status": "error", "checked_at": 1000}, 0),
+            "failed two hours ago": ({"status": "error", "checked_at": 1060 - 7200}, 1),
+        }
+        for name, (state, calls) in cases.items():
+            with self.subTest(case=name):
+                _, env = self._state(**state)
+                self.assertEqual(self._check(env, now=1060)[1], calls)
+
+    def test_a_preference_saved_during_the_request_is_not_lost(self):
+        path, env = self._state()
+
+        def answer(*args, **kwargs):
+            update_check.snooze_update_prompt("unused", env=env, now=1000)
+            return _FakeResponse({"tag_name": "v2.21.0"})
+
+        with patch.object(update_check.urllib.request, "urlopen", side_effect=answer):
+            update_check.check_for_updates("2.20.0", "unused", env=env, now=1000)
+        self.assertIn("snooze_until", self._saved(path))
+
+    def test_a_check_can_leave_the_state_file_alone(self):
+        path, env = self._state()
+        result, _ = self._check(env, persist=False)
+        self.assertEqual(result["status"], "update_available")
+        self.assertFalse(path.exists())
+
+    # ── prereleases ──
+
+    def test_prereleases_come_before_their_release_and_in_order(self):
+        ordered = ["1.9.0", "v2.0.0-alpha.1", "2.0.0-beta.2", "2.0.0-beta.10", "2.0.0-rc.1", "2.0.0", "2.0.1-beta.1"]
+        for lower, higher in zip(ordered, ordered[1:]):
+            with self.subTest(lower=lower, higher=higher):
+                self.assertEqual(update_check.compare_versions(lower, higher), -1)
+                self.assertEqual(update_check.compare_versions(higher, lower), 1)
+        self.assertEqual(update_check.compare_versions("2.0.0-beta.1", "v2.0.0-beta.1"), 0)
+
+    def test_ignoring_a_prerelease_does_not_ignore_the_release(self):
+        _, env = self._state()
+        env[update_check.ENV_CHANNEL] = "beta"
+        beta, _ = self._check(env, payload=[{"tag_name": "v2.21.0-beta.1", "prerelease": True}])
+        self.assertEqual(beta["latest_version"], "2.21.0-beta.1")
+        update_check.ignore_update_version("unused", beta, env=env)
+        self.assertEqual(update_check.update_prompt_decision(
+            self._check(env, payload=[{"tag_name": "v2.21.0-beta.1", "prerelease": True}], force=True)[0],
+            env=env)["reason"], "ignored")
+        final, _ = self._check(env, payload=[{"tag_name": "v2.21.0"}], force=True)
+        self.assertEqual(update_check.update_prompt_decision(final, env=env)["action"], "prompt")
+
+    def test_the_beta_channel_never_offers_a_development_build(self):
+        _, env = self._state()
+        env[update_check.ENV_CHANNEL] = "beta"
+        dev = {"tag_name": "v3.0.0-dev.1", "prerelease": True}
+        result, _ = self._check(env, payload=[dev])
+        self.assertEqual(result["status"], "error")
+        result, _ = self._check(env, payload=[dev, {"tag_name": "v2.21.0-beta.1", "prerelease": True}], force=True)
+        self.assertEqual(result["latest_tag"], "v2.21.0-beta.1")
+
+    # ── the reply ──
+
+    def test_only_a_web_address_is_fetched(self):
+        _, env = self._state()
+        result, calls = self._check({**env, update_check.ENV_URL: "file:///etc/hosts"})
+        self.assertEqual((result["status"], calls), ("error", 0))
+
+    def test_an_oversized_reply_is_an_error(self):
+        _, env = self._state()
+        with patch.object(update_check, "MAX_RESPONSE_BYTES", 10):
+            result, _ = self._check(env)
+        self.assertEqual(result["status"], "error")
+
+    def test_release_notes_full_of_blank_lines_are_scanned_quickly(self):
+        started = time.perf_counter()
+        self.assertEqual(update_check._scan_for_breaking_changes("\n" * 30000 + "nothing"), [])
+        self.assertLess(time.perf_counter() - started, 2.0)
 
 
 if __name__ == "__main__":

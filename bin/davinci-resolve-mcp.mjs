@@ -12,6 +12,7 @@ const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const VERSION = readPackageVersion();
 const MANAGED_MARKER = ".davinci-resolve-mcp-managed.json";
 const SYNC_LOCK = ".davinci-resolve-mcp-sync.lock";
+const PROVISION_LOCK = ".davinci-resolve-mcp-provision.lock";
 // A lock older than this is treated as abandoned even if its pid is alive (pids
 // are reused). A full sync is a few seconds of local copying.
 const SYNC_LOCK_STALE_MS = 90 * 1000;
@@ -21,6 +22,13 @@ const SYNC_LOCK_REFUSED_MS = 1500;
 // Longer than the stale threshold, so a lock whose dead holder's pid has been
 // reused by an unrelated live process is still taken over inside one wait.
 const SYNC_LOCK_WAIT_MS = envMilliseconds("DAVINCI_RESOLVE_MCP_SYNC_LOCK_WAIT_MS", 120 * 1000);
+// npm runs to the end without a chance to say the lock's holder is still there,
+// so only a dead pid or a very old lock counts as abandoned while it does.
+const PROVISION_LOCK_STALE_MS = 30 * 60 * 1000;
+const PROVISION_LOCK_WAIT_MS = 10 * 60 * 1000;
+// How long a removal of an abandoned lock may take before it is itself taken
+// for dead.
+const LOCK_GUARD_STALE_MS = 10 * 1000;
 // Set to 1 to replace items by clearing and copying in place instead of
 // renaming a staged copy in. Slower and not swap-like; for filesystems where
 // directory renames misbehave. The rename path also falls back to this by
@@ -142,39 +150,70 @@ function samePath(left, right) {
 
 function isRootOrHome(target) {
   const resolved = path.resolve(target);
-  const parsed = path.parse(resolved);
-  return resolved === parsed.root || resolved === path.resolve(os.homedir());
+  const home = path.resolve(os.homedir());
+  const real = realPathIfExists(resolved);
+  return resolved === path.parse(resolved).root || resolved === home ||
+    Boolean(real && (real === path.parse(real).root || real === realPathIfExists(home)));
 }
 
-function validateManagedRoot(root) {
+/** Present as a directory entry, including a link that leads nowhere. */
+function entryExists(target) {
+  return fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined;
+}
+
+// The sync's own working files. The lock is created before the marker, so on a
+// first launch a second launcher (or the next one after a crash) finds a root
+// holding only these. That is ours, not somebody else's directory.
+function isSyncScratch(entry) {
+  return [SYNC_LOCK, PROVISION_LOCK, ".sync-staging-", ".sync-retired-"].some((name) => entry.startsWith(name));
+}
+
+/** A copy of this package that carries no marker: what its own files say it is. */
+function isUnmarkedInstall(root) {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    return Boolean(manifest) && manifest.name === APP_NAME &&
+      fs.existsSync(path.join(root, "install.py")) && fs.existsSync(path.join(root, "src", "server.py"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Throw unless `root` is ours to replace: absent, empty, or an install of this
+ * package. Creates nothing.
+ *
+ * The marker is what says so. Every launcher has written one, so a folder
+ * without it is somebody's, and file names as common as install.py and
+ * src/server.py do not change that.
+ */
+function checkManagedRoot(root) {
   if (isRootOrHome(root)) {
     throw new Error(`Refusing to use unsafe install root: ${root}`);
   }
-
   if (!fs.existsSync(root)) {
-    fs.mkdirSync(root, { recursive: true });
     return;
   }
-
-  // The lock is created before the marker, so on a first launch a second
-  // launcher (or the next one after a crash) finds a root holding only the
-  // sync's own scratch entries. That is ours, not somebody else's directory.
-  const entries = fs.readdirSync(root).filter((entry) =>
-    entry !== ".DS_Store" && entry !== SYNC_LOCK && !entry.startsWith(SYNC_LOCK) &&
-    !entry.startsWith(".sync-staging-") && !entry.startsWith(".sync-retired-"));
-  if (entries.length === 0) {
+  const entries = fs.readdirSync(root).filter((entry) => entry !== ".DS_Store" && !isSyncScratch(entry));
+  if (entries.length === 0 || entryExists(path.join(root, MANAGED_MARKER))) {
     return;
   }
-
-  const marker = path.join(root, MANAGED_MARKER);
-  const knownInstall = fs.existsSync(path.join(root, "install.py")) &&
-    fs.existsSync(path.join(root, "src", "server.py"));
-  if (!fs.existsSync(marker) && !knownInstall) {
-    throw new Error(
-      `Refusing to update non-managed directory: ${root}\n` +
-      `Set DAVINCI_RESOLVE_MCP_INSTALL_ROOT to an empty directory or an existing ${APP_NAME} install.`
-    );
+  const clone = entryExists(path.join(root, ".git"));
+  if (!clone && isUnmarkedInstall(root)) {
+    return;
   }
+  throw new Error(
+    `Refusing to update non-managed directory: ${root}\n` +
+    (clone ? "It is a git clone, and updating it would overwrite what you have changed there. " +
+      "Run its own install.py instead.\n" : "") +
+    `Set DAVINCI_RESOLVE_MCP_INSTALL_ROOT to an empty directory or an existing ${APP_NAME} install. ` +
+    `If this is an old or damaged ${APP_NAME} install, move it aside and run this again.`
+  );
+}
+
+function validateManagedRoot(root) {
+  checkManagedRoot(root);
+  fs.mkdirSync(root, { recursive: true });
 }
 
 // Top-level children of a synced item that the sync must NOT delete. The
@@ -238,11 +277,23 @@ function readMarker(root) {
 }
 
 function writeMarker(root, complete) {
+  // Renamed into place: a reader never meets half a marker, and a link left
+  // under this name is replaced rather than written through.
+  const staged = path.join(root, `.sync-staging-marker-${process.pid}`);
+  fs.rmSync(staged, { recursive: true, force: true });
   fs.writeFileSync(
-    path.join(root, MANAGED_MARKER),
-    `${JSON.stringify({ name: APP_NAME, version: VERSION, managed: true, complete, updatedAt: new Date().toISOString() }, null, 2)}\n`,
-    "utf8"
+    staged,
+    `${JSON.stringify({
+      name: APP_NAME,
+      version: VERSION,
+      managed: true,
+      complete,
+      ...(packageIsCheckout() ? { checkout: true } : {}),
+      updatedAt: new Date().toISOString(),
+    }, null, 2)}\n`,
+    { encoding: "utf8", flag: "wx" }
   );
+  fs.renameSync(staged, path.join(root, MANAGED_MARKER));
 }
 
 function parseVersion(value) {
@@ -347,6 +398,11 @@ function syncDecision(root, mode = "auto") {
     // not provably what this launcher ships, so take ours.
     return { action: "sync", reason: `replacing ${marker.version} with ${VERSION}` };
   }
+  if (marker.checkout === true) {
+    // Copied from somebody's working tree: it has this version's number, not
+    // necessarily this version's files.
+    return { action: "sync", reason: "replacing a development copy with the release" };
+  }
   if (mode === "repair") {
     return { action: "sync", reason: "repair" };
   }
@@ -379,12 +435,54 @@ function pidAlive(pid) {
   }
 }
 
-function readLock(lockPath) {
+function readLockText(lockPath) {
   try {
-    return JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    return fs.readFileSync(lockPath, "utf8");
   } catch {
     return null;
   }
+}
+
+function parseLock(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function readLock(lockPath) {
+  return parseLock(readLockText(lockPath));
+}
+
+/**
+ * Run `action` as the only process changing or removing an existing lock.
+ * False, without running it, when another process has that right just now.
+ */
+function withLockGuard(lockPath, action) {
+  const guard = `${lockPath}.takeover`;
+  let descriptor;
+  try {
+    descriptor = fs.openSync(guard, "wx");
+  } catch {
+    // A guard left by a process that died here would block everyone for ever,
+    // so an old one is cleared for next time.
+    try {
+      if (Date.now() - fs.lstatSync(guard).mtimeMs > LOCK_GUARD_STALE_MS) {
+        fs.rmSync(guard, { force: true });
+      }
+    } catch {
+      // already gone
+    }
+    return false;
+  }
+  try {
+    action();
+  } finally {
+    fs.closeSync(descriptor);
+    fs.rmSync(guard, { force: true });
+  }
+  return true;
 }
 
 /**
@@ -392,42 +490,24 @@ function readLock(lockPath) {
  *
  * Two waiters can reach the same verdict about the same lock. If each simply
  * unlinked it and created its own, the second would unlink the first's fresh
- * lock and both would hold it. So removal happens under a second, short-lived
- * exclusive file: only one waiter at a time may remove, and it looks again
- * before it does. By then a lock that another waiter has since taken carries a
- * different token, and is left alone.
+ * lock and both would hold it. So only one at a time may remove, and it looks
+ * again before it does: a lock that another waiter has since taken, or that
+ * its holder has renewed, no longer reads as it did when it was judged.
  */
-function removeAbandonedLock(lockPath, judgedToken) {
-  const guard = `${lockPath}.takeover`;
-  let descriptor;
-  try {
-    descriptor = fs.openSync(guard, "wx");
-  } catch {
-    // Someone else is removing it. A guard left by a process that died here
-    // would block takeover for ever, so an old one is cleared for next time.
-    try {
-      if (Date.now() - fs.statSync(guard).mtimeMs > 10000) {
-        fs.rmSync(guard, { force: true });
-      }
-    } catch {
-      // already gone
-    }
-    return;
-  }
-  try {
-    const current = readLock(lockPath);
-    if ((current ? current.token : null) === judgedToken) {
+function removeAbandonedLock(lockPath, judgedText) {
+  withLockGuard(lockPath, () => {
+    if (readLockText(lockPath) === judgedText) {
       fs.rmSync(lockPath, { force: true });
     }
-  } finally {
-    fs.closeSync(descriptor);
-    fs.rmSync(guard, { force: true });
-  }
+  });
 }
 
 function acquireSyncLock(root) {
-  const lockPath = path.join(root, SYNC_LOCK);
-  const deadline = Date.now() + SYNC_LOCK_WAIT_MS;
+  return acquireLock(path.join(root, SYNC_LOCK), root, SYNC_LOCK_WAIT_MS, SYNC_LOCK_STALE_MS);
+}
+
+function acquireLock(lockPath, root, waitMs, staleMs) {
+  const deadline = Date.now() + waitMs;
   let refusedSince = 0;
   for (;;) {
     try {
@@ -465,14 +545,15 @@ function acquireSyncLock(root) {
       }
     }
 
-    const holder = readLock(lockPath);
+    const text = readLockText(lockPath);
+    const holder = parseLock(text);
     let age = 0;
     if (holder) {
       age = Date.now() - Number(holder.startedAt || 0);
     } else {
       // Created but not yet written, or unreadable: judge it by its file time.
       try {
-        age = Date.now() - fs.statSync(lockPath).mtimeMs;
+        age = Date.now() - fs.lstatSync(lockPath).mtimeMs;
       } catch {
         sleepMs(20); // released between the open and the read
         continue;
@@ -481,11 +562,14 @@ function acquireSyncLock(root) {
     // A clock set backwards makes the age negative, which would otherwise keep
     // a dead lock alive for ever; treat it as old.
     const abandoned = holder
-      ? !pidAlive(Number(holder.pid)) || age > SYNC_LOCK_STALE_MS || age < -SYNC_LOCK_STALE_MS
+      ? !pidAlive(Number(holder.pid)) || age > staleMs || age < -staleMs
       : age > 5000;
     if (abandoned) {
-      removeAbandonedLock(lockPath, holder ? holder.token : null);
-      continue;
+      removeAbandonedLock(lockPath, text);
+      if (!entryExists(lockPath) || Date.now() < deadline) {
+        sleepMs(20);
+        continue;
+      }
     }
     if (Date.now() >= deadline) {
       throw new Error(
@@ -511,13 +595,24 @@ function ownsLock(lockPath) {
  * cleared its scratch directories and is installing the same paths.
  */
 function keepLock(lockPath, root) {
-  if (!ownsLock(lockPath)) {
+  // Renewed under the same guard a takeover needs, so the two cannot overlap:
+  // either the takeover sees the new time, or this sees the lock gone.
+  const deadline = Date.now() + Math.min(SYNC_LOCK_WAIT_MS, 2 * LOCK_GUARD_STALE_MS);
+  let renewed = false;
+  while (!withLockGuard(lockPath, () => {
+    if (ownsLock(lockPath)) {
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: LOCK_TOKEN }));
+      renewed = true;
+    }
+  }) && Date.now() < deadline) {
+    sleepMs(20);
+  }
+  if (!renewed) {
     throw new Error(
       `${APP_NAME}: lost the update lock on ${root} to another launcher part-way through; ` +
       `stopping so the two do not write over each other. Start again.`
     );
   }
-  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: LOCK_TOKEN }));
 }
 
 function releaseSyncLock(lockPath) {
@@ -562,7 +657,7 @@ function swapPath(from, to, old) {
   if (!SYNC_COPY_ONLY) {
     let retiredOld = false;
     try {
-      if (fs.existsSync(to)) {
+      if (entryExists(to)) {
         fs.mkdirSync(path.dirname(old), { recursive: true });
         fs.renameSync(to, old);
         retiredOld = true;
@@ -574,7 +669,7 @@ function swapPath(from, to, old) {
       // A rename can be refused where a copy is not: Windows will not move a
       // directory that has a file open in it. Put the old one back if it was
       // moved, then replace it in place the way every sync used to.
-      if (retiredOld && !fs.existsSync(to)) {
+      if (retiredOld && !entryExists(to)) {
         try {
           fs.renameSync(old, to);
         } catch {
@@ -588,9 +683,27 @@ function swapPath(from, to, old) {
   if (!fs.existsSync(from)) {
     throw new Error(`${APP_NAME}: the staged copy ${from} disappeared during the update`);
   }
-  fs.rmSync(to, { recursive: true, force: true });
+  fs.rmSync(to, { recursive: true, force: true }); // a link goes, its target stays
   fs.mkdirSync(path.dirname(to), { recursive: true });
   fs.cpSync(from, to, { recursive: true, force: true, preserveTimestamps: true });
+}
+
+/**
+ * Remove links on the way to a destination, so that nothing is replaced or
+ * deleted through one. The folder the user chose as the root may itself be a
+ * link; everything inside it is the launcher's, and what a link in there
+ * points to is not.
+ */
+function unlinkParents(root, destination) {
+  const parts = path.relative(root, destination).split(path.sep).slice(0, -1);
+  let current = root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (stat && stat.isSymbolicLink()) {
+      fs.unlinkSync(current);
+    }
+  }
 }
 
 function swapItem(name, root, staging, retired) {
@@ -599,7 +712,16 @@ function swapItem(name, root, staging, retired) {
   const old = path.join(retired, name);
   const preserve = SYNC_PRESERVE[name] || [];
 
-  const destinationIsDirectory = fs.existsSync(destination) && fs.statSync(destination).isDirectory();
+  unlinkParents(root, destination);
+  // lstat: a link to a directory is replaced like a file, never looked into.
+  const present = fs.lstatSync(destination, { throwIfNoEntry: false });
+  const destinationIsDirectory = Boolean(present) && present.isDirectory();
+  if (present && present.isSymbolicLink()) {
+    console.error(
+      `${APP_NAME}: ${destination} was a link. It is now a folder of its own, and what it pointed to was left alone.` +
+      (preserve.length ? ` Run 'npx ${APP_NAME} sync' to install its Node dependencies.` : "")
+    );
+  }
   if (!preserve.length || !destinationIsDirectory || !fs.statSync(staged).isDirectory()) {
     swapPath(staged, destination, old);
     return;
@@ -778,20 +900,60 @@ function provisionedLockDigest(root) {
   }
 }
 
-function provisionAdvancedDeps(root, { force = false } = {}) {
-  const before = advancedRuntimeStatus(root);
-  if (!before.entryPresent) {
-    return { ...before, ran: false, reason: "advanced server tree is not present" };
+function provisionNeed(root, force) {
+  const status = advancedRuntimeStatus(root);
+  if (!status.entryPresent) {
+    return { status, reason: "advanced server tree is not present" };
   }
   const wanted = advancedLockDigest(root);
   const stale = wanted !== null && provisionedLockDigest(root) !== wanted;
-  if (before.depsPresent && !force && !stale) {
-    return { ...before, ran: false, reason: "already provisioned" };
-  }
+  return { status, wanted, reason: status.depsPresent && !force && !stale ? "already provisioned" : null };
+}
 
+/** Arguments for `npm install`, keeping optional packages the user added. */
+function provisionArguments(root) {
+  const modules = path.join(advancedRoot(root), "node_modules");
+  let optional = [];
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(advancedRoot(root), "package.json"), "utf8"));
+    optional = Object.keys(manifest.optionalDependencies || {});
+  } catch {
+    // no manifest: nothing optional to keep
+  }
+  // npm removes what its command line omits, including packages installed on
+  // purpose to turn a feature on.
+  const keep = optional.some((dep) => fs.existsSync(path.join(modules, ...dep.split("/"))));
+  return ["install", "--omit=dev", ...(keep ? [] : ["--omit=optional"]), "--no-audit", "--no-fund"];
+}
+
+function provisionAdvancedDeps(root, { force = false } = {}) {
+  const first = provisionNeed(root, force);
+  if (first.reason) {
+    return { ...first.status, ran: false, reason: first.reason };
+  }
+  // Two npm runs in one folder corrupt each other's node_modules. Not the sync
+  // lock: a server starting meanwhile must not wait minutes for npm.
+  let lock;
+  try {
+    lock = acquireLock(path.join(root, PROVISION_LOCK), root, PROVISION_LOCK_WAIT_MS, PROVISION_LOCK_STALE_MS);
+  } catch (error) {
+    return { ...first.status, ran: true, ok: false, status: null, error: error.message };
+  }
+  try {
+    const need = provisionNeed(root, force);
+    if (need.reason) {
+      return { ...need.status, ran: false, reason: need.reason };
+    }
+    return runProvision(root, need.wanted);
+  } finally {
+    releaseSyncLock(lock);
+  }
+}
+
+function runProvision(root, wanted) {
   const result = spawnSync(
     npmCommand(),
-    ["install", "--omit=dev", "--omit=optional", "--no-audit", "--no-fund"],
+    provisionArguments(root),
     {
       cwd: advancedRoot(root),
       stdio: ["ignore", "inherit", "inherit"],
@@ -831,6 +993,13 @@ function reportAdvancedRuntime(root, { provision }) {
 
   if (outcome.bootable) {
     console.log("Advanced server (Node): ready");
+    if (outcome.ran && !outcome.ok) {
+      console.log(
+        "  Its dependencies could not be updated" + (outcome.error ? ` (${outcome.error})` : "") +
+        ", so it runs with the ones already there. " +
+        `Run 'npx ${APP_NAME} sync' with a network connection to try again.`
+      );
+    }
     return outcome;
   }
   if (!outcome.entryPresent) {
@@ -1035,12 +1204,44 @@ function pythonCommandLine(python, rest) {
   return [python.command, ...python.args, ...rest];
 }
 
+// `python -m` puts the current folder first on the import path, so a module can
+// only be run from the install that way, and then every relative path the user
+// typed means a file in the install. This runs it from where the user is, with
+// the install first on the path and the current folder not on it at all. `sys`
+// is built in; nothing else is imported until that is done.
+const RUN_MODULE = "import sys; sys.path[0] = sys.argv.pop(1); import runpy; " +
+  "runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)";
+
+function runModule(python, root, module, args) {
+  const [command, ...commandArgs] = pythonCommandLine(python, ["-c", RUN_MODULE, root, module, ...args]);
+  run(command, commandArgs, { cwd: process.cwd() });
+}
+
 function hasOption(args, name) {
   return args.some((arg) => arg === name || arg.startsWith(`${name}=`));
 }
 
+/** What install.py takes for --dry-run; argparse accepts it shortened. */
+function isDryRun(args) {
+  return args.some((arg) => arg.length > 2 && "--dry-run".startsWith(arg));
+}
+
+/** The code a dry run should preview with, without copying anything. */
+function previewRoot(root) {
+  checkManagedRoot(root);
+  if (samePath(PACKAGE_ROOT, root) || syncDecision(root).action !== "sync") {
+    return root;
+  }
+  console.log(
+    `Dry run: setup would first copy v${VERSION} to ${root}. ` +
+    "Nothing is copied now, so the paths below are this package's own."
+  );
+  return PACKAGE_ROOT;
+}
+
 function commandSetup(args) {
-  const root = syncManagedInstall(installRoot());
+  const dryRun = isDryRun(args);
+  const root = dryRun ? previewRoot(installRoot()) : syncManagedInstall(installRoot());
   const python = findSupportedPython();
   const installScript = path.join(root, "install.py");
   const [command, ...commandArgs] = pythonCommandLine(python, [installScript, ...args]);
@@ -1049,8 +1250,12 @@ function commandSetup(args) {
   console.log(`Python: ${python.executable} (${python.major}.${python.minor}.${python.micro})`);
   // Before install.py, not after: it inspects this layout to decide whether the
   // 'davinci-resolve-advanced' entry can point at the managed bin.
-  reportAdvancedRuntime(root, { provision: true });
-  run(command, commandArgs, { cwd: root });
+  reportAdvancedRuntime(root, { provision: !dryRun });
+  // From the user's folder: the project-scoped client configs go there.
+  run(command, commandArgs, {
+    cwd: process.cwd(),
+    env: dryRun ? { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } : process.env,
+  });
 }
 
 function commandDoctor(args) {
@@ -1093,7 +1298,7 @@ function commandDoctor(args) {
   console.log(`Python: ${python.executable} (${python.major}.${python.minor}.${python.micro})`);
   // Diagnose only — doctor already forces --dry-run and must not install.
   reportAdvancedRuntime(root, { provision: false });
-  run(command, commandArgs, { cwd: root });
+  run(command, commandArgs, { cwd: process.cwd() });
 }
 
 function commandServer(args) {
@@ -1117,8 +1322,7 @@ function commandBatch(args) {
   const root = syncManagedInstall(installRoot());
   const python = venvPython(root) || findSupportedPython();
   maybeWarnAbiRisk(python);
-  const [command, ...commandArgs] = pythonCommandLine(python, ["-m", "src.batch_cli", ...args]);
-  run(command, commandArgs, { cwd: root });
+  runModule(python, root, "src.batch_cli", args);
 }
 
 function commandCli(args) {
@@ -1128,8 +1332,7 @@ function commandCli(args) {
   // the caller's JSON: nothing here may print to it.
   const root = syncManagedInstall(installRoot());
   const python = venvPython(root) || findSupportedPython();
-  const [command, ...commandArgs] = pythonCommandLine(python, ["-m", "src.cli", ...args]);
-  run(command, commandArgs, { cwd: root });
+  runModule(python, root, "src.cli", args);
 }
 
 function commandSync(args) {

@@ -42,7 +42,8 @@ const byVersionDesc = (a, b) => {
 /**
  * Where a Node >=20.9 might live on this machine, best first:
  *   1. DAVINCI_RESOLVE_NODE (an explicit operator choice)
- *   2. nvm's versions dir ($NVM_DIR or ~/.nvm), newest version first
+ *   2. nvm's versions dir ($NVM_DIR or ~/.nvm, or nvm-windows' %NVM_HOME%),
+ *      newest version first
  *   3. Homebrew / system / Windows default install paths
  * The current executable is excluded — it is the one that failed.
  */
@@ -68,8 +69,11 @@ export function candidateNodeBinaries({
   // the registration and forgetting to restart).
   if (env.DAVINCI_RESOLVE_NODE) out.push(env.DAVINCI_RESOLVE_NODE);
   const nvmDir = env.NVM_DIR || (home ? P.join(home, '.nvm') : '');
-  const versionsDir = nvmDir ? P.join(nvmDir, 'versions', 'node') : '';
-  if (versionsDir && exists(versionsDir)) {
+  const versionsDirs = [nvmDir ? P.join(nvmDir, 'versions', 'node') : ''];
+  // nvm-windows is a different program: its versions sit directly in NVM_HOME.
+  if (platform === 'win32' && env.NVM_HOME) versionsDirs.push(env.NVM_HOME);
+  for (const versionsDir of versionsDirs) {
+    if (!versionsDir || !exists(versionsDir)) continue;
     let entries = [];
     try {
       entries = readdir(versionsDir);

@@ -52,19 +52,21 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Empty except when the publish workflow is dispatched for a named
           # ref; checkout reads empty as "the triggering ref".
           ref: ${{ inputs.ref || '' }}
+          # The whitespace check below compares with the commit before.
+          fetch-depth: 2
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Set up Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           # Above the repo's >=20.9 floor. The managed-install sync tests skip
           # themselves under an older Node rather than passing for the wrong
@@ -158,7 +160,10 @@ jobs:
         run: npm pack --dry-run
 
       - name: Check for whitespace damage
-        run: git diff --check
+        # What this commit changed (for a pull request, checkout gives the merge
+        # commit, so all of it). Naming no commits would compare the clean
+        # checkout with itself and always pass.
+        run: git diff --check HEAD^1 HEAD
 
   test-windows:
     # Windows-only breakage (CRLF checkouts #278, Premiere pathurl #387, the
@@ -170,19 +175,19 @@ jobs:
     name: test (Windows, Python 3.11)
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Empty except when the publish workflow is dispatched for a named
           # ref; checkout reads empty as "the triggering ref".
           ref: ${{ inputs.ref || '' }}
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.11"
 
       - name: Set up Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "22"
 
@@ -236,19 +241,19 @@ jobs:
     name: test (macOS, Python 3.12)
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Empty except when the publish workflow is dispatched for a named
           # ref; checkout reads empty as "the triggering ref".
           ref: ${{ inputs.ref || '' }}
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
       - name: Set up Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "22"
 
@@ -298,14 +303,14 @@ jobs:
         working-directory: resolve-advanced
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Empty except when the publish workflow is dispatched for a named
           # ref; checkout reads empty as "the triggering ref".
           ref: ${{ inputs.ref || '' }}
 
       - name: Set up Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: ${{ matrix.node-version }}
 

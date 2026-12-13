@@ -128,6 +128,17 @@ The installer can automatically configure any of these clients:
 
 You can configure multiple clients at once, or use `--clients manual` to get copy-paste config snippets.
 
+`.mcp.json` and `.vscode/mcp.json` are written in the folder you run setup from,
+with `npx` as well as with `python install.py`.
+
+Running setup again is safe over a config you have edited. It updates what starts
+the server (the command, its arguments and the variables the installer sets) and
+keeps everything else: other servers, variables you added, tool approvals,
+timeouts, a disabled entry. The previous file is saved beside it as a backup
+first. Comments in a JSON config are lost from the new file and remain in the
+backup. A config the installer cannot read or write is left as it is, and setup
+ends with "Setup incomplete" and a non-zero exit status.
+
 > **Windows MSIX note (Claude Desktop):** Claude Desktop for Windows is
 > distributed as an MSIX package — even when downloaded from the official
 > website. MSIX filesystem virtualization redirects the app's config to
@@ -177,6 +188,28 @@ way to put the older version back. `doctor` reports on the install as it is and
 does not update it (from a git checkout it syncs first). `sync --if-needed`
 applies the rule a server launch uses, and `DAVINCI_RESOLVE_MCP_SYNC_COPY_ONLY=1`
 updates by copying in place on filesystems where directory renames misbehave.
+
+The launcher replaces only a folder it can recognise as its own, by the
+`.davinci-resolve-mcp-managed.json` file it writes there. Pointing
+`DAVINCI_RESOLVE_MCP_INSTALL_ROOT` at a git clone or at any other folder with
+files in it is refused and changes nothing. If something inside the install is a
+link, the update replaces the link and leaves what it points to alone.
+
+`--dry-run` writes nothing: no managed copy, no virtual environment, no
+dependencies, no saved preferences. Paths given to `batch` and `cli` are relative
+to the folder you run them from.
+
+An existing virtual environment that no longer starts is renamed to
+`venv.bak-<time>` and a new one is made.
+
+### Updating and Rolling Back a Git Clone
+
+The updater moves a clone forward to the newest release, not to unreleased
+commits on `main`. With uncommitted changes it either stops or, where the update
+is asked to stash them, puts them back afterwards; if they do not go back
+cleanly, they stay in `git stash` and the result says so.
+Rolling back returns to the build before the last update that changed something.
+It is refused when the clone has commits of its own, since they would be lost.
 
 ### Server Modes
 

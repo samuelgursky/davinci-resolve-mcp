@@ -236,7 +236,10 @@ class InstallerFallbackTest(unittest.TestCase):
     def test_setup_keeps_what_its_table_finds(self):
         with tempfile.TemporaryDirectory() as tmp:
             table = {key: {"api": [tmp], "lib": ["/nonexistent/lib"]} for key in install.RESOLVE_PATHS}
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ("RESOLVE_SCRIPT_API", "RESOLVE_SCRIPT_LIB")}
             with mock.patch.object(install, "RESOLVE_PATHS", table), \
+                    mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(platform_utils, "discover_scripting_lib", return_value=None), \
                     mock.patch.object(platform_utils, "discover_scripting_api") as lookup:
                 api_path, _ = install.find_resolve_paths()

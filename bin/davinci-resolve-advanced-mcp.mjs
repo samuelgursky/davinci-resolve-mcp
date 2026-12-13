@@ -151,8 +151,9 @@ function missingRuntimePieces() {
     try {
       import.meta.resolve(dep);
       return false;
-    } catch {
-      return true;
+    } catch (error) {
+      // Found, but it exports only subpaths: there is no bare name to resolve.
+      return error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED';
     }
   });
   return unresolvable.length ? { what: `dependencies: ${unresolvable.join(', ')}` } : null;
