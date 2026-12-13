@@ -930,7 +930,7 @@ def start_batch_job_runner(
     advanced, so a caller that trusted the name waited forever.
 
     Deliberately NOT routed through background_jobs.start_job, which wraps its
-    worker in resolve_busy.long_resolve_op. That gate exists to serialize calls
+    worker in resolve_gate.long_resolve_op. That gate exists to serialize calls
     against Resolve's single-threaded scripting bridge, and analysis touches it
     nowhere — media_analysis and this module drive ffmpeg, whisper and vision
     over file paths only. Holding the gate for an hour of transcription would

@@ -56,7 +56,7 @@ class NoUnguardedPidZeroProbeTest(unittest.TestCase):
     def test_the_guard_finds_the_probes_it_is_meant_to_cover(self):
         # Non-vacuous: the known probe sites are still seen as signal-0 kills.
         seen = set()
-        for rel in ("src/utils/resolve_busy.py", "src/utils/mcp_transport.py",
+        for rel in ("src/utils/resolve_gate.py", "src/utils/mcp_transport.py",
                     "src/utils/resolve_bridge.py"):
             with open(os.path.join(ROOT, rel), "r", encoding="utf-8") as handle:
                 tree = ast.parse(handle.read())

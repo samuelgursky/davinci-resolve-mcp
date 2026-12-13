@@ -365,6 +365,11 @@ goes idle for `RESOLVE_MCP_TIMELINE_LOCK_IDLE` seconds (default 1800). Two
 networked servers can run side by side on different ports; the control panel
 shows the one that started last.
 
+Calls take turns, because Resolve runs one scripting call at a time. A call that
+waits longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds (default 30) for the calls
+in front of it returns `RESOLVE_BUSY` instead of running. Set it higher in the
+server's environment if you prefer long queues. The running call is never cut off.
+
 Run the read-only doctor against Network mode explicitly:
 
 ```bash

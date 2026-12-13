@@ -272,10 +272,21 @@ For concurrent agents, pin every call and give each agent its own timeline.
 
 Calls into Resolve are serialised machine-wide. Every tool body, including
 `media_analysis`, holds one gate that is shared by this server's threads, any
-other server instance and the control panel. A second call waits. If another
-process holds the gate for longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds
-(default 30), the call returns `RESOLVE_BUSY` with `state.busy_with` naming the
-holder. Retry once that operation finishes.
+other server instance and the control panel. A second call waits its turn, in
+arrival order. If the calls in front, in this server or another process, take
+longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds (default 30), the waiting call
+returns `RESOLVE_BUSY` and has not run. `state` names the call in front
+(`busy_with`, with its client on a networked server), how long it has been
+running (`age_seconds`) and whether it is in this server (`same_process`). The
+call in front is not interrupted: a long export or analysis runs to its end.
+Retry once it finishes. Do not send several long calls at once and expect all of
+them to queue; send them one after another, use `background`, or have the
+operator raise the limit. A call cancelled while it waits never runs.
+
+Only one long operation (export, import, transcription, scene cuts and the
+like, including `background` jobs) runs at a time. A job that cannot start
+within the same limit ends with `status: "error"` naming the operation in
+front, and can be started again.
 
 Omit `confirm_token` to get the preview. Passing the key at all means "confirm":
 an empty string, null, false, 0 or any value that is not the issued token is

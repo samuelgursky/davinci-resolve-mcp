@@ -12290,7 +12290,7 @@ def _safe_id(obj: Any) -> Optional[str]:
 # Resolve with the MCP server, a separate process. So every entry point that
 # talks to it holds the Resolve gate (src/utils/resolve_gate.py) for the full
 # duration of its calls: re-entrant in this process, and a file lock shared with
-# every server instance. Waiting on another process times out into
+# every server instance. Waiting for the calls in front times out into
 # ResolveGateBusy.
 from src.utils import resolve_gate as _resolve_gate  # noqa: E402
 
@@ -12311,7 +12311,7 @@ def _gated_tool_proxy(func):
     """Decorator for panel endpoints that call server tool functions directly.
 
     A direct call skips the server's dispatch wrapper, and with it the gate, so
-    hold it here. A timeout on another process becomes a RESOLVE_BUSY answer.
+    hold it here. A timeout waiting for it becomes a RESOLVE_BUSY answer.
     """
     @functools.wraps(func)
     def wrapper(*args, **kwargs):

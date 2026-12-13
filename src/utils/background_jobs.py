@@ -6,12 +6,13 @@ client's tool-window timeout. start_job runs such a call on a daemon thread and
 returns a short id immediately; the caller polls job_status until the job
 reports "done" (with its result) or "error" (with the message).
 
-The worker runs fn inside resolve_busy.long_resolve_op(label) so another
+The worker runs fn inside resolve_gate.long_resolve_op(label) so another
 Resolve-touching tool call meets the advisory "busy" answer instead of colliding
 on the single-threaded scripting bridge (job_status / list_jobs are
 connection-free and never contend). Serialization comes from that preflight, not
-from the bridge itself; the busy record tracks a single owner, so two jobs
-started in quick succession have a brief window before the first's record shows.
+from the bridge itself. Only one long operation runs at a time: a job started while
+another long operation is in progress waits its turn for as long as the gate allows
+(RESOLVE_MCP_GATE_TIMEOUT) and then ends in "error" without having run.
 
 Some calls only start the work and return (Resolve 21.1.1+). A job given `follow`
 stays "running" after fn returns, and each job_status / list_jobs call asks `follow`
@@ -28,7 +29,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.utils.resolve_busy import current_long_op, long_resolve_op
+from src.utils.resolve_gate import current_long_op, long_resolve_op
 
 # A finished job is dropped from the registry this long after it ended.
 MAX_JOB_AGE_SECONDS = 60 * 60
@@ -50,9 +51,9 @@ def _prune_locked(now: float) -> None:
         del _jobs[job_id]
 
 
-def _run(job_id: str, label: str, fn: Callable[[], Any]) -> None:
+def _run(job_id: str, busy_label: str, fn: Callable[[], Any]) -> None:
     try:
-        with long_resolve_op(label):
+        with long_resolve_op(busy_label):
             result = fn()
     except Exception as exc:
         with _lock:
@@ -108,10 +109,12 @@ def _public(job: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def start_job(label: str, fn: Callable[[], Any],
-              follow: Optional[Callable[[Any], Tuple[bool, Any, Any]]] = None) -> str:
+              follow: Optional[Callable[[Any], Tuple[bool, Any, Any]]] = None,
+              busy_label: Optional[str] = None) -> str:
     """Run fn on a daemon thread; return a short job id immediately.
 
     follow(result) -> (finished, result, progress) is for an fn that only starts the work.
+    busy_label is what a caller that finds Resolve busy is told; the label by default.
     """
     now = time.time()
     with _lock:
@@ -133,7 +136,7 @@ def start_job(label: str, fn: Callable[[], Any],
         }
     threading.Thread(
         target=_run,
-        args=(job_id, str(label), fn),
+        args=(job_id, str(busy_label or label), fn),
         name=f"bgjob-{job_id}",
         daemon=True,
     ).start()

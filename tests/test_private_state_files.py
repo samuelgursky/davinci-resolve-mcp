@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from src import server
-from src.utils import page_lock, private_state, resolve_busy, resolve_gate
+from src.utils import page_lock, private_state, resolve_gate
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 POSIX = os.name != "nt"
@@ -153,14 +153,12 @@ class LockFileTest(TempDirTest):
             pass
         self.assertEqual(self.read(self.victim), "untouched")
 
-    def test_busy_record_is_private_and_still_readable(self):
-        with mock.patch.object(resolve_busy, "_SIDECAR", self.lock), \
-             resolve_busy.long_resolve_op("export"):
-            self.assertEqual(self.mode(self.lock), 0o600)
-            self.assertEqual(resolve_busy.current_long_op()["label"], "export")
+    def test_long_operation_record_is_private_and_still_readable(self):
+        with self.gate(), resolve_gate.long_resolve_op("export"):
+            self.assertEqual(self.mode(self.lock + ".json"), 0o600)
+            self.assertEqual(resolve_gate.current_long_op()["label"], "export")
 
 
-@unittest.skipUnless(POSIX, "POSIX modes")
 class SharedTempPathTest(unittest.TestCase):
     @unittest.skipUnless(POSIX, "POSIX owners")
     def test_each_user_has_their_own_name_in_a_folder_everybody_shares(self):
@@ -172,6 +170,7 @@ class SharedTempPathTest(unittest.TestCase):
                                  os.path.join(own, f"gate_{os.getuid()}.lock"))
 
 
+@unittest.skipUnless(POSIX, "POSIX modes")
 class PanelLogTest(TempDirTest):
     """The panel prints its URL with the token in it, and the launcher logs that."""
 

@@ -182,8 +182,8 @@ from src.utils.media_analysis import (
     use_session_root as use_media_analysis_session_root,
 )
 from src.utils.sync_detection import detect_sync_events_for_records as detect_media_sync_events
-from src.utils import actor_identity, background_jobs, client_session, resolve_busy, timeline_locks
-from src.utils.resolve_busy import long_resolve_op
+from src.utils import actor_identity, background_jobs, client_session, timeline_locks
+from src.utils.resolve_gate import long_resolve_op
 from src.utils.media_analysis_jobs import (
     MEDIA_EXTENSIONS,
     batch_job_status as media_analysis_batch_job_status,
@@ -2415,7 +2415,7 @@ def _run_maybe_background(label: str, params: Dict[str, Any], fn, follow=None):
     return its result, preserving the synchronous contract.
     """
     if _wants_background(params):
-        job_id = background_jobs.start_job(label, fn, follow=follow)
+        job_id = background_jobs.start_job(label, fn, follow=follow, busy_label=_with_client(label))
         return {
             "success": True,
             "job_id": job_id,
@@ -3797,14 +3797,48 @@ def _timeline_lock_check(tool_name: str, action: str, params, timeline_ids=None)
 _destructive_hook.register_timeline_lock_check(_timeline_lock_check)
 
 
-def _client_gate_label(label: str) -> str:
-    """Count the request against its MCP client; on a networked server, name the
-    client in the gate label so another client's RESOLVE_BUSY says who holds Resolve."""
-    client_session.note_request(label)
+def _with_client(label: str) -> str:
+    """The label, naming the current client on a networked server, so another
+    client's RESOLVE_BUSY says who holds Resolve."""
     if not actor_identity.is_networked():
         return label
     who = client_session.client_label()
     return f"{label} [client {who}]" if who else label
+
+
+def _client_gate_label(label: str) -> str:
+    """Count the request against its MCP client; returns the label for the gate."""
+    client_session.note_request(label)
+    return _with_client(label)
+
+
+def _request_cancelled() -> bool:
+    """Has the client cancelled the request this worker thread serves?"""
+    import asyncio
+    from anyio import from_thread
+
+    try:
+        from_thread.check_cancelled()
+    except asyncio.CancelledError:
+        return True
+    except RuntimeError:  # not a worker thread of the event loop
+        return False
+    return False
+
+
+def _call_under_gate(label: str, call, on_busy=None):
+    """Run a tool body under the Resolve gate, or answer RESOLVE_BUSY
+    (passed through ``on_busy`` when given).
+
+    A request cancelled while it waits gives up its place and its body never
+    runs. Once the body runs it is left to finish (#272).
+    """
+    try:
+        with resolve_gate.hold(label, cancelled=_request_cancelled):
+            return call()
+    except resolve_gate.ResolveGateBusy as exc:
+        answer = _gate_busy_error(exc)
+        return on_busy(answer) if on_busy else answer
 
 
 async def _run_gated_off_loop(label: str, fn, *args):
@@ -3817,14 +3851,8 @@ async def _run_gated_off_loop(label: str, fn, *args):
     import anyio
     from anyio.lowlevel import checkpoint_if_cancelled
 
-    def call():
-        try:
-            with resolve_gate.hold(label):
-                return fn(*args)
-        except resolve_gate.ResolveGateBusy as exc:
-            return _gate_busy_error(exc)
     try:
-        return await anyio.to_thread.run_sync(call)
+        return await anyio.to_thread.run_sync(_call_under_gate, label, lambda: fn(*args))
     finally:
         await checkpoint_if_cancelled()
 
@@ -3852,31 +3880,36 @@ def _run_coroutine_here(fn, *args, **kwargs):
 def _gate_busy_error(exc: "resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
     """The RESOLVE_BUSY error for a call that timed out waiting on the Resolve gate.
 
-    Names the long operation when one is registered (resolve_busy), else the
-    gate holder from its sidecar.
+    Names the call in front (with its client on a networked server) and, when it
+    differs, the long operation that call is in.
     """
-    op = resolve_busy.current_long_op() or {}
     holder = exc.holder or {}
-    label = op.get("label") or holder.get("label") or "another process"
-    age = op.get("age_seconds") if op else holder.get("age_seconds")
+    label = holder.get("label") or "another process"
+    operation = holder.get("operation")
+    age = holder.get("age_seconds")
+    state = {
+        "busy_with": label,
+        "age_seconds": age,
+        "same_process": bool(holder.get("same_process")),
+        "holder_pid": holder.get("pid"),
+        "waited_seconds": round(exc.waited, 1),
+    }
+    inside = ""
+    if operation and not label.startswith(operation):
+        state["operation"] = operation
+        inside = f" ({operation})"
     return _err(
-        f"Resolve is busy with {label}"
+        f"Resolve is busy with {label}{inside}"
         + (f" (running for {age}s)" if age is not None else "")
-        + f"; this call waited {exc.waited:.0f}s for the scripting bridge. Retry after it completes.",
+        + f"; this call waited {exc.waited:.0f}s for the scripting bridge and did not run. Retry after it completes.",
         code="RESOLVE_BUSY", category="busy",
         remediation="Wait for the named operation to finish, then retry this call.",
-        state={
-            "busy_with": label,
-            "age_seconds": age,
-            "same_process": False,
-            "holder_pid": holder.get("pid") or op.get("pid"),
-            "waited_seconds": round(exc.waited, 1),
-        },
+        state=state,
     )
 
 
 def _check():
-    busy = resolve_busy.wait_until_free()
+    busy = resolve_gate.wait_until_free()
     if busy:
         return None, None, _err(
             f"Resolve is busy with a long operation: {busy['label']} "
@@ -38600,8 +38633,10 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     until it returns. Wrapping each sync tool as an async function that offloads
     to a worker thread keeps the event loop servicing the transport. Bodies are
     serialized on the Resolve gate (resolve_gate.hold) so the single-threaded
-    Resolve bridge is never entered concurrently, by this process or another. A body that outlives a client cancellation runs to
-    completion (the bridge is never left half-mutated) still holding the lock,
+    Resolve bridge is never entered concurrently, by this process or another. A
+    call that waits longer than the gate allows is answered RESOLVE_BUSY, and one
+    cancelled while it waits never runs. A body that outlives a client cancellation
+    runs to completion (the bridge is never left half-mutated) still holding the lock,
     and its result is then discarded rather than sent.
 
     Couples to mcp SDK private attrs (ToolManager._tools, Tool.fn /
@@ -38632,7 +38667,21 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             "loop, so a slow Resolve call blocks the connection until it returns.")
         return 0
 
-    def _offloaded(fn, tool_name):
+    def _fits(tool, answer):
+        """The answer, or a tool error carrying it when the tool declares another type.
+
+        The SDK checks a result against the tool's return type. A granular tool
+        declared to return text would report a schema mismatch, not "busy".
+        """
+        convert = getattr(getattr(tool, "fn_metadata", None), "convert_result", None)
+        if convert is not None:
+            try:
+                convert(answer)
+            except Exception:
+                raise RuntimeError(json.dumps(answer)) from None
+        return answer
+
+    def _offloaded(fn, tool_name, tool):
         @functools.wraps(fn)
         async def run_off_thread(**kwargs):
             label = _client_gate_label(
@@ -38641,11 +38690,7 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             def call():
                 if (tool_name, kwargs.get("action")) in _GATE_FREE_ACTIONS:
                     return fn(**kwargs)
-                try:
-                    with resolve_gate.hold(label):
-                        return fn(**kwargs)
-                except resolve_gate.ResolveGateBusy as exc:
-                    return _gate_busy_error(exc)
+                return _call_under_gate(label, lambda: fn(**kwargs), lambda answer: _fits(tool, answer))
             try:
                 return await anyio.to_thread.run_sync(call)
             finally:
@@ -38666,7 +38711,7 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             continue
         original = getattr(tool, "fn", None)
         try:
-            tool.fn = _offloaded(original, getattr(tool, "name", None) or getattr(original, "__name__", "tool"))
+            tool.fn = _offloaded(original, getattr(tool, "name", None) or getattr(original, "__name__", "tool"), tool)
             tool.is_async = True
         except Exception as exc:  # unexpected SDK shape — keep the original tool
             # Both or neither: an async function the SDK still believes is sync

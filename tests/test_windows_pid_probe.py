@@ -22,7 +22,7 @@ import unittest
 from unittest import mock
 
 from src import server
-from src.utils import mcp_transport, proc, resolve_busy
+from src.utils import mcp_transport, proc, resolve_gate
 
 
 def _no_kill(*_args, **_kwargs):
@@ -40,13 +40,13 @@ class WindowsRoutingTests(unittest.TestCase):
             yield probe
 
     def test_busy_probe_uses_the_windows_api(self):
-        with self._as_windows(resolve_busy, True) as probe:
-            self.assertTrue(resolve_busy._pid_alive(os.getpid()))
+        with self._as_windows(resolve_gate, True) as probe:
+            self.assertTrue(resolve_gate._pid_alive(os.getpid()))
         probe.assert_called_once_with(os.getpid())
 
     def test_busy_probe_treats_unknown_as_gone(self):
-        with self._as_windows(resolve_busy, None):
-            self.assertFalse(resolve_busy._pid_alive(os.getpid()))
+        with self._as_windows(resolve_gate, None):
+            self.assertFalse(resolve_gate._pid_alive(os.getpid()))
 
     def test_control_panel_probe_uses_the_windows_api(self):
         with self._as_windows(server, True) as probe:
