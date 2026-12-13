@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.55 — the Node tests no longer connect to Resolve
+
+No server behavior changed.
+
+### Fixes
+
+- **Running the `resolve-advanced` tests could change the Resolve you had open.** On a machine with the private conform fixtures, they connected, switched projects and imported timelines. The driver now refuses under the Node test runner unless `RESOLVE_VERIFY=1` is set.
+
+### Validation
+
+- The affected test file, run with stand-in fixtures and a stand-in for Python that counts calls: 3 connections before the fix, 0 after.
+- New `resolve-advanced/vendor/conform-qc/test/no-resolve-from-tests.test.js`, including controls that the flag and normal use still connect.
+
 ## What's New in v5.14.54 — live tests and scripts stay out of your projects
 
 No server behavior changed. This is about the repository's own live tests, probes and scripts, which run against the Resolve you have open.
