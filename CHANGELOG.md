@@ -2,6 +2,27 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.61 — an empty confirm token no longer skips the confirmation
+
+Security fix. Update if an AI agent uses this server on projects you care about.
+
+### Fixes
+
+- **Passing `confirm_token` as `""`, `null`, `false` or `0` ran the action without any confirmation.** This affected every action that asks for one, such as deleting clips, tracks and timelines, or replacing grades. Any value that is not the issued token is now refused with `CONFIRM_TOKEN_INVALID`, and nothing is changed.
+- **A token is refused when the open project, the current timeline or the client cannot be read**, if the token was issued for one. Before, those checks were skipped.
+- **A refused token no longer leaves an archive copy** or switches the current timeline. `timeline_item_color` `copy_grades` previews no longer archive either.
+
+### Changes to know about
+
+- Leave `confirm_token` out to get the preview. Passing it at all means "confirm".
+- A token shown to one client of a networked server can no longer be used from the control panel.
+
+### Validation
+
+- New `tests/test_confirm_token_supplied.py` runs all 34 confirmed actions against a stand-in Resolve, with both spellings of the key and each empty value. 288 checks failed before the fix. A valid token still works once, and only once.
+- Guard tests fail if a new action checks the token by hand or is missing from this test.
+- Not tested in a live Resolve.
+
 ## What's New in v5.14.60 — changing Start TC on a clip in use asks first
 
 ### Added
