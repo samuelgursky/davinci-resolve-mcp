@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.57 — semicolon timecodes are exact at 24, 25 and 50 fps
+
+### Fixes
+
+- **A timecode written with a semicolon lost 2 to 3 frames per minute on 23.976, 24, 25 and 50 fps timelines** (#442, thanks @sarankumar1325). Drop-frame counting was applied to rates that have none. `01:00:00;00` at 24 fps now reads as frame 86400, not 86292. This affected markers and the playhead.
+- The same error is fixed in the advanced server's turnover and media inventory timecode readers.
+- 29.97, 59.94 and 119.88 fps are unchanged.
+
+### Validation
+
+- New tests for both servers cover seven frame rates and fail without the fix. Not run against a live Resolve.
+
 ## What's New in v5.14.56 — trimmed audio clips keep their new length on Resolve 21
 
 ### Fixes
