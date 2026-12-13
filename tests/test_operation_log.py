@@ -221,17 +221,21 @@ class OperationLogSetup(unittest.TestCase):
 
     def test_setup_sets_and_clears_operation_log_defaults(self) -> None:
         # Switching the log off is operator-only since GHSA-3rvw-8897-xq63.
+        from src.utils.operator_settings import operator_context
+
         refused = compound.setup("set_defaults", {"destructive": {"operation_log": False}})
         self.assertEqual(refused["error"]["code"], "SECURITY_SETTING_OPERATOR_ONLY")
-        configured = compound.setup(
-            "set_defaults",
-            {
-                "destructive": {
-                    "operation_log": True,
-                    "operation_log_path": os.path.join(self.tmp.name, "ops.jsonl"),
-                },
+        request = {
+            "destructive": {
+                "operation_log": True,
+                "operation_log_path": os.path.join(self.tmp.name, "ops.jsonl"),
             },
-        )
+        }
+        # Moving the log is operator-only too; the operator (panel, file) may.
+        refused = compound.setup("set_defaults", request)
+        self.assertEqual(refused["error"]["code"], "SECURITY_SETTING_OPERATOR_ONLY")
+        with operator_context():
+            configured = compound.setup("set_defaults", request)
         self.assertTrue(configured["success"])
         destructive = configured["defaults"]["destructive"]
         self.assertTrue(destructive["operation_log"])
@@ -240,10 +244,11 @@ class OperationLogSetup(unittest.TestCase):
             os.path.realpath(os.path.join(self.tmp.name, "ops.jsonl")),
         )
 
-        cleared = compound.setup(
-            "clear_defaults",
-            {"keys": ["destructive.operation_log", "destructive.operation_log_path"]},
-        )
+        keys = {"keys": ["destructive.operation_log", "destructive.operation_log_path"]}
+        refused = compound.setup("clear_defaults", keys)
+        self.assertEqual(refused["error"]["code"], "SECURITY_SETTING_OPERATOR_ONLY")
+        with operator_context():
+            cleared = compound.setup("clear_defaults", keys)
         self.assertTrue(cleared["success"])
         destructive = cleared["defaults"]["destructive"]
         self.assertTrue(destructive["operation_log"])

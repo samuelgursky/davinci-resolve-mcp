@@ -511,9 +511,14 @@ class TestRoundtripFilesystem(unittest.TestCase):
         cls._patcher = patch('src.server.get_resolve_plugin_paths',
                               return_value=cls.fake_paths)
         cls._patcher.start()
+        # Installs need a confirm token (tests/test_install_and_upload_gates.py);
+        # these pin the file round trip, so they run with tokens off.
+        cls._tokens = patch('src.server._confirm_token_required', return_value=False)
+        cls._tokens.start()
 
     @classmethod
     def tearDownClass(cls):
+        cls._tokens.stop()
         cls._patcher.stop()
         import shutil
         shutil.rmtree(cls.tmpdir, ignore_errors=True)

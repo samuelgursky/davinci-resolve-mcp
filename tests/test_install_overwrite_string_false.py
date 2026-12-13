@@ -64,6 +64,11 @@ class ExtensionOverwriteGuardTests(unittest.TestCase):
         patcher = patch('src.server.get_resolve_plugin_paths', return_value=fake_paths)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Installs need a confirm token; these tests pin the overwrite guard, so
+        # they run with tokens off, the operator's setting.
+        tokens = patch('src.server._confirm_token_required', return_value=False)
+        tokens.start()
+        self.addCleanup(tokens.stop)
 
     @staticmethod
     def _read(path):

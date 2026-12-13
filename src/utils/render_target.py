@@ -45,3 +45,23 @@ def missing_target_dir_error(settings: Any) -> Optional[Dict[str, Any]]:
         "remediation": "Create the directory first, or pass an existing TargetDir.",
         "state": {"TargetDir": target},
     }
+
+
+def quick_export_upload_preview(preset: Any, target_dir: Any = None) -> Dict[str, Any]:
+    """What a confirm token for a Quick Export with EnableUpload agrees to.
+
+    The scripting API names no upload service: the Quick Export preset decides
+    it (YouTube, Vimeo, Frame.io, ...), with the account Resolve is signed in
+    to. So the preview names the preset as the destination, and the token is
+    bound to it.
+    """
+    return {
+        "operation": "quick_export with EnableUpload",
+        "warning": "Renders the current timeline and uploads it to an internet service.",
+        "preset": preset,
+        "upload_destination": (
+            f"the service the Quick Export preset {preset!r} uploads to, "
+            "with the account DaVinci Resolve is signed in to"
+        ),
+        "target_dir": target_dir,
+    }

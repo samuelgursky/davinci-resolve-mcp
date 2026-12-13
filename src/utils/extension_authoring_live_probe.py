@@ -79,6 +79,16 @@ def _record_nested_success(
         recorder.record(category, name, expected_status or "supported", evidence=evidence)
 
 
+def _confirmed_probe(server, action: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    """Run a probe that installs. Its first call returns a preview and a confirm
+    token; the person running this harness is the one confirming, so answer it."""
+    first = server.script_plugin(action, dict(params))
+    if not (isinstance(first, dict) and first.get("status") == "confirmation_required"):
+        return first
+    token = first.get("confirm_token")
+    return server.script_plugin(action, {**params, "confirm_token": token})
+
+
 def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     work_dir = Path(tempfile.mkdtemp(prefix="mcp_extension_authoring_probe_"))
@@ -141,7 +151,7 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
                 server.script_plugin("refresh_or_restart_required", params),
             )
 
-        fuse_probe = server.script_plugin("probe_fuse_lifecycle", {
+        fuse_probe = _confirmed_probe(server, "probe_fuse_lifecycle", {
             "name": names["fuse"],
             "kind": "color_matrix",
             "install": True,
@@ -150,7 +160,7 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
         })
         _record_nested_success(recorder, "fuse", "probe_fuse_lifecycle_install_read_list_remove", fuse_probe, ["install", "read", "list", "remove"])
 
-        dctl_lut_probe = server.script_plugin("probe_dctl_lifecycle", {
+        dctl_lut_probe = _confirmed_probe(server, "probe_dctl_lifecycle", {
             "name": names["dctl_lut"],
             "kind": "transform",
             "category": "lut",
@@ -168,7 +178,7 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
             ["install", "read", "list", "refresh_luts", "remove"],
         )
 
-        dctl_aces_probe = server.script_plugin("probe_dctl_lifecycle", {
+        dctl_aces_probe = _confirmed_probe(server, "probe_dctl_lifecycle", {
             "name": names["dctl_aces"],
             "kind": "aces_idt",
             "category": "aces_idt",
@@ -185,7 +195,7 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
             ["install", "read", "list", "remove"],
         )
 
-        script_py_probe = server.script_plugin("probe_script_lifecycle", {
+        script_py_probe = _confirmed_probe(server, "probe_script_lifecycle", {
             "name": names["script_py"],
             "kind": "scaffold",
             "language": "py",
@@ -203,7 +213,7 @@ def run_probe(server, output_dir: Path, keep_open: bool = False) -> Dict[str, An
             ["install", "read", "list", "remove"],
         )
 
-        script_lua_probe = server.script_plugin("probe_script_lifecycle", {
+        script_lua_probe = _confirmed_probe(server, "probe_script_lifecycle", {
             "name": names["script_lua"],
             "kind": "scaffold",
             "language": "lua",

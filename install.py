@@ -26,6 +26,7 @@ import textwrap
 import time
 from pathlib import Path
 
+from src.utils.operator_settings import operator_context
 from src.utils.update_check import (
     clear_update_prompt_preferences,
     check_for_updates,
@@ -2069,7 +2070,9 @@ def maybe_prompt_for_update(project_dir, result, *, interactive, force_update=Fa
         ignore_update_version(project_dir, result)
         print(f"  MCP Update: {dim(f'Ignored v{latest}. Newer releases will still prompt.')}")
     elif choice in ("5", "a", "auto", "auto-update", "autoupdate"):
-        set_update_mode(project_dir, "auto")
+        # The person running the installer is the operator.
+        with operator_context():
+            set_update_mode(project_dir, "auto")
         print(f"  MCP Update: {green('Safe auto-update enabled for this checkout.')}")
         _print_update_apply_result(apply_safe_self_update(project_dir, dry_run=dry_run))
     elif choice in ("6", "n", "never", "disable", "disabled"):
@@ -2209,7 +2212,8 @@ def main():
         clear_update_prompt_preferences(project_dir)
         print(f"  MCP Update: {green('Cleared ignored-version and snooze preferences')}")
     if args.update_policy:
-        set_update_mode(project_dir, args.update_policy)
+        with operator_context():
+            set_update_mode(project_dir, args.update_policy)
         print(f"  MCP Update: {green('Policy set')} {dim(args.update_policy)}")
 
     # ══════════════════════════════════════════════════════════════════════

@@ -23,14 +23,14 @@ from src.utils.execution_lifecycle import classify_operation_risk
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-#: Installs are MEDIUM: audited and dry-run-honest, but not blocked by safe mode,
-#: like the other create-style writes. Deletes are HIGH, matching the `remove_*`
-#: prefix rule that the bare `remove` these tools use never matched.
+#: Installs are HIGH: they write code Resolve or Fusion later runs, so safe mode
+#: blocks them and they need a confirm token. Deletes are HIGH, matching the
+#: `remove_*` prefix rule that the bare `remove` these tools use never matched.
 PLUGIN_WRITES = {
-    ("dctl", "install"): "medium",
-    ("fuse_plugin", "install"): "medium",
-    ("script_plugin", "install"): "medium",
-    ("script_plugin", "safe_install_extension"): "medium",
+    ("dctl", "install"): "high",
+    ("fuse_plugin", "install"): "high",
+    ("script_plugin", "install"): "high",
+    ("script_plugin", "safe_install_extension"): "high",
     ("dctl", "remove"): "high",
     ("fuse_plugin", "remove"): "high",
     ("script_plugin", "remove"): "high",
@@ -144,7 +144,7 @@ class PluginWritesSkipTimelineArchivingTest(_HookState):
 
 
 class SafeModeTest(_HookState):
-    def test_safe_mode_blocks_plugin_deletes_and_lets_installs_through(self) -> None:
+    def test_safe_mode_blocks_plugin_installs_and_deletes(self) -> None:
         self._prefs(safe_mode=True)
         destructive_hook.register_project_root_provider(lambda: None)
         ran: list = []

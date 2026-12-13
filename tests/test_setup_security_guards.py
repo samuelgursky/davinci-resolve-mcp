@@ -88,9 +88,15 @@ class LogPathConfinement(_Sandbox):
         with open(victim, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "original\n")
 
-    def test_temp_and_server_log_dir_paths_are_accepted(self) -> None:
+    def test_temp_and_server_log_dir_paths_are_accepted_from_the_operator(self) -> None:
+        from src.utils.operator_settings import operator_context
+
         good = os.path.join(self.tmp.name, "security-audit.jsonl")
-        result = server.setup("set_defaults", {"audit_log_path": good})
+        # Moving a log is operator-only; an MCP call is refused even inside the roots.
+        self.assertRefused(server.setup("set_defaults", {"audit_log_path": good}),
+                           "SECURITY_SETTING_OPERATOR_ONLY")
+        with operator_context():
+            result = server.setup("set_defaults", {"audit_log_path": good})
         self.assertNotIn("error", result, result)
         self.assertEqual(self._prefs_on_disk()["destructive"]["audit_log_path"], os.path.realpath(good))
         self.assertIsNone(log_paths.log_path_problem(os.path.join(log_paths.server_log_dir(), "x.log")))

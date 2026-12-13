@@ -15538,9 +15538,13 @@ def _advanced_lineage_payload(op: str, params: Mapping[str, str]) -> Dict[str, A
 
 
 def _setup_defaults(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The panel's settings routes. The person at the machine is the operator, so
+    these may also change the settings an MCP tool may not weaken."""
     from src.server import setup as server_setup
+    from src.utils.operator_settings import operator_context
 
-    return server_setup(action, params or {})
+    with operator_context():
+        return server_setup(action, params or {})
 
 
 def _inventory_prefs() -> Tuple[int, Optional[set]]:

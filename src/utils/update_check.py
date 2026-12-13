@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from src.utils import operator_settings
 
 DEFAULT_REPO = "samuelgursky/davinci-resolve-mcp"
 DEFAULT_INTERVAL_HOURS = 24.0
@@ -324,6 +325,14 @@ def update_prompt_decision(
     }
 
 
+def stored_update_mode(
+    project_dir: os.PathLike[str] | str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """The mode saved in the state file, ignoring environment overrides; None if unset."""
+    return _normalize_update_mode(_read_state(update_state_path(project_dir, env)).get("update_mode"))
+
+
 def set_update_mode(
     project_dir: os.PathLike[str] | str,
     mode: str,
@@ -337,6 +346,11 @@ def set_update_mode(
         raise ValueError(f"Unsupported update mode: {mode!r}")
     state_path = update_state_path(project_dir, env)
     state = _read_state(state_path)
+    # Turning automatic updates on is operator-only; this is the one writer of
+    # the saved mode, so the check lives here (see operator_settings).
+    found = operator_settings.update_mode_violation(
+        _normalize_update_mode(state.get("update_mode")), normalized, path=str(state_path))
+    operator_settings.check([found] if found else [])
     state["update_mode"] = normalized
     state["updated_at"] = time.time() if now is None else float(now)
     state["updated_at_iso"] = _format_timestamp(state["updated_at"])

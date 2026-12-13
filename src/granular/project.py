@@ -4,7 +4,12 @@ from src.granular.common import *  # noqa: F401,F403
 from src.utils.bool_params import recognised_bool
 from src.utils.page_lock import restoring_page
 from src.utils.project_cleanup import stop_render_before_close
-from src.utils.render_target import missing_target_dir, missing_target_dir_message
+from src.utils.bool_params import coerce_bool
+from src.utils.render_target import (
+    missing_target_dir,
+    missing_target_dir_message,
+    quick_export_upload_preview,
+)
 
 resolve = ResolveProxy()
 
@@ -1554,13 +1559,22 @@ def get_quick_export_render_presets() -> Dict[str, Any]:
     return {"presets": presets if presets else []}
 
 
-@mcp.tool()
+def _quick_export_risk(params: Dict[str, Any]) -> Optional[str]:
+    """An upload goes to an internet service: HIGH, like the compound quick_export."""
+    return "high" if coerce_bool(params.get("enable_upload")) else None
+
+
+# Destructive and open-world: a render replaces an existing output file of the
+# same name, and EnableUpload sends the result to an internet service.
+@mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
+@granular_destructive_op(risk_for=_quick_export_risk)
 def render_with_quick_export(
     preset_name: str,
     target_dir: Optional[str] = None,
     custom_name: Optional[str] = None,
     video_quality: Optional[Any] = None,
     enable_upload: Optional[bool] = None,
+    confirm_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Render the current timeline using a Quick Export preset.
 
@@ -1572,7 +1586,22 @@ def render_with_quick_export(
         custom_name: Output filename; maps to CustomName.
         video_quality: Video quality setting (int or string per render-settings spec); maps to VideoQuality.
         enable_upload: Enable direct upload for supported web presets; maps to EnableUpload.
+            An upload is HIGH risk: safe mode blocks it, and the first call returns a
+            preview naming the preset and a confirm_token to send back.
+        confirm_token: The token from that preview.
     """
+    if coerce_bool(enable_upload):
+        gate_params = {"preset_name": preset_name, "target_dir": target_dir,
+                       "custom_name": custom_name, "video_quality": video_quality,
+                       "enable_upload": True}
+        if confirm_token is None and CONFIRM_TOKENS.required():
+            return CONFIRM_TOKENS.issue(
+                action="render_with_quick_export", params=gate_params,
+                preview=quick_export_upload_preview(preset_name, target_dir))
+        blocked = CONFIRM_TOKENS.consume(action="render_with_quick_export",
+                                         params={**gate_params, "confirm_token": confirm_token})
+        if blocked:
+            return blocked
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}

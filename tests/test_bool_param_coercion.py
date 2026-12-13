@@ -153,8 +153,10 @@ class FuseProbeLifecycleTest(unittest.TestCase):
             script_calls.append((action, dict(args or {})))
             return {"success": True}
 
+        # Confirm tokens off (an operator setting): this pins flag coercion, not the gate.
         with mock.patch.object(s, "fuse_plugin", side_effect=fake_fuse), \
-                mock.patch.object(s, "script_plugin", side_effect=fake_script):
+                mock.patch.object(s, "script_plugin", side_effect=fake_script), \
+                mock.patch.object(s, "_confirm_token_required", return_value=False):
             s._probe_fuse_lifecycle(params)
         return [a for a, _ in script_calls], script_calls
 
@@ -197,7 +199,8 @@ class SafetyFlagContractTest(unittest.TestCase):
                     seen.update(args or {})
                     return {"success": True}
 
-                with mock.patch.object(s, "fuse_plugin", side_effect=fake_fuse):
+                with mock.patch.object(s, "fuse_plugin", side_effect=fake_fuse), \
+                        mock.patch.object(s, "_confirm_token_required", return_value=False):
                     s._safe_install_extension({
                         "extension_type": "fuse", "name": "_mcp_probe",
                         "source": "-- " + s._FUSE_MARKER, "overwrite": spelling,

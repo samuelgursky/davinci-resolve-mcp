@@ -73,12 +73,14 @@ from src.utils.preset_files import preset_export_file as _preset_export_file
 from src.utils import magic_mask_scan as _magic_mask_scan
 from src.utils import render_progress as _render_progress
 from src.utils.render_target import missing_target_dir_error as _missing_target_dir_error
+from src.utils.render_target import quick_export_upload_preview as _quick_export_upload_preview
 from src.utils import clip_info_tracks as _clip_info_tracks
 from src.utils import archive_guard
 from src.utils import subtitle_append_guard
 from src.utils import typed_api_search
 from src.utils import lut_files
 from src.utils import log_paths
+from src.utils import operator_settings as _operator_settings
 from src.utils import resolve_writes as _resolve_writes
 from src.utils import playback_guard as _playback_guard
 from src.utils import transport_provider as _transport_provider
@@ -148,6 +150,7 @@ from src.utils.update_check import (
     set_update_mode,
     snooze_update_prompt,
     start_background_update_check,
+    stored_update_mode,
     update_prompt_decision,
     update_state_path,
 )
@@ -12942,6 +12945,10 @@ def _write_media_analysis_preferences(preferences: Dict[str, Any]) -> None:
     # reader resets to {} on corruption and the next save would then wipe every
     # remaining user preference.
     path = _media_analysis_preferences_path()
+    # Every writer of this file passes here, so this is where weakening an
+    # operator-only setting is refused, whichever tool asked for it.
+    _operator_settings.check(_operator_settings.media_preference_violations(
+        _read_media_analysis_preferences(), preferences, path=path))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
     try:
@@ -19090,56 +19097,100 @@ def _setup_destructive_defaults() -> Dict[str, Any]:
     }
 
 
-# Guards an MCP caller may switch on but never off. A prompt-injected agent
-# could otherwise drop every guard and the audit trail in one ordinary-looking
-# setup call, and the change would outlive the call it was approved in
-# (GHSA-3rvw-8897-xq63). Lowering them is the operator's job: edit the
-# preferences file, or use the installer for the update mode.
-_SETUP_PROTECTED_DESTRUCTIVE_KEYS = ("require_confirm_token", "safe_mode", "audit_log", "operation_log")
+_SETUP_DESTRUCTIVE_KEY_ALIASES = {
+    "requireconfirmtoken": "require_confirm_token",
+    "confirmtoken": "require_confirm_token",
+    "safemode": "safe_mode",
+    "auditlog": "audit_log",
+    "auditlogpath": "audit_log_path",
+    "operationlog": "operation_log",
+    "operationlogpath": "operation_log_path",
+}
+_SETUP_ANALYSIS_ROOT_ALIASES = {"preferredanalysisroot", "analysisroot"}
+_SETUP_UPDATE_MODE_KEYS = ("mode", "update_mode", "updateMode", "policy", "update_policy", "updatePolicy")
 
 
-def _setup_security_refusal(update_defaults: Dict[str, Any], destructive_defaults: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Refuse a set_defaults call that would weaken a security setting.
+def _setup_destructive_key(raw_key: Any) -> Optional[str]:
+    return _SETUP_DESTRUCTIVE_KEY_ALIASES.get(_setup_text_key(raw_key).replace("_", ""))
 
-    Runs before any section is written, so a refused call changes nothing.
-    """
-    lowered: List[str] = []
-    if destructive_defaults:
-        before = _setup_destructive_defaults()
-        defaults_if_cleared = {"require_confirm_token": True, "safe_mode": False, "audit_log": True, "operation_log": True}
-        for raw_key, raw_value in destructive_defaults.items():
-            compact = _setup_text_key(raw_key).replace("_", "")
-            key = next((k for k in _SETUP_PROTECTED_DESTRUCTIVE_KEYS
-                        if compact in {k.replace("_", ""), *(("confirmtoken",) if k == "require_confirm_token" else ())}),
-                       None)
-            if not key:
-                continue
-            current = bool(before.get(key))
-            if raw_value is None or (not isinstance(raw_value, bool) and _setup_text_key(raw_value) in _SETUP_CHOICE_CLEAR_VALUES):
-                after = defaults_if_cleared[key]
-            else:
-                after = _setup_bool(raw_value, current)
-            if current and not after:
-                lowered.append(f"destructive.{key}")
-    if update_defaults:
-        mode = _first_param(update_defaults, "mode", "update_mode", "updateMode", "policy",
-                            "update_policy", "updatePolicy", default=None)
-        if mode is not None and str(mode).strip().lower().replace("-", "_") in {"auto", "automatic", "autoupdate", "auto_update"}:
-            if (_setup_updates_defaults().get("mode") or "") != "auto":
-                lowered.append("updates.mode=auto")
-    if not lowered:
+
+def _setup_clear_requested(raw: Any) -> bool:
+    return raw is None or (not isinstance(raw, bool) and _setup_text_key(raw) in _SETUP_CHOICE_CLEAR_VALUES)
+
+
+def _setup_log_path_refusal(key: str, raw_value: Any) -> Optional[Dict[str, Any]]:
+    problem = log_paths.log_path_problem(raw_value)
+    if not problem:
         return None
     return _err(
-        "Refusing to lower security settings through the MCP surface: " + ", ".join(lowered) + ". "
-        "Nothing was changed.",
-        code="SECURITY_SETTING_OPERATOR_ONLY", category="destructive_blocked",
+        f"Refusing destructive.{key}: {problem}.",
+        code="LOG_PATH_NOT_ALLOWED", category="invalid_input",
         remediation=(
-            "These can be switched on from here but only switched off by the operator: edit the "
-            f"'destructive' section of {_media_analysis_preferences_path()}, or for automatic updates run "
-            "`python install.py --update-policy auto`. For a single high-risk call while safe mode is on, "
-            "pass allow_risky_operation=true on that call instead."
+            f"Use a .jsonl or .log file under {log_paths.server_log_dir()} or the system temp "
+            "directory. To log elsewhere, the operator sets RESOLVE_MCP_AUDIT_LOG_FILE or "
+            "RESOLVE_MCP_OPERATION_LOG_FILE in the server's environment."
         ),
     )
+
+
+def _setup_operator_refusal(violations: List[Dict[str, Any]]) -> Dict[str, Any]:
+    remediation = _operator_settings.refusal_remediation(violations)
+    if any(v["setting"] == "destructive.safe_mode" for v in violations):
+        remediation += (" For a single high-risk call while safe mode is on, pass "
+                        "allow_risky_operation=true on that call instead.")
+    return _err(
+        _operator_settings.refusal_message(violations),
+        code="SECURITY_SETTING_OPERATOR_ONLY", category="destructive_blocked",
+        remediation=remediation,
+        state={"settings": violations},
+    )
+
+
+def _setup_security_refusal(update_defaults: Dict[str, Any], destructive_defaults: Dict[str, Any],
+                            media_defaults: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Refuse a set_defaults/clear_defaults call that would weaken an operator-only setting.
+
+    Runs before any section is written, so a refused call changes nothing. The
+    writers check the same table again (src/utils/operator_settings.py); this
+    pass only makes a multi-section call all-or-nothing.
+    """
+    if _operator_settings.is_operator():
+        return None
+    before = _read_media_analysis_preferences()
+    after = dict(before)
+    section = dict(before.get("destructive") if isinstance(before.get("destructive"), dict) else {})
+    current = _setup_destructive_defaults()
+    for raw_key, raw_value in (destructive_defaults or {}).items():
+        key = _setup_destructive_key(raw_key)
+        if not key:
+            continue
+        if _setup_clear_requested(raw_value):
+            section.pop(key, None)
+        elif key in {"audit_log_path", "operation_log_path"}:
+            refused = _setup_log_path_refusal(key, raw_value)
+            if refused:
+                return refused
+            section[key] = log_paths.normalize(raw_value)
+        else:
+            section[key] = _setup_bool(raw_value, bool(current.get(key)))
+    after["destructive"] = section
+    for raw_key, raw_value in (media_defaults or {}).items():
+        if _setup_text_key(raw_key).replace("_", "") not in _SETUP_ANALYSIS_ROOT_ALIASES:
+            continue
+        if _setup_clear_requested(raw_value):
+            after.pop("preferred_analysis_root", None)
+        else:
+            after["preferred_analysis_root"] = os.path.realpath(os.path.abspath(os.path.expanduser(str(raw_value))))
+    violations = _operator_settings.media_preference_violations(
+        before, after, path=_media_analysis_preferences_path())
+    mode = _first_param(update_defaults or {}, *_SETUP_UPDATE_MODE_KEYS, default=None)
+    if mode is not None and str(mode).strip().lower().replace("-", "_") in {"auto", "automatic", "autoupdate", "auto_update"}:
+        env = _setup_update_env()
+        found = _operator_settings.update_mode_violation(
+            stored_update_mode(project_dir, env), "auto", path=str(update_state_path(project_dir, env)))
+        if found:
+            violations.append(found)
+    return _setup_operator_refusal(violations) if violations else None
 
 
 def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
@@ -19152,27 +19203,9 @@ def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_ru
     if refusal:
         return refusal
 
-    alias_to_key = {
-        "require_confirm_token": "require_confirm_token",
-        "requireconfirmtoken": "require_confirm_token",
-        "confirm_token": "require_confirm_token",
-        "confirmtoken": "require_confirm_token",
-        "safe_mode": "safe_mode",
-        "safemode": "safe_mode",
-        "audit_log": "audit_log",
-        "auditlog": "audit_log",
-        "audit_log_path": "audit_log_path",
-        "auditlogpath": "audit_log_path",
-        "operation_log": "operation_log",
-        "operationlog": "operation_log",
-        "operation_log_path": "operation_log_path",
-        "operationlogpath": "operation_log_path",
-    }
     requested: Dict[str, Any] = {}
     for key, value in destructive_defaults.items():
-        normalized_key = alias_to_key.get(_setup_text_key(key).replace("_", ""))
-        if not normalized_key:
-            normalized_key = alias_to_key.get(_setup_text_key(key))
+        normalized_key = _setup_destructive_key(key)
         if normalized_key:
             requested[normalized_key] = value
     if not requested:
@@ -19188,11 +19221,8 @@ def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_ru
     destructive = dict(next_preferences.get("destructive") if isinstance(next_preferences.get("destructive"), dict) else {})
     updates: Dict[str, Dict[str, Any]] = {}
 
-    def clear_requested(raw: Any) -> bool:
-        return raw is None or (not isinstance(raw, bool) and _setup_text_key(raw) in _SETUP_CHOICE_CLEAR_VALUES)
-
     for key, raw_value in requested.items():
-        if clear_requested(raw_value):
+        if _setup_clear_requested(raw_value):
             destructive.pop(key, None)
             updates[key] = {"before": before.get(key), "after": _setup_destructive_defaults().get(key), "cleared": True}
         elif key in {"require_confirm_token", "safe_mode", "audit_log", "operation_log"}:
@@ -19200,17 +19230,9 @@ def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_ru
             destructive[key] = normalized
             updates[key] = {"before": before.get(key), "after": normalized}
         elif key in {"audit_log_path", "operation_log_path"}:
-            problem = log_paths.log_path_problem(raw_value)
-            if problem:
-                return _err(
-                    f"Refusing destructive.{key}: {problem}.",
-                    code="LOG_PATH_NOT_ALLOWED", category="invalid_input",
-                    remediation=(
-                        f"Use a .jsonl or .log file under {log_paths.server_log_dir()} or the system temp "
-                        "directory. To log elsewhere, the operator sets RESOLVE_MCP_AUDIT_LOG_FILE or "
-                        "RESOLVE_MCP_OPERATION_LOG_FILE in the server's environment."
-                    ),
-                )
+            refused = _setup_log_path_refusal(key, raw_value)
+            if refused:
+                return refused
             path = log_paths.normalize(raw_value)
             destructive[key] = path
             updates[key] = {"before": before.get(key), "after": path}
@@ -19232,7 +19254,10 @@ def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_ru
         else:
             destructive.pop(f"{key}_updated_at", None)
     next_preferences["destructive"] = destructive
-    _write_media_analysis_preferences(next_preferences)
+    try:
+        _write_media_analysis_preferences(next_preferences)
+    except _operator_settings.OperatorOnlyChange as exc:
+        return _setup_operator_refusal(exc.violations)
     after = _setup_destructive_defaults()
     return {
         "changed": before != after,
@@ -19608,7 +19633,10 @@ def _setup_set_media_analysis_defaults(media_defaults: Dict[str, Any], dry_run: 
             next_preferences.pop(f"{key}_updated_at", None)
         else:
             next_preferences[f"{key}_updated_at"] = updated_at
-    _write_media_analysis_preferences(next_preferences)
+    try:
+        _write_media_analysis_preferences(next_preferences)
+    except _operator_settings.OperatorOnlyChange as exc:
+        return _setup_operator_refusal(exc.violations)
     after = _media_analysis_effective_preferences()
     return {
         "changed": before != after,
@@ -19683,7 +19711,10 @@ def _setup_set_updates_defaults(update_defaults: Dict[str, Any], dry_run: bool) 
     except ConfigParseError as exc:
         return _err(f"Refusing to update settings: {exc}. The update-state file exists but is unparseable; fix or delete it to avoid wiping saved update preferences.")
     if "mode" in updates:
-        set_update_mode(project_dir, updates["mode"]["after"], env=_setup_update_env())
+        try:
+            set_update_mode(project_dir, updates["mode"]["after"], env=_setup_update_env())
+        except _operator_settings.OperatorOnlyChange as exc:
+            return _setup_operator_refusal(exc.violations)
         try:
             state = _setup_update_state_strict()
         except ConfigParseError as exc:
@@ -19718,8 +19749,30 @@ def _setup_clear_defaults(keys: Any, dry_run: bool) -> Dict[str, Any]:
 
     clear_all = not normalized_keys or "all" in normalized_keys
     result: Dict[str, Any] = {"dry_run": dry_run, "cleared": []}
-    if not clear_all and normalized_keys & {"safe_mode", "destructive.safe_mode"}:
-        refusal = _setup_security_refusal({}, {"safe_mode": "clear"})
+
+    destructive_clear_keys = {
+        "require_confirm_token": "destructive.require_confirm_token",
+        "safe_mode": "destructive.safe_mode",
+        "audit_log": "destructive.audit_log",
+        "audit_log_path": "destructive.audit_log_path",
+        "operation_log": "destructive.operation_log",
+        "operation_log_path": "destructive.operation_log_path",
+    }
+    destructive_payload: Dict[str, Any] = {}
+    if clear_all or "destructive" in normalized_keys:
+        # A blanket reset keeps what it may not change (safe mode on, a log
+        # path the operator chose) rather than refusing the whole reset.
+        kept = [key for key in destructive_clear_keys
+                if _setup_security_refusal({}, {key: "clear"}) is not None]
+        destructive_payload = {key: "clear" for key in destructive_clear_keys if key not in kept}
+        if kept:
+            result["kept"] = [destructive_clear_keys[key] for key in kept]
+    else:
+        for key, label in destructive_clear_keys.items():
+            if key in normalized_keys or label in normalized_keys:
+                destructive_payload[key] = "clear"
+        # Checked before anything is cleared, so a refused call changes nothing.
+        refusal = _setup_security_refusal({}, destructive_payload)
         if refusal:
             return refusal
 
@@ -19763,27 +19816,6 @@ def _setup_clear_defaults(keys: Any, dry_run: bool) -> Dict[str, Any]:
             return result["media_analysis"]
         result["cleared"].extend(media_clear_keys[key] for key in media_payload)
 
-    destructive_clear_keys = {
-        "require_confirm_token": "destructive.require_confirm_token",
-        "safe_mode": "destructive.safe_mode",
-        "audit_log": "destructive.audit_log",
-        "audit_log_path": "destructive.audit_log_path",
-        "operation_log": "destructive.operation_log",
-        "operation_log_path": "destructive.operation_log_path",
-    }
-    destructive_payload: Dict[str, Any] = {}
-    if clear_all or "destructive" in normalized_keys:
-        destructive_payload = {key: "clear" for key in destructive_clear_keys}
-        # Clearing safe_mode resets it to off. A blanket reset keeps it on
-        # rather than refusing the whole reset; switching it off stays
-        # operator-only (GHSA-3rvw-8897-xq63).
-        if _setup_destructive_defaults().get("safe_mode"):
-            destructive_payload.pop("safe_mode")
-            result["kept"] = ["destructive.safe_mode"]
-    else:
-        for key, label in destructive_clear_keys.items():
-            if key in normalized_keys or label in normalized_keys:
-                destructive_payload[key] = "clear"
     if destructive_payload:
         result["destructive"] = _setup_set_destructive_defaults(destructive_payload, dry_run)
         if result["destructive"].get("error"):
@@ -19860,6 +19892,12 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
       media_analysis.*: analysis, metadata, marker, reporting, and workflow defaults
       updates.*: MCP update policy, interval, and snooze defaults
       destructive.*: confirm-token, safe-mode, and audit-log defaults
+
+    Operator-only: switching safe mode, confirm tokens or either log off, moving
+    a log, switching updates.mode to auto, and a preferred_analysis_root outside
+    the output roots are refused (SECURITY_SETTING_OPERATOR_ONLY); the refusal
+    names the file, key and value for the user to edit. Turning protection on
+    is allowed.
     """
     p = _params(params)
     if action in {"schema", "capabilities", "options"}:
@@ -19899,7 +19937,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                 "media_analysis.include_source_time_notes": {"values": [True, False], "storage": _media_analysis_preferences_path()},
                 "media_analysis.analysis_summary_style": {"values": ["concise", "assistant_editor", "qc", "producer", "full"], "storage": _media_analysis_preferences_path()},
                 "media_analysis.report_format": {"values": ["compact", "full", "machine_readable"], "storage": _media_analysis_preferences_path()},
-                "media_analysis.preferred_analysis_root": {"values": "absolute or expandable path", "storage": _media_analysis_preferences_path()},
+                "media_analysis.preferred_analysis_root": {"description": "A tool may choose a folder inside the output roots or the default analysis folder; anywhere else is operator-only (preferences file or DAVINCI_RESOLVE_MCP_ANALYSIS_ROOT).", "values": "absolute or expandable path", "storage": _media_analysis_preferences_path()},
                 "media_analysis.preferred_generated_media_folder": {"values": "absolute or expandable path", "storage": _media_analysis_preferences_path()},
                 "media_analysis.inventory_limit": {"description": "Maximum clips indexed during the Media Pool inventory walk.", "values": "integer 1..10000 (default 500)", "storage": _media_analysis_preferences_path()},
                 "media_analysis.inventory_exclude_bins": {"description": "Comma-separated folder names to skip entirely during the inventory walk. Empty indexes every folder.", "values": "comma-separated folder names (default none)", "storage": _media_analysis_preferences_path()},
@@ -19917,7 +19955,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                 "media_analysis.sampling_frame_floor": {"description": "Minimum frames per clip for duration/content-scaled modes.", "values": "integer > 0 (default 3)", "storage": _media_analysis_preferences_path()},
                 "media_analysis.sampling_frame_ceiling": {"description": "Maximum frames per clip for Balanced + Thorough modes (the Thorough per-clip cap).", "values": "integer > 0 (default 80)", "storage": _media_analysis_preferences_path()},
                 "updates.mode": {
-                    "description": "Local MCP update policy.",
+                    "description": "Local MCP update policy. 'auto' is operator-only: python install.py --update-policy auto.",
                     "values": sorted(_SETUP_UPDATE_MODES),
                     "storage": str(update_state_path(project_dir)),
                 },
@@ -19935,7 +19973,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                     "storage": _server_preferences_path(),
                 },
                 "destructive.require_confirm_token": {
-                    "description": "Require one-time confirmation tokens for registered high-risk destructive actions.",
+                    "description": "Require one-time confirmation tokens for registered high-risk destructive actions. Switching it off is operator-only (edit the preferences file).",
                     "values": [True, False],
                     "storage": _media_analysis_preferences_path(),
                 },
@@ -19945,22 +19983,22 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.audit_log": {
-                    "description": "Write JSONL security audit records for destructive operations.",
+                    "description": "Write JSONL security audit records for destructive operations. Switching it off is operator-only (edit the preferences file).",
                     "values": [True, False],
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.audit_log_path": {
-                    "description": "Path for the JSONL security audit log: a .jsonl or .log file under the server's logs directory or the system temp directory. The operator can log elsewhere with an environment variable.",
+                    "description": "Path for the JSONL security audit log: a .jsonl or .log file under the server's logs directory or the system temp directory. Operator-only: set it in the preferences file or with RESOLVE_MCP_AUDIT_LOG_FILE; a tool call that changes it is refused.",
                     "values": "path under logs/ or the temp directory",
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.operation_log": {
-                    "description": "Write compact JSONL records for every recognised mutating operation.",
+                    "description": "Write compact JSONL records for every recognised mutating operation. Switching it off is operator-only (edit the preferences file).",
                     "values": [True, False],
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.operation_log_path": {
-                    "description": "Path for the mutating-operation JSONL log: a .jsonl or .log file under the server's logs directory or the system temp directory. The operator can log elsewhere with an environment variable.",
+                    "description": "Path for the mutating-operation JSONL log: a .jsonl or .log file under the server's logs directory or the system temp directory. Operator-only: set it in the preferences file or with RESOLVE_MCP_OPERATION_LOG_FILE; a tool call that changes it is refused.",
                     "values": "path under logs/ or the temp directory",
                     "storage": _media_analysis_preferences_path(),
                 },
@@ -20096,7 +20134,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
             } if any(key in merged for key in ("operation_log_path", "operationLogPath")) else {}),
         }
 
-        refusal = _setup_security_refusal(update_defaults, destructive_defaults)
+        refusal = _setup_security_refusal(update_defaults, destructive_defaults, media_defaults)
         if refusal:
             return refusal
         general_result = _setup_set_general_defaults(general_defaults, dry_run)
@@ -20170,6 +20208,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           install.py or the control panel).
       mcp_update_status(force_check?) -> {version, update, decision}
       set_mcp_update_policy(mode) -> {success, version, update, decision}
+        — mode 'auto' is operator-only (SECURITY_SETTING_OPERATOR_ONLY): the user
+          runs `python install.py --update-policy auto` or edits the state file.
       ignore_mcp_update() -> {success, version, update, decision}
       snooze_mcp_update(hours?) -> {success, version, update, decision}
       clear_mcp_update_preferences() -> {success, version, update, decision}
@@ -20574,7 +20614,10 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         mode = str(p.get("mode") or "").strip().lower()
         if mode not in {"prompt", "auto", "notify", "never"}:
             return _err("set_mcp_update_policy requires mode: prompt, auto, notify, or never")
-        set_update_mode(project_dir, mode, env=_setup_update_env())
+        try:
+            set_update_mode(project_dir, mode, env=_setup_update_env())
+        except _operator_settings.OperatorOnlyChange as exc:
+            return _setup_operator_refusal(exc.violations)
         return _ok(**_mcp_update_status_payload())
     elif action == "ignore_mcp_update":
         update = get_cached_update_status(project_dir, VERSION, env=_setup_update_env())
@@ -24402,6 +24445,15 @@ def _render_job_lifecycle_probe(proj, p: Dict[str, Any]):
     }
 
 
+def _quick_export_upload_gate(action: str, p: Dict[str, Any], *, preset: Any,
+                              target_dir: Any) -> Optional[Dict[str, Any]]:
+    """Confirm-token gate for a Quick Export that uploads; the token is bound to preset and params."""
+    if not _token_supplied(p) and _confirm_token_required():
+        return _issue_confirm_token(action=action, params=p,
+                                    preview=_quick_export_upload_preview(preset, target_dir))
+    return _consume_confirm_token(action=action, params=p)
+
+
 def _quick_export_capabilities(proj):
     presets = []
     if _has_method(proj, "GetQuickExportRenderPresets"):
@@ -24569,6 +24621,9 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       delete_preset(name) -> {success}
       quick_export_presets() -> {presets}
       quick_export(preset, params?) -> {status}
+        — params.EnableUpload=true uploads to the preset's service: HIGH risk
+          (safe mode blocks it) and the first call returns a preview naming the
+          preset and destination plus a confirm_token to send back.
       render_capabilities() -> {methods, formats, presets, quick_export_presets}
       probe_render_matrix(formats?, max_pairs?) -> {matrix, errors}
       probe_render_settings() -> {format_and_codec, mode, settings, jobs, is_rendering}
@@ -24929,6 +24984,11 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         qe_params, ignored_params = _filter_to_keys(
             p.get("params", {}), {"TargetDir", "CustomName", "VideoQuality", "EnableUpload"}
         )
+        if _coerce_bool(qe_params.get("EnableUpload")):
+            gate = _quick_export_upload_gate("render.quick_export", p, preset=p["preset"],
+                                             target_dir=qe_params.get("TargetDir"))
+            if gate:
+                return gate
         out = _ser(proj.RenderWithQuickExport(p["preset"], qe_params))
         if ignored_params and isinstance(out, dict):
             out["ignored_params"] = ignored_params
@@ -36498,6 +36558,46 @@ def _validate_glsl_minimal(source: str) -> Dict[str, Any]:
     return {"valid": True, "errors": None, "checker": "minimal"}
 
 
+#: True while a call that already passed the install confirmation runs the
+#: installs it is made of, so one preview covers the whole call. Only set in
+#: process by _plugin_installs_confirmed; no tool parameter reaches it.
+_PLUGIN_INSTALL_CONFIRMED = contextvars.ContextVar("resolve_mcp_plugin_install_confirmed", default=False)
+
+
+@contextlib.contextmanager
+def _plugin_installs_confirmed():
+    token = _PLUGIN_INSTALL_CONFIRMED.set(True)
+    try:
+        yield
+    finally:
+        _PLUGIN_INSTALL_CONFIRMED.reset(token)
+
+
+def _plugin_install_gate(action: str, p: Dict[str, Any], *, path: str, source: Any) -> Optional[Dict[str, Any]]:
+    """Confirm-token gate for writing code Resolve or Fusion will load and run.
+
+    The token is bound to the params, so it covers this name, path and source.
+    """
+    if _PLUGIN_INSTALL_CONFIRMED.get():
+        return None
+    if not _token_supplied(p) and _confirm_token_required():
+        text = source if isinstance(source, str) else ""
+        return _issue_confirm_token(action=action, params=p, preview={
+            "operation": action,
+            "warning": "Installs code that DaVinci Resolve or Fusion loads and runs.",
+            "path": path,
+            "replaces_existing_file": os.path.exists(path),
+            "source_bytes": len(text.encode("utf-8")),
+            "source_sha256": _hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        })
+    return _consume_confirm_token(action=action, params=p)
+
+
+def _risky_override(p: Dict[str, Any]) -> Dict[str, Any]:
+    """The caller's own allow_risky_operation, passed on to the calls a call is made of."""
+    return {"allow_risky_operation": True} if p.get("allow_risky_operation") is True else {}
+
+
 @mcp.tool()
 @_guard_missing_params
 @_destructive_op("fuse_plugin")
@@ -36513,7 +36613,9 @@ def fuse_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       path() -> {fuses_dir}
       list() -> {fuses}  — Fuses with the @mcp-fuse marker comment.
       list(all=true) -> {fuses}  — All .fuse files in the directory.
-      install(name, source, overwrite?) -> {success, path}
+      install(name, source, overwrite?, confirm_token?) -> {success, path}
+        — HIGH risk: safe mode blocks it; the first call returns a preview and a
+          confirm_token, the second (same params + token) installs.
         — name: [A-Za-z_][A-Za-z0-9_]*
         — source: full Fuse source (Lua, or Lua+GLSL for view LUTs)
         — overwrite: bool (default false)
@@ -36569,6 +36671,9 @@ def fuse_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         if os.path.exists(path) and not _coerce_bool(p.get("overwrite")):
             return _err(f"Fuse '{name}' already exists at {path}. "
                         "Pass overwrite=true to replace it.")
+        gate = _plugin_install_gate("fuse_plugin.install", p, path=path, source=source)
+        if gate:
+            return gate
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(source)
@@ -36861,7 +36966,9 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
         — category: 'lut' (default) | 'aces_idt' | 'aces_odt'
       list(category?, subdir?, all?) -> {files}
         — Default: only files with @mcp-dctl marker. Pass all=true for everything.
-      install(name, source, category?, subdir?, ext?, overwrite?) -> {success, path}
+      install(name, source, category?, subdir?, ext?, overwrite?, confirm_token?) -> {success, path}
+        — HIGH risk: safe mode blocks it; the first call returns a preview and a
+          confirm_token, the second (same params + token) installs.
         — name: filesystem-safe identifier
         — source: DCTL source as a string
         — category: 'lut' (default) | 'aces_idt' | 'aces_odt'
@@ -36962,6 +37069,9 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
         if os.path.exists(path) and not _coerce_bool(p.get("overwrite")):
             return _err(f"DCTL '{name}{ext}' already exists at {path}. "
                         "Pass overwrite=true to replace it.")
+        gate = _plugin_install_gate("dctl.install", p, path=path, source=source)
+        if gate:
+            return gate
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(source)
@@ -37379,17 +37489,33 @@ def _safe_install_extension(p: Dict[str, Any]) -> Dict[str, Any]:
             }),
         )
     if extension_type == "fuse":
-        return fuse_plugin("install", {"name": name, "source": source, "overwrite": _coerce_bool(p.get("overwrite"), False)})
+        gate = _plugin_install_gate("script_plugin.safe_install_extension", p,
+                                    path=_fuse_path(name), source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            return fuse_plugin("install", {"name": name, "source": source,
+                                           "overwrite": _coerce_bool(p.get("overwrite"), False),
+                                           **_risky_override(p)})
     if extension_type == "dctl":
         category = p.get("category") or dctl_templates.KIND_CATEGORY.get(kind, "lut")
-        return dctl("install", {
-            "name": name,
-            "source": source,
-            "category": category,
-            "subdir": p.get("subdir"),
-            "ext": p.get("ext", ".dctl"),
-            "overwrite": _coerce_bool(p.get("overwrite"), False),
-        })
+        try:
+            target = _dctl_path(name, p.get("subdir"), p.get("ext", ".dctl"), category)
+        except ValueError as exc:
+            return _err(str(exc))
+        gate = _plugin_install_gate("script_plugin.safe_install_extension", p, path=target, source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            return dctl("install", {
+                "name": name,
+                "source": source,
+                "category": category,
+                "subdir": p.get("subdir"),
+                "ext": p.get("ext", ".dctl"),
+                "overwrite": _coerce_bool(p.get("overwrite"), False),
+                **_risky_override(p),
+            })
     language = _normalize_script_language(p.get("language", options.get("language", "lua")))
     category = p.get("script_category", p.get("category", "Utility"))
     invalid = _validate_script_language(language)
@@ -37398,6 +37524,13 @@ def _safe_install_extension(p: Dict[str, Any]) -> Dict[str, Any]:
     validation = _validate_script_source(source, language)
     if validation.get("valid") is False:
         return _err(f"Script validation failed: {validation.get('errors')}")
+    try:
+        target = _script_path(name, category, language)
+    except ValueError as exc:
+        return _err(str(exc))
+    gate = _plugin_install_gate("script_plugin.safe_install_extension", p, path=target, source=source)
+    if gate:
+        return gate
     return _script_install_source(name, source, category, language, _coerce_bool(p.get("overwrite")))
 
 
@@ -37457,6 +37590,12 @@ def _safe_remove_extension(p: Dict[str, Any]) -> Dict[str, Any]:
     return _ok(path=path, extension_type=extension_type, name=name)
 
 
+def _probe_may_remove(p: Dict[str, Any], install: Any, existed: bool) -> bool:
+    """Clean up only a file this probe created, never one that was there before."""
+    return (_coerce_bool(p.get("cleanup"), True) and not existed
+            and isinstance(install, dict) and bool(install.get("success")))
+
+
 def _probe_fuse_lifecycle(p: Dict[str, Any]) -> Dict[str, Any]:
     name = p.get("name", "_mcp_fuse_lifecycle_probe")
     kind = p.get("kind", "color_matrix")
@@ -37476,17 +37615,25 @@ def _probe_fuse_lifecycle(p: Dict[str, Any]) -> Dict[str, Any]:
     if _coerce_bool(p.get("include_template_matrix")):
         out["template_matrix"] = _extension_template_matrix()["fuse"]
     if _coerce_bool(p.get("install")):
-        install = script_plugin("safe_install_extension", {
-            "extension_type": "fuse",
-            "name": name,
-            "source": source,
-            "overwrite": _coerce_bool(p.get("overwrite"), True),
-        })
+        existed = os.path.exists(out["path"])
+        gate = _plugin_install_gate("script_plugin.probe_fuse_lifecycle", p, path=out["path"], source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            install = script_plugin("safe_install_extension", {
+                "extension_type": "fuse",
+                "name": name,
+                "source": source,
+                "overwrite": _coerce_bool(p.get("overwrite"), False),
+                **_risky_override(p),
+            })
         out["install"] = install
         out["read"] = fuse_plugin("read", {"name": name}) if install.get("success") else None
         out["list"] = fuse_plugin("list")
-        if _coerce_bool(p.get("cleanup"), True):
-            out["remove"] = script_plugin("safe_remove_extension", {"extension_type": "fuse", "name": name})
+        out["remove"] = None
+        if _probe_may_remove(p, install, existed):
+            out["remove"] = script_plugin("safe_remove_extension", {
+                "extension_type": "fuse", "name": name, **_risky_override(p)})
     return out
 
 
@@ -37513,21 +37660,30 @@ def _probe_dctl_lifecycle(p: Dict[str, Any]) -> Dict[str, Any]:
     if _coerce_bool(p.get("include_template_matrix")):
         out["template_matrix"] = _extension_template_matrix()["dctl"]
     if _coerce_bool(p.get("install")):
-        install = script_plugin("safe_install_extension", {
-            "extension_type": "dctl",
-            "name": name,
-            "source": source,
-            "category": category,
-            "subdir": subdir,
-            "overwrite": _coerce_bool(p.get("overwrite"), True),
-        })
+        existed = os.path.exists(out["path"])
+        gate = _plugin_install_gate("script_plugin.probe_dctl_lifecycle", p, path=out["path"], source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            install = script_plugin("safe_install_extension", {
+                "extension_type": "dctl",
+                "name": name,
+                "source": source,
+                "category": category,
+                "subdir": subdir,
+                "overwrite": _coerce_bool(p.get("overwrite"), False),
+                **_risky_override(p),
+            })
         out["install"] = install
         out["read"] = dctl("read", {"name": name, "category": category, "subdir": subdir}) if install.get("success") else None
         out["list"] = dctl("list", {"category": category, "subdir": subdir})
         if _coerce_bool(p.get("refresh_luts")) and category == "lut":
             out["refresh_luts"] = project_settings("refresh_luts")
-        if _coerce_bool(p.get("cleanup"), True):
-            out["remove"] = script_plugin("safe_remove_extension", {"extension_type": "dctl", "name": name, "category": category, "subdir": subdir})
+        out["remove"] = None
+        if _probe_may_remove(p, install, existed):
+            out["remove"] = script_plugin("safe_remove_extension", {
+                "extension_type": "dctl", "name": name, "category": category, "subdir": subdir,
+                **_risky_override(p)})
     return out
 
 
@@ -37565,23 +37721,31 @@ def _probe_script_lifecycle(p: Dict[str, Any]) -> Dict[str, Any]:
     if _coerce_bool(p.get("include_template_matrix")):
         out["template_matrix"] = _extension_template_matrix()["script"]
     if _coerce_bool(p.get("install")):
-        install = script_plugin("safe_install_extension", {
-            "extension_type": "script",
-            "name": name,
-            "source": source,
-            "category": category,
-            "language": language,
-            "overwrite": _coerce_bool(p.get("overwrite"), True),
-        })
+        existed = os.path.exists(out["path"])
+        gate = _plugin_install_gate("script_plugin.probe_script_lifecycle", p, path=out["path"], source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            install = script_plugin("safe_install_extension", {
+                "extension_type": "script",
+                "name": name,
+                "source": source,
+                "category": category,
+                "language": language,
+                "overwrite": _coerce_bool(p.get("overwrite"), False),
+                **_risky_override(p),
+            })
         out["install"] = install
         out["read"] = script_plugin("read", {"name": name, "category": category, "language": language}) if install.get("success") else None
         out["list"] = script_plugin("list", {"category": category, "language": language})
-        if _coerce_bool(p.get("cleanup"), True):
+        out["remove"] = None
+        if _probe_may_remove(p, install, existed):
             out["remove"] = script_plugin("safe_remove_extension", {
                 "extension_type": "script",
                 "name": name,
                 "category": category,
                 "language": language,
+                **_risky_override(p),
             })
     return out
 
@@ -37648,7 +37812,8 @@ def script_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       path(category) -> {scripts_dir}
       categories() -> {categories}
       list(category?, all?, language?) -> {scripts}
-      install(name, source, category, language?, overwrite?) -> {success, path}
+      install(name, source, category, language?, overwrite?, confirm_token?) -> {success, path}
+        — HIGH risk and confirm-token gated, like every plugin install.
       remove(name, category, language) -> {success}
       read(name, category, language) -> {source}
       validate(source, language?) -> {valid, errors, checker}
@@ -37662,7 +37827,11 @@ def script_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       probe_fuse_lifecycle(name?, kind?, install?, cleanup?) -> {template, validation, install?, remove?}
       probe_dctl_lifecycle(name?, kind?, category?, install?, refresh_luts?, cleanup?) -> {template, validation, install?, remove?}
       probe_script_lifecycle(name?, language?, category?, install?, cleanup?) -> {template, validation, install?, remove?}
-      safe_install_extension(extension_type, name, source?|kind?, dry_run?) -> {success}
+        — install=true makes a probe HIGH and confirm-token gated (one token for
+          the whole probe). overwrite defaults to false, and cleanup removes only
+          a file the probe created, never one that was already there.
+      safe_install_extension(extension_type, name, source?|kind?, dry_run?, confirm_token?) -> {success}
+        — HIGH and confirm-token gated; dry_run=true previews without a token.
       safe_remove_extension(extension_type, name, dry_run?) -> {success}
       refresh_or_restart_required(extension_type, category?) -> {refresh_luts, restart_required}
       extension_boundary_report(include_template_matrix?) -> {capabilities, template_matrix, dry_run_probes}
@@ -37772,6 +37941,9 @@ def script_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         if os.path.exists(path) and not _coerce_bool(p.get("overwrite")):
             return _err(f"Script '{name}{_SCRIPT_LANG_EXT[language]}' already "
                         f"exists at {path}. Pass overwrite=true to replace it.")
+        gate = _plugin_install_gate("script_plugin.install", p, path=path, source=source)
+        if gate:
+            return gate
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(source)

@@ -133,11 +133,19 @@ three tools, and `script_plugin`'s `safe_install_extension` / `safe_remove_exten
 are registered destructive actions. An explicit `dry_run=true` on `install` or
 `remove` is refused with `DRY_RUN_UNAVAILABLE` rather than executed — for a real
 preview use `safe_install_extension` / `safe_remove_extension`, which honour
-`dry_run` themselves. `remove` is rated HIGH and is blocked while safe mode is on
-(`allow_risky_operation: true` overrides a single call); `install` is MEDIUM.
-Every call is recorded in the security audit log, and none of them archives the
-timeline — they write plugin folders, not the project. The `probe_*_lifecycle`
-actions route their installs and cleanup deletes through the same gate.
+`dry_run` themselves. `install`, `safe_install_extension` and `remove` are rated
+HIGH and are blocked while safe mode is on (`allow_risky_operation: true`
+overrides a single call). An install writes code Resolve or Fusion later runs,
+so the first call returns a preview (path, whether it replaces a file, source
+size and hash) and a `confirm_token`; send the same params back with that token
+to install. Every call is recorded in the security audit log, and none of them
+archives the timeline — they write plugin folders, not the project. The
+`probe_*_lifecycle` actions with `install: true` are HIGH and token-gated the
+same way (one token covers the probe's install and cleanup), route their
+installs and cleanup deletes through the same gate, default to
+`overwrite: false`, and clean up only a file the probe itself created: a file
+that was already there is never replaced unless `overwrite: true`, and never
+deleted.
 
 Extension Authoring kernel actions (v2.16.0+) are exposed through
 `script_plugin`:
@@ -2465,6 +2473,15 @@ Key actions: `add_job`, `list_jobs`, `delete_job(job_id)`, `delete_all_jobs`,
 `list_presets`, `load_preset(name)`, `save_preset(name)`,
 `quick_export_presets`, `quick_export(preset, params?)`
 
+`quick_export` with `params.EnableUpload: true` sends the render to the internet
+service the preset uploads to. That call is rated HIGH (blocked in safe mode
+unless `allow_risky_operation: true`), and its first call returns a preview
+naming the preset, the upload destination and the target folder, plus a
+`confirm_token` bound to them; a token for one preset does not upload with
+another. The granular `render_with_quick_export(enable_upload=true)` behaves the
+same. Without `EnableUpload`, Quick Export is MEDIUM and needs no token, and
+`safe_quick_export` always forces `EnableUpload` off.
+
 Before rendering graded clips on Resolve 21+, `find_magic_masks(mark_in?, mark_out?)`
 lists the nodes that use Magic Mask. An untracked mask can fail the render with
 "Unable to load project", and the API cannot say which masks are tracked.
@@ -2518,6 +2535,19 @@ defaults for media analysis, metadata publishing, timed markers, report style,
 or MCP update behavior. Setup defaults may shape future tool parameters, but
 confirmed Resolve project writes still require the relevant action's explicit
 confirmation flag.
+
+**Some settings only the operator can weaken.** No tool may switch safe mode,
+confirm tokens, the audit log or the operation log off, move either log, switch
+automatic updates on (`setup` or `resolve_control(set_mcp_update_policy)`), or
+set `preferred_analysis_root` to a folder outside the output roots and the
+default analysis folder. Such a call is refused with
+`SECURITY_SETTING_OPERATOR_ONLY` and changes nothing; its remediation names the
+file, key and value to edit (or the environment variable, or
+`python install.py --update-policy auto`). Pass that on to the user rather than
+looking for another way. Turning a protection on, choosing an analysis folder
+inside the output roots, and every other default still save from a tool. The
+local control panel's Preferences page is used by the person at the machine and
+may change all of them.
 
 ### 2. Open a project and navigate timelines
 

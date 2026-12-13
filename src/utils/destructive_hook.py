@@ -136,6 +136,10 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "remove",
         "safe_install_extension",
         "safe_remove_extension",
+        # With install=true these install a plugin and remove it again.
+        "probe_fuse_lifecycle",
+        "probe_dctl_lifecycle",
+        "probe_script_lifecycle",
     }),
     # Deletes the classifier already rated HIGH (CRITICAL for the raw project
     # delete) on tools that carried no @_destructive_op, so safe mode never saw
@@ -1671,6 +1675,7 @@ def granular_destructive_op(
     tool_name: Optional[str] = None,
     *,
     risk_level: Optional[str] = None,
+    risk_for: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Apply safe-mode policy and audit logging to one granular tool.
 
@@ -1681,11 +1686,14 @@ def granular_destructive_op(
     the compound server reads from `params`.
 
     No archive is taken. A granular write cannot be recovered after it runs.
+
+    `risk_for(params)` may raise the rating of one call (an upload flag, say);
+    it returns None to keep the tool's own rating.
     """
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         action = tool_name or getattr(fn, "__name__", "unknown")
-        level = risk_level or granular_risk_level(action, fn)
+        tool_level = risk_level or granular_risk_level(action, fn)
         signature, added_override = _with_override_param(fn)
 
         @functools.wraps(fn)
@@ -1708,6 +1716,7 @@ def granular_destructive_op(
                 params[GRANULAR_OVERRIDE_PARAM] = _coerce_bool(
                     params[GRANULAR_OVERRIDE_PARAM], False)
 
+            level = (risk_for(params) if risk_for else None) or tool_level
             operation_id = f"op_{uuid.uuid4().hex[:12]}"
             if not _safe_mode_allows(level, params, True):
                 _audit_security_event(
@@ -1779,7 +1788,7 @@ def granular_destructive_op(
             return _annotate_security(result, operation_id=operation_id, risk_level=level)
 
         _inner.__signature__ = signature  # type: ignore[attr-defined]
-        _inner.__granular_destructive__ = (action, level)  # type: ignore[attr-defined]
+        _inner.__granular_destructive__ = (action, tool_level)  # type: ignore[attr-defined]
         return _inner
 
     return decorator
