@@ -75,3 +75,9 @@ test('In decodes like project_read: pipe composite → first field, garbage → 
   assert.equal(rows[1].reel, '');
   assert.equal('gradeBody' in rows[0], false, 'gradeBody stripped unless includeGrade');
 });
+
+test('a Resolve 21 fractional audio Duration reads as whole frames, not NaN (#441)', () => {
+  const xml = CONTAINER.replace(/(<Name>AU<\/Name><Start>86677<\/Start>)<Duration>107<\/Duration>/, '$1<Duration>5989|00808fc2f528dc3f</Duration>');
+  assert.notEqual(xml, CONTAINER);
+  assert.equal(parseSeqContainerClips(xml, 'seq-1').find((r) => r.itemId === 'au').duration, 5989);
+});

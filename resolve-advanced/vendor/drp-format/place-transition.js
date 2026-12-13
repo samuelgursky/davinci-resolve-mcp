@@ -26,6 +26,7 @@ const {
   setItemsInner,
   freshDbIds,
 } = require('./seq-surgery');
+const { clipStart, clipDuration } = require('./splice-clips');
 
 // Timeline items a transition can sit between: media/title clips AND generators (Sm2TiGenerator).
 function splitItems(itemsInner) {
@@ -38,9 +39,6 @@ const TEMPLATE_PATH = path.join(__dirname, 'templates', 'transition-cross-dissol
 // junction instead of stepping). PrettyType reads "Final Cut Pro 7" — that is
 // what Resolve itself stores for it, and it renders.
 const AUDIO_TEMPLATE_PATH = path.join(__dirname, 'templates', 'transition-cross-fade-r19.xml');
-
-const clipStart = (c) => { const m = c.match(/<Start>(\d+)<\/Start>/); return m ? parseInt(m[1], 10) : null; };
-const clipDuration = (c) => { const m = c.match(/<Duration>(\d+)<\/Duration>/); return m ? parseInt(m[1], 10) : null; };
 
 /**
  * Insert a cross-dissolve at an abutting clip boundary.

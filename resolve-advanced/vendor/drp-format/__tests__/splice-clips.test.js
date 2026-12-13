@@ -290,3 +290,29 @@ test('trimClip keeps the plain integer Duration form on video (#441)', async () 
   assert.ok(xml.includes('<Duration>144</Duration>'), 'video Duration stays a plain integer');
   assert.ok(!/<Duration>144\|/.test(xml), 'no fraction appended to the integer form');
 });
+
+test('trimClip, trimClipHead and splitClip read a fractional audio length (#441)', async () => {
+  const buf = await synthResolve21AV();
+  const trimmed = await trimClip(buf, { trackType: 'audio', track: 1, newDuration: 432 });
+  assert.equal(trimmed.oldDuration, 5989);
+  const head = await trimClipHead(buf, { trackType: 'audio', track: 1, frames: 89 });
+  assert.equal(head.newDuration, 5900);
+  assert.ok((await rawSeqXml(head.buffer)).includes('<Duration>5900|0000000000000000</Duration>'));
+  const split = await splitClip(buf, { trackType: 'audio', track: 1, at: 1000 });
+  assert.deepEqual([split.leftDuration, split.rightDuration], [1000, 4989]);
+});
+
+test('placeTransition finds a cut between fractional-length audio clips (#441)', async () => {
+  const { placeTransition } = require('../place-transition');
+  const split = await splitClip(await synthResolve21AV(), { trackType: 'audio', track: 1, at: 1000 });
+  const res = await placeTransition(split.buffer, { trackType: 'audio', track: 1, atFrame: 1000, durationFrames: 24 });
+  assert.equal(res.start, 988);
+  assert.match(await rawSeqXml(res.buffer), /<Sm2TiTransition /);
+});
+
+test('setClipDuration refuses a length it cannot read instead of keeping it (#441)', () => {
+  const { setClipDuration } = require('../splice-clips');
+  const clip = (d) => `<Sm2TiAudioClip DbId="a0">${d}</Sm2TiAudioClip>`;
+  assert.throws(() => setClipDuration(clip('<Duration>12.5</Duration>'), 10), /clip a0: <Duration>12\.5/);
+  assert.throws(() => setClipDuration(clip(''), 10), /no <Duration>/);
+});

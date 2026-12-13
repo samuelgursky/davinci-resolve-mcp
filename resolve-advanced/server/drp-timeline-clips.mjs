@@ -86,7 +86,8 @@ export function parseSeqContainerClips(containerXml, sequenceId, { includeGrade 
         name: scalar(x, 'Name'),
         trackType,
         start: Number(scalar(x, 'Start')),
-        duration: Number(scalar(x, 'Duration')),
+        // Resolve 21 audio: `frames|<LE-double fraction>` (#441); whole frames.
+        duration: Number(String(scalar(x, 'Duration')).split('|')[0]),
         reel: blank(x, 'MediaReelNumber') ? '' : scalar(x, 'MediaReelNumber') || '',
         mediaStart: scalar(x, 'MediaStartTime'),
         sourceIn: decodeIn(scalar(x, 'In')),

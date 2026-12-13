@@ -32,17 +32,24 @@ function clipStart(clipXml) {
   const m = clipXml.match(/<Start>(\d+)<\/Start>/);
   return m ? parseInt(m[1], 10) : null;
 }
+// Resolve 21 writes an audio clip's Duration as `frames|<LE-double fraction>` (#441).
+// Whole frames are returned: the fraction is the source's sub-frame tail.
+const DURATION_RE = /<Duration>(\d+)(\|[0-9a-fA-F]+)?<\/Duration>/;
 function clipDuration(clipXml) {
-  const m = clipXml.match(/<Duration>(\d+)<\/Duration>/);
+  const m = clipXml.match(DURATION_RE);
   return m ? parseInt(m[1], 10) : null;
 }
 function setClipStart(clipXml, v) {
   return clipXml.replace(/<Start>\d+<\/Start>/, () => `<Start>${v}</Start>`);
 }
-// Resolve 21 writes an audio clip's Duration as `frames|<LE-double fraction>` (#441);
-// zero the fraction when present so the trimmed clip ends on a whole frame.
+// Zero the fraction when present so the trimmed clip ends on a whole frame. A clip whose
+// Duration cannot be read is refused: a missed replace would keep the old length silently.
 function setClipDuration(clipXml, v) {
-  return clipXml.replace(/<Duration>\d+(\|[0-9a-fA-F]+)?<\/Duration>/, (m, frac) => `<Duration>${v}${frac ? '|0000000000000000' : ''}</Duration>`);
+  if (!DURATION_RE.test(clipXml)) {
+    const found = (clipXml.match(/<Duration\b[^>]*>[^<]*/) || ['no <Duration>'])[0];
+    throw new Error(`setClipDuration: cannot set the length of clip ${clipDbId(clipXml) || '(no DbId)'}: ${found}`);
+  }
+  return clipXml.replace(DURATION_RE, (m, frames, frac) => `<Duration>${v}${frac ? '|0000000000000000' : ''}</Duration>`);
 }
 // The source IN-point lives in <In> as `<framePos>|<LE-double of framePos*0.001>`, where framePos
 // is in TIMELINE frames (verified live: Resolve appended a clip with source-in 600 media-frames @29.97
