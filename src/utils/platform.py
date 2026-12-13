@@ -95,7 +95,7 @@ def get_resolve_paths():
         api_path = env_api
     else:
         api_path = discover_scripting_api(platform_name, lib_path=lib_path) or (
-            api_path if _may_import_from(api_path) else REFUSED_PATH)
+            api_path if may_import_from(api_path) else REFUSED_PATH)
     modules_path = os.path.join(api_path, "Modules")
 
     return {
@@ -105,7 +105,7 @@ def get_resolve_paths():
     }
 
 
-def _may_import_from(scripting_dir):
+def may_import_from(scripting_dir):
     """May this process import the module in this scripting directory?"""
     return may_load(os.path.join(scripting_dir, SCRIPTING_MODULE), "RESOLVE_SCRIPT_API", open_parents=True)
 
@@ -281,10 +281,10 @@ def discover_scripting_api(platform_name=None, lib_path=None):
     """
     candidates = scripting_api_candidates(platform_name, lib_path=lib_path)
     for candidate in candidates:
-        if os.path.isfile(os.path.join(candidate, SCRIPTING_MODULE)) and _may_import_from(candidate):
+        if os.path.isfile(os.path.join(candidate, SCRIPTING_MODULE)) and may_import_from(candidate):
             return candidate
     for candidate in candidates:
-        if os.path.isdir(candidate) and _may_import_from(candidate):
+        if os.path.isdir(candidate) and may_import_from(candidate):
             return candidate
     return None
 

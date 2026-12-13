@@ -24,6 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import install  # noqa: E402
 from scripts import doctor  # noqa: E402
 from src.utils import platform as platform_utils  # noqa: E402
 from src.utils import resolve_runtime as rr  # noqa: E402
@@ -374,6 +375,26 @@ class ProcessListReadersGuard(unittest.TestCase):
                                 found.setdefault(path.relative_to(PROJECT_ROOT).as_posix(), set()).add(function.name)
         self.assertEqual(found, PROCESS_LIST_READERS,
                          "to find the running Resolve's library, call running_resolve_lib()")
+
+
+@unittest.skipIf(os.name == "nt", "POSIX ownership")
+class SetupWritesOnlyTrustedPaths(unittest.TestCase):
+    """Setup puts what it finds into a client's config, where it counts as the user's own choice."""
+
+    def test_a_default_location_filled_by_someone_else_is_passed_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            lib = _touch(root / "planted" / "fusionscript.so")
+            module = _touch(root / "planted" / "Modules" / "DaVinciResolveScript.py")
+            table = {"api": [str(root / "planted")], "lib": [lib]}
+            found = {"discover_scripting_lib": mock.Mock(return_value=None),
+                     "discover_scripting_api": mock.Mock(return_value=None)}
+            clean = {k: v for k, v in os.environ.items() if not k.startswith("RESOLVE_SCRIPT_")}
+            with mock.patch.object(install, "RESOLVE_PATHS", {install.SYSTEM: table, "Linux": table}), \
+                    mock.patch.multiple(platform_utils, **found), mock.patch.dict(os.environ, clean, clear=True):
+                self.assertEqual(install.find_resolve_paths(), (str(root / "planted"), lib))
+                with _ownership({lib: {"uid": STRANGER}, module: {"uid": STRANGER}}):
+                    self.assertEqual(install.find_resolve_paths(), (None, None))
 
 
 if __name__ == "__main__":

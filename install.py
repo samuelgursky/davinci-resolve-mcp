@@ -282,6 +282,11 @@ def find_resolve_paths():
     candidates = RESOLVE_PATHS.get(SYSTEM, RESOLVE_PATHS["Linux"])
     username = os.environ.get("USER", os.environ.get("USERNAME", ""))
 
+    # What is written into a client's config is loaded from then on as the user's
+    # own choice, so a place found here has to pass the check the server makes.
+    from src.utils.install_trust import may_load
+    from src.utils.platform import may_import_from
+
     # An explicit override wins over the default locations: on a machine with
     # two installs it is the only way to say which one is meant.
     env_api = os.environ.get("RESOLVE_SCRIPT_API")
@@ -291,13 +296,13 @@ def find_resolve_paths():
 
     for p in candidates["api"] if api_path is None else ():
         expanded = p.replace("{user}", username)
-        if os.path.isdir(expanded):
+        if os.path.isdir(expanded) and may_import_from(expanded):
             api_path = expanded
             break
 
     for p in candidates["lib"] if lib_path is None else ():
         expanded = p.replace("{user}", username)
-        if os.path.isfile(expanded):
+        if os.path.isfile(expanded) and may_load(expanded, "RESOLVE_SCRIPT_LIB"):
             lib_path = expanded
             break
 
