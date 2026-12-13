@@ -36674,7 +36674,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
 
 # Fusion's naming rule (Fuse SDK p. 40): identifiers must match this pattern,
 # else the resulting comp will save but fail to reopen.
-_FUSE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_FUSE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _FUSE_MARKER = "@mcp-fuse"
 
 
@@ -36931,7 +36931,7 @@ def fuse_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
 
 # Fuse identifier rules don't apply to DCTL filenames, but we still want safe
 # filesystem names. Disallow path separators and shell-hostile characters.
-_DCTL_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ \-]{0,127}$")
+_DCTL_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ \-]{0,127}\Z")
 _DCTL_MARKER = "@mcp-dctl"
 _DCTL_VALID_EXT = (".dctl", ".dctle")
 
@@ -37375,7 +37375,7 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # Resolve-page Lua/Python scripts must be filesystem-safe identifiers.
-_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ \-]{0,127}$")
+_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ \-]{0,127}\Z")
 _SCRIPT_MARKER = "@mcp-script"
 _SCRIPT_VALID_LANG = ("lua", "py")
 _SCRIPT_LANG_ALIASES = {"python": "py", "python3": "py"}
@@ -38004,7 +38004,9 @@ def script_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       validate(source, language?) -> {valid, errors, checker}
       template(kind, name, options?) -> {source, kind, name, language}
         — kind: 'scaffold' | 'media_rules'
-        — options: {language: 'lua'|'py', ...kind-specific}
+        — options: {language: 'lua'|'py'}; media_rules also takes rules, variables,
+          external_data, dry_run. Without rules it writes an example that changes
+          clips when run. Unsupported rules are refused, not replaced.
       list_templates() -> {kinds}
       execute / run_inline — REMOVED in v3.0.0. This server does not execute
         caller-supplied code; install a script and run it from Workspace > Scripts.

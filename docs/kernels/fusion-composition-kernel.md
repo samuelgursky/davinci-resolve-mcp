@@ -123,7 +123,16 @@ running**, via the `fusion` tool:
 - `generate` / `generate_from_template` — write a `.comp` from a declarative spec
   or a named template (`list_templates`).
 - `to_api_calls` — compile a spec into the ordered tool-creation / input /
-  connection calls the live server then replays.
+  connection calls the live server then replays. The plan is for a clip's comp,
+  which already holds `MediaIn1` and `MediaOut1`: it wires those without adding
+  them.
+
+A spec is `{ nodes: [{ type, name, inputs, connections, effectMask }], keyframes:
+[{ tool, input, time, value }] }`. Text under `inputs` is always text, even
+`"Vol. 2"` or `"Blur1.Output"`; tools are wired only by `connections:
+{ Background: "Blur1.Output" }` and `effectMask: "Mask1.Mask"`. Number inputs can
+be keyframed; each becomes a `BezierSpline` with linear keys. Generated files are
+checked offline only, so confirm a rendered frame after importing one.
 
 Rule of thumb: author and verify the comp offline, then apply it live with
 `fusion_comp` `safe_add_tool` → `safe_set_inputs` → `safe_connect_tools` (the

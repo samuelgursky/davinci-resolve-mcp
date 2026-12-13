@@ -47,19 +47,51 @@ RULES table; the engine handles execution.
         { type = "set_metadata", field = "Shoot Date",
           value = "{yr}-{mo}-{dy}" },
     },
-    condition = function(vars) return ... end,  -- optional
+    condition = function(captures, vars) return ... end,  -- optional
     enabled = true,                              -- optional
     stop_on_match = false,                       -- optional
 }
 ```
 
+### Passing the rules as options
+
+`template` writes the rules you pass; without any it writes a three-rule example
+(shoot date, reel name, scene bins) that **changes clips when run**.
+
+```python
+script_plugin("template", {"kind": "media_rules", "name": "SceneFromLog", "options": {
+    "language": "py",
+    "rules": [{"name": "Scene from the log", "target": "media_pool_clips",
+               "apply": [{"type": "set_metadata", "field": "Scene",
+                          "value": "{external_data:Scene}"}]}],
+    "external_data": {"csv": "/path/to/log.csv",
+                      "match_on": {"source": "filename", "column": "Filename"}},
+    "variables": {"CAMS": {"A": "A-Cam"}},   # added to the default patterns
+    "dry_run": True}})
+```
+
+- Text is written as data, so quotes, newlines and brackets in it are safe.
+- Patterns are Lua patterns in a Lua script and regular expressions in a Python
+  one.
+- An unknown option, target, source or action, or an action missing a field, is
+  an error. Nothing is dropped or replaced by the example.
+- `condition` is code: add it to the installed script by hand. `rules_lua` /
+  `rules_py` take a whole RULES block as source instead of `rules`, and must
+  match `language`.
+
+### What a run reports
+
+Each write's result is checked. The last line counts actions that worked,
+failed (`FAILED` lines name them) and were skipped. A rule whose `condition` is
+false does nothing, with or without `extract`.
+
 ## DSL coverage
 
 ### Sources (where data comes from)
 `file_path`, `filename`, `dirname`, `parent_dir`, `grandparent_dir`,
-`file_extension`, `path_segment:N`, `clip_property:<Field>`,
+`file_extension`, `clip_property:<Field>`,
 `metadata:<Field>`, `embedded_metadata:<Field>`, `camera_metadata:<Field>`,
-`previous_capture:<rule_id>`, `static_value`, `bin_name`, `media_pool_path`,
+`previous_capture:<name>`, `bin_name`, `media_pool_path`,
 `clip_duration`, `clip_resolution`, `frame_rate`, `codec`, `audio_channels`,
 `audio_format`, `start_tc`, `end_tc`, `creation_time`, `modification_time`,
 `external_data:<column>` (loaded from CSV/JSON).
@@ -67,12 +99,19 @@ RULES table; the engine handles execution.
 ### Actions (what to do)
 `set_metadata`, `set_clip_property`, `rename_clip`, `move_to_bin`,
 `set_clip_color`, `flag_clip`, `add_keyword`, `add_marker`, `apply_lut`,
-`set_in_out`, `tag_for_review`, `notify` / `print`.
+`set_in_out` (needs both `in_point` and `out_point`, in frames),
+`tag_for_review`, `notify` / `print`.
+
+`add_keyword` adds to the clip's Keywords and keeps the ones already there.
 
 ### Targets (scope)
 `media_pool_clips`, `current_bin_clips`, `bin_path:<path>`,
 `selected_clips`, `timeline_items`, `selected_timeline_items`,
-`unmatched_clips`, `clips_matching:<predicate>`, `timeline_items_in_track:N`.
+`unmatched_clips` (media pool clips no earlier rule matched),
+`timeline_items_in_track:N`.
+
+`selected_timeline_items` needs a Resolve that can report the timeline selection
+(21.0.4 or later); on older versions the rule is skipped and says so.
 
 ### Transforms (variable pipes)
 Plain substitution `{var}`, plus pipes: `upper`, `lower`, `title`, `slug`,
@@ -81,13 +120,18 @@ Plain substitution `{var}`, plus pipes: `upper`, `lower`, `title`, `slug`,
 
 ### Engine globals
 `DRY_RUN`, `LOG_LEVEL`, `LIMIT_TO_FIRST_N`, `EXTERNAL_DATA`,
-`BACKUP_BEFORE_RUN`.
+`BACKUP_BEFORE_RUN` (exports the project to a dated `.drp` in your home folder;
+if that fails, the run stops before changing anything).
 
 ### External data (the killer feature)
 `EXTERNAL_DATA = { csv = "/path/to/sheet.csv", match_on = {...} }` lets
 rules reference any column in a spreadsheet via `external_data:<column>`.
 Match strategies: `exact`, `regex`, `fuzzy` (Levenshtein nearest match —
 useful for filename variations).
+
+A clip with no matching row, or an empty cell, keeps what it has: the action is
+skipped, never written as an empty value. If the file cannot be read, the run
+stops before changing anything.
 
 Real-world example: a script supervisor's CSV with Filename, Scene, Take,
 Camera, Lens columns. Single rule maps each clip to its row and populates

@@ -194,6 +194,13 @@ def install_lut(name: str, *, source: Optional[str] = None,
     if not payload.strip():
         raise LutPathError("refusing to install an empty LUT")
     os.makedirs(os.path.dirname(absolute), exist_ok=True)
+    # Claim the path first unless replacing: `exists` above is False for a dangling
+    # link, and a plain "w" would write through it to wherever it points.
+    if not overwrite:
+        try:
+            open(absolute, "xb").close()
+        except FileExistsError:
+            raise LutPathError(f"{set_lut_path} already exists. Pass overwrite=true to replace it.")
     if isinstance(payload, bytes):
         with open(absolute, "wb") as handle:
             handle.write(payload)
@@ -292,8 +299,11 @@ def attenuate_lut(source: str, strength: float, name: str) -> Dict[str, Any]:
     if os.path.exists(absolute):
         raise LutPathError(f"{set_lut_path} already exists. Choose another name.")
     os.makedirs(os.path.dirname(absolute), exist_ok=True)
-    summary = cube_lut.attenuate_file(source_absolute, value, absolute,
-                                      title_suffix=f"@{value:g}")
+    try:
+        summary = cube_lut.attenuate_file(source_absolute, value, absolute,
+                                          title_suffix=f"@{value:g}", overwrite=False)
+    except FileExistsError:
+        raise LutPathError(f"{set_lut_path} already exists. Choose another name.")
     summary.update({
         "success": True,
         "source": source_relative,

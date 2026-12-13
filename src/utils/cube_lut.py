@@ -26,9 +26,13 @@ is wrong everywhere without ever looking malformed.
 
 from __future__ import annotations
 
+import math
 import os
 import re
+from array import array
 from typing import Any, Dict, List, Optional, Tuple
+
+from .source_literals import cube_title
 
 try:
     import numpy as _np
@@ -45,6 +49,8 @@ _OPTIONAL_DEPENDENCY_CONTRACT = (
 MIN_SIZE = 2
 MAX_SIZE = 256
 DEFAULT_WRITE_SIZE = 33
+#: A data row is three numbers; this only has to stop a file that is one endless line.
+MAX_LINE_CHARS = 65536
 
 
 class CubeLutError(Exception):
@@ -63,9 +69,9 @@ def _header_floats(path: str, line_number: int, line: str, count: int) -> List[f
         parsed = [float(value) for value in values]
     except ValueError:
         parsed = []
-    if len(parsed) != count:
+    if len(parsed) != count or not all(map(math.isfinite, parsed)):
         keyword = line.split()[0]
-        raise CubeLutError(f"{path}:{line_number}: malformed {keyword} (expected {count} numbers)")
+        raise CubeLutError(f"{path}:{line_number}: malformed {keyword} (expected {count} finite numbers)")
     return parsed
 
 
@@ -84,12 +90,14 @@ def read_cube(path: str) -> Dict[str, Any]:
     title = ""
     domain_min = [0.0, 0.0, 0.0]
     domain_max = [1.0, 1.0, 1.0]
-    rows = []
+    values = array("d")
 
     # utf-8-sig: a .cube saved by Notepad and many Windows tools starts with a
     # byte-order mark, which would otherwise glue itself to the first keyword.
     with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
-        for line_number, raw in enumerate(handle, 1):
+        for line_number, raw in enumerate(iter(lambda: handle.readline(MAX_LINE_CHARS + 1), ""), 1):
+            if len(raw) > MAX_LINE_CHARS:
+                raise CubeLutError(f"{path}:{line_number}: line is longer than {MAX_LINE_CHARS} characters")
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
@@ -129,20 +137,27 @@ def read_cube(path: str) -> Dict[str, Any]:
             if len(parts) != 3:
                 raise CubeLutError(f"{path}:{line_number}: expected 3 values, got {len(parts)}")
             try:
-                rows.append([float(value) for value in parts])
+                row = [float(value) for value in parts]
             except ValueError:
                 raise CubeLutError(f"{path}:{line_number}: non-numeric entry '{line}'")
+            if not all(map(math.isfinite, row)):
+                raise CubeLutError(f"{path}:{line_number}: entry is not finite: '{line}'")
+            values.extend(row)
+            # Stop here rather than at the end: the rest of the file can be any length.
+            limit = (size or MAX_SIZE) ** 3
+            if len(values) > 3 * limit:
+                raise CubeLutError(f"{path}: LUT_3D_SIZE {size or MAX_SIZE} needs {limit} entries, found more")
 
     if size is None:
         raise CubeLutError(f"{path}: no LUT_3D_SIZE — not a 3D .cube")
     expected = size ** 3
-    if len(rows) != expected:
+    if len(values) != 3 * expected:
         raise CubeLutError(
-            f"{path}: LUT_3D_SIZE {size} needs {expected} entries, found {len(rows)}"
+            f"{path}: LUT_3D_SIZE {size} needs {expected} entries, found {len(values) // 3}"
         )
     return {
         "size": size,
-        "table": _np.asarray(rows, dtype=_np.float64),
+        "table": _np.array(values, dtype=_np.float64).reshape(-1, 3),
         "domain_min": domain_min,
         "domain_max": domain_max,
         "title": title,
@@ -159,8 +174,12 @@ def write_cube(
     domain_min: Optional[list] = None,
     domain_max: Optional[list] = None,
     precision: int = 6,
+    overwrite: bool = True,
 ) -> str:
-    """Write a 3D `.cube`. Returns the path written."""
+    """Write a 3D `.cube`. Returns the path written.
+
+    With ``overwrite=False`` an existing path, or a link there, raises FileExistsError.
+    """
     _require_numpy()
     array = _np.asarray(table, dtype=_np.float64)
     if array.shape != (size ** 3, 3):
@@ -168,10 +187,13 @@ def write_cube(
             f"table shape {array.shape} does not match LUT_3D_SIZE {size} "
             f"(expected {(size ** 3, 3)})"
         )
+    if not _np.isfinite(array).all():
+        raise CubeLutError("table holds values that are not finite")
     directory = os.path.dirname(os.path.abspath(path))
     if directory:
         os.makedirs(directory, exist_ok=True)
     lines = []
+    title = cube_title(title)
     if title:
         lines.append(f'TITLE "{title}"')
     lines.append(f"LUT_3D_SIZE {size}")
@@ -182,7 +204,7 @@ def write_cube(
     lines.append("")
     for row in array:
         lines.append(" ".join(f"{value:.{precision}f}" for value in row))
-    with open(path, "w", encoding="utf-8") as handle:
+    with open(path, "w" if overwrite else "x", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
     return path
 
@@ -221,6 +243,7 @@ def attenuate_file(
     out_path: str,
     *,
     title_suffix: Optional[str] = None,
+    overwrite: bool = True,
 ) -> Dict[str, Any]:
     """Read a `.cube`, blend it toward identity, write the result. Returns a summary."""
     parsed = read_cube(source_lut)
@@ -239,6 +262,7 @@ def attenuate_file(
         blended,
         parsed["size"],
         title=(parsed["title"] or os.path.splitext(os.path.basename(source_lut))[0]) + suffix,
+        overwrite=overwrite,
     )
     return {
         "path": out_path,

@@ -118,6 +118,18 @@ See `docs/notes/dctl-notes.md` for the full DCTL language reference, custom UI
 parameter syntax (`DCTLUI_SLIDER_FLOAT`, `DCTLUI_COLOR_PICKER`, etc.), and
 ACES parametric V1/V2 details.
 
+## Text and numbers in template options
+
+Options are written into the generated source as data:
+
+- Fuse text (`default_text`) may hold quotes, backslashes and line breaks.
+- Names (`params[].name`) must be identifiers; numbers must be finite.
+- DCTL labels, combo options and `lut_path` sit unquoted in a macro, which has no
+  way to escape them. Commas, quotes, braces, `;`, `//`, line breaks and
+  unbalanced parentheses are refused with an error.
+- `expression`, `shader`, `kernel` and `body` are source code you write, and are
+  used as written.
+
 ## What's been tested vs. what hasn't
 
 **Tested:**

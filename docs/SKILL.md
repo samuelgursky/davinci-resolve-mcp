@@ -167,6 +167,10 @@ Key behavioral notes for `script_plugin`:
   typed tools rather than a script.
 - `language` accepts `lua`, `py`, or the human-facing aliases `python` and
   `python3`.
+- `template(kind="media_rules")` writes the `rules`, `variables` and
+  `external_data` given in `options`, and refuses what its engine cannot do.
+  Without `rules` it writes an example that changes clips when run, so always
+  pass the rules the user asked for.
 - Fuse install path on macOS is `…/DaVinci Resolve/Fusion/Fuses/` (NOT
   `Support/Fusion/Fuses/` as the SDK doc lists). The MCP path helpers handle
   this; if you're staging files manually, use the path the implementation

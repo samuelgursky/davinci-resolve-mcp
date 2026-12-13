@@ -29,8 +29,11 @@ const IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // A plain tool ID, an installed Fuse (Fuse.<name>), or an OFX plugin (ofx.<id>.<id>...).
 const TOOL_TYPE_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*|Fuse\.[A-Za-z_][A-Za-z0-9_]*|ofx(?:\.[A-Za-z_][A-Za-z0-9_]*)+)$/;
 
+const LUA_KEYWORDS = new Set(['and', 'break', 'do', 'else', 'elseif', 'end', 'false', 'for', 'function', 'goto', 'if',
+  'in', 'local', 'nil', 'not', 'or', 'repeat', 'return', 'then', 'true', 'until', 'while']);
+
 function identifier(value, what) {
-  if (typeof value !== 'string' || !IDENTIFIER_RE.test(value)) {
+  if (typeof value !== 'string' || !IDENTIFIER_RE.test(value) || LUA_KEYWORDS.has(value)) {
     throw new Error(`${what} must be a Fusion identifier ([A-Za-z_][A-Za-z0-9_]*), got ${JSON.stringify(value)}`);
   }
   return value;
@@ -69,9 +72,25 @@ function checkToolType(type) {
   return type;
 }
 
-// The tool name Fusion would give: "Blur1", and "Wave1" for Fuse.Wave.
-function defaultName(node) {
-  return node.name || `${String(node.type).split('.').pop()}1`;
+/**
+ * The name of each node, in order. An unnamed node gets the one Fusion would
+ * give: the first free "Blur1", "Blur2", ..., and "Wave1" for Fuse.Wave.
+ */
+function nodeNames(nodes) {
+  const taken = new Set();
+  for (const { name } of nodes) {
+    if (!name) continue;
+    if (taken.has(name)) throw new Error(`two nodes are named ${JSON.stringify(name)}; a connection could not tell them apart`);
+    taken.add(identifier(name, 'node name'));
+  }
+  return nodes.map((node) => {
+    if (node.name) return node.name;
+    const base = String(checkToolType(node.type)).split('.').pop();
+    let n = 1;
+    while (taken.has(`${base}${n}`)) n += 1;
+    taken.add(`${base}${n}`);
+    return `${base}${n}`;
+  });
 }
 
 function checkInputName(name) {
@@ -129,29 +148,64 @@ function serializeValue(value, indent = 0) {
 }
 
 /**
- * Serialize a single input value with optional Input wrapper
+ * Serialize a single input value. Text is always text here: a connection is
+ * written under the node's `connections` or `effectMask`, never guessed from
+ * what a string looks like.
  */
 function serializeInput(name, value, indent) {
-  const pad = '\t'.repeat(indent);
-  checkInputName(name);
+  return `${'\t'.repeat(indent)}${checkInputName(name)} = Input { Value = ${serializeValue(value, indent)} },`;
+}
 
-  // Connection reference: "ToolName.Output" → special syntax. Only when both
-  // halves are identifiers; other text with a dot ("Mr. Smith") is a value.
-  if (typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$/.test(value)) {
-    const [tool, output] = value.split('.');
-    return `${pad}${name} = Input { SourceOp = ${luaString(tool)}, Source = ${luaString(output)} },`;
+// ─── Keyframes ──────────────────────────────────────────────────────────
+
+const isKeyframed = (value) => typeof value === 'object' && value !== null && 'keyframes' in value;
+
+/**
+ * Every animated input, as [{ tool, input, keys: [{ time, value }] }] with keys
+ * in time order. Read from `{ keyframes: [...] }` on an input and from
+ * spec.keyframes. Two keys at one time keep the last.
+ */
+function collectKeyframes(spec, names) {
+  const tracks = new Map();
+  const add = (tool, input, { time, value }) => {
+    if (!names.includes(tool)) throw new Error(`keyframe names tool ${JSON.stringify(tool)}, which is not in the spec`);
+    luaNumber(time, 'keyframe time');
+    const id = `${tool}.${checkInputName(input)}`;
+    if (!tracks.has(id)) tracks.set(id, { tool, input, byTime: new Map() });
+    tracks.get(id).byTime.set(time, value);
+  };
+  (spec.nodes || []).forEach((node, i) => {
+    for (const [input, value] of Object.entries(node.inputs || {})) {
+      if (!isKeyframed(value)) continue;
+      if (!Array.isArray(value.keyframes) || !value.keyframes.length) throw new Error(`${names[i]}.${input}: keyframes must be a list with at least one number key`);
+      value.keyframes.forEach((kf) => add(names[i], input, kf));
+    }
+  });
+  for (const kf of spec.keyframes || []) add(kf.tool, kf.input, kf);
+  for (const { tool, input } of tracks.values()) {
+    const node = spec.nodes[names.indexOf(tool)];
+    if (node.connections?.[input] !== undefined || (input === 'EffectMask' && node.effectMask)) {
+      throw new Error(`${tool}.${input} is both connected and keyframed`);
+    }
   }
+  return [...tracks.values()].map(({ tool, input, byTime }) => ({
+    tool, input, keys: [...byTime].map(([time, value]) => ({ time, value })).sort((a, b) => a.time - b.time),
+  }));
+}
 
-  // Keyframed value: { keyframes: [{time, value}, ...] }
-  if (typeof value === 'object' && value !== null && value.keyframes) {
-    const kfEntries = value.keyframes.map(kf =>
-      `\t\t\t\t[${luaNumber(kf.time, 'keyframe time')}] = ${serializeValue(kf.value)}`
-    ).join(',\n');
-    return `${pad}${name} = Input {\n${pad}\tSourceOp = "Path1",\n${pad}\tSource = "Value",\n${pad}\tKeyFrames = {\n${kfEntries}\n${pad}\t}\n${pad}},`;
-  }
-
-  // Simple value
-  return `${pad}${name} = Input { Value = ${serializeValue(value, indent)} },`;
+/** A BezierSpline tool holding linear keys; the animated input reads its Value. */
+function serializeSpline(name, { tool, input, keys }) {
+  const num = (v) => luaNumber(v, `keyframe value of ${tool}.${input}`);
+  // A linear segment's handles sit a third of the way along it.
+  const handle = (from, to) => `{ ${num(from.time + (to.time - from.time) / 3)}, ${num(from.value + (to.value - from.value) / 3)} }`;
+  const rows = keys.map((key, i) => {
+    const parts = [num(key.value)];
+    if (i > 0) parts.push(`LH = ${handle(key, keys[i - 1])}`);
+    if (i < keys.length - 1) parts.push(`RH = ${handle(key, keys[i + 1])}`);
+    parts.push('Flags = { Linear = true }');
+    return `\t\t\t[${num(key.time)}] = { ${parts.join(', ')} },`;
+  });
+  return [`\t${name} = BezierSpline {`, '\t\tKeyFrames = {', ...rows, '\t\t},', '\t},'].join('\n');
 }
 
 // ─── Node Serialization ─────────────────────────────────────────────────
@@ -159,9 +213,8 @@ function serializeInput(name, value, indent) {
 /**
  * Generate the Fusion script text for a single tool/node
  */
-function serializeNode(node) {
+function serializeNode(node, name = nodeNames([node])[0], splines = {}) {
   checkToolType(node.type);
-  const name = identifier(defaultName(node), 'node name');
   const lines = [];
 
   if (EXPRESSION_TOOL_TYPES.has(String(node.type).toLowerCase())
@@ -170,7 +223,7 @@ function serializeNode(node) {
       + "server's fusion_comp bulk_set_expressions, which checks them");
   }
 
-  lines.push(`\t${node.type} {`);
+  lines.push(`\t${name} = ${node.type} {`);
   lines.push(`\t\tCtrlWZoom = false,`);
   if (node.viewX !== undefined && node.viewY !== undefined) {
     lines.push(`\t\tViewInfo = OperatorInfo { Pos = { ${luaNumber(node.viewX, 'viewX')}, ${luaNumber(node.viewY, 'viewY')} } },`);
@@ -180,8 +233,11 @@ function serializeNode(node) {
   // Emit inputs
   if (node.inputs) {
     for (const [inputName, inputValue] of Object.entries(node.inputs)) {
-      lines.push(serializeInput(inputName, inputValue, 3));
+      if (!Object.hasOwn(splines, inputName)) lines.push(serializeInput(inputName, inputValue, 3));
     }
+  }
+  for (const [inputName, spline] of Object.entries(splines)) {
+    lines.push(`\t\t\t${inputName} = Input {\n\t\t\t\tSourceOp = ${luaString(spline)},\n\t\t\t\tSource = "Value",\n\t\t\t},`);
   }
 
   // Emit connections as inputs
@@ -222,8 +278,9 @@ function serializeNode(node) {
  * Generate a complete Fusion .comp file from a node specification.
  *
  * @param {Object} spec - Composition specification
- * @param {Array} spec.nodes - Array of node definitions
- * @param {Array} [spec.keyframes] - Optional keyframe definitions
+ * @param {Array} spec.nodes - Array of node definitions: { type, name, inputs,
+ *   connections: { InputName: "Tool.Output" }, effectMask: "Tool.Mask" }
+ * @param {Array} [spec.keyframes] - Keys as { tool, input, time, value }
  * @param {Object} [spec.metadata] - Optional metadata
  * @param {Object} [options] - Generation options
  * @param {string} [options.label] - Composition label
@@ -259,11 +316,19 @@ function generateComp(spec, options = {}) {
     }
   }
 
-  // Build the tool name → node map for validation
-  const nodeNames = new Set(nodes.map(defaultName));
+  const names = nodeNames(nodes);
+
+  // Each animated input reads a spline tool of its own.
+  const splines = collectKeyframes(spec, names).map((track) => {
+    let name = `${track.tool}${track.input}`;
+    while (names.includes(name)) name += '_';
+    return { ...track, name };
+  });
 
   // Serialize all nodes
-  const serializedNodes = nodes.map(n => serializeNode(n));
+  const serializedNodes = nodes.map((n, i) => serializeNode(n, names[i], Object.fromEntries(
+    splines.filter((s) => s.tool === names[i]).map((s) => [s.input, s.name]))));
+  for (const spline of splines) serializedNodes.push({ name: spline.name, script: serializeSpline(spline.name, spline) });
 
   // Build the composition script
   const lines = [];
@@ -280,9 +345,9 @@ function generateComp(spec, options = {}) {
   lines.push(`\t},`);
 
   // Active tool (last node before MediaOut, or last node)
-  const lastNonOutput = nodes.filter(n => n.type !== 'MediaOut').pop();
-  if (lastNonOutput) {
-    lines.push(`\tActiveTool = ${luaString(defaultName(lastNonOutput))},`);
+  const activeName = names.filter((_, i) => nodes[i].type !== 'MediaOut').pop();
+  if (activeName) {
+    lines.push(`\tActiveTool = ${luaString(activeName)},`);
   }
 
   lines.push(`}`);
@@ -324,8 +389,24 @@ function generateFromTemplate(templateName, params = {}, options = {}) {
 }
 
 /**
+ * Input texts that read like an output of a tool in the same spec. They are
+ * written as text; the caller may have meant a connection.
+ */
+function connectionLookalikes(spec) {
+  const nodes = spec.nodes || [];
+  const names = nodeNames(nodes);
+  return nodes.flatMap((node, i) => Object.entries(node.inputs || {})
+    .filter(([, value]) => typeof value === 'string' && /^\w+\.(?:Output|Mask)$/.test(value) && names.includes(value.split('.')[0]))
+    .map(([input, value]) => `${names[i]}.${input}: ${JSON.stringify(value)} was written as text. `
+      + `To connect it, use connections: { ${input}: ${JSON.stringify(value)} } on that node.`));
+}
+
+/**
  * Convert a composition spec to a sequence of API calls
  * for the OSS MCP fusion_comp tool (live API path).
+ *
+ * The plan is for a clip's comp, which already holds MediaIn1 and MediaOut1:
+ * those two are wired but not added.
  *
  * @param {Object} spec - Same spec format as generateComp
  * @returns {Array<Object>} Array of { action, params } objects
@@ -333,85 +414,55 @@ function generateFromTemplate(templateName, params = {}, options = {}) {
 function specToApiCalls(spec) {
   const calls = [];
   const nodes = spec.nodes || [];
+  const names = nodeNames(nodes);
+  const tracks = collectKeyframes(spec, names);
 
   // Start undo group
   calls.push({ action: 'start_undo', params: { name: 'Composition' } });
 
   // Add all tools
-  for (const node of nodes) {
-    const name = node.name || `${node.type}1`;
+  nodes.forEach((node, i) => {
+    if ((node.type === 'MediaIn' || node.type === 'MediaOut') && names[i] === `${node.type}1`) return;
     calls.push({
       action: 'add_tool',
-      params: {
-        tool_type: node.type,
-        name,
-        x: node.viewX || 0,
-        y: node.viewY || 0,
-      },
+      params: { tool_type: node.type, name: names[i], x: node.viewX || 0, y: node.viewY || 0 },
     });
-  }
+  });
 
   // Set inputs (parameters)
-  for (const node of nodes) {
-    const name = node.name || `${node.type}1`;
-    if (node.inputs) {
-      for (const [inputName, value] of Object.entries(node.inputs)) {
-        // Skip connection-like values — those go through connect
-        if (typeof value === 'string' && value.includes('.')) continue;
-        calls.push({
-          action: 'set_input',
-          params: { tool_name: name, input_name: inputName, value },
-        });
-      }
+  nodes.forEach((node, i) => {
+    for (const [inputName, value] of Object.entries(node.inputs || {})) {
+      if (tracks.some((t) => t.tool === names[i] && t.input === inputName)) continue;
+      const isPoint = typeof value === 'object' && value !== null && 'x' in value && 'y' in value;
+      calls.push({
+        action: 'set_input',
+        params: { tool_name: names[i], input_name: inputName, value: isPoint ? [value.x, value.y] : value },
+      });
     }
-  }
+  });
 
   // Wire connections
-  for (const node of nodes) {
-    const name = node.name || `${node.type}1`;
-    if (node.connections) {
-      for (const [inputName, sourceRef] of Object.entries(node.connections)) {
-        const [srcTool, srcOutput] = sourceRef.includes('.')
-          ? sourceRef.split('.')
-          : [sourceRef, 'Output'];
-        calls.push({
-          action: 'connect',
-          params: {
-            target_tool: name,
-            input_name: inputName,
-            source_tool: srcTool,
-            output_name: srcOutput,
-          },
-        });
-      }
-    }
-    if (node.effectMask) {
-      const [srcTool] = node.effectMask.includes('.')
-        ? node.effectMask.split('.')
-        : [node.effectMask];
+  nodes.forEach((node, i) => {
+    for (const [inputName, ref] of Object.entries(node.connections || {})) {
+      const [srcTool, srcOutput] = sourceRef(ref, 'Output', 'connection');
       calls.push({
         action: 'connect',
-        params: {
-          target_tool: name,
-          input_name: 'EffectMask',
-          source_tool: srcTool,
-        },
+        params: { target_tool: names[i], input_name: inputName, source_tool: srcTool, output_name: srcOutput },
       });
     }
-  }
+    if (node.effectMask) {
+      const [srcTool] = sourceRef(node.effectMask, 'Mask', 'effectMask');
+      calls.push({
+        action: 'connect',
+        params: { target_tool: names[i], input_name: 'EffectMask', source_tool: srcTool },
+      });
+    }
+  });
 
   // Set keyframes
-  if (spec.keyframes) {
-    for (const kf of spec.keyframes) {
-      calls.push({
-        action: 'add_keyframe',
-        params: {
-          tool_name: kf.tool,
-          input_name: kf.input,
-          time: kf.time,
-          value: kf.value,
-        },
-      });
+  for (const { tool, input, keys } of tracks) {
+    for (const { time, value } of keys) {
+      calls.push({ action: 'add_keyframe', params: { tool_name: tool, input_name: input, time, value } });
     }
   }
 
@@ -475,6 +526,7 @@ module.exports = {
   generateComp,
   generateFromTemplate,
   specToApiCalls,
+  connectionLookalikes,
   serializeValue,
   serializeNode,
   registerTemplate,

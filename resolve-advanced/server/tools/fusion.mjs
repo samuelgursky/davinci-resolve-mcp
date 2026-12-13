@@ -13,7 +13,9 @@ import { z } from 'zod';
 import { fusion } from '../libs.mjs';
 
 const generateSchema = z.object({
-  spec: z.object({}).passthrough().describe('Composition spec: { nodes, connections,... }'),
+  spec: z.object({}).passthrough().describe(
+    'Composition spec: { nodes: [{ type, name?, inputs?: { Input: value }, connections?: { Input: "Tool.Output" }, effectMask?: "Tool.Mask" }], '
+    + 'keyframes?: [{ tool, input, time, value }] }'),
   outputPath: z.string().optional().describe('If set, write the.comp here'),
 });
 const fromTemplateSchema = z.object({
@@ -22,10 +24,6 @@ const fromTemplateSchema = z.object({
   outputPath: z.string().optional(),
 });
 const toApiSchema = z.object({ spec: z.object({}).passthrough() });
-
-function asText(out) {
-  return typeof out === 'string' ? out : out?.comp || out?.content || out?.text || JSON.stringify(out);
-}
 
 export const fusionTool = {
   name: 'fusion',
@@ -36,23 +34,23 @@ export const fusionTool = {
     'generate', 'generate_from_template', 'list_templates', 'to_api_calls',
   ],
   description:
-    'Declarative Fusion composition (.comp) authoring — offline, no Resolve required. Actions: generate, generate_from_template, list_templates, to_api_calls. Caller text is written as data: Saver/uSaver/RunCommand/ExporterFBX tools, script inputs (*Script*, *Execute*) and text on Custom Tool inputs are refused; node types are identifiers, Fuse.<name> (an installed Fuse) or ofx.<id>; names must be plain identifiers.',
+    'Declarative Fusion composition (.comp) authoring — offline, no Resolve required. Actions: generate, generate_from_template, list_templates, to_api_calls. Caller text is written as data: Saver/uSaver/RunCommand/ExporterFBX tools, script inputs (*Script*, *Execute*) and text on Custom Tool inputs are refused; node types are identifiers, Fuse.<name> (an installed Fuse) or ofx.<id>; names must be plain identifiers. Text in inputs is always text, even "Blur1.Output": tools are wired only by a node\'s connections and effectMask. Keyframes take numeric inputs. to_api_calls plans for a clip\'s comp, which already holds MediaIn1 and MediaOut1, so it wires those without adding them.',
   async handler({ action, args }) {
     const fx = fusion();
     if (action === 'generate') {
       const p = generateSchema.parse(args);
-      const out = fx.generateComp(p.spec);
-      const text = asText(out);
+      const text = fx.generateComp(p.spec);
+      const found = fx.connectionLookalikes(p.spec);
+      const warnings = found.length ? { warnings: found } : {};
       if (p.outputPath) {
         p.outputPath = await writeToolOutput(p.outputPath, text, { field: 'outputPath', args });
-        return { outputPath: p.outputPath, bytes: Buffer.byteLength(text) };
+        return { outputPath: p.outputPath, bytes: Buffer.byteLength(text), ...warnings };
       }
-      return { comp: text };
+      return { comp: text, ...warnings };
     }
     if (action === 'generate_from_template') {
       const p = fromTemplateSchema.parse(args);
-      const out = fx.generateFromTemplate(p.templateName, p.params || {});
-      const text = asText(out);
+      const text = fx.generateFromTemplate(p.templateName, p.params || {}).compContent;
       if (p.outputPath) {
         p.outputPath = await writeToolOutput(p.outputPath, text, { field: 'outputPath', args });
         return { outputPath: p.outputPath, bytes: Buffer.byteLength(text) };

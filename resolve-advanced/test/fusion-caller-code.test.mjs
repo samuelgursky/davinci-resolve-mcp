@@ -29,8 +29,8 @@ test('file-writing and command tools are refused', () => {
 
 test('installed Fuses and OFX plugins are accepted; other dotted types are not', () => {
   const comp = gen(node({ type: 'Fuse.Wave', name: undefined }), node({ type: 'ofx.com.example.fx.SoftBlur', name: 'Soft1' }));
-  assert.match(comp, /\tFuse\.Wave \{/);
-  assert.match(comp, /\tofx\.com\.example\.fx\.SoftBlur \{/);
+  assert.match(comp, /\tWave1 = Fuse\.Wave \{/);
+  assert.match(comp, /\tSoft1 = ofx\.com\.example\.fx\.SoftBlur \{/);
   assert.match(comp, /ActiveTool = "Soft1"/);
   for (const type of ['Fuse.A.B', 'Fuse.', 'os.execute', 'ofx.', 'ofx.a(1)', 'Fuse.Wave {']) {
     assert.throws(() => gen(node({ type, name: 'T1' })), /node type/, type);

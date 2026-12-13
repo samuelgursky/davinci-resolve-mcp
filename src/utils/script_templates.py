@@ -19,10 +19,12 @@ See docs/authoring/script-plugin-authoring.md for the full DSL spec.
 from typing import Any, Dict, Optional
 
 from src.utils.bool_params import coerce_bool
+from src.utils.source_literals import lua_value, plain_name, python_value
 
 
 def header(name: str, kind: str, language: str) -> str:
     """MCP marker comment placed at the top of generated scripts."""
+    plain_name(name, "script name")
     if language == "py":
         comment = "#"
     else:
@@ -38,6 +40,23 @@ def header(name: str, kind: str, language: str) -> str:
 VALID_LANGUAGES = ("lua", "py")
 VALID_CATEGORIES = ("Edit", "Color", "Deliver", "Comp",
                     "Tool", "Utility", "Views")
+
+# The words a structured rule may use: what both engines below handle. A word
+# ending in ':' takes the rest of the text as its argument.
+TARGETS = ("media_pool_clips", "current_bin_clips", "bin_path:", "selected_clips", "timeline_items",
+           "selected_timeline_items", "timeline_items_in_track:", "unmatched_clips")
+SOURCES = ("file_path", "filename", "dirname", "parent_dir", "grandparent_dir", "file_extension",
+           "clip_property:", "metadata:", "embedded_metadata:", "camera_metadata:", "previous_capture:",
+           "bin_name", "media_pool_path", "clip_duration", "clip_resolution", "frame_rate", "codec",
+           "audio_channels", "audio_format", "start_tc", "end_tc", "creation_time", "modification_time",
+           "external_data:")
+# Action type -> the fields it needs; a tuple means any one of them.
+ACTIONS = {
+    "set_metadata": ("field", "value"), "set_clip_property": ("field", "value"), "rename_clip": ("value",),
+    "move_to_bin": ("path",), "set_clip_color": (("color", "value"),), "flag_clip": (("color", "value"),),
+    "add_keyword": (("keyword", "value"),), "add_marker": (), "apply_lut": (("lut_path", "value"),),
+    "set_in_out": ("in_point", "out_point"), "tag_for_review": (), "notify": (), "print": (),
+}
 
 
 # ─── scaffold template ────────────────────────────────────────────────────────
@@ -226,14 +245,25 @@ def media_rules(name: str, options: Optional[Dict[str, Any]] = None) -> str:
 
     options:
         language: 'lua' (default) | 'py'
-        rules:    list of rule dicts to embed (default: 3-rule example
-                  covering shoot-date / reel / scene workflows)
-        variables: dict of named values referenced by rules (default: regex
-                   patterns for date, reel, scene)
-        external_data: optional config for CSV/JSON lookup
+        rules:    list of rule dicts to embed: {name?, target, extract?, apply,
+                  enabled?, stop_on_match?}. Patterns are Lua patterns in a Lua
+                  script and regular expressions in a Python one. `condition`
+                  is code, so add it to the installed script by hand.
+                  Default: 3-rule example covering shoot-date / reel / scene
+        variables: dict of named values referenced by rules, added to the
+                   defaults (patterns for date, reel, scene)
+        external_data: {csv | json: path, match_on: {source, column,
+                   strategy?: 'exact' | 'regex' | 'fuzzy'}}
         dry_run:  default DRY_RUN value (default false)
+        rules_lua / rules_py: the whole RULES block as source, instead of
+                  `rules`, for a script in that language
+
+    Anything else, or a rule the engine could not carry out, raises ValueError.
     """
     options = options or {}
+    unknown = set(options) - {"language", "rules", "variables", "external_data", "dry_run", "rules_lua", "rules_py"}
+    if unknown:
+        raise ValueError(f"Unknown media_rules option(s): {sorted(unknown)}")
     language = options.get("language", "lua")
     if language not in VALID_LANGUAGES:
         raise ValueError(f"Invalid language '{language}'. "
@@ -245,8 +275,92 @@ def media_rules(name: str, options: Optional[Dict[str, Any]] = None) -> str:
     return _media_rules_py(name, options, dry_run)
 
 
+def _check_word(value: Any, words, what: str) -> None:
+    if not isinstance(value, str) or not any(
+            value.startswith(word) and value != word if word.endswith(":") else value == word for word in words):
+        raise ValueError(f"{what} {value!r} is not supported. Valid: {list(words)}")
+
+
+def _checked_rule(rule: Any, where: str) -> Dict[str, Any]:
+    """A rule both engines can carry out, or ValueError naming what is wrong with it."""
+    if not isinstance(rule, dict):
+        raise ValueError(f"{where} must be a table of rule fields, got {rule!r}")
+    if "condition" in rule:
+        raise ValueError(f"{where}.condition is code; add it to the installed script by hand")
+    unknown = set(rule) - {"name", "target", "extract", "apply", "enabled", "stop_on_match"}
+    if unknown:
+        raise ValueError(f"{where} has unknown field(s): {sorted(map(str, unknown))}")
+    if not isinstance(rule.get("name", ""), str):
+        raise ValueError(f"{where}.name must be text")
+    _check_word(rule.get("target"), TARGETS, f"{where}.target")
+    for field in ("extract", "apply"):
+        steps = rule.get(field, [])
+        if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+            raise ValueError(f"{where}.{field} must be a list of tables")
+    for i, step in enumerate(rule.get("extract", [])):
+        _check_word(step.get("source"), SOURCES, f"{where}.extract[{i}].source")
+        into = step.get("into", [])
+        if (not isinstance(step.get("pattern"), str) or not isinstance(into, list)
+                or not all(isinstance(key, str) for key in into)):
+            raise ValueError(f"{where}.extract[{i}] needs a text pattern and a list of names under into")
+    for i, action in enumerate(rule.get("apply", [])):
+        kind = action.get("type")
+        _check_word(kind, tuple(ACTIONS), f"{where}.apply[{i}].type")
+        for field in ACTIONS[kind]:
+            choices = (field,) if isinstance(field, str) else field
+            if all(action.get(choice) is None for choice in choices):
+                raise ValueError(f"{where}.apply[{i}] ({kind}) needs {' or '.join(choices)}")
+    flags = {key: coerce_bool(rule[key], key == "enabled") for key in ("enabled", "stop_on_match") if key in rule}
+    return {**rule, **flags}
+
+
+def _checked_external_data(config: Any) -> Dict[str, Any]:
+    match_on = config.get("match_on") if isinstance(config, dict) else None
+    paths = [config.get(key) for key in ("csv", "json") if config.get(key)] if isinstance(config, dict) else []
+    if (len(paths) != 1 or not isinstance(paths[0], str) or not isinstance(match_on, dict)
+            or not isinstance(match_on.get("column"), str)
+            or match_on.get("strategy", "exact") not in ("exact", "regex", "fuzzy")):
+        raise ValueError("external_data must be {csv or json: path, match_on: {source, column, "
+                         "strategy?: 'exact' | 'regex' | 'fuzzy'}}")
+    _check_word(match_on.get("source"), SOURCES, "external_data.match_on.source")
+    return config
+
+
+def _rule_settings(options: Dict[str, Any], language: str) -> Dict[str, str]:
+    """The rules, variables and external-data text for one language."""
+    write = lua_value if language == "lua" else python_value
+    local, opening, closing = ("local ", "{", "}") if language == "lua" else ("", "[", "]")
+    given = [key for key in ("rules", "rules_lua", "rules_py") if options.get(key) is not None]
+    if len(given) > 1:
+        raise ValueError(f"Pass one of {given}, not several")
+    rules = options.get("rules")
+    if rules is not None:
+        if not isinstance(rules, list):
+            raise ValueError("rules must be a list of rule tables")
+        rows = "".join(f"    {write(_checked_rule(rule, f'rules[{i}]'), f'rules[{i}]')},\n" for i, rule in enumerate(rules))
+        block = f"{local}RULES = {opening}\n{rows}{closing}\n"
+    elif given and given != [f"rules_{language}"]:
+        raise ValueError(f"{given[0]} does not fit a script in language '{language}'")
+    elif given:
+        block = options.get(f"rules_{language}")
+        if not isinstance(block, str) or not block.strip():
+            raise ValueError(f"rules_{language} must be the source of a RULES block")
+    else:
+        block = _example_rules_lua() if language == "lua" else _example_rules_py()
+    variables = options.get("variables")
+    if variables is not None and not isinstance(variables, dict):
+        raise ValueError("variables must be a table of named values")
+    external = options.get("external_data")
+    return {
+        "rules": block,
+        "variables": "".join(f"VARIABLES[{write(key)}] = {write(value, f'variables.{key}')}\n"
+                             for key, value in (variables or {}).items()),
+        "external_data": write(_checked_external_data(external), "external_data") if external is not None else write(None),
+    }
+
+
 def _media_rules_lua(name: str, options: Dict[str, Any], dry_run: bool) -> str:
-    rules_block = options.get("rules_lua") or _example_rules_lua()
+    settings = _rule_settings(options, "lua")
     return header(name, "media_rules", "lua") + f'''-- {name}: rules + variables DSL for declarative Resolve operations.
 
 -- ════════════════════════════════════════════════════════════════════
@@ -259,7 +373,7 @@ local VARIABLES = {{
     -- Lookup tables can be referenced by the `lookup` transform pipe.
     CAMERA_TABLE  = {{ A = "A-Cam", B = "B-Cam", C = "C-Cam" }},
 }}
-
+{settings["variables"]}
 -- ════════════════════════════════════════════════════════════════════
 -- ENGINE GLOBALS — runtime behavior switches.
 -- ════════════════════════════════════════════════════════════════════
@@ -269,7 +383,7 @@ local LIMIT_TO_FIRST_N   = nil       -- e.g. 5 to test on only first 5 items
 local BACKUP_BEFORE_RUN  = false     -- true = export project before mutating
 
 -- Optional external data (CSV/JSON); see docs/authoring/script-plugin-authoring.md
-local EXTERNAL_DATA = nil
+local EXTERNAL_DATA = {settings["external_data"]}
 -- EXAMPLE:
 -- local EXTERNAL_DATA = {{
 --     csv = "/Volumes/Production/dit_log.csv",
@@ -280,7 +394,7 @@ local EXTERNAL_DATA = nil
 -- ════════════════════════════════════════════════════════════════════
 -- RULES — declarative operations. Compose freely.
 -- ════════════════════════════════════════════════════════════════════
-{rules_block}
+{settings["rules"]}
 -- ════════════════════════════════════════════════════════════════════
 -- ENGINE — interprets the above. Edit only if extending the DSL.
 -- ════════════════════════════════════════════════════════════════════
@@ -296,7 +410,7 @@ run_engine(VARIABLES, RULES, EXTERNAL_DATA, {{
 
 
 def _media_rules_py(name: str, options: Dict[str, Any], dry_run: bool) -> str:
-    rules_block = options.get("rules_py") or _example_rules_py()
+    settings = _rule_settings(options, "py")
     return header(name, "media_rules", "py") + f'''"""{name}: rules + variables DSL for declarative Resolve operations."""
 
 import os
@@ -322,7 +436,7 @@ VARIABLES = {{
     # Lookup tables can be referenced by the `lookup` transform pipe.
     "CAMERA_TABLE":  {{"A": "A-Cam", "B": "B-Cam", "C": "C-Cam"}},
 }}
-
+{settings["variables"]}
 
 # ════════════════════════════════════════════════════════════════════
 # ENGINE GLOBALS — runtime behavior switches.
@@ -333,7 +447,7 @@ LIMIT_TO_FIRST_N  = None                  # e.g. 5 to test on first 5 only
 BACKUP_BEFORE_RUN = False                 # True = export project before mutating
 
 # Optional external data (CSV/JSON); see docs/authoring/script-plugin-authoring.md
-EXTERNAL_DATA = None
+EXTERNAL_DATA = {settings["external_data"]}
 # EXAMPLE:
 # EXTERNAL_DATA = {{
 #     "csv": "/Volumes/Production/dit_log.csv",
@@ -345,7 +459,7 @@ EXTERNAL_DATA = None
 # ════════════════════════════════════════════════════════════════════
 # RULES — declarative operations. Compose freely.
 # ════════════════════════════════════════════════════════════════════
-{rules_block}
+{settings["rules"]}
 
 # ════════════════════════════════════════════════════════════════════
 # ENGINE — interprets the above. Edit only if extending the DSL.
@@ -376,37 +490,56 @@ end
 -- ─── External data loaders ──────────────────────────────────────────────────
 
 local function load_csv(path)
-    local f = io.open(path, "r")
+    local f = io.open(path, "rb")
     if not f then return nil, "could not open " .. path end
-    local rows, headers = {}, nil
-    for line in f:lines() do
-        local fields = {}
-        for v in (line .. ","):gmatch("([^,]*),") do
-            table.insert(fields, v:gsub('^"(.-)"$', "%1"))
-        end
-        if not headers then
-            headers = fields
-        else
-            local row = {}
-            for i, h in ipairs(headers) do row[h] = fields[i] end
-            table.insert(rows, row)
-        end
-    end
+    local text = f:read("*a"):gsub("^\239\187\191", "")
     f:close()
+    local rows, headers, record, field, quoted = {}, nil, {}, {}, false
+    local function end_field()
+        record[#record + 1] = table.concat(field)
+        field = {}
+    end
+    local function end_record()
+        end_field()
+        if #record > 1 or record[1] ~= "" then
+            if not headers then
+                headers = record
+            else
+                local row = {}
+                for i, h in ipairs(headers) do row[h] = record[i] end
+                rows[#rows + 1] = row
+            end
+        end
+        record = {}
+    end
+    local i = 1
+    while i <= #text do
+        local ch, after = text:sub(i, i), text:sub(i + 1, i + 1)
+        if quoted then
+            if ch ~= '"' then field[#field + 1] = ch
+            elseif after == '"' then field[#field + 1] = ch; i = i + 1
+            else quoted = false end
+        elseif ch == '"' and #field == 0 then quoted = true
+        elseif ch == "," then end_field()
+        elseif ch == "\n" or (ch == "\r" and after ~= "\n") then end_record()
+        elseif ch ~= "\r" then field[#field + 1] = ch end
+        i = i + 1
+    end
+    if #field > 0 or #record > 0 then end_record() end
     return rows
 end
 
 local function load_json(path)
     local f = io.open(path, "r")
-    if not f then return nil end
+    if not f then return nil, "could not open " .. path end
     local content = f:read("*a")
     f:close()
     -- Resolve's Lua includes bmd which has json support
     if bmd and bmd.readstring then
         local ok, parsed = pcall(bmd.readstring, content)
-        if ok then return parsed end
+        if ok and type(parsed) == "table" then return parsed end
     end
-    return nil
+    return nil, "could not parse " .. path
 end
 
 -- ─── Transform pipes ────────────────────────────────────────────────────────
@@ -429,8 +562,9 @@ local function levenshtein(a, b)
 end
 
 local function apply_pipe(value, pipe, vars)
-    local op, arg = pipe:match("^(%w+)%s*%(?(.*)%)?$")
-    op = op or pipe
+    local op, arg = pipe:match("^(%w+)%s*%((.*)%)$")
+    if not op then op, arg = pipe:match("^(%w+)%s*(.-)$") end
+    op, arg = op or pipe, arg or ""
     if op == "upper" then return tostring(value):upper()
     elseif op == "lower" then return tostring(value):lower()
     elseif op == "title" then
@@ -449,18 +583,24 @@ local function apply_pipe(value, pipe, vars)
         if type(tbl) == "table" and tbl[value] ~= nil then return tbl[value] end
         return value
     elseif op == "add" or op == "sub" or op == "mul" or op == "div" then
-        local n = tonumber(value) or 0
-        local k = tonumber(arg) or 0
-        if op == "add" then return tostring(n + k)
-        elseif op == "sub" then return tostring(n - k)
-        elseif op == "mul" then return tostring(n * k)
-        elseif op == "div" then return tostring(k ~= 0 and (n / k) or 0) end
+        local n, k = tonumber(value), tonumber(arg)
+        if not n or not k then return value end
+        local result
+        if op == "add" then result = n + k
+        elseif op == "sub" then result = n - k
+        elseif op == "mul" then result = n * k
+        else result = k ~= 0 and (n / k) or 0 end
+        return result == math.floor(result) and string.format("%d", result) or tostring(result)
     elseif op == "date" then
         -- arg is a strftime format; assumes value is "Y-m-d" or similar
         return tostring(value)  -- pass-through; Lua os.date is awkward to chain
     end
     return value
 end
+
+-- Raised when a clip has no value for an external_data column: the action is
+-- skipped, because writing "" would erase what the clip already holds.
+local MISSING = {}
 
 local function substitute(template, captures, vars)
     if type(template) ~= "string" then return template end
@@ -473,7 +613,8 @@ local function substitute(template, captures, vars)
         -- Special prefix "external_data:..."
         if var_name:match("^external_data:") then
             local col = var_name:sub(15)
-            value = captures.__external_row and captures.__external_row[col] or ""
+            value = captures.__external_row and captures.__external_row[col]
+            if value == nil or value == "" then error(MISSING, 0) end
         else
             value = captures[var_name]
         end
@@ -510,6 +651,9 @@ local function resolve_source(spec, item, project, mp, captures)
         return captures.__bin_path or ""
     elseif spec == "static_value" then
         return captures.__static or ""
+    elseif spec:match("^external_data:") then
+        local row = captures.__external_row or {}
+        return tostring(row[spec:sub(15)] or "")
     elseif spec:match("^clip_property:") then
         return item:GetClipProperty(spec:sub(15)) or ""
     elseif spec:match("^metadata:") then
@@ -551,7 +695,7 @@ end
 
 local function resolve_target(spec, project, mp)
     local tl = project:GetCurrentTimeline()
-    if spec == "media_pool_clips" then
+    if spec == "media_pool_clips" or spec == "unmatched_clips" then
         return walk_bins(mp:GetRootFolder(), "")
     elseif spec == "current_bin_clips" then
         local cur = mp:GetCurrentFolder()
@@ -581,7 +725,18 @@ local function resolve_target(spec, project, mp)
         local out = {}
         for _, c in ipairs(sel) do table.insert(out, {item = c, bin_path = "", bin_name = ""}) end
         return out
-    elseif spec == "timeline_items" or spec == "selected_timeline_items" then
+    elseif spec == "selected_timeline_items" then
+        if not tl then return {} end
+        if not tl.GetSelectedClips then
+            log("normal", "This Resolve version cannot read the timeline selection; rule skipped.")
+            return {}
+        end
+        local out = {}
+        for _, ti in ipairs(tl:GetSelectedClips() or {}) do
+            table.insert(out, {item = ti, bin_path = "", bin_name = ""})
+        end
+        return out
+    elseif spec == "timeline_items" then
         if not tl then return {} end
         local out = {}
         for trk = 1, tl:GetTrackCount("video") do
@@ -599,7 +754,13 @@ local function resolve_target(spec, project, mp)
         end
         return out
     end
+    log("normal", "Unknown target: " .. tostring(spec))
     return {}
+end
+
+-- Resolve returns a new object for the same clip on every call.
+local function item_key(item)
+    return item.GetUniqueId and item:GetUniqueId() or item
 end
 
 -- ─── Action handlers ────────────────────────────────────────────────────────
@@ -621,66 +782,68 @@ local function get_or_create_bin(mp, path)
     return folder
 end
 
+-- Returns a description and whether Resolve accepted the write.
 local function run_action(action, item, captures, vars, project, mp, dry)
     local typ = action.type
     if typ == "set_metadata" then
         local v = substitute(action.value, captures, vars)
-        if not dry then item:SetMetadata(action.field, v) end
-        return string.format("set_metadata %s = %q", action.field, v)
+        return string.format("set_metadata %s = %q", action.field, v),
+            dry or item:SetMetadata(action.field, v)
     elseif typ == "set_clip_property" then
         local v = substitute(action.value, captures, vars)
-        if not dry then item:SetClipProperty(action.field, v) end
-        return string.format("set_clip_property %s = %q", action.field, v)
+        return string.format("set_clip_property %s = %q", action.field, v),
+            dry or item:SetClipProperty(action.field, v)
     elseif typ == "rename_clip" then
         local v = substitute(action.value, captures, vars)
-        if not dry then item:SetClipProperty("Clip Name", v) end
-        return string.format("rename → %q", v)
+        return string.format("rename → %q", v), dry or item:SetClipProperty("Clip Name", v)
     elseif typ == "move_to_bin" then
         local p = substitute(action.path, captures, vars)
+        local done = dry
         if not dry then
             local target = get_or_create_bin(mp, p)
-            if target then mp:MoveClips({item}, target) end
+            done = target and mp:MoveClips({item}, target)
         end
-        return string.format("move_to_bin %q", p)
+        return string.format("move_to_bin %q", p), done
     elseif typ == "set_clip_color" then
         local v = substitute(action.color or action.value, captures, vars)
-        if not dry then item:SetClipColor(v) end
-        return string.format("set_clip_color %s", v)
+        return string.format("set_clip_color %s", v), dry or item:SetClipColor(v)
     elseif typ == "flag_clip" then
         local v = substitute(action.color or action.value, captures, vars)
-        if not dry then item:AddFlag(v) end
-        return string.format("flag_clip %s", v)
+        return string.format("flag_clip %s", v), dry or item:AddFlag(v)
     elseif typ == "add_keyword" then
         local v = substitute(action.keyword or action.value, captures, vars)
-        if not dry then item:AddKeyword(v) end
-        return string.format("add_keyword %q", v)
+        local current = item:GetMetadata("Keywords") or ""
+        for word in current:gmatch("[^,]+") do
+            if word:match("^%s*(.-)%s*$") == v then
+                return string.format("add_keyword %q (already there)", v), true
+            end
+        end
+        return string.format("add_keyword %q", v),
+            dry or item:SetMetadata("Keywords", current ~= "" and (current .. "," .. v) or v)
     elseif typ == "add_marker" then
         local frame = tonumber(substitute(tostring(action.frame or 0), captures, vars)) or 0
         local color = substitute(action.color or "Blue", captures, vars)
         local note = substitute(action.note or "", captures, vars)
         local name = substitute(action.name or note, captures, vars)
-        if not dry then item:AddMarker(frame, color, name, note, action.duration or 1) end
-        return string.format("marker @%d %s %q", frame, color, note)
+        return string.format("marker @%d %s %q", frame, color, note),
+            dry or item:AddMarker(frame, color, name, note, action.duration or 1)
     elseif typ == "apply_lut" then
         local v = substitute(action.lut_path or action.value, captures, vars)
-        if not dry then item:SetClipProperty("Input LUT", v) end
-        return string.format("apply_lut %q", v)
+        return string.format("apply_lut %q", v), dry or item:SetClipProperty("Input LUT", v)
     elseif typ == "set_in_out" then
-        if not dry then
-            if action.in_point then item:SetClipProperty("In Point", tostring(action.in_point)) end
-            if action.out_point then item:SetClipProperty("Out Point", tostring(action.out_point)) end
-        end
-        return string.format("set_in_out in=%s out=%s", tostring(action.in_point), tostring(action.out_point))
+        local first, last = tonumber(action.in_point), tonumber(action.out_point)
+        return string.format("set_in_out in=%s out=%s", tostring(action.in_point), tostring(action.out_point)),
+            first and last and (dry or item:SetMarkInOut(first, last))
     elseif typ == "tag_for_review" then
         local v = substitute(action.value or "needs_review", captures, vars)
-        if not dry then item:SetMetadata(action.field or "Description", v) end
-        return string.format("tag_for_review %q", v)
+        return string.format("tag_for_review %q", v),
+            dry or item:SetMetadata(action.field or "Description", v)
     elseif typ == "notify" or typ == "print" then
         local msg = substitute(action.message or action.value or "", captures, vars)
         log("normal", msg)
-        return "notify"
+        return "notify", true
     end
-    return "(unknown action: " .. tostring(typ) .. ")"
+    return "unknown action: " .. tostring(typ), false
 end
 
 -- ─── External data matching ────────────────────────────────────────────────
@@ -723,23 +886,32 @@ function run_engine(vars, rules, external_cfg, opts)
     local mp = project:GetMediaPool()
 
     if opts.backup and not opts.dry_run then
-        local bak = "/tmp/" .. project:GetName() .. "_mcp_backup.drp"
-        pm:ExportProject(project:GetName(), bak)
+        -- The home folder: Resolve cannot write to every temp folder, and temp files get cleaned up.
+        local home = os.getenv("HOME") or os.getenv("USERPROFILE")
+        local safe = project:GetName():gsub("[^%w%-_. ]", "_")
+        local bak = string.format("%s/%s_mcp_backup_%s.drp", home or "", safe, os.date("%Y%m%d_%H%M%S"))
+        if not home or not pm:ExportProject(project:GetName(), bak) then
+            log("normal", "Could not write the backup " .. bak .. ". Nothing was changed.")
+            return
+        end
         log("normal", "Backup written to " .. bak)
     end
 
     -- Load external data once
     local external_rows = nil
     if external_cfg then
-        if external_cfg.csv then external_rows = load_csv(external_cfg.csv) end
-        if external_cfg.json then external_rows = load_json(external_cfg.json) end
-        if external_rows then
-            log("normal", "Loaded " .. #external_rows .. " external data rows")
+        local problem = "no csv or json path given"
+        if external_cfg.csv then external_rows, problem = load_csv(external_cfg.csv) end
+        if external_cfg.json then external_rows, problem = load_json(external_cfg.json) end
+        if not external_rows then
+            log("normal", "External data: " .. tostring(problem) .. ". Nothing was changed.")
+            return
         end
+        log("normal", "Loaded " .. #external_rows .. " external data rows")
     end
 
     local matched_set = {}
-    local total_actions, dry = 0, opts.dry_run
+    local total_actions, failed, skipped, dry = 0, 0, 0, opts.dry_run
 
     for ri, rule in ipairs(rules) do
         if rule.enabled == false then
@@ -750,7 +922,7 @@ function run_engine(vars, rules, external_cfg, opts)
             for ii, entry in ipairs(items) do
                 if opts.limit and ii > opts.limit then break end
                 local item = entry.item
-                if rule.target == "unmatched_clips" and matched_set[item] then
+                if rule.target == "unmatched_clips" and matched_set[item_key(item)] then
                     -- skip
                 else
                     local captures = {
@@ -781,14 +953,23 @@ function run_engine(vars, rules, external_cfg, opts)
                         local ok, res = pcall(rule.condition, captures, vars)
                         if not ok or not res then matched = false end
                     end
-                    if matched or #(rule.extract or {}) == 0 then
+                    if matched then
                         for _, action in ipairs(rule.apply or {}) do
-                            local desc = run_action(action, item, captures, vars,
-                                                     project, mp, dry)
-                            log("verbose", string.format("  rule[%s] %s", rule.name or ri, desc))
-                            total_actions = total_actions + 1
+                            local ran, desc, done = pcall(run_action, action, item, captures, vars,
+                                                          project, mp, dry)
+                            local label = string.format("  rule[%s] ", rule.name or ri)
+                            if not ran and desc == MISSING then
+                                skipped = skipped + 1
+                                log("verbose", label .. "skipped " .. tostring(action.type) .. ": no external data value")
+                            elseif not ran or not done then
+                                failed = failed + 1
+                                log("normal", label .. "FAILED " .. (ran and desc or tostring(action.type) .. ": " .. tostring(desc)))
+                            else
+                                total_actions = total_actions + 1
+                                log("verbose", label .. desc)
+                            end
                         end
-                        matched_set[item] = true
+                        matched_set[item_key(item)] = true
                         count = count + 1
                         if rule.stop_on_match then break end
                     end
@@ -798,8 +979,8 @@ function run_engine(vars, rules, external_cfg, opts)
         end
     end
 
-    log("normal", string.format("Done. %s%d action(s).",
-        dry and "[DRY-RUN] would have run " or "Ran ", total_actions))
+    log("normal", string.format("Done. %s%d action(s), %d failed, %d skipped.",
+        dry and "[DRY-RUN] would have run " or "Ran ", total_actions, failed, skipped))
 end
 """
 
@@ -818,12 +999,12 @@ def _log(level, msg, opts):
 
 
 def _load_csv(path):
-    with open(path, newline="", encoding="utf-8") as f:
+    with open(path, newline="", encoding="utf-8-sig") as f:
         return list(csv.DictReader(f))
 
 
 def _load_json(path):
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         data = json.load(f)
     if isinstance(data, dict):
         return [{"_key": k, **(v if isinstance(v, dict) else {"value": v})}
@@ -883,6 +1064,11 @@ def _apply_pipe(value, pipe, vars):
     return value
 
 
+class _MissingValue(Exception):
+    """A clip has no value for an external_data column: the action is skipped,
+    because writing "" would erase what the clip already holds."""
+
+
 def _substitute(template, captures, vars):
     if not isinstance(template, str):
         return template
@@ -893,7 +1079,9 @@ def _substitute(template, captures, vars):
         if var_name.startswith("external_data:"):
             col = var_name[14:]
             row = captures.get("__external_row") or {}
-            value = row.get(col, "")
+            value = row.get(col)
+            if value is None or value == "":
+                raise _MissingValue(col)
         else:
             value = captures.get(var_name)
         if value is None:
@@ -911,6 +1099,9 @@ def _basename(p):
 def _resolve_source(spec, item, captures):
     if spec == "static_value":
         return captures.get("__static", "")
+    if spec.startswith("external_data:"):
+        value = (captures.get("__external_row") or {}).get(spec[14:])
+        return "" if value is None else str(value)
     if spec == "bin_name":
         return captures.get("__bin_name", "")
     if spec == "media_pool_path":
@@ -962,7 +1153,7 @@ def _walk_bins(folder, prefix=""):
 
 def _resolve_target(spec, project, mp):
     tl = project.GetCurrentTimeline()
-    if spec == "media_pool_clips":
+    if spec in ("media_pool_clips", "unmatched_clips"):
         return _walk_bins(mp.GetRootFolder())
     if spec == "current_bin_clips":
         cur = mp.GetCurrentFolder()
@@ -983,7 +1174,14 @@ def _resolve_target(spec, project, mp):
     if spec == "selected_clips":
         return [{"item": c, "bin_path": "", "bin_name": ""}
                 for c in (mp.GetSelectedClips() or [])]
-    if spec in ("timeline_items", "selected_timeline_items"):
+    if spec == "selected_timeline_items":
+        if not tl: return []
+        selected = getattr(tl, "GetSelectedClips", None)
+        if not callable(selected):
+            print("[mcp-script] This Resolve version cannot read the timeline selection; rule skipped.")
+            return []
+        return [{"item": ti, "bin_path": "", "bin_name": ""} for ti in (selected() or [])]
+    if spec == "timeline_items":
         if not tl: return []
         out = []
         for trk in range(1, (tl.GetTrackCount("video") or 0) + 1):
@@ -995,7 +1193,14 @@ def _resolve_target(spec, project, mp):
         n = int(spec[24:]) if spec[24:].isdigit() else 1
         return [{"item": ti, "bin_path": "", "bin_name": "", "track": n}
                 for ti in (tl.GetItemListInTrack("video", n) or [])]
+    print(f"[mcp-script] Unknown target: {spec}")
     return []
+
+
+def _item_key(item):
+    # Resolve returns a new object for the same clip on every call.
+    get_id = getattr(item, "GetUniqueId", None)
+    return (callable(get_id) and get_id()) or id(item)
 
 
 def _get_or_create_bin(mp, path):
@@ -1016,65 +1221,57 @@ def _get_or_create_bin(mp, path):
 
 
 def _run_action(action, item, captures, vars, project, mp, dry):
+    """Returns a description and whether Resolve accepted the write."""
     typ = action.get("type")
     if typ == "set_metadata":
         v = _substitute(action["value"], captures, vars)
-        if not dry: item.SetMetadata(action["field"], v)
-        return f'set_metadata {action["field"]} = {v!r}'
+        return f'set_metadata {action["field"]} = {v!r}', dry or item.SetMetadata(action["field"], v)
     if typ == "set_clip_property":
         v = _substitute(action["value"], captures, vars)
-        if not dry: item.SetClipProperty(action["field"], v)
-        return f'set_clip_property {action["field"]} = {v!r}'
+        return f'set_clip_property {action["field"]} = {v!r}', dry or item.SetClipProperty(action["field"], v)
     if typ == "rename_clip":
         v = _substitute(action["value"], captures, vars)
-        if not dry: item.SetClipProperty("Clip Name", v)
-        return f"rename → {v!r}"
+        return f"rename → {v!r}", dry or item.SetClipProperty("Clip Name", v)
     if typ == "move_to_bin":
         p = _substitute(action["path"], captures, vars)
+        done = dry
         if not dry:
             target = _get_or_create_bin(mp, p)
-            if target: mp.MoveClips([item], target)
-        return f"move_to_bin {p!r}"
+            done = target and mp.MoveClips([item], target)
+        return f"move_to_bin {p!r}", done
     if typ == "set_clip_color":
         v = _substitute(action.get("color") or action["value"], captures, vars)
-        if not dry: item.SetClipColor(v)
-        return f"set_clip_color {v}"
+        return f"set_clip_color {v}", dry or item.SetClipColor(v)
     if typ == "flag_clip":
         v = _substitute(action.get("color") or action["value"], captures, vars)
-        if not dry: item.AddFlag(v)
-        return f"flag_clip {v}"
+        return f"flag_clip {v}", dry or item.AddFlag(v)
     if typ == "add_keyword":
         v = _substitute(action.get("keyword") or action["value"], captures, vars)
-        if not dry: item.AddKeyword(v)
-        return f"add_keyword {v!r}"
+        current = item.GetMetadata("Keywords") or ""
+        if v in [word.strip() for word in current.split(",")]:
+            return f"add_keyword {v!r} (already there)", True
+        return f"add_keyword {v!r}", dry or item.SetMetadata("Keywords", f"{current},{v}" if current else v)
     if typ == "add_marker":
         frame = int(_substitute(str(action.get("frame", 0)), captures, vars) or 0)
         color = _substitute(action.get("color", "Blue"), captures, vars)
         note = _substitute(action.get("note", ""), captures, vars)
         name = _substitute(action.get("name", note), captures, vars)
-        if not dry:
-            item.AddMarker(frame, color, name, note, action.get("duration", 1))
-        return f"marker @{frame} {color} {note!r}"
+        return (f"marker @{frame} {color} {note!r}",
+                dry or item.AddMarker(frame, color, name, note, action.get("duration", 1)))
     if typ == "apply_lut":
         v = _substitute(action.get("lut_path") or action["value"], captures, vars)
-        if not dry: item.SetClipProperty("Input LUT", v)
-        return f"apply_lut {v!r}"
+        return f"apply_lut {v!r}", dry or item.SetClipProperty("Input LUT", v)
     if typ == "set_in_out":
-        if not dry:
-            if "in_point" in action:
-                item.SetClipProperty("In Point", str(action["in_point"]))
-            if "out_point" in action:
-                item.SetClipProperty("Out Point", str(action["out_point"]))
-        return f"set_in_out in={action.get('in_point')} out={action.get('out_point')}"
+        first, last = int(action["in_point"]), int(action["out_point"])
+        return f"set_in_out in={first} out={last}", dry or item.SetMarkInOut(first, last)
     if typ == "tag_for_review":
         v = _substitute(action.get("value", "needs_review"), captures, vars)
-        if not dry: item.SetMetadata(action.get("field", "Description"), v)
-        return f"tag_for_review {v!r}"
+        return f"tag_for_review {v!r}", dry or item.SetMetadata(action.get("field", "Description"), v)
     if typ in ("notify", "print"):
         msg = _substitute(action.get("message") or action.get("value", ""), captures, vars)
         print(f"[mcp-script] {msg}")
-        return "notify"
-    return f"(unknown action: {typ})"
+        return "notify", True
+    return f"unknown action: {typ}", False
 
 
 def _find_external_row(rows, match_cfg, item, captures):
@@ -1113,21 +1310,26 @@ def run_engine(vars, rules, external_cfg, opts):
     mp = project.GetMediaPool()
 
     if opts.get("backup") and not opts.get("dry_run"):
-        bak = f"/tmp/{project.GetName()}_mcp_backup.drp"
-        pm.ExportProject(project.GetName(), bak)
+        # The home folder: Resolve cannot write to every temp folder, and temp files get cleaned up.
+        safe = re.sub(r"[^\w\-. ]", "_", project.GetName())
+        bak = os.path.join(os.path.expanduser("~"), f"{safe}_mcp_backup_{datetime.now():%Y%m%d_%H%M%S}.drp")
+        if not pm.ExportProject(project.GetName(), bak):
+            _log("normal", f"Could not write the backup {bak}. Nothing was changed.", opts); return
         _log("normal", f"Backup written to {bak}", opts)
 
     external_rows = None
     if external_cfg:
-        if external_cfg.get("csv"):
-            external_rows = _load_csv(external_cfg["csv"])
-        elif external_cfg.get("json"):
-            external_rows = _load_json(external_cfg["json"])
-        if external_rows:
-            _log("normal", f"Loaded {len(external_rows)} external rows", opts)
+        try:
+            if external_cfg.get("csv"):
+                external_rows = _load_csv(external_cfg["csv"])
+            else:
+                external_rows = _load_json(external_cfg["json"])
+        except (OSError, ValueError, KeyError, csv.Error) as exc:
+            _log("normal", f"External data: {exc!r}. Nothing was changed.", opts); return
+        _log("normal", f"Loaded {len(external_rows)} external rows", opts)
 
     matched_set = set()
-    total = 0
+    total = failed = skipped = 0
     dry = opts.get("dry_run", False)
 
     for ri, rule in enumerate(rules):
@@ -1139,7 +1341,7 @@ def run_engine(vars, rules, external_cfg, opts):
             if opts.get("limit") and ii >= opts["limit"]:
                 break
             item = entry["item"]
-            if rule["target"] == "unmatched_clips" and id(item) in matched_set:
+            if rule["target"] == "unmatched_clips" and _item_key(item) in matched_set:
                 continue
             captures = {
                 "__bin_path": entry.get("bin_path", ""),
@@ -1170,13 +1372,25 @@ def run_engine(vars, rules, external_cfg, opts):
                 except Exception:
                     matched = False
 
-            if matched or not (rule.get("extract")):
+            if matched:
                 for action in (rule.get("apply") or []):
-                    desc = _run_action(action, item, captures, vars,
-                                        project, mp, dry)
-                    _log("verbose", f'  rule[{rule.get("name", ri)}] {desc}', opts)
-                    total += 1
-                matched_set.add(id(item))
+                    label = f'  rule[{rule.get("name", ri)}]'
+                    try:
+                        desc, done = _run_action(action, item, captures, vars,
+                                                 project, mp, dry)
+                    except _MissingValue:
+                        skipped += 1
+                        _log("verbose", f'{label} skipped {action.get("type")}: no external data value', opts)
+                        continue
+                    except Exception as exc:
+                        desc, done = f'{action.get("type")}: {exc!r}', False
+                    if done:
+                        total += 1
+                        _log("verbose", f"{label} {desc}", opts)
+                    else:
+                        failed += 1
+                        _log("normal", f"{label} FAILED {desc}", opts)
+                matched_set.add(_item_key(item))
                 count += 1
                 if rule.get("stop_on_match"):
                     break
@@ -1185,7 +1399,7 @@ def run_engine(vars, rules, external_cfg, opts):
 
     _log("normal",
          ("[DRY-RUN] would have run " if dry else "Ran ")
-         + f"{total} action(s).", opts)
+         + f"{total} action(s), {failed} failed, {skipped} skipped.", opts)
 '''
 
 
