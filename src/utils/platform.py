@@ -7,6 +7,14 @@ import os
 import sys
 import platform
 
+from .install_trust import may_load
+
+#: Returned in place of a path that must not be loaded. Nothing can exist below
+#: the null device, so nobody can create it, and it stays refused when the
+#: server writes it to RESOLVE_SCRIPT_* and those are read back.
+REFUSED_PATH = os.path.join(os.path.abspath(os.devnull), "refused-resolve-install")
+
+
 def get_platform():
     """Identify the current operating system platform.
     
@@ -22,39 +30,44 @@ def get_platform():
         return 'linux'
     return system
 
-def get_resolve_paths():
-    """Get platform-specific paths for DaVinci Resolve scripting API.
-    
-    Returns:
-        dict: Dictionary containing api_path, lib_path, and modules_path
-    """
-    platform_name = get_platform()
-    
+def _default_resolve_paths(platform_name):
+    """(api_path, lib_path) where each platform's installer puts them."""
     if platform_name == 'darwin':  # macOS
         api_path = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting"
         lib_path = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so"
-        modules_path = os.path.join(api_path, "Modules")
-    
+
     elif platform_name == 'windows':  # Windows
         program_files = os.environ.get('PROGRAMDATA', 'C:\\ProgramData')
         program_files_64 = os.environ.get('PROGRAMFILES', 'C:\\Program Files')
-        
+
         api_path = os.path.join(program_files, 'Blackmagic Design', 'DaVinci Resolve', 'Support', 'Developer', 'Scripting')
         lib_path = os.path.join(program_files_64, 'Blackmagic Design', 'DaVinci Resolve', 'fusionscript.dll')
-        modules_path = os.path.join(api_path, "Modules")
-    
+
     elif platform_name == 'linux':  # Linux (not fully implemented)
         # Default locations for Linux - these may need to be adjusted
         api_path = "/opt/resolve/Developer/Scripting"
         lib_path = "/opt/resolve/libs/fusionscript.so"
-        modules_path = os.path.join(api_path, "Modules")
-    
+
     else:
         # Fallback to macOS paths if unknown platform
         api_path = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting"
         lib_path = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so"
-        modules_path = os.path.join(api_path, "Modules")
-    
+
+    return api_path, lib_path
+
+
+def get_resolve_paths():
+    """Get platform-specific paths for DaVinci Resolve scripting API.
+
+    A path the operator names in the environment is used as it is. One found
+    here is used only when no other ordinary user could have put it there.
+
+    Returns:
+        dict: Dictionary containing api_path, lib_path, and modules_path
+    """
+    platform_name = get_platform()
+    api_path, lib_path = _default_resolve_paths(platform_name)
+
     # An explicit install location wins over the platform default: Resolve is
     # not always under /Applications (external volume, custom install dir).
     env_lib = os.environ.get("RESOLVE_SCRIPT_LIB")
@@ -66,16 +79,23 @@ def get_resolve_paths():
         # The default is kept as the return value when discovery finds nothing,
         # so the failure message still names the location people expect.
         lib_path = discover_scripting_lib(platform_name) or lib_path
+    elif not may_load(lib_path, "RESOLVE_SCRIPT_LIB"):
+        lib_path = discover_scripting_lib(platform_name) or REFUSED_PATH
 
     # The scripting directory is looked for the same way, after the library,
     # because where the library turned out to be says where this install keeps
     # the rest. The default above is kept when nothing is found, for the same
     # reason as the library's.
     env_api = os.environ.get("RESOLVE_SCRIPT_API")
-    if env_api and os.path.isdir(env_api):
+    if lib_path == REFUSED_PATH:
+        # Blackmagic's module loads the default library by itself when the one
+        # it is given fails, so the module has to be out of reach too.
+        api_path = REFUSED_PATH
+    elif env_api and os.path.isdir(env_api):
         api_path = env_api
     else:
-        api_path = discover_scripting_api(platform_name, lib_path=lib_path) or api_path
+        api_path = discover_scripting_api(platform_name, lib_path=lib_path) or (
+            api_path if _may_import_from(api_path) else REFUSED_PATH)
     modules_path = os.path.join(api_path, "Modules")
 
     return {
@@ -83,6 +103,11 @@ def get_resolve_paths():
         "lib_path": lib_path,
         "modules_path": modules_path
     }
+
+
+def _may_import_from(scripting_dir):
+    """May this process import the module in this scripting directory?"""
+    return may_load(os.path.join(scripting_dir, SCRIPTING_MODULE), "RESOLVE_SCRIPT_API", open_parents=True)
 
 
 def _windows_lib_candidates():
@@ -250,13 +275,16 @@ def discover_scripting_api(platform_name=None, lib_path=None):
     and with two Resolves installed only one of the candidates may be whole.
     Failing that, the first candidate that exists at all is returned, which is
     what this lookup did before it checked contents.
+
+    A candidate another ordinary user could have supplied is passed over: its
+    module would be imported into this process.
     """
     candidates = scripting_api_candidates(platform_name, lib_path=lib_path)
     for candidate in candidates:
-        if os.path.isfile(os.path.join(candidate, SCRIPTING_MODULE)):
+        if os.path.isfile(os.path.join(candidate, SCRIPTING_MODULE)) and _may_import_from(candidate):
             return candidate
     for candidate in candidates:
-        if os.path.isdir(candidate):
+        if os.path.isdir(candidate) and _may_import_from(candidate):
             return candidate
     return None
 
@@ -276,7 +304,8 @@ def discover_scripting_lib(platform_name=None):
     Order: the running Resolve first — its executable path is the install
     location, so it needs no guessing and covers every platform — then the
     conventional roots for that platform, for when Resolve is not up at the
-    moment (installer runs, cold starts).
+    moment (installer runs, cold starts). A library another ordinary user could
+    have supplied is passed over; see `install_trust`.
 
     Returns None when nothing is found, which leaves the caller's default in
     place rather than substituting a second guess.
@@ -303,7 +332,7 @@ def discover_scripting_lib(platform_name=None):
     builder = by_platform.get(platform_name)
     candidates = builder() if builder else []
     for candidate in candidates:
-        if os.path.isfile(candidate):
+        if os.path.isfile(candidate) and may_load(candidate, "RESOLVE_SCRIPT_LIB"):
             return candidate
     return None
 

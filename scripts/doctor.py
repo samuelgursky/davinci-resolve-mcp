@@ -284,12 +284,35 @@ def git_head() -> str:
     return head["stdout"] or head["stderr"] or "git describe produced no output"
 
 
+def _refused_install() -> str | None:
+    """Why the server would not load the install found here, or None.
+
+    What the environment names is the operator's own choice and is not checked.
+    """
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    try:
+        from src.utils.install_trust import distrust_reason
+    except ImportError:
+        return None
+    reason = None
+    if not os.environ.get("RESOLVE_SCRIPT_LIB"):
+        reason = distrust_reason(str(RESOLVE_LIB))
+    if reason is None and not (os.environ.get("RESOLVE_SCRIPT_API") or os.environ.get("RESOLVE_SCRIPT_MODULES")):
+        reason = distrust_reason(str(RESOLVE_MODULES / "DaVinciResolveScript.py"), open_parents=True)
+    return reason
+
+
 def resolve_probe(
     resolve_host: str | None = None,
     resolve_timeout: float | None = None,
 ) -> dict[str, Any]:
     if not PYTHON.exists():
         return {"import_ok": False, "error": f"{PYTHON} is missing"}
+    refused = _refused_install()
+    if refused:
+        return {"import_ok": False, "error": f"not loaded: {refused}. If you trust this install, "
+                                             "name it in RESOLVE_SCRIPT_LIB and RESOLVE_SCRIPT_API"}
 
     # Disposable probe: ask the persistent bridge before importing Blackmagic's
     # native Fusion module. fusionscript can leave a RemoteApp thread alive and

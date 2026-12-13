@@ -33,6 +33,8 @@ import re
 import subprocess
 from typing import Any, Dict, List, Optional
 
+from .install_trust import may_load
+
 #: Process paths that mean a DaVinci Resolve application is running. Not the
 #: full path: the free App Store build lives at `/Applications/DaVinci
 #: Resolve.app`, App Store Studio at `/Applications/DaVinci Resolve Studio.app`,
@@ -375,6 +377,19 @@ _LIB_RELATIVE_TO_EXECUTABLE = {
 }
 
 
+def _our_rows(rows: List[Dict[str, Optional[str]]]) -> List[Dict[str, Optional[str]]]:
+    """The rows whose process the current user runs; a row of unknown owner is left out.
+
+    Windows has no owner column to read. There, a process of another account
+    withholds its command line from an ordinary user, so a row without one is
+    left out. An elevated server can read every account's, and is not covered.
+    """
+    if platform.system().lower() == "windows" or not hasattr(os, "getuid"):
+        return [row for row in rows if not _argv_unreadable(row.get("args"))]
+    owners = dict(_split_pid(line, index) for index, line in enumerate(_run_ps("pid=,uid=") or []))
+    return [row for row in rows if str(owners.get(row["pid"], "")).strip() == str(os.getuid())]
+
+
 def running_resolve_lib() -> Optional[str]:
     """Scripting library of the *running* Resolve, or None.
 
@@ -385,15 +400,21 @@ def running_resolve_lib() -> Optional[str]:
     module imports, the DLL behind it does not load, and the user is told the
     edition or the preference is at fault.
 
-    The running process settles it without guessing. Returns None when nothing
-    is running, the process list is unavailable, or the derived path does not
-    exist; callers keep their existing defaults in that case.
+    The running process settles it without guessing, but only one the current
+    user runs: the library is loaded into this process, and any account can run
+    something called Resolve. The library found must also pass the owner check
+    in `install_trust`.
+
+    Returns None when nothing is running, the process list is unavailable, or
+    the derived path does not exist; callers keep their existing defaults in
+    that case.
     """
-    processes = resolve_processes()
-    if not processes:
+    rows = _resolve_rows()
+    if not rows:
         return None
     suffixes = _LIB_RELATIVE_TO_EXECUTABLE.get(platform.system().lower(), ())
-    for line in processes:
+    for row in _our_rows(rows):
+        line = row["args"] if not _argv_unreadable(row.get("args")) else (row.get("comm") or "")
         executable_dir = os.path.dirname(_executable_from_line(line))
         if not executable_dir:
             continue
@@ -401,7 +422,7 @@ def running_resolve_lib() -> Optional[str]:
             candidate = os.path.normpath(
                 os.path.join(executable_dir, *suffix.split("/"))
             )
-            if os.path.isfile(candidate):
+            if os.path.isfile(candidate) and may_load(candidate, "RESOLVE_SCRIPT_LIB"):
                 return candidate
     return None
 

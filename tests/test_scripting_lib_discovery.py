@@ -48,6 +48,15 @@ def _ps(stdout: str):
     return mock.Mock(returncode=0, stdout=stdout)
 
 
+def _ps_ours(stdout: str):
+    """The same process list, every process in it run by the current user."""
+    def run(argv, *args, **kwargs):
+        if "uid" in argv[-1]:
+            return _ps("".join(f"{os.getuid()}\n" for _ in stdout.splitlines()))
+        return _ps(stdout)
+    return run
+
+
 def _env_without_overrides():
     return {k: v for k, v in os.environ.items() if k not in ENV_KEYS}
 
@@ -113,7 +122,7 @@ class RunningResolveLibTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = _macos_install(tmp, "DaVinci Resolve Studio.app")
             with mock.patch.object(rr.platform, "system", return_value="Darwin"), \
-                    mock.patch.object(rr.subprocess, "run", return_value=_ps(f"{exe}\n")):
+                    mock.patch.object(rr.subprocess, "run", side_effect=_ps_ours(f"{exe}\n")):
                 found = rr.running_resolve_lib()
             self.assertIsNotNone(found)
             normalized = found.replace(os.sep, "/")
@@ -125,7 +134,7 @@ class RunningResolveLibTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = _macos_install(tmp)
             with mock.patch.object(rr.platform, "system", return_value="Darwin"), \
-                    mock.patch.object(rr.subprocess, "run", return_value=_ps(f"{exe}\nDock\n")):
+                    mock.patch.object(rr.subprocess, "run", side_effect=_ps_ours(f"{exe}\nDock\n")):
                 found = rr.running_resolve_lib()
             self.assertIsNotNone(found)
             normalized = found.replace(os.sep, "/")
@@ -136,7 +145,7 @@ class RunningResolveLibTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = _macos_install(tmp)
             with mock.patch.object(rr.platform, "system", return_value="Darwin"), \
-                    mock.patch.object(rr.subprocess, "run", return_value=_ps(f"{exe} -nogui\n")):
+                    mock.patch.object(rr.subprocess, "run", side_effect=_ps_ours(f"{exe} -nogui\n")):
                 self.assertIsNotNone(rr.running_resolve_lib())
 
     def test_nothing_running_is_none_not_a_guess(self) -> None:

@@ -267,6 +267,24 @@ Paths must be absolute — Codex does not expand `~`. Run
 you (it merges into an existing config and leaves your other servers and
 comments alone).
 
+#### Which Resolve install the server will load
+
+The server loads Resolve's scripting library and module into its own process.
+When the config does not name them, it looks in the standard install folders
+and at the Resolve **you** are running; another user's Resolve is ignored. On
+macOS and Linux it then refuses a file that belongs to another ordinary user
+(you, root and administrators are accepted) or that sits in a folder anyone can
+write to. The server log names the file and the reason.
+
+If your install is refused but you trust it, for example a shared external
+drive whose top folder is open to everyone, name it in `RESOLVE_SCRIPT_LIB` and
+`RESOLVE_SCRIPT_API`. Paths you set yourself are used without this check.
+
+Not covered: on Windows file owners are not checked, and a server run as
+administrator can see every user's Resolve. On macOS, Resolve's own installer
+lets every local account edit its scripting folder; the server accepts that,
+because refusing it would refuse every standard install.
+
 On Windows, installer-generated configs also include `PYTHONHOME`. That scopes Resolve's Python binding to the selected interpreter and avoids the Resolve 20.3 multi-Python crash reported in [Issue #26](https://github.com/samuelgursky/davinci-resolve-mcp/issues/26).
 
 For Resolve's **Network** scripting mode, add
