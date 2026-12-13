@@ -2,6 +2,26 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v6.2.0 — safe mode covers uploads and plugin installs, and a tool cannot switch protection off
+
+### Fixes
+
+- **A tool call could weaken the server's own protection.** It could turn on automatic updates, move the audit log, or point analysis at any folder. These are now refused with `SECURITY_SETTING_OPERATOR_ONLY`, along with switching off safe mode, confirmations or either log. The message gives the exact file, key and value for you to edit. Turning protection on through a tool still works.
+- **Installing a Fuse, DCTL or script was not blocked by safe mode.** Resolve later runs that code. Installs are now high risk: safe mode blocks them, and otherwise you get a preview and a confirmation.
+- **Quick Export with `EnableUpload` sent a render to the internet without asking.** It now asks first and names the preset and folder. Safe mode blocks it.
+- **The plugin test actions (`probe_*_lifecycle` with `install=true`) could replace your file of the same name, then delete it.** They now leave existing files alone and remove only what they created.
+
+### Changes to know about
+
+- Plugin installs and uploads need two calls, a preview and then a confirmation, unless confirmations are turned off.
+- The control panel can still change every setting, because you are the one using it.
+
+### Validation
+
+- New `tests/test_operator_only_settings.py` and `tests/test_install_and_upload_gates.py`. 46 of their checks failed before the fix.
+- Guard tests keep the operator-only path out of reach of every tool.
+- Not tested in a live Resolve.
+
 ## What's New in v6.1.0 — deletes remove what the preview listed, and nothing else
 
 ### Fixes
