@@ -2373,7 +2373,10 @@ def ti_assign_to_color_group(group_name: str, item_index: int = 0, track_type: s
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    project = resolve.GetProjectManager().GetCurrentProject()
+    pm = resolve.GetProjectManager()
+    project = pm.GetCurrentProject() if pm else None
+    if not project:
+        return {"error": "No project currently open"}
     groups = project.GetColorGroupsList()
     target = None
     if groups:

@@ -6,8 +6,8 @@ the first attempt even when it isn't. Disposable test projects then linger in
 the project library. This helper centralizes the mitigation so every
 disposable-project flow gets it for free:
 
-1. make sure the target is not the current project (load a fallback project,
-   or close the target if no fallback is available),
+1. make sure the target is not the current project: refuse when it is, unless the
+   caller passes close_current, which closes it and loads a fallback project,
 2. retry the delete once after a short pause,
 3. report the leftover by name when it still fails, so callers can surface it
    instead of silently leaking.
@@ -115,40 +115,47 @@ def delete_project_safely(
     name: str,
     *,
     switch_to: Optional[str] = None,
+    close_current: bool = False,
     retries: int = 1,
     delay_seconds: float = 1.0,
 ) -> Dict[str, Any]:
     """Delete project `name` via project-manager handle `pm`, working around
     DeleteProject flakiness. Returns {success, attempts, leftover, detail}.
 
-    `switch_to`: project to load first when `name` is current (e.g. the
-    project that was open before the disposable one was created). Without it,
-    the current project is closed instead.
+    The open project is refused unless `close_current`. Closing it drops unsaved
+    work, so a caller that did not make the project goes through
+    `project_switch.delete_project`, which saves it first.
+
+    `switch_to`: project to load after closing `name` (e.g. the project that was
+    open before the disposable one was created). `reopened` in the result says
+    whether that worked. Without it, Resolve is left on an Untitled Project.
     """
     attempts = 0
     detail = ""
+    closed_notes: Dict[str, Any] = {}
+
+    def refuse(why: str) -> Dict[str, Any]:
+        return {"success": False, "attempts": 0, "leftover": name, "detail": why}
+
     try:
-        current = None
         try:
             project = pm.GetCurrentProject()
             current = project.GetName() if project else None
-        except Exception:
-            current = None
+        except Exception as exc:
+            return refuse(f"the open project could not be read ({exc!r}); nothing was closed or deleted")
+        if project and not current:
+            return refuse("the open project could not be read; nothing was closed or deleted")
         if current == name:
+            if not close_current:
+                return refuse(f"{name!r} is the open project; nothing was closed or deleted")
             # Deleting the current project kills its render anyway — stopping
             # first is strictly better than orphaning it (the wedge documented
             # in stop_render_before_close). Refuse only when the flag will not
             # clear, which is the already-wedged state where the delete cannot
             # end well either.
-            try:
-                project = pm.GetCurrentProject()
-            except Exception:
-                project = None
-            if project is not None:
-                render_state = stop_render_before_close(project)
-                if not render_state.get("safe"):
-                    return {"success": False, "attempts": 0, "leftover": name,
-                            "detail": render_state["detail"]}
+            render_state = stop_render_before_close(project)
+            if not render_state.get("safe"):
+                return refuse(render_state["detail"])
             # CloseProject ALWAYS, and first. It is what releases the session's
             # lock on the project; switching away with LoadProject does not, and
             # DeleteProject then returns False permanently — retries never help.
@@ -156,11 +163,11 @@ def delete_project_safely(
             # a second apart all failed; after a CloseProject the same delete
             # succeeded on the first attempt.
             try:
-                project = pm.GetCurrentProject()
-                if project is not None:
-                    pm.CloseProject(project)
-            except Exception:
-                pass
+                closed, why = pm.CloseProject(project), "CloseProject returned False"
+            except Exception as exc:
+                closed, why = False, f"CloseProject raised {exc!r}"
+            if not closed:
+                return refuse(f"{name!r} is still open: {why}; nothing was deleted")
             # Then land on a named project if one was named. CloseProject drops
             # the session onto a fresh, never-saved "Untitled Project" that
             # cannot be saved, so the next close or switch raises a modal no
@@ -168,26 +175,24 @@ def delete_project_safely(
             if switch_to and switch_to != name:
                 # A discarded False leaves the session on the unsaveable
                 # "Untitled Project" this comment exists to avoid, and the next
-                # close or switch raises a modal no script can dismiss. Logged
-                # loudly: the caller is mid-delete and cannot be aborted here,
-                # but a silent wedge is what made this hard to diagnose.
+                # close or switch raises a modal no script can dismiss. The
+                # caller is mid-delete and cannot be aborted here, so it is
+                # logged and returned.
                 try:
-                    if not pm.LoadProject(switch_to):
-                        logger.error(
-                            "LoadProject(%r) returned False after closing %r; the "
-                            "session is left on an unsaveable Untitled Project and "
-                            "the next close will raise a modal", switch_to, name,
-                        )
+                    reopened, why = bool(pm.LoadProject(switch_to)), "returned False"
                 except Exception as exc:
-                    logger.error("LoadProject(%r) raised after closing %r: %s",
-                                 switch_to, name, exc)
+                    reopened, why = False, f"raised {exc!r}"
+                closed_notes["reopened"] = reopened
+                if not reopened:
+                    logger.error("LoadProject(%r) %s after closing %r; the session is left on an "
+                                 "Untitled Project", switch_to, why, name)
 
         last_error = None
         for attempt in range(1 + max(0, int(retries))):
             attempts = attempt + 1
             try:
                 if bool(pm.DeleteProject(name)):
-                    return {"success": True, "attempts": attempts, "leftover": None, "detail": ""}
+                    return {"success": True, "attempts": attempts, "leftover": None, "detail": "", **closed_notes}
                 last_error = "DeleteProject returned False"
             except Exception as exc:
                 last_error = str(exc)
@@ -196,4 +201,4 @@ def delete_project_safely(
         detail = last_error or "DeleteProject failed"
     except Exception as exc:
         detail = str(exc)
-    return {"success": False, "attempts": attempts, "leftover": name, "detail": detail}
+    return {"success": False, "attempts": attempts, "leftover": name, "detail": detail, **closed_notes}

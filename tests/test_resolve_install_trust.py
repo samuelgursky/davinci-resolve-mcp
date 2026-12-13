@@ -351,7 +351,9 @@ class DoctorProbeTest(_TempFolder):
 #: `running_resolve_lib` is the one reader that checks the owner first.
 PROCESS_LIST_READERS = {
     "src/utils/resolve_runtime.py": {
-        "_process_lines", "_resolve_rows", "resolve_processes", "running_resolve_lib", "runtime_mode"},
+        "_process_lines", "_resolve_rows", "resolve_processes", "running_resolve_lib", "runtime_mode",
+        "running_pids",          # process ids only
+        "relaunch_command"},     # this user's process only, and the file passes the owner check
     "src/utils/launched_resolve.py": {"resolve_pids"},   # process ids only
     "scripts/doctor.py": {"_discovered_default"},        # prints where the app is
     "scripts/resolve_headless.py": {"stop"},         # is any still up

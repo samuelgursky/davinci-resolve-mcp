@@ -247,6 +247,11 @@ def plan_spec(spec: Spec, live: Dict[str, Any]) -> Dict[str, Any]:
     """
     live = live or {}
     actions: List[Action] = []
+    # Settings, bins and timelines can only be read from the open project. When that
+    # is another one, its values say nothing about this spec's project.
+    unread = bool(live.get("project")) and live.get("project") != spec.project
+    if unread:
+        live = {"project": live["project"], "projects": live.get("projects")}
 
     # Project
     known = set(live.get("projects") or [])
@@ -265,7 +270,8 @@ def plan_spec(spec: Spec, live: Dict[str, Any]) -> Dict[str, Any]:
         else:
             actions.append(Action(
                 "set", f"project:{spec.project}/setting:{key}",
-                f"{live_settings.get(key)!r} -> {want!r}", {"key": key, "value": want},
+                f"{'not read' if unread else repr(live_settings.get(key))} -> {want!r}",
+                {"key": key, "value": want},
             ))
 
     # Media Pool bins. Paths are slash-delimited from Master, e.g.
@@ -318,6 +324,9 @@ def plan_spec(spec: Spec, live: Dict[str, Any]) -> Dict[str, Any]:
         "actions": [a.to_dict() for a in actions],
         "diff": diff.to_dict(),
         "change_count": sum(1 for a in actions if a.op != "noop"),
+        **({"note": (f"{spec.project!r} is not open ({live['project']!r} is), so its values were not read "
+                     "and every item is listed. Applying opens it and writes only what differs.")}
+           if unread else {}),
     }
 
 
@@ -410,6 +419,14 @@ def apply_spec(
                     state={"project": spec.project, "failures": failures, "applied": applied},
                 )
 
+    def _step(call: Callable[..., Any], *args: Any) -> bool:
+        """One executor call. If it stops the run, the error says what was already applied."""
+        try:
+            return bool(call(*args))
+        except SpecError as exc:
+            exc.state = {"project": spec.project, "failures": failures, "applied": applied, **(exc.state or {})}
+            raise
+
     befores = [h for h in spec.hooks if h.when == "before"]
     afters = [h for h in spec.hooks if h.when == "after"]
 
@@ -420,33 +437,35 @@ def apply_spec(
     # Project + settings
     # Everything below writes to the open project. When this one did not open, that
     # is whichever project was open before, so no option continues past it.
-    _record(bool(executor.ensure_project(spec.project)), f"project:{spec.project}", required=True)
+    _record(_step(executor.ensure_project, spec.project), f"project:{spec.project}", required=True)
+    if live.get("project") != spec.project:
+        live = executor.live_state()  # the first read was of the outgoing project
     desired = effective_settings(spec)
     for key in _ordered_setting_keys(list(desired)):
         if _settings_equal((live.get("settings") or {}).get(key, ""), desired[key]):
             continue
-        _record(bool(executor.set_project_setting(key, desired[key])),
+        _record(_step(executor.set_project_setting, key, desired[key]),
                 f"project:{spec.project}/setting:{key}", str(desired[key]))
 
     for bin_path in spec.bins:
-        _record(bool(executor.ensure_bin(bin_path)), f"bin:{bin_path}")
+        _record(_step(executor.ensure_bin, bin_path), f"bin:{bin_path}")
 
     # Timelines. `fps` is creation-time only (ensure_timeline); never set as a
     # post-creation timelineFrameRate setting — Resolve refuses that.
     live_tls = {tl.get("name"): tl for tl in (live.get("timelines") or [])}
     for tl in spec.timelines:
-        _record(bool(executor.ensure_timeline(tl.name, tl.fps)), f"timeline:{tl.name}")
+        _record(_step(executor.ensure_timeline, tl.name, tl.fps), f"timeline:{tl.name}")
         live_tl_settings = (live_tls.get(tl.name) or {}).get("settings") or {}
         for key in _ordered_setting_keys(list(tl.settings)):
             if _settings_equal(live_tl_settings.get(key, ""), tl.settings[key]):
                 continue
-            _record(bool(executor.set_timeline_setting(tl.name, key, tl.settings[key])),
+            _record(_step(executor.set_timeline_setting, tl.name, key, tl.settings[key]),
                     f"timeline:{tl.name}/setting:{key}", str(tl.settings[key]))
         live_frames = {m.get("frame") for m in ((live_tls.get(tl.name) or {}).get("markers") or [])}
         for marker in tl.markers:
             if marker.get("frame") in live_frames:
                 continue
-            _record(bool(executor.add_marker(tl.name, marker)),
+            _record(_step(executor.add_marker, tl.name, marker),
                     f"timeline:{tl.name}/marker:{marker.get('frame')}")
 
     if run_hooks and run_hook:

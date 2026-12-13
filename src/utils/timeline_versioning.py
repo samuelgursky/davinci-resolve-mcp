@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils import actor_identity, timeline_brain_db
 from .output_paths import OutputPathRefused, export_through, write_atomically
+from .project_cleanup import save_project_if_safe
 from .resolve_writes import set_current_timeline, describe_switch_failure
 
 logger = logging.getLogger("resolve-mcp.timeline-versioning")
@@ -275,7 +276,10 @@ def archive_current_timeline(
     saved = False
     if auto_save:
         try:
-            saved = bool(project.SaveProject())
+            result = save_project_if_safe(resolve.GetProjectManager())
+            saved = result["saved"]
+            if not saved:
+                logger.warning("auto-save after archive did not save (non-fatal): %s", result["reason"])
         except Exception as exc:
             logger.warning("auto-save after archive failed (non-fatal): %s", exc)
 

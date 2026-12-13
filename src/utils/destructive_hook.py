@@ -1496,7 +1496,7 @@ GRANULAR_RISK_BY_VERB: Dict[str, str] = {
     "set": RiskLevel.MEDIUM.value,
     "load": RiskLevel.MEDIUM.value,
     "switch": RiskLevel.MEDIUM.value,
-    "close": RiskLevel.MEDIUM.value,
+    "close": RiskLevel.HIGH.value,
     "stop": RiskLevel.MEDIUM.value,
     "lift": RiskLevel.MEDIUM.value,
 }

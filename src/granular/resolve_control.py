@@ -2,8 +2,10 @@
 
 from src.granular.common import *  # noqa: F401,F403
 import os
+from src.utils import playback_guard as _playback_guard
 from src.utils import typed_api_search
 from src.utils.object_inspection import walk_getter_path
+from src.utils.page_lock import open_page_serialized
 from src.utils.preset_files import preset_export_file
 from src.utils.app_control import set_high_priority as set_resolve_high_priority
 
@@ -31,6 +33,8 @@ def get_current_page() -> str:
 def switch_page(page: str) -> str:
     """Switch to a specific page in DaVinci Resolve.
     
+    Refuses while playback is running: switching then has hung Resolve.
+
     Args:
         page: The page to switch to. Options: 'media', 'cut', 'edit', 'fusion', 'color', 'fairlight', 'deliver'
     """
@@ -44,7 +48,11 @@ def switch_page(page: str) -> str:
     if page not in valid_pages:
         return f"Error: Invalid page name. Must be one of: {', '.join(valid_pages)}"
     
-    result = resolve.OpenPage(page)
+    probe = _playback_guard.playhead_moving(_playback_guard.current_timeline(resolve))
+    if probe["playing"]:
+        return (f"Error: Playback is running in Resolve, so the {page} page was not opened. A page switch "
+                "during playback can hang Resolve. Stop playback (Space or K) and try again.")
+    result = open_page_serialized(resolve, page)
     if result:
         return f"Successfully switched to {page} page"
     else:
@@ -341,43 +349,44 @@ def get_app_state_endpoint() -> Dict[str, Any]:
 @granular_destructive_op()
 def quit_app(force: bool = False, save_project: bool = True) -> str:
     """
-    Quit DaVinci Resolve application.
-    
+    Quit DaVinci Resolve application and wait until it has gone.
+
+    Refuses when the open project cannot be saved or is rendering. Never kills Resolve.
+
     Args:
-        force: Whether to force quit even if unsaved changes (potentially dangerous)
-        save_project: Whether to save the project before quitting
+        force: Quit even when saving fails. Unsaved changes are lost.
+        save_project: Whether to save the project before quitting. False loses unsaved changes.
     """
     resolve = get_resolve()
     if resolve is None:
         return "Error: Not connected to DaVinci Resolve"
     
     result = quit_resolve_app(resolve, force, save_project)
-    
-    if result:
-        return "DaVinci Resolve quit command sent successfully"
-    else:
-        return "Failed to quit DaVinci Resolve"
+    if not result["success"]:
+        return f"Error: {result['error']} {result['remediation']}".strip()
+    return "DaVinci Resolve quit successfully" if result["exited"] else f"Successfully sent. {result['note']}"
 
 
 @mcp.tool()
 @granular_destructive_op()
 def restart_app(wait_seconds: int = 5) -> str:
     """
-    Restart DaVinci Resolve application.
-    
+    Save the open project, quit DaVinci Resolve and start the same install again.
+
+    Waits until it answers. Refuses, without quitting, when the project cannot be
+    saved or is rendering, or when it is unclear which Resolve to start again.
+
     Args:
-        wait_seconds: Seconds to wait between quit and restart
+        wait_seconds: How long Resolve may take to quit (at least 30 seconds are allowed)
     """
     resolve = get_resolve()
     if resolve is None:
         return "Error: Not connected to DaVinci Resolve"
     
-    result = restart_resolve_app(resolve, wait_seconds)
-    
-    if result:
-        return "DaVinci Resolve restart initiated successfully"
-    else:
-        return "Failed to restart DaVinci Resolve"
+    result = restart_resolve_app(resolve, wait_seconds, _try_connect)
+    if not result["success"]:
+        return f"Error: {result['error']} {result['remediation']}".strip()
+    return "DaVinci Resolve restarted successfully"
 
 
 @mcp.tool()
@@ -610,12 +619,15 @@ def get_fairlight_presets() -> Dict[str, Any]:
 @mcp.tool()
 @granular_destructive_op()
 def quit_resolve() -> Dict[str, Any]:
-    """Quit DaVinci Resolve. WARNING: This will close the application."""
+    """Quit DaVinci Resolve. WARNING: This will close the application.
+
+    Saves the open project first and waits until Resolve has gone. Refuses when the
+    project cannot be saved or is rendering.
+    """
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    resolve.Quit()
-    return {"success": True, "message": "DaVinci Resolve is quitting"}
+    return quit_resolve_app(resolve)
 
 
 @mcp.tool()

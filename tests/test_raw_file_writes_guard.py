@@ -40,7 +40,7 @@ ALLOWED = {
     ("server.py", "_copy_fusion_comps", "ExportFusionComp"): _TEMP,
     ("server.py", "_rewrite_fcp7_sequence_name", "fdopen"): _TEMP,
     ("server.py", "_extract_seqcontainer_from_drp", "ZipFile"): _TEMP,
-    ("server.py", "_capture_media_template", "ExportProject"): _TEMP,
+    ("server.py", "_read_native_media_template", "ExportProject"): _TEMP,
     ("server.py", "render_presets", "ExportRenderPreset"):
         "called by _native_preset_export, which hands it a private staging folder",
     ("server.py", "render_presets", "ExportBurnInPreset"): "the same",

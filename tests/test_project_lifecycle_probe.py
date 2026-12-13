@@ -45,6 +45,9 @@ class ProjectStub:
     def GetPresetList(self):
         return [{"Name": "Current Project", "Width": 1920, "Height": 1080}]
 
+    def IsRenderingInProgress(self):
+        return False
+
     def GetTimelineCount(self):
         return 0
 

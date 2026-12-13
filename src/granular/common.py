@@ -55,7 +55,7 @@ from src.utils.render_ids import (
     render_codec_id_from_codecs,
     render_format_id_from_formats,
 )
-from src.utils.resolve_connection import connect_resolve
+from src.utils.resolve_connection import configured_remote_host, connect_resolve, remote_not_answering
 from src.utils import resolve_acquire as _resolve_acquire
 from src.utils import resolve_gate
 from src.utils import resolve_runtime as _resolve_runtime
@@ -499,6 +499,10 @@ def _launch_resolve(headless: Optional[bool] = None):
             "Workspace > Scripts > resolve_bridge inside the running Resolve; "
             "launching the application cannot start it."
         )
+        return False
+    remote = configured_remote_host()
+    if remote:
+        logger.error(" ".join(remote_not_answering(remote)))
         return False
     if headless is None:
         headless = _resolve_runtime.prefers_headless()

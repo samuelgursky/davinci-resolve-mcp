@@ -48,7 +48,10 @@ for p in [current_dir, project_dir]:
 from src.utils.resolve211_encryption import encrypt_dctl
 from src.utils.slate_analysis import analyze as _run_slate_analysis
 from src.utils import resolve_ai_jobs as _resolve_ai_jobs
-from src.utils.project_cleanup import save_project_if_safe
+from src.utils import app_control
+from src.utils import project_cleanup
+from src.utils.project_cleanup import UNSAVED_DEFAULT_PROJECT, save_project_if_safe
+from src.utils import project_switch
 from src.utils import clip_data as _clip_data
 from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
@@ -205,7 +208,7 @@ from src.utils.media_analysis_jobs import (
     start_batch_job_runner as start_media_analysis_batch_job_runner,
 )
 from src.utils.platform import get_resolve_paths, get_resolve_plugin_paths
-from src.utils.resolve_connection import connect_resolve
+from src.utils.resolve_connection import configured_remote_host, connect_resolve, remote_not_answering
 from src.utils import resolve_runtime as _resolve_runtime
 from src.utils import issue_report as _issue_report
 from src.utils.lut_paths import master_lut_dir, ensure_lut_in_master
@@ -1105,6 +1108,10 @@ def _launch_resolve(headless: Optional[bool] = None):
             "launching the application cannot start it."
         )
         return False
+    remote = configured_remote_host()
+    if remote:
+        logger.error(" ".join(remote_not_answering(remote)))
+        return False
     if headless is None:
         headless = _resolve_runtime.prefers_headless()
     command = _resolve_runtime.launch_command(bool(headless))
@@ -1191,6 +1198,12 @@ def _not_connected_error():
                         "print(sys.prefix)')\"` (launchctl, not export) and restart Resolve.",
             state={"resolve_running": running, "bridge_enabled": True},
         ))
+    remote = configured_remote_host()
+    if remote:
+        what, fix = remote_not_answering(remote)
+        return _with_offline_alternative(_err(
+            what, code="REMOTE_NOT_ANSWERING", category="not_connected", remediation=fix,
+            state={"remote_host": remote}))
     if running:
         # With the preference already Local, "go set it to Local" is advice the
         # user has already followed. A running Studio can stop answering until
@@ -2430,6 +2443,14 @@ def _err(message, *, code=None, category=None, retryable=_RETRYABLE_UNSET,
 
 def _ok(**kw):
     return {"success": True, **kw}
+
+
+def _switch_refused(result, **state) -> Dict[str, Any]:
+    """The error for a project switch that was refused or not confirmed (project_switch)."""
+    known = {**state, "open_project": result.name, **result.note()}
+    return _err(result.message, code=result.code, remediation=result.remediation,
+                category="precondition", retryable=False,
+                state={k: v for k, v in known.items() if v is not None})
 
 
 def _wants_background(params: Dict[str, Any]) -> bool:
@@ -12996,7 +13017,7 @@ _MEDIA_ANALYSIS_DEFAULT_PREFS = {
     "metadata_writeback_default": True,
     "ask_before_metadata_publish": False,
     "dry_run_first_default": False,
-    # C6: when true, archive_current_timeline calls project.SaveProject() after
+    # C6: when true, archive_current_timeline saves the project after
     # recording the version so a Resolve crash can't lose the archive. Default
     # off because automatic saves can disrupt interactive editing sessions.
     "timeline_versioning_auto_save_after_archive": False,
@@ -17420,32 +17441,53 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
         cache_dir, hashlib.sha1(media_path.encode("utf-8")).hexdigest() + ".json"
     )
 
-    previous = None
-    try:
-        cur = pm.GetCurrentProject()
-        previous = cur.GetName() if cur else None
-    except Exception:
-        previous = None
-
     # CreateProject(scratch) replaces the CURRENT project, and a current
     # project that was never saved is simply gone afterwards — the restore
     # below cannot LoadProject a name that exists only in memory (measured
     # 2026-09-01, E108: a freshly created project with two imported timelines
-    # vanished; Resolve fell back to a transient "Untitled Project"). Save it
-    # first so the switch-back lands on the caller's own project.
-    if previous:
-        try:
-            if not pm.SaveProject():
-                return _err(
-                    f"could not save the current project {previous!r} before the capture switches "
-                    "away from it — an unsaved project would be lost; save it (project_manager.save) and retry"
-                )
-        except Exception as exc:  # pragma: no cover - API surprise
-            return _err(f"SaveProject before capture raised: {exc}")
+    # vanished; Resolve fell back to a transient "Untitled Project"). The switch
+    # saves it first; here we make sure it can also be opened again.
+    before = project_switch.read_open_project(pm)
+    previous = before.name if before.state == "open" and before.name != UNSAVED_DEFAULT_PROJECT else None
+    if previous and previous not in (pm.GetProjectListInCurrentFolder() or []):
+        return _err(
+            f"{previous!r} is not in the project folder the Project Manager shows, so it could not be "
+            "reopened after the capture. Nothing was changed.",
+            code="PROJECT_NOT_REOPENABLE", category="precondition",
+            remediation="Open that folder with project_manager_folders, then retry.")
     scratch = f"_mcp_media_tpl_{int(time.time())}"
-    proj = pm.CreateProject(scratch)
-    if not proj:
-        return _err(f"Could not create scratch project {scratch!r}")
+    made = _create_project(pm, scratch)
+    if not made.ok:
+        refused = _switch_refused(made)
+        refused["error"]["message"] = f"Could not open the scratch project for the capture: {made.message}"
+        return refused
+    try:
+        result = _read_native_media_template(r, pm, made, media_path, cache_path)
+    except Exception as exc:
+        result = _err(f"The capture failed: {exc!r}")
+    # Close the open project only while it is our scratch one: someone may have
+    # opened another by hand since.
+    ours = project_switch.is_open(pm, made.uid)
+    removed = project_cleanup.delete_project_safely(pm, scratch, switch_to=previous, close_current=ours)
+    if not removed["success"]:
+        logger.warning("media template: scratch project %r was left behind: %s", scratch, removed["detail"])
+        (result["error"] if "error" in result else result)["leftover_project"] = scratch
+    if ours and previous and not project_switch.is_open(pm, before.uid):
+        return _err(
+            f"{previous!r} was saved before the capture but did not reopen afterwards.",
+            code="PROJECT_NOT_REOPENED", category="resolve_api_failed", retryable=False,
+            remediation=f"Open {previous!r} in Resolve before doing anything else.",
+            state={"capture": result, "cache_path": result.get("cache_path")})
+    if "error" not in result:
+        result.update(made.note())
+    return result
+
+
+def _read_native_media_template(r, pm, made, media_path: str, cache_path: str) -> Dict[str, Any]:
+    """Describe `media_path` in the open scratch project `made` and cache what Resolve wrote."""
+    import zipfile as _zipfile
+
+    proj, scratch = made.project, made.name
     drp_dir = tempfile.mkdtemp(prefix="mcp_media_template_")
     drp_tmp = os.path.join(drp_dir, f"{scratch}.drp")
     try:
@@ -17460,6 +17502,9 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
             return _err(describe_switch_failure(detail, "the media-template capture"))
         if not mp_obj.AppendToTimeline([clips[0]]):
             return _err("AppendToTimeline failed during capture")
+        # SaveProject saves whichever project is open, so it has to be ours.
+        if not project_switch.is_open(pm, made.uid):
+            return _err(f"{scratch!r} is no longer the open project; the capture stopped")
         if not pm.SaveProject():
             return _err("SaveProject failed — ExportProject would snapshot an empty timeline")
         if not pm.ExportProject(scratch, drp_tmp):
@@ -17533,8 +17578,6 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
         )
     finally:
         shutil.rmtree(drp_dir, ignore_errors=True)
-        from src.utils.project_cleanup import delete_project_safely
-        delete_project_safely(pm, scratch, switch_to=previous)
 
 
 def _get_clip_marks(root, mp, p: Dict[str, Any]):
@@ -20478,7 +20521,12 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         visit during playback has hung Resolve's main thread (Studio 19.1.3.7).
       get_keyframe_mode() -> {mode}
       set_keyframe_mode(mode) -> {success}
-      quit() -> {success}
+      quit() -> {success, exited, saved_project?}
+        Saves the open project, quits, and waits until Resolve has gone. Refuses when
+        the save fails, a render is running, or the open project is a never-saved
+        "Untitled Project" with anything in it. exited is null when this server cannot
+        see the process (a remote Resolve). Nothing is killed: an error saying Resolve
+        is still running usually means it shows a dialog.
       get_fairlight_presets() -> {presets}
       search_api(pattern, kind?, limit?, source?) -> {methods, option_types, total_matches, stub, stub_source}
         — regex over the Resolve typed stub. Each hit says whether THIS server
@@ -20985,8 +21033,11 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     elif action == "set_keyframe_mode":
         return {"success": bool(r.SetKeyframeMode(p["mode"]))}
     elif action == "quit":
-        r.Quit()
-        return _ok()
+        left = app_control.quit_resolve_app(r)
+        if left["success"]:
+            return left
+        return _err(left["error"], code=left["code"], category="precondition", retryable=False,
+                    remediation=left["remediation"], state={"saved_project": left.get("saved_project")})
     elif action == "get_fairlight_presets":
         missing = _requires_method(r, "GetFairlightPresets", "20.2.2")
         if missing:
@@ -22035,6 +22086,10 @@ def _resolve_save_state() -> Dict[str, Any]:
     }
     if proj is not None:
         try:
+            state["project_id"], state["project_name"] = proj.GetUniqueId(), proj.GetName()
+        except Exception:
+            pass
+        try:
             tl = proj.GetCurrentTimeline()
         except Exception:
             tl = None
@@ -22075,6 +22130,12 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
     r = get_resolve()
     if r is None:
         return _err("Not connected to DaVinci Resolve.")
+    # A page, timeline and selection saved in one project mean nothing in another.
+    if state.get("project_id") and not project_switch.is_open(r.GetProjectManager(), state["project_id"]):
+        return _err(
+            f"The saved state belongs to {state.get('project_name')!r}, which is not the open project. "
+            "Nothing was restored.", code="STATE_OF_ANOTHER_PROJECT", category="precondition",
+            remediation=f"Load {state.get('project_name')!r} with project_manager load, then restore again.")
     # This is the call that timed out during playback after a Color-page
     # visit, and left every later scripting call hung (Studio 19.1.3.7). It
     # switches the page and then seeks, so it refuses while the transport runs.
@@ -22082,7 +22143,7 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
         current_page = r.GetCurrentPage()
     except Exception:
         current_page = None
-    if state.get("page") and current_page != state.get("page"):
+    if (state.get("page") and current_page != state.get("page")) or state.get("current_timecode"):
         refused = _playback_refusal(p, "restore_state", resolve=r)
         if refused:
             return refused
@@ -22123,6 +22184,10 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
                             moved = bool(tl.SetCurrentTimecode(state["current_timecode"]))
                         except Exception as exc:
                             moved, restored["current_timecode_error"] = False, str(exc)
+                        now_at = tl.GetCurrentTimecode() if moved else None
+                        if now_at and now_at != state["current_timecode"]:
+                            moved = False
+                            restored["current_timecode_error"] = f"the playhead is at {now_at}"
                         if moved:
                             restored["current_timecode"] = state["current_timecode"]
                         else:
@@ -22132,6 +22197,9 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
                                 "returned False; the playhead is elsewhere",
                             )
                     break
+            else:
+                restored["current_timeline_error"] = (
+                    f"timeline {state.get('current_timeline_name')!r} is no longer in the project")
         except Exception as exc:
             restored["timeline_error"] = str(exc)
 
@@ -22159,10 +22227,13 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
                                    "never opened)")
                             )
                         break  # SetSelectedClip is singular; pick the first
+                else:
+                    restored["selection_error"] = "the selected clips are no longer in the media pool"
         except Exception as exc:
             restored["selection_error"] = str(exc)
 
-    return {"success": True, "state_token": token, "restored": restored}
+    failed = [key for key in restored if key.endswith("_error")]
+    return {"success": not failed, "state_token": token, "restored": restored}
 
 
 def _close_control_panel() -> Dict[str, Any]:
@@ -22659,8 +22730,43 @@ def _safe_project_create(pm, resolve_obj, p: Dict[str, Any]) -> Dict[str, Any]:
             return _err("ProjectManager.CreateProject media_location_path requires DaVinci Resolve 20.2.2+")
     if _coerce_bool(p.get("dry_run")):
         return _ok(would_create=True, name=name, media_location_path=media_location_path)
-    project = pm.CreateProject(name, media_location_path) if media_location_path else pm.CreateProject(name)
-    return _ok(project=_project_object_summary(project), name=project.GetName()) if project else _err(f"Failed to create '{name}'")
+    made = _create_project(pm, name, media_location_path)
+    if not made.ok:
+        return _switch_refused(made)
+    return _ok(project=_project_object_summary(made.project), name=made.name, **made.note())
+
+
+def _create_project(pm, name: str, media_location_path: Optional[str] = None):
+    """CreateProject, which also opens the new project. Saves the outgoing one first."""
+    args = (name, media_location_path) if media_location_path else (name,)
+    return project_switch.switch_project(pm, lambda: pm.CreateProject(*args), f"create {name!r}", name=name)
+
+
+def _load_project(pm, name: str):
+    """LoadProject. Saves the outgoing project first."""
+    return project_switch.switch_project(pm, lambda: pm.LoadProject(name), f"load {name!r}", name=name)
+
+
+def _project_added(result) -> Dict[str, Any]:
+    """Reply for an import or restore: which project is open now is part of the answer."""
+    return _ok(open_project=result.name, **result.note()) if result.ok else _switch_refused(result)
+
+
+def _import_project(pm, path: str, name: Optional[str]) -> Dict[str, Any]:
+    return _project_added(project_switch.add_project(
+        pm, lambda: pm.ImportProject(path, name), f"import {path!r}"))
+
+
+def _restore_project(pm, path: str, name: Optional[str]) -> Dict[str, Any]:
+    return _project_added(project_switch.add_project(
+        pm, lambda: pm.RestoreProject(path, name), f"restore {path!r}"))
+
+
+def _set_current_database(pm, db_info: Any) -> Dict[str, Any]:
+    if not isinstance(db_info, dict):
+        return _err("db_info must include DbType and DbName", category="invalid_input")
+    switched = project_switch.switch_database(pm, db_info)
+    return _ok(**switched.note()) if switched.ok else _switch_refused(switched)
 
 
 def _safe_project_export(pm, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22692,7 +22798,7 @@ def _safe_project_import(pm, p: Dict[str, Any]) -> Dict[str, Any]:
         return invalid
     if _coerce_bool(p.get("dry_run")):
         return _ok(would_import=True, path=path, name=name)
-    return {"success": bool(pm.ImportProject(path, name))}
+    return _import_project(pm, path, name)
 
 
 def _safe_project_archive(pm, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22745,7 +22851,7 @@ def _safe_project_restore(pm, p: Dict[str, Any]) -> Dict[str, Any]:
         return invalid
     if _coerce_bool(p.get("dry_run")):
         return _ok(would_restore=True, path=path, name=name)
-    return {"success": bool(pm.RestoreProject(path, name))}
+    return _restore_project(pm, path, name)
 
 
 def _safe_project_delete(pm, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22755,24 +22861,14 @@ def _safe_project_delete(pm, p: Dict[str, Any]) -> Dict[str, Any]:
         return invalid
     if _coerce_bool(p.get("dry_run")):
         return _ok(would_delete=True, name=name)
-    current = pm.GetCurrentProject()
-    # Route through delete_project_safely: DeleteProject silently returns False
-    # when the target is/was current and is flaky on the first attempt (#19).
-    from src.utils.project_cleanup import delete_project_safely
-    current_name = current.GetName() if current and _has_method(current, "GetName") else None
-    if current_name == name:
-        if not _coerce_bool(p.get("close_current")):
-            return _err("Refusing to delete the currently open project; pass close_current=True")
-        saved = bool(pm.SaveProject()) if _coerce_bool(p.get("save_current"), True) else None
-        closed = bool(pm.CloseProject(current))
-        if not closed:
-            return _err(f"Failed to close current project '{name}' before delete")
-        deleted = delete_project_safely(pm, name)
-        result = {"success": bool(deleted.get("success")), "delete_detail": deleted}
-        if saved is False:
-            result["warning"] = "SaveProject returned False before close; unsaved changes may have been discarded"
-        return result
-    deleted = delete_project_safely(pm, name)
+    return _delete_project(pm, name, p, save=_coerce_bool(p.get("save_current"), True))
+
+
+def _delete_project(pm, name: str, p: Dict[str, Any], *, save: bool = True) -> Dict[str, Any]:
+    deleted = project_switch.delete_project(
+        pm, name, close_current=_coerce_bool(p.get("close_current")), save=save)
+    if deleted.get("refused"):
+        return _switch_refused(deleted["refused"])
     return {"success": bool(deleted.get("success")), "delete_detail": deleted}
 
 
@@ -22814,9 +22910,10 @@ def _safe_set_current_database(pm, p: Dict[str, Any]) -> Dict[str, Any]:
             current=current,
             target=_ser(db_info),
             requires_allow_switch=True,
-            note="SetCurrentDatabase closes any open project; pass allow_switch=True and dry_run=False to execute.",
+            note=("SetCurrentDatabase closes any open project, which is saved first; "
+                  "pass allow_switch=True and dry_run=False to execute."),
         )
-    return {"success": bool(pm.SetCurrentDatabase(db_info))}
+    return _set_current_database(pm, db_info)
 
 
 def _preset_lifecycle_probe(resolve_obj, project, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22915,7 +23012,18 @@ class _SpecLiveExecutor:
         self._r = r
         self._pm = pm
         self._spec = spec
-        self._proj = pm.GetCurrentProject()
+        try:
+            self._proj = pm.GetCurrentProject()
+        except Exception as exc:
+            raise _project_spec.SpecError(f"The open project could not be read ({exc!r}). Nothing was changed.")
+        self._uid: Optional[str] = None  # set once the spec's own project is open
+
+    def _require_project(self) -> None:
+        """Every write goes to the open project, so check it is still the spec's one."""
+        if not project_switch.is_open(self._pm, self._uid):
+            raise _project_spec.SpecError(
+                f"{self._spec.project!r} is no longer the open project, so nothing more was written. "
+                "Open it again and re-run apply_spec: it continues where it stopped.")
 
     def _media_pool_bin_paths(self) -> List[str]:
         if not self._proj or not getattr(self._spec, "bins", None):
@@ -23000,26 +23108,29 @@ class _SpecLiveExecutor:
         }
 
     def ensure_project(self, name: str) -> bool:
-        if self._proj and self._proj.GetName() == name:
+        now = project_switch.read_open_project(self._pm)
+        if now.state == "open" and now.name == name:
+            self._proj, self._uid = now.project, now.uid
             return True
-        projects = list(self._pm.GetProjectListInCurrentFolder() or [])
-        proj = self._pm.LoadProject(name) if name in projects else self._pm.CreateProject(name)
-        if proj:
-            self._proj = proj
-            return True
-        return False
+        projects = self._pm.GetProjectListInCurrentFolder()
+        if projects is None:
+            raise _project_spec.SpecError(
+                f"Resolve did not list its projects, so it is not known whether {name!r} exists. Nothing was changed.")
+        opened = _load_project(self._pm, name) if name in projects else _create_project(self._pm, name)
+        if not opened.ok:
+            raise _project_spec.SpecError(opened.text, state={"code": opened.code})
+        self._proj, self._uid = opened.project, opened.uid
+        return True
 
     def set_project_setting(self, key: str, value: Any) -> bool:
-        if not self._proj:
-            return False
+        self._require_project()
         try:
             return bool(self._proj.SetSetting(key, str(value)))
         except Exception:
             return False
 
     def ensure_bin(self, path: str) -> bool:
-        if not self._proj:
-            return False
+        self._require_project()
         try:
             mp = self._proj.GetMediaPool()
         except Exception:
@@ -23030,8 +23141,7 @@ class _SpecLiveExecutor:
         return err is None
 
     def ensure_timeline(self, name: str, fps: Optional[float]) -> bool:
-        if not self._proj:
-            return False
+        self._require_project()
         tl = _find_project_timeline(self._proj, name)
         if tl is None:
             mp = self._proj.GetMediaPool()
@@ -23054,7 +23164,8 @@ class _SpecLiveExecutor:
         return True
 
     def set_timeline_setting(self, tl_name: str, key: str, value: Any) -> bool:
-        tl = _find_project_timeline(self._proj, tl_name) if self._proj else None
+        self._require_project()
+        tl = _find_project_timeline(self._proj, tl_name)
         if tl is None:
             return False
         try:
@@ -23063,7 +23174,8 @@ class _SpecLiveExecutor:
             return False
 
     def add_marker(self, tl_name: str, marker: Dict[str, Any]) -> bool:
-        tl = _find_project_timeline(self._proj, tl_name) if self._proj else None
+        self._require_project()
+        tl = _find_project_timeline(self._proj, tl_name)
         if tl is None:
             return False
         try:
@@ -23153,7 +23265,10 @@ def _spec_action(r, pm, action: str, p: Dict[str, Any], *, allow_hooks: bool = F
     except _project_spec.SpecError as exc:
         return _err(str(exc), code="SPEC_INVALID", category="invalid_input", state=exc.state)
 
-    executor = _SpecLiveExecutor(r, pm, spec)
+    try:
+        executor = _SpecLiveExecutor(r, pm, spec)
+    except _project_spec.SpecError as exc:
+        return _err(str(exc), code="OPEN_PROJECT_UNKNOWN", category="resolve_api_failed")
     if action == "diff_to_spec":
         return _ok(project=spec.project, **_project_spec.plan_spec(spec, executor.live_state()))
     if action == "plan_spec":
@@ -23401,19 +23516,26 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         fields are probe_timeline_structure's, unchanged: start/end
         are TimelineItem GetStart/GetEnd record frames; source_start/source_end
         are file-relative frames at source_fps, source_end exclusive.
-      create(name, media_location_path?) -> {success, name}
-      load(name) -> {success}
+      create(name, media_location_path?) -> {success, name, saved_project?}
+      load(name) -> {success, saved_project?}
+        LEAVING THE OPEN PROJECT SAVES IT. create, load, close, import_project,
+        restore, delete with close_current, apply_spec for another project and a
+        database switch all save the open project first (saved_project names it)
+        and then read back which project is open. They refuse, changing nothing,
+        when the save fails, a render is running, the open project cannot be read,
+        or it is a never-saved "Untitled Project" with anything in it: save that
+        one under a name in Resolve first. There is no flag to discard it.
       save() -> {success}
-      close(stop_render?) -> {success}
+      close(stop_render?) -> {success, saved_project?}
         Refuses while a render is in progress — closing mid-render orphans the
         render and wedges Resolve's pipeline until restart (stuck
         IsRenderingInProgress, 0% jobs, refused Quit). stop_render=true stops
         the render, waits for the flag to clear, then closes.
       delete(name, close_current?) -> {success}
-      import_project(path, name?) -> {success}
+      import_project(path, name?) -> {success, open_project}
       export_project(name, path, with_stills_and_luts?, overwrite?) -> {success}
       archive(name, path, src_media?, render_cache?, proxy_media?, overwrite?) -> {success}
-      restore(path, name?) -> {success}
+      restore(path, name?) -> {success, open_project}
       project_capabilities() -> {capabilities}
       probe_project_lifecycle() -> {project_manager, ...}
       probe_project_settings(keys?, try_write?) -> {snapshot, candidate_settings}
@@ -23422,7 +23544,8 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
       safe_project_import(path, name, dry_run?) -> {success}
       safe_project_archive(name, path, src_media=false, render_cache=false, proxy_media=false, overwrite?, dry_run?) -> {success}
       safe_project_restore(path, name, dry_run?) -> {success}
-      safe_project_delete(name, close_current?, dry_run?) -> {success}
+      safe_project_delete(name, close_current?, save_current?, dry_run?) -> {success}
+        save_current=false closes the open project without saving it.
       safe_set_project_settings(settings, restore?, dry_run?) -> {success}
       project_settings_snapshot(name?) -> {project, settings, presets, ...}
       database_capabilities() -> {methods, current, databases}
@@ -23436,7 +23559,11 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         timelines:[{name,fps?,settings?,markers?}], hooks?}.
       plan_spec(spec_path|spec) -> {dry_run, actions, diff, change_count} — same as apply with dry_run.
       apply_spec(spec_path|spec, dry_run?, continue_on_error?) -> {success, applied, failures, hooks_not_run?}
-        Reconcile the project toward the spec (idempotent: re-runs are no-ops). Color/HDR
+        Reconcile the project toward the spec (idempotent: re-runs are no-ops). Opens or
+        creates the spec's project first (see load), compares the spec with that project,
+        and stops if another project is opened meanwhile, also with continue_on_error.
+        Previewing a spec whose project is not open returns a note: every setting is
+        listed, because its real values cannot be read. Color/HDR
         settings are applied in dependency order; markers only added if absent. Spec hooks
         never run from an MCP call: run_hooks=true is refused (SPEC_HOOKS_NOT_RUN), and a
         spec's hooks come back in hooks_not_run. Run them yourself, or use
@@ -23508,66 +23635,34 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             version = r.GetVersion() or [0]
             if version[0] < 20 or (version[0] == 20 and len(version) > 2 and (version[1], version[2]) < (2, 2)):
                 return _err("ProjectManager.CreateProject media_location_path requires DaVinci Resolve 20.2.2+")
-        proj = pm.CreateProject(p["name"], media_location_path) if media_location_path else pm.CreateProject(p["name"])
-        return _ok(name=proj.GetName()) if proj else _err(f"Failed to create '{p['name']}'")
+        made = _create_project(pm, p["name"], media_location_path)
+        return _ok(name=made.name, **made.note()) if made.ok else _switch_refused(made)
     elif action == "load":
         if not p.get("name"):
             return _err("load requires name")
-        proj = pm.LoadProject(p["name"])
-        return _ok() if proj else _err(f"Failed to load '{p['name']}'")
+        loaded = _load_project(pm, p["name"])
+        return _ok(**loaded.note()) if loaded.ok else _switch_refused(loaded)
     elif action == "save":
         return _save_current_project(pm)
     elif action == "close":
-        proj = pm.GetCurrentProject()
-        if not proj:
-            return _err("No project open")
         # Closing mid-render orphans the render and wedges Resolve's pipeline
-        # (api_truth IsRenderingInProgress entry, measured live). Refuse by
+        # (api_truth IsRenderingInProgress entry, measured live). Refused by
         # default; stop_render=true stops the render and waits before closing.
-        try:
-            rendering = bool(proj.IsRenderingInProgress())
-        except Exception:
-            rendering = False
-        if rendering:
-            if not _coerce_bool(p.get("stop_render")):
-                return _err(
-                    "A render is in progress on this project. Closing now would "
-                    "orphan the render and wedge Resolve's render pipeline — the "
-                    "stuck IsRenderingInProgress flag blocks every later render "
-                    "and refuses Quit until Resolve is restarted.",
-                    category="invalid_input",
-                    remediation=(
-                        "Wait for the render (poll render.get_job_status), or pass "
-                        "stop_render=true to stop it and close once the flag clears."
-                    ),
-                )
-            from src.utils.project_cleanup import stop_render_before_close
-            render_state = stop_render_before_close(proj)
-            if not render_state.get("safe"):
-                return _err(render_state["detail"], category="api_error")
-        return {"success": bool(pm.CloseProject(proj))}
+        closed = project_switch.close_open_project(pm, stop_render=_coerce_bool(p.get("stop_render")))
+        if closed.ok:
+            return _ok(**closed.note())
+        if closed.code == "RENDER_IN_PROGRESS" and not _coerce_bool(p.get("stop_render")):
+            closed.remediation = ("Wait for the render (poll render.get_job_status), or pass "
+                                  "stop_render=true to stop it and close once the flag clears.")
+        return _switch_refused(closed)
     elif action == "delete":
         if not p.get("name"):
             return _err("delete requires name")
-        # Refuse the open project unless the caller says so, as
-        # safe_project_delete does. delete_project_safely closes and deletes the
-        # current project without asking — the call that loses a project someone
-        # is working in. If the current project cannot be read, DeleteProject on
-        # an open project fails anyway (the session holds its lock).
-        try:
-            _open = pm.GetCurrentProject()
-            _open_name = _open.GetName() if _open else None
-        except Exception:
-            _open_name = None
-        if _open_name == p["name"] and not _coerce_bool(p.get("close_current")):
-            return _err("Refusing to delete the currently open project; pass close_current=True")
-        from src.utils.project_cleanup import delete_project_safely
-        deleted = delete_project_safely(pm, p["name"])
-        return {"success": bool(deleted.get("success")), "delete_detail": deleted}
+        return _delete_project(pm, p["name"], p)
     elif action == "import_project":
         if not p.get("path"):
             return _err("import_project requires path")
-        return {"success": bool(pm.ImportProject(p["path"], p.get("name")))}
+        return _import_project(pm, p["path"], p.get("name"))
     elif action == "export_project":
         err, _clean = _validate_params(p, {
             "name": {"type": str, "required": True, "non_empty": True},
@@ -23602,7 +23697,7 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     elif action == "restore":
         if not p.get("path"):
             return _err("restore requires path")
-        return {"success": bool(pm.RestoreProject(p["path"], p.get("name")))}
+        return _restore_project(pm, p["path"], p.get("name"))
     return _unknown(action, ["list","list_attributes","get_current","snapshot","create","load","save","close","delete","import_project","export_project","archive","restore","lint","diff_to_spec","plan_spec","apply_spec", *_PROJECT_KERNEL_ACTIONS])
 
 
@@ -23635,16 +23730,22 @@ def _pm_folders_delete(p, pm):
     return {"success": bool(pm.DeleteFolder(p["name"]))}
 
 
+def _folder_changed(result) -> Dict[str, Any]:
+    if result.code == "FOLDER_NOT_CHANGED":
+        return {"success": False}
+    return {"success": True} if result.ok else _switch_refused(result)
+
+
 def _pm_folders_open(p, pm):
-    return {"success": bool(pm.OpenFolder(p["name"]))}
+    return _folder_changed(project_switch.change_folder(pm, lambda: pm.OpenFolder(p["name"])))
 
 
 def _pm_folders_goto_root(p, pm):
-    return {"success": bool(pm.GotoRootFolder())}
+    return _folder_changed(project_switch.change_folder(pm, lambda: pm.GotoRootFolder()))
 
 
 def _pm_folders_goto_parent(p, pm):
-    return {"success": bool(pm.GotoParentFolder())}
+    return _folder_changed(project_switch.change_folder(pm, lambda: pm.GotoParentFolder()))
 
 
 _PROJECT_MANAGER_FOLDERS_ACTIONS = ActionTable("project_manager_folders", (
@@ -23682,6 +23783,9 @@ def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None
 def project_manager_cloud(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Cloud project operations (requires DaVinci Resolve cloud infrastructure).
 
+    Each one saves the open project first, and refuses when it cannot be saved or is
+    rendering (see project_manager load).
+
     Actions:
       create(settings) -> {success}  — settings: {CLOUD_SETTING_PROJECT_NAME, ...}
       load(settings) -> {success}
@@ -23700,16 +23804,23 @@ def project_manager_cloud(action: str, params: Optional[Dict[str, Any]] = None) 
     settings, ignored = _normalize_cloud_settings(p.get("settings"), r)
 
     if action == "create":
-        proj = pm.CreateCloudProject(settings)
-        return _ok(name=proj.GetName(), ignored_settings=ignored) if proj else _err("Failed to create cloud project")
+        done = project_switch.switch_project(
+            pm, lambda: pm.CreateCloudProject(settings), "create the cloud project")
     elif action == "load":
-        proj = pm.LoadCloudProject(settings)
-        return _ok(name=proj.GetName(), ignored_settings=ignored) if proj else _err("Failed to load cloud project")
+        done = project_switch.switch_project(
+            pm, lambda: pm.LoadCloudProject(settings), "load the cloud project")
     elif action == "import_project":
-        return {"success": bool(pm.ImportCloudProject(p["path"], settings)), "ignored_settings": ignored}
+        done = project_switch.add_project(
+            pm, lambda: pm.ImportCloudProject(p["path"], settings), "import the cloud project")
     elif action == "restore":
-        return {"success": bool(pm.RestoreCloudProject(p["folder_path"], settings)), "ignored_settings": ignored}
-    return _unknown(action, ["create","load","import_project","restore"])
+        done = project_switch.add_project(
+            pm, lambda: pm.RestoreCloudProject(p["folder_path"], settings), "restore the cloud project")
+    else:
+        return _unknown(action, ["create","load","import_project","restore"])
+    if not done.ok:
+        return _switch_refused(done, ignored_settings=ignored)
+    named = "name" if action in ("create", "load") else "open_project"
+    return _ok(**{named: done.name}, ignored_settings=ignored, **done.note())
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -23725,7 +23836,8 @@ def project_manager_database(action: str, params: Optional[Dict[str, Any]] = Non
     Actions:
       get_current() -> {db_type, db_name}
       list() -> {databases}
-      set_current(db_info) -> {success}  — db_info: {DbType, DbName}
+      set_current(db_info) -> {success}  — db_info: {DbType, DbName}. Closes the open
+        project, which is saved first (see project_manager load).
     """
     p = _params(params)
     r = get_resolve()
@@ -23741,7 +23853,7 @@ def project_manager_database(action: str, params: Optional[Dict[str, Any]] = Non
     elif action == "list":
         return {"databases": pm.GetDatabaseList()}
     elif action == "set_current":
-        return {"success": bool(pm.SetCurrentDatabase(p["db_info"]))}
+        return _set_current_database(pm, p["db_info"])
     return _unknown(action, ["get_current","list","set_current"])
 
 

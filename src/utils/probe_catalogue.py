@@ -599,7 +599,7 @@ def _unique(ctx, stem):
 
 def _safe_delete(ctx, name):
     from src.utils.project_cleanup import delete_project_safely
-    return delete_project_safely(ctx.pm, name, switch_to=ctx.project_name)["success"]
+    return delete_project_safely(ctx.pm, name, switch_to=ctx.project_name, close_current=True)["success"]
 
 
 @probe("lifecycle.create_project", "lifecycle", timeout=90, destructive=True)

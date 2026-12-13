@@ -110,18 +110,27 @@ def may_import_from(scripting_dir):
     return may_load(os.path.join(scripting_dir, SCRIPTING_MODULE), "RESOLVE_SCRIPT_API", open_parents=True)
 
 
+_DRIVE_FIXED = 3
+
+
+def _windows_drive_type(drive):
+    """GetDriveTypeW's answer, or None off Windows."""
+    import ctypes
+    windll = getattr(ctypes, "windll", None)
+    return windll.kernel32.GetDriveTypeW(drive) if windll else None
+
+
 def _windows_lib_candidates():
     r"""Plausible `fusionscript.dll` locations on this machine.
 
     `%PROGRAMFILES%` is not a constant — a 64-bit install can sit under
     `%PROGRAMW6432%` — and Resolve is routinely moved to a second drive
-    because the application and its caches are large. Every drive letter that
-    responds to `isdir` is probed, two fixed paths each, no directory walk;
-    A: and B: are skipped so a machine with a floppy-mapped letter does not
-    stall. No drive-type check is made, so a mapped network drive that happens
-    to be connected is probed too — the cost is bounded (two `isfile` calls)
-    and the alternative is a `GetDriveTypeW` ctypes call for a case that only
-    arises once, on the path where the default was already missing.
+    because the application and its caches are large. Every fixed drive is
+    probed, two fixed paths each, no directory walk; A: and B: are skipped so a
+    machine with a floppy-mapped letter does not stall. Network shares and
+    removable drives are skipped: the library is loaded into this process, and
+    anyone can put a folder with this name on a stick or a share. Resolve is
+    still found there while it runs, or through RESOLVE_SCRIPT_LIB.
 
     This is reached from `get_resolve_paths()`, which runs at import time, so
     the real cost is one `ps`/`wmic` spawn at server startup and only when the
@@ -135,7 +144,7 @@ def _windows_lib_candidates():
             candidates.append(os.path.join(base, relative))
     for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
         drive = f"{letter}:\\"
-        if not os.path.isdir(drive):
+        if not os.path.isdir(drive) or _windows_drive_type(drive) not in (None, _DRIVE_FIXED):
             continue
         candidates.append(os.path.join(drive, relative))
         candidates.append(os.path.join(drive, "Program Files", relative))

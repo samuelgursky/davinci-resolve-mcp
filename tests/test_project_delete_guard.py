@@ -29,6 +29,11 @@ class _FakeProjectManager:
     def __init__(self, open_name):
         self._open = mock.Mock()
         self._open.GetName.return_value = open_name
+        self._open.GetUniqueId.return_value = "id-open"
+        self._open.IsRenderingInProgress.return_value = False
+
+    def SaveProject(self):
+        return True
 
     def GetCurrentProject(self):
         return self._open

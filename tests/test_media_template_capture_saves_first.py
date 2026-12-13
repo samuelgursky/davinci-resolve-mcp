@@ -19,6 +19,12 @@ class _FakeProject:
     def GetName(self):
         return self._name
 
+    def GetUniqueId(self):
+        return f"id-{self._name}"
+
+    def IsRenderingInProgress(self):
+        return False
+
 
 class _FakePM:
     def __init__(self, save_ok=True):
@@ -27,6 +33,9 @@ class _FakePM:
 
     def GetCurrentProject(self):
         return _FakeProject("_mcp_unsaved")
+
+    def GetProjectListInCurrentFolder(self):
+        return ["_mcp_unsaved"]
 
     def SaveProject(self):
         self.calls.append("SaveProject")

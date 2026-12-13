@@ -129,6 +129,9 @@ class FakeProject:
     def GetName(self):
         return self.name
 
+    def GetUniqueId(self):
+        return f"project_{self.name}"
+
     def GetCurrentTimeline(self):
         return self._current
 

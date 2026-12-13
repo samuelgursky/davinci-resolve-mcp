@@ -27,13 +27,14 @@ identical:
 
 from __future__ import annotations
 
+import html
 import os
 import platform
 import re
 import subprocess
 from typing import Any, Dict, List, Optional
 
-from .install_trust import may_load
+from .install_trust import distrust_reason, may_load
 
 #: Process paths that mean a DaVinci Resolve application is running. Not the
 #: full path: the free App Store build lives at `/Applications/DaVinci
@@ -46,6 +47,7 @@ RESOLVE_PROCESS_PATTERNS = (
     "DaVinci Resolve.app/Contents/MacOS/Resolve",         # macOS, installer and free App Store
     "Resolve.exe",                                        # Windows
     "/opt/resolve/bin/resolve",                           # Linux
+    "/resolve/bin/resolve",                               # Linux, in a folder of the user's choice
 )
 
 #: The documented headless switch. Blackmagic spells it exactly this way on all
@@ -104,16 +106,30 @@ def _split_pid(line: str, index: int):
 
 
 def _windows_wmic_rows(stdout: str) -> List[Dict[str, Optional[str]]]:
-    """WMIC prints one command line per row, under a `CommandLine` header.
+    """`key=value` lines, one blank-separated block per process.
 
-    The header row and WMIC's blank padding rows are left in rather than
-    filtered: they are not Resolve command lines, so the executable match
-    drops them, and a second filter here would be a second place for that
-    decision to drift. There is no pid column to read, so pids are synthetic
-    and negative — they exist only to key the row, never to name a process.
+    The name and path are read as well as the command line, for the reason given
+    in `_windows_cim_rows`: an elevated Resolve withholds its command line, and a
+    reader that asked for nothing else saw no Resolve at all. ProcessId is the last
+    key WMIC prints, so it ends a block. A line that is not `key=value` is taken as
+    a bare command line with a synthetic negative pid: the executable match drops it
+    unless it names Resolve.
     """
-    return [{"pid": -(index + 1), "comm": None, "args": line}
-            for index, line in enumerate(stdout.splitlines())]
+    rows: List[Dict[str, Optional[str]]] = []
+    block: Dict[str, str] = {}
+    for index, line in enumerate(stdout.splitlines()):
+        key, separator, value = line.strip().partition("=")
+        if not separator or key not in ("CommandLine", "ExecutablePath", "Name", "ProcessId"):
+            if line.strip():
+                rows.append({"pid": -(index + 1), "comm": None, "args": line})
+            continue
+        block[key] = html.unescape(value.strip())  # the /value format escapes & as &amp;
+        if key == "ProcessId":
+            rows.append({"pid": int(value) if value.strip().isdigit() else -(index + 1),
+                         "comm": block.get("ExecutablePath") or block.get("Name") or None,
+                         "args": block.get("CommandLine") or None})
+            block = {}
+    return rows
 
 
 def _windows_cim_rows(stdout: str) -> List[Dict[str, Optional[str]]]:
@@ -179,7 +195,8 @@ _CIM_COMMAND = (
 #: `None` is returned only when NO reader ran. A reader that ran and found
 #: nothing returns an empty list, which is a different answer.
 WINDOWS_PROCESS_READERS = (
-    (["wmic", "process", "where", "name='Resolve.exe'", "get", "CommandLine"],
+    (["wmic", "process", "where", "name='Resolve.exe'", "get",
+      "CommandLine,ExecutablePath,Name,ProcessId", "/value"],
      _windows_wmic_rows),
     (["powershell", "-NoProfile", "-NonInteractive", "-Command", _CIM_COMMAND],
      _windows_cim_rows),
@@ -252,7 +269,12 @@ def _process_lines() -> Optional[List[str]]:
 
 def _matches_pattern(executable: str) -> bool:
     """Does this bare executable path name a Resolve application?"""
-    return any(executable.endswith(pattern) for pattern in RESOLVE_PROCESS_PATTERNS)
+    return _fold(executable).endswith(tuple(_fold(pattern) for pattern in RESOLVE_PROCESS_PATTERNS))
+
+
+def _fold(path: str) -> str:
+    """Windows file names ignore case; the other platforms are matched as written."""
+    return path.lower() if platform.system().lower() == "windows" else path
 
 
 def _is_resolve_command(line: str) -> bool:
@@ -279,7 +301,16 @@ def _is_resolve_command(line: str) -> bool:
     the executable is exactly what sits inside the first quoted span; anything
     after the closing quote is arguments, and the flag loop never sees it.
     """
-    return _matches_pattern(_executable_from_line(line))
+    executable = _executable_from_line(line)
+    # " /" means another program came first (`strace /opt/resolve/bin/resolve`).
+    return " /" not in executable and _matches_pattern(executable)
+
+
+def _headless_flag(line: str) -> bool:
+    """Is the headless switch an argument of its own, after the executable?"""
+    executable = _executable_from_line(line)
+    arguments = line[line.find(executable) + len(executable):]
+    return HEADLESS_FLAG in (token.strip('"') for token in arguments.split())
 
 
 def _executable_from_line(line: str) -> str:
@@ -302,14 +333,15 @@ def _executable_from_line(line: str) -> str:
     # flag token (`/bin/sh -c /opt/resolve/bin/resolve` names Resolve without
     # being it), which keeps the "mere mention" cases out.
     for pattern in RESOLVE_PROCESS_PATTERNS:
-        cut = text.find(pattern)
+        folded, pattern = _fold(text), _fold(pattern)
+        cut = folded.find(pattern)
         while cut != -1:
             end = cut + len(pattern)
             prefix = text[:end]
             at_boundary = end == len(text) or text[end].isspace()
             if at_boundary and '"' not in prefix and " -" not in prefix:
                 return prefix
-            cut = text.find(pattern, cut + 1)
+            cut = folded.find(pattern, cut + 1)
     while True:
         stripped = text.rstrip()
         cut = stripped.rfind(" -")
@@ -458,7 +490,7 @@ def runtime_mode() -> Dict[str, Any]:
     # an argv this process cannot read, so unless another instance shows the
     # flag the mode is UNKNOWN — None, never False: a wrong "it has a UI" is
     # what makes an agent wait for a dialog that will never open.
-    headless: Optional[bool] = any(HEADLESS_FLAG in line for line in readable)
+    headless: Optional[bool] = any(_headless_flag(line) for line in readable)
     if not headless and len(readable) < len(rows):
         headless = None
     return {
@@ -480,6 +512,35 @@ def prefers_headless(env: Optional[Dict[str, str]] = None) -> bool:
     """Should an auto-launch start Resolve without a UI?"""
     source = env if env is not None else os.environ
     return str(source.get(ENV_PREFER_HEADLESS, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def running_pids() -> Optional[set]:
+    """Process ids of the running Resolves, or None when the list cannot be read."""
+    rows = _resolve_rows()
+    return None if rows is None else {row["pid"] for row in rows}
+
+
+def relaunch_command() -> Optional[List[str]]:
+    """The argv that starts the running Resolve's install again in the same mode, or None.
+
+    None unless exactly one Resolve runs, its row shows both the full path and the
+    arguments, and it belongs to the current user: guessing could start another
+    edition, or a window instead of a headless Resolve. Any account can run something
+    called Resolve, so the file must also pass the owner check in `install_trust`.
+    """
+    rows = _resolve_rows()
+    if not rows or len(rows) != 1 or not _our_rows(rows):
+        return None
+    line = rows[0].get("args")
+    if _argv_unreadable(line):
+        return None
+    executable = _executable_from_line(line or "")
+    if not os.path.isabs(executable) or not os.path.exists(executable) or distrust_reason(executable):
+        return None
+    if _headless_flag(line or ""):
+        return [executable, HEADLESS_FLAG]
+    bundle, inside, _ = executable.partition("/Contents/MacOS/")
+    return ["open", bundle] if inside else [executable]
 
 
 def launch_command(headless: bool) -> Optional[List[str]]:

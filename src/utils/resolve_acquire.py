@@ -31,6 +31,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator, Optional, Tuple
 
 from src.utils import resolve_runtime as _default_runtime
+from src.utils.resolve_connection import configured_remote_host, remote_not_answering
 
 ALREADY_LOCAL = (
     "DaVinci Resolve is already running but is not answering the scripting API, "
@@ -71,7 +72,8 @@ def decide(host: Any) -> Tuple[Optional[Any], bool]:
     A live handle and False when one is cached or a connection succeeds.
     (None, True) only when nothing is running, which is the one case where
     launching is right. (None, False) when Resolve is up but not answering, or
-    when it cannot be told whether it is up: nothing is launched then.
+    when it cannot be told whether it is up: nothing is launched then. The same
+    when a configured remote Resolve does not answer.
 
     Failing to connect is NOT the same as nothing running, and conflating them
     opened an application nobody asked for. The free edition refuses external
@@ -90,6 +92,11 @@ def decide(host: Any) -> Tuple[Optional[Any], bool]:
 
     if host._try_connect():
         return host.resolve, False
+
+    remote = configured_remote_host()
+    if remote:
+        host.logger.error(" ".join(remote_not_answering(remote)))
+        return None, False
 
     already_running = host.resolve_is_running()
     if already_running:

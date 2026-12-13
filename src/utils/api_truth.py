@@ -741,16 +741,16 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "immediately unblocked it — CreateProject succeeded on the very "
                    "next call. So the trigger is the current project, not the "
                    "'Untitled' name, and a bare False/None is the only signal.",
-        "recommended": "LoadProject(any clean project) first, then CreateProject; "
-                       "restore the caller's project afterward. PREFER THAT OVER "
-                       "CloseProject, which this entry used to recommend: "
-                       "CloseProject DISCARDS unsaved changes, which is fine for a "
-                       "throwaway Untitled project but destroys work when the "
-                       "current project is a named one belonging to someone else's "
-                       "session — and the failure is NOT limited to Untitled "
-                       "projects, so that is a live risk. Never assume a bare None "
-                       "here means the name is taken; check "
-                       "GetProjectListInCurrentFolder().",
+        "recommended": "Get the current project saved before anything else: "
+                       "ProjectManager.SaveProject() must return True. When it "
+                       "returns False, or the project is an 'Untitled Project' "
+                       "with content, stop and have it saved in Resolve by hand. "
+                       "Loading another project does unblock CreateProject, but "
+                       "LoadProject and CloseProject both DISCARD whatever could "
+                       "not be saved, so use that way out only for a project known "
+                       "to be empty or disposable. project_manager create and load "
+                       "do these checks. Never assume a bare None here means the "
+                       "name is taken; check GetProjectListInCurrentFolder().",
         "tags": ["project", "modal", "silent-failure"],
         "submit": "bug",
     },
@@ -3764,12 +3764,12 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "\"Untitled Project\" that is not in the project list "
                    "either).",
         "recommended": "SaveProject() before any CreateProject/LoadProject "
-                       "switch when the current project may be unsaved; the "
-                       "MCP's capture_media_template now does and refuses on a "
-                       "failed save.",
+                       "switch when the current project may be unsaved, and "
+                       "stop unless it returns True. Every server action that "
+                       "leaves the open project does this.",
         "tags": ["project", "lifecycle", "silent-failure", "headless"],
         "submit": "missing",
-        "mitigation": ["media_pool.capture_media_template saves first", "project_manager.save"],
+        "mitigation": ["project_manager.create", "project_manager.load", "project_manager.save"],
     },
     {
         "symbol": "Timeline.Export EXPORT_FCP_7_XML (no pproTicksIn, -1 edges under transitions)",

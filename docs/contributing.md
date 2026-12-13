@@ -72,7 +72,7 @@ This MCP server controls DaVinci Resolve via its Scripting API. Some tools perfo
 
 | Tool | Risk | Mitigation |
 |------|------|------------|
-| `quit_app` / `restart_app` | Terminates the Resolve process — can cause data loss if unsaved changes exist or a render is in progress | MCP clients should require explicit user confirmation before calling these tools. Subprocess calls use hardcoded command lists (no shell injection possible). |
+| `quit_app` / `restart_app` | Terminates the Resolve process. Both save the open project first and refuse when that fails or a render is running; `quit_app(save_project=False)` and `force=True` lose unsaved changes | MCP clients should require explicit user confirmation before calling these tools. Subprocess calls use hardcoded command lists (no shell injection possible). |
 | `export_layout_preset` / `import_layout_preset` / `delete_layout_preset` | Read/write/delete files in the Resolve layout presets directory | Path traversal protection validates all resolved paths stay within the expected presets directory (v2.0.7+). |
 | `save_project` | Creates and removes a temporary `.drp` file in the system temp directory | Path is constructed server-side with no LLM-controlled input. |
 

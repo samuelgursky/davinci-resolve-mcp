@@ -37,6 +37,33 @@ def _network_timeout():
     return timeout
 
 
+def configured_remote_host():
+    """The other machine RESOLVE_SCRIPT_HOST names, or None for this one.
+
+    When this is set, nothing on this machine may stand in for that Resolve: not the
+    in-app bridge, and not a Resolve we would launch. The edit would land in the wrong
+    project. A bridge the user required (DAVINCI_RESOLVE_BRIDGE=1) is their own choice
+    and takes precedence, as it does in `connect_resolve`.
+    """
+    host = (os.environ.get("RESOLVE_SCRIPT_HOST") or "").strip()
+    if not host or host.lower() == "localhost" or host == "::1" or host.startswith("127."):
+        return None
+    if bridge_client is not None and bridge_client.bridge_enabled():
+        return None
+    return host
+
+
+def remote_not_answering(host):
+    """(what is wrong, how to fix it), worded once for both servers and the panel."""
+    return (
+        f"The remote DaVinci Resolve on {host!r} (RESOLVE_SCRIPT_HOST) is not answering. "
+        "Nothing on this machine was used or launched instead.",
+        f"Check that Resolve Studio runs on {host!r} with Preferences > General > 'External scripting "
+        "using' = Network and that this machine can reach it. To use the Resolve on this machine, "
+        "unset RESOLVE_SCRIPT_HOST and restart the server.",
+    )
+
+
 def _try_bridge_fallback():
     """Last-resort bridge attempt after a direct transport has already failed.
 
@@ -51,6 +78,10 @@ def _try_bridge_fallback():
         proxy = bridge_client.connect(require_enabled=False)
     except bridge_client.BridgeUnavailable as exc:
         logger.debug("no in-app bridge to fall back to: %s", exc)
+        return None
+    except bridge_client.BridgeCallError as exc:
+        # Something answered on the port but did not behave like our bridge.
+        logger.warning("the in-app bridge did not complete a call, so it is not used: %s", exc)
         return None
     logger.info(
         "external scripting unavailable; automatically using the in-app bridge "
@@ -69,7 +100,8 @@ def connect_resolve(dvr_script):
        refuses foreign processes. Tried first *and exclusively* when the env var
        is set, because if a user has asked for it, silently using a different
        transport would hide a broken bridge.
-    2. **Network** (`RESOLVE_SCRIPT_HOST`) — Studio's remote scripting.
+    2. **Network** (`RESOLVE_SCRIPT_HOST`) — Studio's remote scripting. When it
+       names another machine, that is the only Resolve used.
     3. **Local** — Studio's local scripting. The default.
 
     If a direct transport yields nothing, the bridge is tried once more as a
@@ -93,13 +125,15 @@ def connect_resolve(dvr_script):
             raise
     resolve = None
     if dvr_script is not None:
-        host = os.environ.get("RESOLVE_SCRIPT_HOST")
+        host = (os.environ.get("RESOLVE_SCRIPT_HOST") or "").strip()
         if host:
             resolve = dvr_script.scriptapp("Resolve", host, _network_timeout())
         else:
             resolve = dvr_script.scriptapp("Resolve")
     if resolve is not None:
         return resolve
+    if configured_remote_host():
+        return None
     return _try_bridge_fallback()
 
 

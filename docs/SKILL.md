@@ -17,7 +17,9 @@ DaVinci Resolve must be running with **Preferences > General > "External scripti
 using"** set to **Local**, or set to **Network** with `RESOLVE_SCRIPT_HOST`
 configured to the Resolve host IP (use `127.0.0.1` on the same machine). The
 server auto-launches Resolve if it is not running, but that first connection can
-take up to 60 seconds.
+take up to 60 seconds. When `RESOLVE_SCRIPT_HOST` names another machine, only that
+Resolve is used: if it does not answer, the call fails with `REMOTE_NOT_ANSWERING`
+and nothing on this machine is connected to or launched instead.
 
 **Free edition.** Both of those preferences are Studio features; on the free
 edition `scriptapp("Resolve")` refuses a foreign process regardless. A third
@@ -495,8 +497,8 @@ through `granular_destructive_op`: while `destructive.safe_mode` is on, a
 HIGH-risk call is refused unless that call passes `allow_risky_operation: true`
 (a parameter the hook adds to each hooked tool's schema), and every call writes
 a row to the security audit log. Risk is read from the verb — `delete`/`remove`/
-`clear`/`reset`/`replace`/`unlink`/`quit`/`restart` are HIGH, `set`/`load`/
-`switch`/`close`/`stop` are MEDIUM — except that a tool reaching a symbol the
+`clear`/`reset`/`replace`/`unlink`/`quit`/`restart`/`close` are HIGH, `set`/`load`/
+`switch`/`stop` are MEDIUM — except that a tool reaching a symbol the
 `api_truth` ledger marks `destroys_prior_work` is HIGH from the ledger
 (`ti_copy_grades`), and those tools also keep their `acknowledge_trap` +
 confirm-token gate. What the granular hook does **not** do is duplicate the
@@ -748,8 +750,10 @@ Rules:
   the singleton and have been observed to crash-loop rather than fail cleanly.
 - **`instances` > 1 is a fault to report**, not a state to work around. Check for
   a render node before starting anything.
-- Teardown is `resolve_control(action="quit")`; it discards the open project
-  without prompting, which is what a batch process wants.
+- Teardown is `resolve_control(action="quit")`. It saves the open project, quits
+  and waits for the process to go. It refuses when the save fails, a render is
+  running, or a never-saved `Untitled Project` holds anything, so give the project
+  a name (`project_manager create`) before building in it.
 
 The one thing headless genuinely cannot do is anything that needs a *visible
 panel* — `ExportStills` being the known case, and it fails in a panel-closed GUI
@@ -1017,7 +1021,11 @@ Key actions:
   user's global Resolve preferences, so only call it when the user asked for
   the switch. `import_...` does not activate the imported preset — follow with
   `load_user_preferences_preset`
-- `quit` — terminates Resolve (destructive; confirm with user first)
+- `quit` — saves the open project, terminates Resolve and waits until it has gone
+  (destructive; confirm with user first). `RESOLVE_STILL_RUNNING` usually means
+  Resolve shows a dialog: the user has to answer it, nothing is killed
+- `restore_state` — refuses when another project is open than the one the state was
+  saved in, and returns `success: false` when any part did not come back
 
 **Offline timeline authoring on `timeline`** — served above the connection check:
 `author_offline` writes an importable `.drt` / `.otio` / `.edl` from a clip plan when
@@ -1094,6 +1102,21 @@ Key actions: `list`, `list_attributes`, `get_current`,
 `delete(name)`, `import_project(path)`, `export_project(name, path)`, `archive`,
 `restore`
 
+**Leaving the open project saves it.** `create`, `load`, `close`, `import_project`,
+`restore`, `delete` of the open project (with `close_current=true`), `apply_spec` for
+another project, every database switch and every cloud action first save the open
+project (the reply names it in `saved_project`), then read back which project is open.
+Tell the user when that matters: there is no flag to leave without saving. They refuse
+and change nothing when:
+
+| Code | Way forward |
+|---|---|
+| `SAVE_FAILED` | Resolve would not save. Have the user check it for a dialog or a running job and save there |
+| `UNSAVED_PROJECT` | The open project is a never-saved `Untitled Project` with something in it. The user has to save it under a name |
+| `RENDER_IN_PROGRESS`, `RENDER_STATE_UNKNOWN` | Wait for the render, or stop it (`close` takes `stop_render`) |
+| `OPEN_PROJECT_UNKNOWN` | Resolve did not say which project is open. Check it, then retry |
+| `PROJECT_SWITCH_NOT_CONFIRMED` | The call was accepted but another project is open. Check before writing anything |
+
 `list_attributes` (Resolve 21.0.4+) returns `lastModifiedDate`, `creationDate`,
 `notes`, and `liveCollaborationMode` per project in the current folder without
 loading any of them.
@@ -1126,7 +1149,8 @@ lifecycle, settings, database, preset, and archive boundary helpers:
   scriptable call has produced an archive on 19.1.3.7 or 21.1.0.14; see
   `docs/reference/project-archive.md`.
 - `safe_project_restore(path, name, dry_run?)`
-- `safe_project_delete(name, close_current?, dry_run?)`
+- `safe_project_delete(name, close_current?, save_current?, dry_run?)` —
+  `save_current=false` closes the open project without saving it
 - `safe_set_project_settings(settings, restore?, dry_run?)`
 - `project_settings_snapshot(name?)`
 - `database_capabilities`
@@ -1143,6 +1167,9 @@ Health check and declarative spec (v2.28.0+):
   probes; safe read-only.
 - `diff_to_spec(spec_path | spec)` — preview drift between a declarative spec and
   the live project WITHOUT mutating. Returns `{actions, diff, change_count}`.
+  When the spec's project is not the open one its values cannot be read: every item
+  is listed and `note` says so. `apply_spec` opens it, compares again and writes only
+  what differs. It checks before each write that the project is still the open one.
 - `plan_spec(spec_path | spec)` — the ordered action list as a dry run.
 - `apply_spec(spec_path | spec, dry_run?, continue_on_error?)` —
   reconcile the project toward the spec. Idempotent (re-runs are no-ops); color/
@@ -1155,11 +1182,11 @@ Health check and declarative spec (v2.28.0+):
   `{project, color_preset?, settings?, timelines:[{name, fps?, settings?, markers?}], hooks?}`.
   Note: `apply_spec` reconciles the **currently open or already-existing** project;
   creating a brand-new project from a spec depends on Resolve's `CreateProject`
-  succeeding (it can return None when an unsaved project blocks the switch).
+  succeeding. The open project is saved first (see above).
 
 Safe project actions require `_mcp_` names and temp paths by default. Database
 switching dry-runs by default because Resolve closes open projects when
-switching databases. Archive source media/cache/proxy flags are rejected unless
+switching databases (the open one is saved first). Archive source media/cache/proxy flags are rejected unless
 explicitly opted in.
 
 **`project_manager_folders`** — Navigate project folders.
@@ -1938,7 +1965,7 @@ free-text metadata isn't worth archiving. See `NO_ARCHIVE_ON_KEYS` in
 `src/utils/destructive_hook.py` to add more.
 
 **Preferences** — `timeline_versioning_auto_save_after_archive` (default false)
-triggers `project.SaveProject()` after every archive so Resolve crashes don't
+triggers `ProjectManager.SaveProject()` after every archive so Resolve crashes don't
 lose history. Configure via the `setup` tool's preferences.
 
 ### Analysis Caps

@@ -350,7 +350,7 @@ equivalent, blocking full automation.
 - **Object:** `ProjectManager`
 - **Signature:** `(projectName) -> Project`
 - **Behavior:** CreateProject replaces the CURRENT project with the new one. If the current project was never saved it is simply gone — no dialog headless, no error, and a later LoadProject of its name fails because the name existed only in memory (measured on Studio 19.1.3.7, E108: a project created via CreateProject with two imported timelines vanished when a media-template capture created its scratch project; the restore landed on a transient "Untitled Project" that is not in the project list either).
-- **Workaround / current handling:** SaveProject() before any CreateProject/LoadProject switch when the current project may be unsaved; the MCP's capture_media_template now does and refuses on a failed save.
+- **Workaround / current handling:** SaveProject() before any CreateProject/LoadProject switch when the current project may be unsaved, and stop unless it returns True. Every server action that leaves the open project does this.
 - **Tags:** project, lifecycle, silent-failure, headless
 
 ### Timeline.Export EXPORT_FCP_7_XML (no pproTicksIn, -1 edges under transitions)
@@ -532,7 +532,7 @@ values, or automation-hostile modal prompts.
 
 - **Object:** `ProjectManager`
 - **Behavior:** Returns None and pops a modal 'Save Current Project' dialog when the current unsaved/Untitled project blocks the switch. SaveProject() on an Untitled project re-triggers the same modal. BROADER THAN 'UNTITLED', measured on Studio 21.0.4.5 (2026-08-12): with a NAMED project current (a conform project left open on the Deliver page), CreateProject returned None for a brand-new name and SaveProject returned False — with NO modal on screen, confirmed by screenshot, so the dialog is not the only mechanism. The connection was healthy throughout: OpenPage('edit') returned True in the same session, and moving to the Edit page did not help. Loading ANY clean project immediately unblocked it — CreateProject succeeded on the very next call. So the trigger is the current project, not the 'Untitled' name, and a bare False/None is the only signal.
-- **Workaround / current handling:** LoadProject(any clean project) first, then CreateProject; restore the caller's project afterward. PREFER THAT OVER CloseProject, which this entry used to recommend: CloseProject DISCARDS unsaved changes, which is fine for a throwaway Untitled project but destroys work when the current project is a named one belonging to someone else's session — and the failure is NOT limited to Untitled projects, so that is a live risk. Never assume a bare None here means the name is taken; check GetProjectListInCurrentFolder().
+- **Workaround / current handling:** Get the current project saved before anything else: ProjectManager.SaveProject() must return True. When it returns False, or the project is an 'Untitled Project' with content, stop and have it saved in Resolve by hand. Loading another project does unblock CreateProject, but LoadProject and CloseProject both DISCARD whatever could not be saved, so use that way out only for a project known to be empty or disposable. project_manager create and load do these checks. Never assume a bare None here means the name is taken; check GetProjectListInCurrentFolder().
 - **Tags:** project, modal, silent-failure
 
 ### TimelineItem.GetSourceStartFrame

@@ -223,6 +223,11 @@ class _ProjectManager:
     def __init__(self):
         self.calls = []
 
+    def GetCurrentProject(self):
+        project = mock.Mock()
+        project.GetName.return_value, project.GetUniqueId.return_value = "Show", "id-show"
+        return project
+
     def GetFolderListInCurrentFolder(self):
         return ["Commercials", "Features"]
 

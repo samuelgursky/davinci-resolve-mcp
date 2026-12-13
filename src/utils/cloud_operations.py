@@ -3,12 +3,13 @@
 Mirrors the four documented ProjectManager cloud methods at docs lines 138-145
 and the {cloudSettings} dict spec at lines 576-594. Maps user-friendly snake_case
 arguments to the resolve.CLOUD_SETTING_* / CLOUD_SYNC_* constants required by
-the Resolve scripting API.
+the Resolve scripting API. Each one saves the open project first (project_switch).
 """
 
 import logging
 from typing import Any, Dict, Optional
 
+from src.utils import project_switch
 from src.utils.resolve_probe import has_method
 
 logger = logging.getLogger("davinci-resolve-mcp.cloud_operations")
@@ -73,6 +74,17 @@ def _project_manager(resolve_obj, method_name: str):
     return pm, None
 
 
+def _refused(result) -> Dict[str, Any]:
+    logger.error("%s", result.message)
+    return {"success": False, "error": result.text}
+
+
+def _opened(result) -> Dict[str, Any]:
+    if not result.ok:
+        return _refused(result)
+    return {"success": True, "project_name": result.name, "project_id": result.uid, **result.note()}
+
+
 def create_cloud_project(
     resolve_obj,
     project_name: Optional[str] = None,
@@ -90,18 +102,8 @@ def create_cloud_project(
     )
     if settings_err:
         return settings_err
-    try:
-        project = pm.CreateCloudProject(settings)
-    except Exception as exc:
-        logger.error(f"CreateCloudProject failed: {exc}")
-        return {"success": False, "error": f"CreateCloudProject failed: {exc}"}
-    if not project:
-        return {"success": False, "error": "Failed to create cloud project"}
-    return {
-        "success": True,
-        "project_name": project.GetName(),
-        "project_id": project.GetUniqueId() if has_method(project, "GetUniqueId") else None,
-    }
+    return _opened(project_switch.switch_project(
+        pm, lambda: pm.CreateCloudProject(settings), "create the cloud project"))
 
 
 def load_cloud_project(
@@ -124,18 +126,8 @@ def load_cloud_project(
     )
     if settings_err:
         return settings_err
-    try:
-        project = pm.LoadCloudProject(settings)
-    except Exception as exc:
-        logger.error(f"LoadCloudProject failed: {exc}")
-        return {"success": False, "error": f"LoadCloudProject failed: {exc}"}
-    if not project:
-        return {"success": False, "error": "No matching cloud project found"}
-    return {
-        "success": True,
-        "project_name": project.GetName(),
-        "project_id": project.GetUniqueId() if has_method(project, "GetUniqueId") else None,
-    }
+    return _opened(project_switch.switch_project(
+        pm, lambda: pm.LoadCloudProject(settings), "load the cloud project"))
 
 
 def import_cloud_project(
@@ -158,12 +150,11 @@ def import_cloud_project(
     )
     if settings_err:
         return settings_err
-    try:
-        ok = pm.ImportCloudProject(file_path, settings)
-    except Exception as exc:
-        logger.error(f"ImportCloudProject failed: {exc}")
-        return {"success": False, "error": f"ImportCloudProject failed: {exc}"}
-    return {"success": bool(ok)}
+    done = project_switch.add_project(
+        pm, lambda: pm.ImportCloudProject(file_path, settings), "import the cloud project")
+    if not done.ok:
+        return _refused(done)
+    return {"success": True, "open_project": done.name, **done.note()}
 
 
 def restore_cloud_project(
@@ -186,9 +177,8 @@ def restore_cloud_project(
     )
     if settings_err:
         return settings_err
-    try:
-        ok = pm.RestoreCloudProject(folder_path, settings)
-    except Exception as exc:
-        logger.error(f"RestoreCloudProject failed: {exc}")
-        return {"success": False, "error": f"RestoreCloudProject failed: {exc}"}
-    return {"success": bool(ok)}
+    done = project_switch.add_project(
+        pm, lambda: pm.RestoreCloudProject(folder_path, settings), "restore the cloud project")
+    if not done.ok:
+        return _refused(done)
+    return {"success": True, "open_project": done.name, **done.note()}

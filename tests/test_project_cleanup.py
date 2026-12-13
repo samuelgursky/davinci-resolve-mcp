@@ -114,24 +114,32 @@ class DeleteProjectSafelyTests(unittest.TestCase):
         """
         pm = _FakePM(current="zz_pilot", delete_results=[True])
         out = delete_project_safely(pm, "zz_pilot", switch_to="real_project",
-                                    delay_seconds=0)
+                                    close_current=True, delay_seconds=0)
         self.assertTrue(out["success"])
         self.assertEqual(pm.closed, ["zz_pilot"])
         self.assertEqual(pm.loaded, ["real_project"])
 
     def test_closes_current_without_fallback(self):
         pm = _FakePM(current="zz_pilot", delete_results=[True])
-        out = delete_project_safely(pm, "zz_pilot", delay_seconds=0)
+        out = delete_project_safely(pm, "zz_pilot", close_current=True, delay_seconds=0)
         self.assertTrue(out["success"])
         self.assertEqual(pm.closed, ["zz_pilot"])
+
+    def test_the_open_project_is_refused_unless_the_caller_says_close(self):
+        """Closing it drops unsaved work, so the helper does not decide that itself."""
+        pm = _FakePM(current="zz_pilot", delete_results=[True])
+        out = delete_project_safely(pm, "zz_pilot", delay_seconds=0)
+        self.assertFalse(out["success"])
+        self.assertEqual((pm.closed, pm.delete_calls), ([], 0))
 
     def test_close_fallback_when_load_fails(self):
         pm = _FakePM(current="zz_pilot", delete_results=[True], load_ok=False)
         out = delete_project_safely(pm, "zz_pilot", switch_to="real_project",
-                                    delay_seconds=0)
+                                    close_current=True, delay_seconds=0)
         self.assertTrue(out["success"])
         self.assertEqual(pm.loaded, ["real_project"])
         self.assertEqual(pm.closed, ["zz_pilot"])
+        self.assertIs(out["reopened"], False)
 
     def test_reports_leftover_by_name_on_persistent_failure(self):
         pm = _FakePM(current="other", delete_results=[False, False])
@@ -155,7 +163,7 @@ class DeleteProjectSafelyTests(unittest.TestCase):
     def test_never_loads_target_as_fallback(self):
         pm = _FakePM(current="zz_pilot", delete_results=[True])
         delete_project_safely(pm, "zz_pilot", switch_to="zz_pilot",
-                              delay_seconds=0)
+                              close_current=True, delay_seconds=0)
         self.assertEqual(pm.loaded, [])
         self.assertEqual(pm.closed, ["zz_pilot"])
 

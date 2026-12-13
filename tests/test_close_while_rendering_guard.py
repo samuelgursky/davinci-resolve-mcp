@@ -20,6 +20,7 @@ def _project(rendering_sequence):
 
     proj.IsRenderingInProgress.side_effect = _is_rendering
     proj.GetName.return_value = "SCRATCH"
+    proj.GetUniqueId.return_value = "id-scratch"
     return proj
 
 
@@ -49,7 +50,7 @@ class DeleteProjectSafelyRenderGuardTest(unittest.TestCase):
         pm = mock.Mock()
         pm.GetCurrentProject.return_value = proj
         pm.DeleteProject.return_value = True
-        result = delete_project_safely(pm, "SCRATCH")
+        result = delete_project_safely(pm, "SCRATCH", close_current=True)
         self.assertTrue(result["success"])
         proj.StopRendering.assert_called_once()
         pm.CloseProject.assert_called_once()
@@ -58,7 +59,7 @@ class DeleteProjectSafelyRenderGuardTest(unittest.TestCase):
         proj = _project([True])
         pm = mock.Mock()
         pm.GetCurrentProject.return_value = proj
-        result = delete_project_safely(pm, "SCRATCH")
+        result = delete_project_safely(pm, "SCRATCH", close_current=True)
         self.assertFalse(result["success"])
         self.assertIn("wedge", result["detail"])
         pm.CloseProject.assert_not_called()
@@ -69,7 +70,13 @@ class CloseActionRenderGuardTest(unittest.TestCase):
     def _close(self, proj, params=None):
         pm = mock.Mock()
         pm.GetCurrentProject.return_value = proj
-        pm.CloseProject.return_value = True
+
+        def close(_project):
+            fresh = mock.Mock()
+            fresh.GetUniqueId.return_value = "id-fresh"
+            pm.GetCurrentProject.return_value = fresh
+            return True
+        pm.CloseProject.side_effect = close
         with mock.patch.object(server, "_pm_check", create=True), \
              mock.patch.object(server, "get_resolve") as gr:
             r = mock.Mock()

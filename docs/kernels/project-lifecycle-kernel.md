@@ -35,7 +35,7 @@ All kernel actions are exposed through `project_manager`.
 | `safe_project_import` | Import temp DRP projects under disposable `_mcp_` names. |
 | `safe_project_archive` | Archive disposable projects with media/cache/proxy flags forced false by default. |
 | `safe_project_restore` | Restore temp project archives or DRPs under disposable `_mcp_` names. |
-| `safe_project_delete` | Delete disposable projects, with explicit `close_current=True` required for the open project. |
+| `safe_project_delete` | Delete disposable projects, with explicit `close_current=True` required for the open project, which is saved first unless `save_current=False`. |
 | `safe_set_project_settings` | Validate, write, read back, and restore project settings. |
 | `project_settings_snapshot` | Snapshot project settings, presets, timeline count, current timeline, render presets, and color groups. |
 | `database_capabilities` | Read current database, database list, and switch safety constraints. |
@@ -96,6 +96,8 @@ returns and newer folder-object returns.
   directory unless `require_temp_path=False`.
 - Safe project delete refuses to delete the currently open project unless
   `close_current=True`.
+- Every action that leaves the open project saves it first and refuses when it cannot
+  be saved, is rendering, or is a never-saved project with content.
 - Safe database switching is a dry-run unless both `allow_switch=True` and
   `dry_run=False` are provided.
 - Safe archive defaults all media/cache/proxy flags to false and rejects any

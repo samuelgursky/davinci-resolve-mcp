@@ -51,10 +51,11 @@ from src.utils.media_analysis_jobs import (
 from src.utils.output_paths import write_json_atomically
 from src.utils.platform import setup_environment
 from src.utils.private_state import token_fingerprint
-from src.utils.resolve_connection import connect_resolve
+from src.utils.resolve_connection import configured_remote_host, connect_resolve, remote_not_answering
 from src.utils.resolve_probe import has_method
 from src.utils.analysis_memory import read_panel_state, write_panel_state
 from src.utils import brain_edits as _brain_edits
+from src.utils import project_switch
 from src.utils import timeline_versioning as _timeline_versioning
 from src.utils import timeline_brain_db as _timeline_brain_db
 from src.control_panel_i18n import localization_script
@@ -4794,7 +4795,7 @@ HTML = r"""<!doctype html>
             <label class="checkbox-row">
               <input id="prefAutoSaveAfterArchive" type="checkbox">
               <span>Auto-save Resolve project after each archive</span>
-              <small class="hint">When on, <code>project.SaveProject()</code> fires after every version-on-mutate archive. Protects against Resolve crashes losing history.</small>
+              <small class="hint">When on, <code>ProjectManager.SaveProject()</code> fires after every version-on-mutate archive. Protects against Resolve crashes losing history.</small>
             </label>
           </div>
           <div class="safety-strict-block">
@@ -12408,6 +12409,9 @@ def _not_connected_message(bridge_on: bool) -> str:
     if bridge_on:
         return ("The in-app bridge is enabled but not answering. In Resolve, run "
                 "Workspace > Scripts > resolve_bridge; launching Resolve cannot start it.")
+    remote = configured_remote_host()
+    if remote:
+        return " ".join(remote_not_answering(remote))
     return ("DaVinci Resolve is not connected. On Studio, enable Preferences > General > "
             "'External scripting using' = Local. On the free edition, install the in-app "
             "bridge and run Workspace > Scripts > resolve_bridge — once running it is used "
@@ -13439,14 +13443,13 @@ def _load_resolve_project_context(base_root: str, project_name: Any, folder_path
         if not ok:
             return {"success": False, "error": folder_error or "Failed to open Resolve project folder"}
     if current_name != target_name or target_folder:
-        loaded_project, load_error = _safe_call(pm, "LoadProject", target_name)
-        if load_error:
-            return {"success": False, "error": f"LoadProject failed: {load_error}"}
-        if not loaded_project:
-            folder_label = _project_folder_label(target_folder) if target_folder else "current project folder"
-            return {"success": False, "error": f"Resolve project not found in {folder_label}: {target_name}"}
-    project, _ = _safe_call(pm, "GetCurrentProject")
-    project = project or loaded_project
+        folder_label = _project_folder_label(target_folder) if target_folder else "current project folder"
+        loaded = project_switch.switch_project(
+            pm, lambda: pm.LoadProject(target_name), f"load {target_name!r} from {folder_label}", name=target_name)
+        if not loaded.ok:
+            return {"success": False, "error": loaded.text}
+        loaded_project = loaded.project
+    project = loaded_project
     loaded_name = _safe_name(project, target_name)
     project_id = _safe_id(project)
     root = project_root_for_dashboard(

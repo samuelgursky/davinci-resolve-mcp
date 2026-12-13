@@ -13,153 +13,80 @@ import logging
 import time
 import sys
 import platform
-import subprocess
-from typing import Dict, Any, Optional, Union, List
+from typing import Any, Callable, Dict
 
+from src.utils import project_switch, resolve_runtime
+from src.utils.resolve_connection import configured_remote_host
 from src.utils.resolve_probe import has_method
 from src.utils.proc import launch_detached
 
 # Configure logging
 logger = logging.getLogger("davinci-resolve-mcp.app_control")
-APP_CONTROL_TIMEOUT_SECONDS = 10
+#: A large project takes a while to save and close. Nothing here is measured.
+EXIT_WAIT_SECONDS = 30
+START_WAIT_SECONDS = 60
 
 
-def _run_app_command(
-    cmd: List[str],
-    description: str,
-    timeout: int = APP_CONTROL_TIMEOUT_SECONDS,
-) -> bool:
-    """Run a platform app-control command with a bounded wait."""
-    try:
-        result = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        logger.error("%s timed out after %ss: %s", description, timeout, cmd)
-        return False
-    except OSError as exc:
-        logger.error("%s failed to launch: %s", description, exc)
-        return False
-
-    if result.returncode != 0:
-        stderr = (result.stderr or "").strip()
-        logger.warning(
-            "%s exited with code %s%s",
-            description,
-            result.returncode,
-            f": {stderr}" if stderr else "",
-        )
-        return False
-    return True
+def _refused(code: str, error: str, remediation: str = "", **more: Any) -> Dict[str, Any]:
+    logger.error(error)
+    return {"success": False, "code": code, "error": error, "remediation": remediation, **more}
 
 
-def quit_resolve_app(resolve_obj, force: bool = False, save_project: bool = True) -> bool:
+def _wait_for(ready: Callable[[], Any], seconds: float, pause: float) -> Any:
+    """`ready()` once it is true, or its last answer when `seconds` are over."""
+    deadline = time.monotonic() + seconds
+    while True:
+        answer = ready()
+        if answer or time.monotonic() >= deadline:
+            return answer
+        time.sleep(pause)
+
+
+def quit_resolve_app(resolve_obj, force: bool = False, save_project: bool = True,
+                     wait_seconds: float = EXIT_WAIT_SECONDS) -> Dict[str, Any]:
+    """Save the open project, quit Resolve, and wait until its process is gone.
+
+    `save_project=False` and `force=True` are the two ways to quit with unsaved work:
+    the first does not try to save, the second goes on when saving fails. Neither
+    quits during a render, and neither kills a process. Resolve refuses Quit behind a
+    dialog no script can close, so a process that stays is reported, not a success.
+
+    Returns {"success", "exited"[, "saved_project", "note"]}, or {"success": False,
+    "code", "error", "remediation"}. `exited` is None when the process cannot be seen
+    from here: a remote Resolve, or an unreadable process list.
     """
-    Quit DaVinci Resolve application.
-    
-    Args:
-        resolve_obj: DaVinci Resolve API object
-        force: Whether to force quit even if unsaved changes (potentially dangerous)
-        save_project: Whether to save the project before quitting
-        
-    Returns:
-        True if the quit command was sent successfully
-    """
+    remote = configured_remote_host()
+    ours = set() if remote else resolve_runtime.running_pids() or set()
+
+    left = project_switch.leave_open_project(
+        resolve_obj.GetProjectManager(), "quit Resolve", save=save_project)
+    if not left.ok and not (force and left.code != "RENDER_IN_PROGRESS"):
+        return _refused(left.code, left.message, left.remediation)
+
+    quit_error = ""
     try:
-        logger.info("Attempting to quit DaVinci Resolve")
-        
-        # Check if a project is open
-        pm = resolve_obj.GetProjectManager()
-        if pm:
-            project = pm.GetCurrentProject()
-            if project and save_project:
-                logger.info("Saving project before quitting")
-                # Try to save the project
-                # Only the exception was handled. SaveProject also reports a
-                # refusal with a bare False -- which is what a project attached
-                # to no database returns -- and quitting on that throws the
-                # session away silently.
-                try:
-                    saved = project.SaveProject()
-                except Exception as e:
-                    logger.error(f"Failed to save project: {str(e)}")
-                    if not force:
-                        logger.error("Aborting quit due to save failure")
-                        return False
-                else:
-                    if saved is False:
-                        logger.error("SaveProject returned False; the project was NOT saved")
-                        if not force:
-                            logger.error("Aborting quit due to save failure")
-                            return False
-        
-        # Attempt to quit using the API
-        if hasattr(resolve_obj, 'Quit') and callable(getattr(resolve_obj, 'Quit')):
-            logger.info("Using Resolve.Quit() API")
-            resolve_obj.Quit()
-            return True
-        
-        # If Quit method isn't available or fails, use platform-specific methods
-        sys_platform = platform.system().lower()
-        
-        if sys_platform == 'darwin':
-            # macOS - use AppleScript
-            logger.info("Using AppleScript to quit Resolve on macOS")
-            cmd = [
-                'osascript',
-                '-e', 'tell application "DaVinci Resolve" to quit'
-            ]
-            if force:
-                # Add force option if requested
-                cmd = [
-                    'osascript',
-                    '-e', 'tell application "DaVinci Resolve" to quit with saving'
-                ]
-            
-            return _run_app_command(cmd, "macOS Resolve quit command")
-            
-        elif sys_platform == 'windows':
-            # Windows - use taskkill
-            logger.info("Using taskkill to quit Resolve on Windows")
-            if force:
-                return _run_app_command(
-                    ['taskkill', '/F', '/IM', 'Resolve.exe'],
-                    "Windows Resolve force-quit command",
-                )
-            else:
-                return _run_app_command(
-                    ['taskkill', '/IM', 'Resolve.exe'],
-                    "Windows Resolve quit command",
-                )
-            
-        elif sys_platform == 'linux':
-            # Linux - use pkill
-            logger.info("Using pkill to quit Resolve on Linux")
-            if force:
-                return _run_app_command(
-                    ['pkill', '-9', 'resolve'],
-                    "Linux Resolve force-quit command",
-                )
-            else:
-                return _run_app_command(
-                    ['pkill', 'resolve'],
-                    "Linux Resolve quit command",
-                )
-            
-        # If all methods fail, return False
-        logger.error("Failed to quit Resolve via any method")
-        return False
-        
-    except Exception as e:
-        logger.error(f"Error quitting DaVinci Resolve: {str(e)}")
-        return False
+        resolve_obj.Quit()
+    except Exception as exc:  # the connection can drop before the call returns
+        quit_error = f" Quit raised {exc!r}."
+
+    if not ours:
+        why = f"it runs on {remote!r}" if remote else "its process could not be seen"
+        return {"success": not quit_error, "exited": None, **left.note(),
+                **({"code": "QUIT_FAILED", "error": quit_error.strip(), "remediation": ""} if quit_error else {}),
+                "note": f"Resolve was asked to quit. Whether it has gone is not confirmed: {why}."}
+
+    def gone() -> bool:
+        now = resolve_runtime.running_pids()
+        return now is not None and not ours <= now
+
+    if not _wait_for(gone, wait_seconds, 0.5):
+        return _refused(
+            "RESOLVE_STILL_RUNNING",
+            f"Resolve was asked to quit but is still running after {wait_seconds:.0f}s.{quit_error} "
+            "Nothing was killed.", "Resolve is probably showing a dialog: answer it in Resolve.",
+            exited=False, **left.note())
+    return {"success": True, "exited": True, **left.note()}
+
 
 def get_app_state(resolve_obj) -> Dict[str, Any]:
     """
@@ -223,57 +150,47 @@ def get_app_state(resolve_obj) -> Dict[str, Any]:
     
     return state
 
-def restart_resolve_app(resolve_obj, wait_seconds: int = 5) -> bool:
+def restart_resolve_app(resolve_obj, wait_seconds: float = 5,
+                        connect: Callable[[], Any] = lambda: None) -> Dict[str, Any]:
+    """Save, quit, and start the same Resolve again in the same mode.
+
+    Refuses before quitting unless exactly one Resolve runs here and its own process
+    says where it is installed and how it was started. `wait_seconds` is how long it
+    may take to quit, at least EXIT_WAIT_SECONDS. Success means that install is the
+    one running and `connect()` got an answer from it.
     """
-    Restart DaVinci Resolve application.
-    
-    Args:
-        resolve_obj: DaVinci Resolve API object
-        wait_seconds: Seconds to wait between quit and restart
-        
-    Returns:
-        True if restart was initiated successfully
-    """
-    try:
-        # Get Resolve executable path for restart
-        if platform.system().lower() == 'darwin':
-            from src.utils.resolve_runtime import MACOS_RESOLVE_APPS
-            resolve_path = next((p for p in MACOS_RESOLVE_APPS if os.path.exists(p)), None)
-            if resolve_path is None:
-                return False
-        elif platform.system().lower() == 'windows':
-            # Default path, may need to be customized
-            resolve_path = r'C:\Program Files\Blackmagic Design\DaVinci Resolve\Resolve.exe'
-        elif platform.system().lower() == 'linux':
-            # Default path, may need to be customized
-            resolve_path = '/opt/resolve/bin/resolve'
-        else:
-            return False
-        
-        # Quit Resolve
-        if not quit_resolve_app(resolve_obj, force=False, save_project=True):
-            logger.error("Failed to quit Resolve for restart")
-            return False
-        
-        # Wait for the app to close
-        logger.info(f"Waiting {wait_seconds} seconds for Resolve to close")
-        time.sleep(wait_seconds)
-        
-        # Start Resolve again
-        logger.info("Attempting to start Resolve")
-        
-        # Detached like the server's own launcher (#432): the restarted Resolve
-        # must not write into this server's stdout (the JSON-RPC stream) or
-        # hold its stderr pipe and session.
-        if platform.system().lower() == 'darwin':
-            launch_detached(['open', resolve_path])
-        else:
-            launch_detached([resolve_path])
-        
-        return True
-    except Exception as e:
-        logger.error(f"Error restarting DaVinci Resolve: {str(e)}")
-        return False
+    remote = configured_remote_host()
+    if remote:
+        return _refused("RESOLVE_IS_REMOTE", f"Resolve runs on {remote!r} and cannot be started from here. "
+                        "It was not quit.", "Restart it on that machine.")
+    command = resolve_runtime.relaunch_command()
+    if command is None:
+        return _refused("RESTART_NOT_SAFE",
+                        "Cannot tell which Resolve to start again, so it was not quit: that needs exactly one "
+                        "running Resolve, started by this user, whose path and arguments can be read.",
+                        "Quit and start Resolve by hand.")
+    left = quit_resolve_app(resolve_obj, wait_seconds=max(float(wait_seconds), EXIT_WAIT_SECONDS))
+    if not left["success"]:
+        return left
+
+    # Detached like the server's own launcher (#432): the restarted Resolve
+    # must not write into this server's stdout (the JSON-RPC stream) or
+    # hold its stderr pipe and session.
+    launch_detached(command)
+
+    def back() -> bool:
+        return resolve_runtime.relaunch_command() == command and bool(connect())
+
+    if not _wait_for(back, START_WAIT_SECONDS, 2.0):
+        return _refused(
+            "RESTART_NOT_CONFIRMED",
+            f"Resolve quit and {command[-1] if command[0] == 'open' else command[0]!r} was started, but after "
+            f"{START_WAIT_SECONDS}s that Resolve is not the one running, or it does not answer.",
+            "Look at Resolve: it may still be starting or show a dialog. On the free edition, run "
+            "Workspace > Scripts > resolve_bridge in it.", exited=True,
+            saved_project=left.get("saved_project"))
+    return left
+
 
 def _open_dialog(resolve_obj, method_name: str, label: str) -> Dict[str, Any]:
     """Ask Resolve to open a dialog, and say what actually happened.
