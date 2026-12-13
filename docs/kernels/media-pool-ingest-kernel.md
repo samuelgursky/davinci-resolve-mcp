@@ -26,6 +26,7 @@ All actions are under `media_pool(action=...)`.
 | `organize_clips` | Supported | Moves clips to an existing or optionally created Media Pool folder. |
 | `copy_metadata` | Supported | Copies Resolve metadata and optional third-party metadata from one clip to target clips. |
 | `normalize_metadata` | Supported | Bulk-writes explicit metadata and third-party metadata to clip IDs or selected clips. |
+| `apply_clip_data` | Supported | Writes each clip's own Start TC and metadata from one map keyed by clip name or id, with a per-clip report. Skips clips that already match, and asks once before changing Start TC on clips in use. |
 | `probe_clip_properties` | Supported | Read-only full and known-key clip property snapshots. |
 | `metadata_field_inventory` | Supported | Read-only metadata, clip-property, and inferred Metadata-panel group inventory for selected or explicit clips. |
 | `safe_relink` | Supported | Validates clip IDs and target directory before `RelinkClips`; supports dry-run. |

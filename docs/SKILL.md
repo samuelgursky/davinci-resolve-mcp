@@ -1125,7 +1125,7 @@ server's `append_to_timeline`, `auto_sync_audio`, `delete_media_pool_clips` and
 Media Pool / Ingest kernel actions (v2.8.0+) add safer agent-facing workflows:
 `ingest_capabilities`, `probe_media_pool`, `probe_ingest_item`,
 `safe_import_media`, `safe_import_sequence`, `safe_import_folder`,
-`organize_clips`, `copy_metadata`, `normalize_metadata`,
+`organize_clips`, `copy_metadata`, `normalize_metadata`, `apply_clip_data`,
 `probe_clip_properties`, `metadata_field_inventory`, `safe_relink`,
 `safe_unlink`, `link_proxy_checked`, `link_full_resolution_checked`,
 `set_clip_marks`, `clear_clip_marks`, `copy_clip_annotations`,
@@ -1198,10 +1198,25 @@ record of the old path.
 
 Start TC: `set_clip_property` with `key="Start TC"` on a clip that is in use
 returns a `confirm_token` and the timelines that use it, because items already
-cut keep their old source timecode and were reported to go offline (issue #447).
+cut keep their old source timecode and go offline (issue #447). Setting the old
+Start TC again links them back.
 The listing stops after 10 seconds and says so in `used_in.complete`; uses inside
 compound or multicam clips are not listed. Unused clips are written straight
 away. The reply gives Start TC before and after.
+
+For a day's worth of clips use `media_pool(action="apply_clip_data")` with
+`clips={"A001.mp4": {"start_tc": "14:30:07:00", "metadata": {"Scene": "12"}}}`,
+keyed by clip name or id (a name shared by several clips is refused; narrow it with
+`folder_path` or use the id). It reports every clip, skips those already right, so it
+can be sent again after a disconnect, and asks once for all clips in use before
+writing anything.
+
+Long AI jobs: since Resolve 21.1.1 `transcribe_audio`, `analyze_for_slate`,
+`create_subtitles` and `detect_scene_cuts` were reported to return as soon as the job
+has started (issue #446). Pass `background=true` and poll
+`resolve_control(action="job_status")`: on 21.2+ it reads `done` only when Resolve's
+own status says the job ended, with that status in `resolve_status`. Without
+`background`, `finished: false` means it is still running; do not start it again.
 
 **`media_pool_item_markers`** — Markers and flags on clips in the Media Pool.
 All actions require a `clip_id`.

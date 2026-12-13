@@ -2089,6 +2089,23 @@ API_TRUTH: List[Dict[str, Any]] = [
         "submit": "bug",
     },
     {
+        "symbol": "TranscribeAudio / AnalyzeForSlate / CreateSubtitlesFromAudio / DetectSceneCuts / "
+                  "SmartReframe / RenderWithQuickExport (return before the work is done)",
+        "object": "Folder / MediaPoolItem / Timeline / TimelineItem / Project",
+        "signature": "(...) -> started",
+        "reality": "Reported in issue #446 from Studio 21.2.1.7 on macOS, quoting Resolve's own "
+                   "scripting changelog: non-blocking since 21.1.1, so True means started. "
+                   "21.2 has a status call per job on Project, such as "
+                   "GetTranscribeAudioStatus(). Reported JobStatus values: Inactive, "
+                   "Initializing, Analyzing, Complete. An idle Project keeps answering "
+                   "Complete for its previous job. Not re-measured here.",
+        "recommended": "Pass background=true and poll resolve_control(action='job_status'), which "
+                       "reads the status call. Do not take Complete seen right after a start as "
+                       "the end of the new job.",
+        "tags": ["ai", "async", "resolve-21", "reported"],
+        "issue": 446,
+    },
+    {
         "symbol": "Project.ResetIntellisearchAnalysis",
         "object": "Project",
         "signature": "() -> Bool",
@@ -3381,11 +3398,16 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "keep their old source timecode range and lose their media "
                    "pool item, and relinking does not help because the file did "
                    "not move. Reported in issue #447 from Studio 21.2.1.7 on "
-                   "macOS; not measured here.",
+                   "macOS, and measured 2026-12-13 on Studio 19.1.3.7 with one clip "
+                   "on one timeline: the item lost its pool item and Usage fell "
+                   "from 1 to 0. Setting the old Start TC again linked it back, on "
+                   "both builds. Also measured: a frame number the rate does not "
+                   "have is accepted and rolled over (01:00:00:30 at 24 fps became "
+                   "01:00:01:06).",
         "recommended": "Set Start TC before cutting the clip in. set_clip_property "
                        "asks for a confirm token when the clip's Usage is above "
                        "zero or cannot be read, and lists the timelines.",
-        "tags": ["media-pool", "timecode", "offline", "reported"],
+        "tags": ["media-pool", "timecode", "offline", "measured"],
         "issue": 447,
         "mitigation": ["start_tc_guard.needs_confirmation"],
     },

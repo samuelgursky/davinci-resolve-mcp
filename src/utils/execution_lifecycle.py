@@ -690,6 +690,7 @@ class RiskClassificationHook(LifecycleHook):
         # reorganised into bins; marker custom data synced.
         ("media_pool", "copy_metadata"),
         ("media_pool", "normalize_metadata"),
+        ("media_pool", "apply_clip_data"),
         ("media_pool", "organize_clips"),
         ("timeline_markers", "sync_marker_custom_data"),
         # Saves the open project and switches to a scratch project and back.

@@ -443,7 +443,7 @@ The default server is a local stdio process launched by your MCP client; it does
 |--------|-------|
 | MCP Tools | **37** compound / **390** granular (live server) |
 | Advanced (offline) tools | **18** — .drp/.drt/.drx + DB authoring, no Resolve running |
-| Kernel Actions | **136** guarded workflow actions across 9 compound tools |
+| Kernel Actions | **137** guarded workflow actions across 9 compound tools |
 | API Methods Covered | **361/361** (100%) |
 | Methods Live Tested | **349/361** (96.7%) |
 | Live Test Pass Rate | **349/349** (100%) |

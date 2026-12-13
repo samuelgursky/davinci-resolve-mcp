@@ -47,6 +47,9 @@ for p in [current_dir, project_dir]:
 
 from src.utils.resolve211_encryption import encrypt_dctl
 from src.utils.slate_analysis import analyze as _run_slate_analysis
+from src.utils import resolve_ai_jobs as _resolve_ai_jobs
+from src.utils.project_cleanup import save_project_if_safe
+from src.utils import clip_data as _clip_data
 from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
 from src.utils.resolve211_blanking import validate_blanking
@@ -2350,15 +2353,58 @@ def _ok(**kw):
     return {"success": True, **kw}
 
 
-def _run_maybe_background(label: str, params: Dict[str, Any], fn):
+def _wants_background(params: Dict[str, Any]) -> bool:
+    return _coerce_bool(params.get("background")) or _coerce_bool(params.get("async_job"))
+
+
+def _save_current_project(pm) -> Dict[str, Any]:
+    """SaveProject, with a reason when it does not save (issue #446)."""
+    outcome = save_project_if_safe(pm)
+    if outcome["saved"]:
+        return _ok()
+    state = {"project": outcome["project"]}
+    if outcome["skipped"]:
+        message = f"Nothing was saved: {outcome['reason']}"
+    else:
+        message = "Resolve did not save the project and gave no reason"
+        if outcome["reason"]:
+            message = f"Resolve did not save the project: {outcome['reason']}"
+        running = _resolve_ai_jobs.running_jobs(pm.GetCurrentProject())
+        if running:
+            state["running_jobs"] = running
+            message += f". It is still running: {', '.join(sorted(running))}"
+        else:
+            message += ". A running job or an open dialog in Resolve can cause this"
+    return {"success": False, **_err(message, code="SAVE_FAILED", state=state)}
+
+
+def _run_ai_job(label: str, params: Dict[str, Any], proj, key: str, fn, finish=None):
+    """`_run_maybe_background` for a call Resolve 21.1.1+ only starts.
+
+    With `background`, the job reports done when Resolve's own status says so, where this
+    build has that status (21.2+). Without it, a job still running is reported as such.
+    `finish(result)` may add what can only be read once the work is done.
+    """
+    job = _resolve_ai_jobs.AIJob(proj, key, finish)
+
+    def _start():
+        return job.start(fn)
+
+    if _wants_background(params):
+        return _run_maybe_background(label, params, _start, follow=job.poll if job.supported else None)
+    result = _run_maybe_background(label, params, _start)
+    return job.describe_unfinished(result) if result.get("success") else result
+
+
+def _run_maybe_background(label: str, params: Dict[str, Any], fn, follow=None):
     """Run a long Resolve operation synchronously, or off-thread when requested.
 
     When params carries a truthy `background` (alias `async_job`), start a polled
     job and return its id at once; otherwise run fn inside long_resolve_op and
     return its result, preserving the synchronous contract.
     """
-    if _coerce_bool(params.get("background")) or _coerce_bool(params.get("async_job")):
-        job_id = background_jobs.start_job(label, fn)
+    if _wants_background(params):
+        job_id = background_jobs.start_job(label, fn, follow=follow)
         return {
             "success": True,
             "job_id": job_id,
@@ -11444,16 +11490,30 @@ def _transcription_capabilities(mp, p: Dict[str, Any]):
     }
 
 
-def _subtitle_generation_probe(tl, p: Dict[str, Any]):
+def _run_create_subtitles(label: str, proj, tl, p: Dict[str, Any]):
+    """Create subtitles; the track count only means something once Resolve has finished."""
+    if _coerce_bool(p.get("dry_run"), False):
+        return _safe_create_subtitles(tl, p)
+
+    def _recount(result):
+        after = int(tl.GetTrackCount("subtitle") or 0)
+        before = int(result.get("subtitle_tracks_before") or 0)
+        return {**result, "subtitle_tracks_after": after, "verified": after > before}
+
+    result = _run_ai_job(label, p, proj, "subtitles", lambda: _safe_create_subtitles(tl, p), finish=_recount)
+    if result.get("finished") is False:
+        result["verified"] = None  # The track is not there yet, which proves nothing.
+    return result
+
+
+def _subtitle_generation_probe(tl, p: Dict[str, Any], proj=None):
     settings, ignored = _normalize_auto_caption_settings(p.get("settings"), get_resolve())
     if not _coerce_bool(p.get("allow_generate")):
         return _ok(would_generate=True, settings=settings, ignored_settings=ignored,
                    note="Pass allow_generate=True to call CreateSubtitlesFromAudio.")
     if not _has_method(tl, "CreateSubtitlesFromAudio"):
         return _err("CreateSubtitlesFromAudio unavailable")
-    return _run_maybe_background(
-        "timeline.create_subtitles_from_audio", p, lambda: _safe_create_subtitles(tl, p)
-    )
+    return _run_create_subtitles("timeline.create_subtitles_from_audio", proj, tl, p)
 
 
 def _fairlight_boundary_report(proj, mp, tl, p: Dict[str, Any]):
@@ -11576,6 +11636,7 @@ _MEDIA_POOL_KERNEL_ACTIONS = [
     "organize_clips",
     "copy_metadata",
     "normalize_metadata",
+    "apply_clip_data",
     "probe_clip_properties",
     "metadata_field_inventory",
     "safe_relink",
@@ -15304,6 +15365,7 @@ def _media_pool_ingest_capabilities():
                 "third-party metadata get/set",
                 "media_pool.copy_metadata across clips",
                 "media_pool.normalize_metadata bulk writes",
+                "media_pool.apply_clip_data per-clip Start TC and metadata in one call",
                 "clip property snapshot",
                 "clip property set when Resolve accepts the key",
                 "media_pool.probe_clip_properties read-only property snapshots",
@@ -15825,6 +15887,29 @@ def _normalize_metadata(root, mp, p: Dict[str, Any]):
                     row["hint"] = silent["hint"]
         results.append(row)
     return {"success": all(row.get("success") for row in results), "count": len(results), "missing": missing, "results": results}
+
+
+def _apply_clip_data(mp, p: Dict[str, Any]):
+    clips = p.get("clips")
+    if not isinstance(clips, dict) or not clips:
+        return _err('clips must be an object keyed by clip name or id, such as '
+                    '{"A001.mp4": {"start_tc": "14:30:07:00", "metadata": {"Scene": "12"}}}',
+                    category="invalid_input")
+    folder, folder_err = _folder_from_params(mp, p, "folder_path", "folderPath", no_address="root")
+    if folder_err:
+        return folder_err
+    rows = _clip_data.plan(folder, clips)
+    if _coerce_bool(p.get("dry_run", p.get("dryRun"))):
+        return _clip_data.apply(rows, _verify_writeback, dry_run=True)
+    action_key = "media_pool.apply_clip_data"
+    preview = _clip_data.confirmation_preview(action_key, rows)
+    if preview:
+        if not _token_supplied(p) and _confirm_token_required():
+            return _issue_confirm_token(action=action_key, params=p, preview=preview)
+        blocked = _consume_confirm_token(action=action_key, params=p)
+        if blocked:
+            return blocked
+    return _clip_data.apply(rows, _verify_writeback)
 
 
 def _probe_clip_properties(root, mp, p: Dict[str, Any]):
@@ -22906,7 +22991,7 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         proj = pm.LoadProject(p["name"])
         return _ok() if proj else _err(f"Failed to load '{p['name']}'")
     elif action == "save":
-        return {"success": bool(pm.SaveProject())}
+        return _save_current_project(pm)
     elif action == "close":
         proj = pm.GetCurrentProject()
         if not proj:
@@ -24886,6 +24971,12 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
       organize_clips(clip_ids|selected, target_path, create_missing?, dry_run?) -> {success}
       copy_metadata(source_clip_id, target_clip_ids, keys?, include_third_party?, dry_run?) -> {success, results}
       normalize_metadata(clip_ids|selected, metadata?, third_party_metadata?, dry_run?) -> {success, results}
+      apply_clip_data(clips, folder_path?, dry_run?, confirm_token?) -> {success, counts, results}
+        clips maps a clip name or id to its own values:
+        {"A001.mp4": {"start_tc": "14:30:07:00", "metadata": {"Scene": "12", "Take": "1"}}}
+        Reports every clip. Clips that already have their values are skipped, so the
+        same call can be sent again after a disconnect. Asks once, before writing
+        anything, if a clip in use would get a new Start TC.
       probe_clip_properties(clip_ids|selected) -> {items, count}
       metadata_field_inventory(clip_ids|selected, include_values?) -> {items, ui_group_names}
       safe_relink(clip_ids|selected, folder_path, dry_run?) -> {success}
@@ -25349,6 +25440,8 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         return _copy_metadata(root, p)
     elif action == "normalize_metadata":
         return _normalize_metadata(root, mp, p)
+    elif action == "apply_clip_data":
+        return _apply_clip_data(mp, p)
     elif action == "probe_clip_properties":
         return _probe_clip_properties(root, mp, p)
     elif action == "metadata_field_inventory":
@@ -25400,16 +25493,16 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       is_stale(path?) -> {stale}
       get_unique_id(path?) -> {id}
       export(path?, export_path) -> {success}
-      transcribe_audio(path?, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status)
+      transcribe_audio(path?, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status), done when Resolve itself reports the job finished (21.2+)
       clear_transcription(path?) -> {success}
       perform_audio_classification(path?) -> {success}  — Resolve 21+
       clear_audio_classification(path?) -> {success}  — Resolve 21+
       analyze_for_intellisearch(path?, identify_faces?, is_better_mode?) -> {success}  — Resolve 21+, AI IntelliSearch Extra
-      analyze_for_slate(path?, marker_color?) -> {success, error?, extras_packages?}  — Resolve 21+, AI Slate ID and AI IntelliSearch - Faster Extras. On 21.2 success means it started (reported)
+      analyze_for_slate(path?, marker_color?, background?) -> {success | job_id, error?, extras_packages?}  — Resolve 21+, AI Slate ID and AI IntelliSearch - Faster Extras. From 21.1.1 success means it started (reported); finished=false says it still runs
       remove_motion_blur(path?, deblur_option?) -> {success, created}  — Resolve 21+; renders NEW media (confirm-gated)
     """
     p = _params(params)
-    _, _, mp, err = _get_mp()
+    _, proj, mp, err = _get_mp()
     if err:
         return err
 
@@ -25433,12 +25526,11 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         return {"success": bool(f.Export(p["export_path"]))}
     elif action == "transcribe_audio":
         usd = _first_param(p, "use_speaker_detection", "useSpeakerDetection")
-        if usd is None:
-            return _run_maybe_background(
-                "folder.transcribe_audio", p, lambda: {"success": bool(f.TranscribeAudio())}
-            )
-        return _run_maybe_background(
-            "folder.transcribe_audio", p, lambda: {"success": bool(f.TranscribeAudio(bool(usd)))}
+        args = () if usd is None else (bool(usd),)
+        return _run_ai_job(
+            "folder.transcribe_audio", p, proj, "transcribe",
+            lambda: {"success": bool(f.TranscribeAudio(*args))},
+            finish=lambda result: {**result, "transcription_status": _resolve_ai_jobs.transcription_counts(f)},
         )
     elif action == "clear_transcription":
         return {"success": bool(f.ClearTranscription())}
@@ -25475,11 +25567,15 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         marker_color = _first_param(p, "marker_color", "markerColor", default="Blue")
         if marker_color not in _MARKER_COLORS:
             return _err(f"Invalid marker_color {marker_color!r}. Valid colors: {', '.join(_MARKER_COLORS)}")
-        with _ai_ledger_timed("analyze_for_slate") as _rec:
-            returned, details = _run_slate_analysis(f, get_resolve(), marker_color)
-            result = {**details, **_ai_result_payload(returned)}
-            _rec.success = result["success"]
-        return result
+
+        def _slate():
+            with _ai_ledger_timed("analyze_for_slate") as _rec:
+                returned, details = _run_slate_analysis(f, get_resolve(), marker_color)
+                result = {**details, **_ai_result_payload(returned)}
+                _rec.success = result["success"]
+            return result
+
+        return _run_ai_job("folder.analyze_for_slate", p, proj, "slate", _slate)
     elif action == "remove_motion_blur":
         missing = _requires_method(f, "RemoveMotionBlur", "21.0")
         if missing:
@@ -25695,7 +25791,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
       monitor_growing_file(clip_id) -> {success}
       replace_clip_preserve_sub_clip(clip_id, path) -> {success}
       get_unique_id(clip_id) -> {id}
-      transcribe_audio(clip_id, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status)
+      transcribe_audio(clip_id, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status), done when Resolve itself reports the job finished (21.2+)
       clear_transcription(clip_id) -> {success}
       get_transcription(clip_id, include_words?, use_nested_clip_transcription?) -> {text, segments, language, source, truncated, status, has_transcription}
         Read a clip's transcription. On Resolve 21.1+ this uses
@@ -25712,7 +25808,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
       perform_audio_classification(clip_id) -> {success}  — Resolve 21+
       clear_audio_classification(clip_id) -> {success}  — Resolve 21+
       analyze_for_intellisearch(clip_id, identify_faces?, is_better_mode?) -> {success}  — Resolve 21+, AI IntelliSearch Extra
-      analyze_for_slate(clip_id, marker_color?) -> {success, error?, extras_packages?}  — Resolve 21+, AI Slate ID and AI IntelliSearch - Faster Extras. On 21.2 success means it started (reported)
+      analyze_for_slate(clip_id, marker_color?, background?) -> {success | job_id, error?, extras_packages?}  — Resolve 21+, AI Slate ID and AI IntelliSearch - Faster Extras. From 21.1.1 success means it started (reported); finished=false says it still runs
       remove_motion_blur(clip_id, deblur_option?) -> {success, new, new_id}  — Resolve 21+; renders NEW media (confirm-gated)
       get_audio_mapping(clip_id) -> {mapping}
       get_mark_in_out(clip_id) -> {mark}
@@ -25941,12 +26037,12 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         return {"id": clip.GetUniqueId()}
     elif action == "transcribe_audio":
         usd = _first_param(p, "use_speaker_detection", "useSpeakerDetection")
-        if usd is None:
-            return _run_maybe_background(
-                "media_pool_item.transcribe_audio", p, lambda: {"success": bool(clip.TranscribeAudio())}
-            )
-        return _run_maybe_background(
-            "media_pool_item.transcribe_audio", p, lambda: {"success": bool(clip.TranscribeAudio(bool(usd)))}
+        args = () if usd is None else (bool(usd),)
+        return _run_ai_job(
+            "media_pool_item.transcribe_audio", p, proj, "transcribe",
+            lambda: {"success": bool(clip.TranscribeAudio(*args))},
+            finish=lambda result: {
+                **result, "transcription_status": _ser(clip.GetClipProperty("Transcription Status"))},
         )
     elif action == "clear_transcription":
         return {"success": bool(clip.ClearTranscription())}
@@ -26031,11 +26127,15 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         marker_color = _first_param(p, "marker_color", "markerColor", default="Blue")
         if marker_color not in _MARKER_COLORS:
             return _err(f"Invalid marker_color {marker_color!r}. Valid colors: {', '.join(_MARKER_COLORS)}")
-        with _ai_ledger_timed("analyze_for_slate", clip_id=p.get("clip_id")) as _rec:
-            returned, details = _run_slate_analysis(clip, get_resolve(), marker_color)
-            result = {**details, **_ai_result_payload(returned)}
-            _rec.success = result["success"]
-        return result
+
+        def _slate():
+            with _ai_ledger_timed("analyze_for_slate", clip_id=p.get("clip_id")) as _rec:
+                returned, details = _run_slate_analysis(clip, get_resolve(), marker_color)
+                result = {**details, **_ai_result_payload(returned)}
+                _rec.success = result["success"]
+            return result
+
+        return _run_ai_job("media_pool_item.analyze_for_slate", p, proj, "slate", _slate)
     elif action == "remove_motion_blur":
         missing = _requires_method(clip, "RemoveMotionBlur", "21.0")
         if missing:
@@ -30407,7 +30507,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
             return mp_err
         return _transcription_capabilities(mp, p)
     elif action == "subtitle_generation_probe":
-        return _subtitle_generation_probe(tl, p)
+        return _subtitle_generation_probe(tl, p, proj)
     elif action == "fairlight_boundary_report":
         _, _, mp, mp_err = _get_mp()
         if mp_err:
@@ -30879,9 +30979,7 @@ def timeline_ai(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         return err
 
     if action == "create_subtitles":
-        return _run_maybe_background(
-            "timeline_ai.create_subtitles", p, lambda: _safe_create_subtitles(tl, p)
-        )
+        return _run_create_subtitles("timeline_ai.create_subtitles", proj, tl, p)
     elif action == "set_subtitle_preset":
         # Match the safety decorator's boolean interpretation before any capture/import.
         return _set_live_subtitle_preset(get_resolve(), proj, tl,
@@ -30894,8 +30992,8 @@ def timeline_ai(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         return _write_live_captions(get_resolve(), proj, tl,
                                     {**p, "dry_run": _coerce_bool(p.get("dry_run", p.get("dryRun")))}, _resolve_safe_dir)
     elif action == "detect_scene_cuts":
-        return _run_maybe_background(
-            "timeline_ai.detect_scene_cuts", p, lambda: {"success": bool(tl.DetectSceneCuts())}
+        return _run_ai_job(
+            "timeline_ai.detect_scene_cuts", p, proj, "scene_cuts", lambda: {"success": bool(tl.DetectSceneCuts())}
         )
     elif action == "analyze_dolby_vision":
         clip_ids = p.get("clip_ids", [])

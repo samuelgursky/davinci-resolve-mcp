@@ -248,6 +248,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         # copied onto clips, a scratch-project media capture.
         "copy_metadata",
         "normalize_metadata",
+        "apply_clip_data",
         "organize_clips",
         "copy_clip_annotations",
         "capture_media_template",
@@ -683,6 +684,7 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("timeline", "import_timeline_checked"),
     ("timeline", "safe_auto_sync_audio"),
     ("timeline", "safe_set_audio_properties"),
+    ("media_pool", "apply_clip_data"),
     ("media_pool", "copy_clip_annotations"),
     ("media_pool", "copy_metadata"),
     ("media_pool", "normalize_metadata"),

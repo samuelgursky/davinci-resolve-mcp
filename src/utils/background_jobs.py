@@ -13,6 +13,11 @@ connection-free and never contend). Serialization comes from that preflight, not
 from the bridge itself; the busy record tracks a single owner, so two jobs
 started in quick succession have a brief window before the first's record shows.
 
+Some calls only start the work and return (Resolve 21.1.1+). A job given `follow`
+stays "running" after fn returns, and each job_status / list_jobs call asks `follow`
+whether Resolve has finished. That happens on the caller's thread, so nothing polls
+Resolve in parallel with another tool call, and the busy record is not held meanwhile.
+
 Finished jobs are pruned once older than MAX_JOB_AGE_SECONDS on any access, so
 the registry cannot grow without bound.
 """
@@ -21,12 +26,14 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.utils.resolve_busy import long_resolve_op
+from src.utils.resolve_busy import current_long_op, long_resolve_op
 
 # A finished job is dropped from the registry this long after it ended.
 MAX_JOB_AGE_SECONDS = 60 * 60
+# A followed job nobody asks about never ends by itself, so it is dropped after this.
+MAX_FOLLOWED_AGE_SECONDS = 24 * 60 * 60
 
 _lock = threading.Lock()
 _jobs: Dict[str, Dict[str, Any]] = {}
@@ -36,9 +43,8 @@ def _prune_locked(now: float) -> None:
     stale = [
         job_id
         for job_id, job in _jobs.items()
-        if job["status"] != "running"
-        and job["ended_at"] is not None
-        and now - job["ended_at"] > MAX_JOB_AGE_SECONDS
+        if (job["ended_at"] is not None and now - job["ended_at"] > MAX_JOB_AGE_SECONDS)
+        or (job["following"] and now - job["started_at"] > MAX_FOLLOWED_AGE_SECONDS)
     ]
     for job_id in stale:
         del _jobs[job_id]
@@ -59,13 +65,54 @@ def _run(job_id: str, label: str, fn: Callable[[], Any]) -> None:
     with _lock:
         job = _jobs.get(job_id)
         if job is not None:
-            job["status"] = "done"
             job["result"] = result
+            started = isinstance(result, dict) and result.get("success")
+            if job["follow"] is not None and started:
+                job["following"] = True
+                return
+            job["status"] = "done"
             job["ended_at"] = time.time()
 
 
-def start_job(label: str, fn: Callable[[], Any]) -> str:
-    """Run fn on a daemon thread; return a short job id immediately."""
+def _refresh(job_id: str) -> None:
+    """Ask a followed job whether Resolve has finished. Skipped while another long call
+    holds the bridge; the last known state is returned instead."""
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None or not job["following"] or job["status"] != "running":
+            return
+        follow, result = job["follow"], job["result"]
+    if current_long_op() is not None:
+        return
+    try:
+        finished, result, progress = follow(result)
+    except Exception as exc:
+        finished, progress = True, None
+        result = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None or job["status"] != "running":
+            return
+        job["progress"], job["result"] = progress, result
+        if finished:
+            job["status"], job["ended_at"], job["following"] = "done", time.time(), False
+
+
+def _public(job: Dict[str, Any]) -> Dict[str, Any]:
+    out = {k: v for k, v in job.items() if k not in ("follow", "following", "progress")}
+    if job["progress"] is not None:
+        out["resolve_status"] = job["progress"]
+    if job["following"]:
+        out["result"] = None  # The call returned, the work did not: no result yet.
+    return out
+
+
+def start_job(label: str, fn: Callable[[], Any],
+              follow: Optional[Callable[[Any], Tuple[bool, Any, Any]]] = None) -> str:
+    """Run fn on a daemon thread; return a short job id immediately.
+
+    follow(result) -> (finished, result, progress) is for an fn that only starts the work.
+    """
     now = time.time()
     with _lock:
         _prune_locked(now)
@@ -80,6 +127,9 @@ def start_job(label: str, fn: Callable[[], Any]) -> str:
             "error": None,
             "started_at": now,
             "ended_at": None,
+            "follow": follow,
+            "following": False,
+            "progress": None,
         }
     threading.Thread(
         target=_run,
@@ -92,16 +142,21 @@ def start_job(label: str, fn: Callable[[], Any]) -> str:
 
 def job_status(job_id: str) -> Optional[Dict[str, Any]]:
     """Snapshot of one job, or None when the id is unknown."""
+    _refresh(job_id)
     with _lock:
         _prune_locked(time.time())
         job = _jobs.get(job_id)
-        return dict(job) if job is not None else None
+        return _public(job) if job is not None else None
 
 
 def list_jobs() -> List[Dict[str, Any]]:
     """Compact status of every known job."""
     with _lock:
         _prune_locked(time.time())
+        followed = [job_id for job_id, job in _jobs.items() if job["following"]]
+    for job_id in followed:
+        _refresh(job_id)
+    with _lock:
         return [
             {k: job[k] for k in ("id", "label", "status", "started_at", "ended_at")}
             for job in _jobs.values()

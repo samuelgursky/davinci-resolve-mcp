@@ -1,7 +1,7 @@
 """Ask before changing the Start TC of a clip that is already in use.
 
 A timeline item keeps the source timecode range it was cut with. Changing the pool
-clip's Start TC afterwards was reported to take those items offline, with nothing a
+clip's Start TC afterwards takes those items offline (measured on 19.1.3.7), with nothing a
 relink can fix because the file never moved (issue #447, Studio 21.2.1.7).
 
 `Usage` decides whether to ask: one property read, and on a 19.1.3.7 project of 2,168
@@ -19,7 +19,8 @@ SCAN_SECONDS = 10.0
 
 WARNING = (
     "This clip is already in use. Timeline items keep the source timecode they were cut "
-    "with, so changing Start TC can take them offline, and relinking does not repair that."
+    "with, so changing Start TC can take them offline, and relinking does not repair that. "
+    "Setting the old Start TC again brings them back."
 )
 
 

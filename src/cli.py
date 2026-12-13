@@ -1202,28 +1202,6 @@ def _cmd_capabilities(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
     return _emit(_envelope(ok=True, tool="capabilities", data=payload), json_mode=json_mode, exit_code=EXIT_OK)
 
 
-_AI_STATUS_METHODS: Dict[str, str] = {
-    "reframe": "GetSmartReframeStatus",
-    "transcribe": "GetTranscribeAudioStatus",
-    "subtitles": "GetCreateSubtitlesFromAudioStatus",
-    "scene_cuts": "GetDetectSceneCutsStatus",
-    "slate": "GetAnalyzeForSlateStatus",
-    "quick_export": "GetRenderWithQuickExportStatus",
-}
-
-
-def _is_job_in_progress(status_val: Any) -> bool:
-    """Return True if a Resolve async AI/QuickExport status object reports active progress."""
-    if isinstance(status_val, dict):
-        if status_val.get("InProgress") is True or status_val.get("isInProgress") is True:
-            return True
-        state = str(status_val.get("JobStatus") or status_val.get("Status") or "").lower()
-        return state in ("inprogress", "in_progress", "running", "queued", "pending")
-    if isinstance(status_val, str):
-        return status_val.lower() in ("inprogress", "in_progress", "running", "queued", "pending")
-    return False
-
-
 def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
     """Query Resolve 21.2+ asynchronous AI/QuickExport job status methods (version-safe)."""
     if args and args[0] in ("-h", "--help"):
@@ -1236,6 +1214,8 @@ def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
             return _emit(_envelope(ok=True, tool="ai-status", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
         sys.stdout.write(help_text)
         return EXIT_OK
+
+    from src.utils.resolve_ai_jobs import STATUS_METHODS, is_running
 
     job = "all"
     watch = False
@@ -1267,12 +1247,12 @@ def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
             return _emit(_envelope(ok=False, tool="ai-status", error=f"Unknown flag {tok!r}"), json_mode=json_mode, exit_code=EXIT_USAGE)
         i += 1
 
-    if job != "all" and job not in _AI_STATUS_METHODS:
+    if job != "all" and job not in STATUS_METHODS:
         return _emit(
             _envelope(
                 ok=False,
                 tool="ai-status",
-                error=f"Unknown --job {job!r}. Valid: all, {', '.join(_AI_STATUS_METHODS)}",
+                error=f"Unknown --job {job!r}. Valid: all, {', '.join(STATUS_METHODS)}",
             ),
             json_mode=json_mode,
             exit_code=EXIT_USAGE,
@@ -1294,7 +1274,7 @@ def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
 
     from src.utils.resolve_probe import has_method
 
-    targets = _AI_STATUS_METHODS if job == "all" else {job: _AI_STATUS_METHODS[job]}
+    targets = STATUS_METHODS if job == "all" else {job: STATUS_METHODS[job]}
     available = {k: m for k, m in targets.items() if has_method(project_obj, m)}
     if not available:
         return _emit(
@@ -1319,7 +1299,7 @@ def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
         for key, method_name in available.items():
             val = getattr(project_obj, method_name)()
             statuses[key] = val
-            if _is_job_in_progress(val):
+            if is_running(val):
                 any_running = True
 
         if not watch or not any_running:
