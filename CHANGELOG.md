@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.50 — visual similarity for shots added after their frames
+
+### Fixes
+
+- **Shots could be missing from visual similarity search for good.** Shot vectors were built only from frames embedded in the same run. Frames are usually embedded before `commit_vision` creates the shots, and later builds skip unchanged frames, so those shots never got a vector. Each visual build now works from the stored frame vectors. Existing projects are repaired by the next build, without embedding any image again.
+
+### Added
+
+- **Visual similarity for a whole clip.** A clip now gets a visual vector, the mean of its frames, so searching by clip with `kind="visual"` works. Clips can now also appear in visual results next to shots and frames.
+- Thanks to @loathr for both, in a first contribution ([#439](https://github.com/samuelgursky/davinci-resolve-mcp/pull/439)).
+
+### Validation
+
+- Three new tests in `tests/test_embeddings.py`, and one existing test now also expects the clip vector. Against the old code, three of these four fail; the fourth checks that a repeated build changes nothing.
+- The tests use stand-in image vectors. No real image model was run.
+- Known limit: if a clip or shot has frames from two embedding models, one of its vectors is rewritten on every build. The result is the same.
+- No Resolve call changed, so a live Resolve test is not required.
+
 ## What's New in v5.14.49 — panel search timecodes at fractional frame rates
 
 ### Fixes
