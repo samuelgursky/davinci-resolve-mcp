@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.59 — OTIO files from Resolve keep their media names and paths
+
+### Fixes
+
+- **OTIO files written by Resolve lost the path of every clip, and renamed clips lost the file they point to** (#448, thanks @SanderYaz). The reader only knew the older single-reference form. It now reads the active media reference, so `source` is the file name and the full path is in `sourcePath`.
+- A renamed solid color is read as a generator. Other generators keep their name and are reported as dropped instead of turning black.
+
+### Changed
+
+- A renamed clip is now identified by its file name. If your `sourceMap` uses the clip name for such a clip, change the key to the file name.
+- Two files with the same name in different folders share one `source`, so one `sourceMap` entry covers both. Use `sourcePath` to tell them apart.
+
+### Validation
+
+- New tests include a real Resolve export and fail without the fix. Not run against a live Resolve.
+
 ## What's New in v5.14.58 — silence at the start of a file is no longer mispaired
 
 ### Fixes
