@@ -2,6 +2,27 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.65 — temporary analysis cannot delete saved analysis
+
+### Fixes
+
+- **A session-only `media_analysis` run could delete a folder that held saved analysis.** This needed the session-only setting, or a custom `analysis_root`; the default settings were not affected. Session-only runs now always write into a new temporary folder that the server makes and marks, and only that folder is deleted.
+  - v5.14.53 refused these runs. They work again, including metadata previews on a project with saved analysis.
+  - An `analysis_root` you pass is searched for reports to reuse, but it is not written to.
+- **A resumed batch job trusted the folder paths in its job file.** The server now works them out again and refuses the job with `job_paths_mismatch` if they differ.
+- **`build_index` replaces an existing `index.sqlite` only if it made that file.** Before, any file with that name was replaced.
+
+### Changes to know about
+
+- A batch job started by an older version may refuse to resume if its saved paths differ. Start a new job.
+- If a session folder turns out to hold another database, it is kept and a warning is returned.
+
+### Validation
+
+- New `tests/test_session_analysis_root.py`, including checks that a saved folder is byte-for-byte the same after a session-only run, and that a real session folder is still removed.
+- A guard test fails if analysis code gains a new folder delete.
+- Not tested on Windows.
+
 ## What's New in v5.14.64 — a dry run never writes
 
 Security fix. Update if an AI agent uses this server on projects you care about.
