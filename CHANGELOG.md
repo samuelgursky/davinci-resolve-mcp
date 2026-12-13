@@ -2,6 +2,28 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v6.1.0 — deletes remove what the preview listed, and nothing else
+
+### Fixes
+
+- **`timeline` `apply_cuts` could delete a whole clip for a short cut inside it**, and the preview did not say so. Resolve's API cannot split a clip. A cut that only partly covers a clip is now refused, and the clip is named with its track and range.
+- **`apply_cuts` and `edit_engine` `execute_swap` previews list every item that would be removed.** If that list has changed when you confirm, the call is refused with `CONFIRM_TOKEN_STATE_CHANGED` and nothing is deleted.
+- **`overwrite_range` cleared every track of the copied type.** It now clears only the tracks the copies land on. It also refuses to delete a clip that is only partly in the range, or the clip being copied, and it copies nothing if the delete failed.
+- **`execute_swap`** no longer deletes a longer clip that now covers the planned position.
+- **`timeline_item` `update_sidecar` and the granular `ti_update_sidecar`** rewrite a RAW sidecar file next to the camera original. They now show the file and ask for confirmation first.
+
+### Changes to know about
+
+- To delete partly covered clips whole, as before, pass `allow_partial_item_delete=true`. The preview then says so.
+- To clear every track with `overwrite_range`, as before, pass `all_tracks=true`.
+- `apply_cuts` returns `success: false` if any cut was not applied.
+
+### Validation
+
+- New `tests/test_deletes_match_preview.py`, with a stand-in timeline that has several tracks, clips that run past the cut, and a title. 15 of its tests failed before the fix, including a 12-frame cut that deleted a 10-minute clip.
+- Guard tests fail if a new delete skips the previewed list, or if a sidecar is written without confirmation.
+- Not tested in a live Resolve.
+
 ## What's New in v6.0.1 — the inspect tool can only look
 
 Security fix for the granular tools (`src/server.py --full`).
