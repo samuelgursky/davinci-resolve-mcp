@@ -2,6 +2,30 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.64 — a dry run never writes
+
+Security fix. Update if an AI agent uses this server on projects you care about.
+
+### Fixes
+
+- **`dryRun: true` could run for real.** It switched the safety checks off, but many actions read only `dry_run` and went ahead. Both spellings now mean the same thing everywhere.
+- **An action that has no dry run refuses the flag** with `DRY_RUN_UNAVAILABLE` instead of running. This includes `start_batch_job`, which used to start the job, and the plugin and script lifecycle probes.
+- **`media_pool` `organize_clips`** no longer creates bins during a dry run. It lists them in `would_create_folders`.
+- **`render` `prepare_delivery_job`** dry runs work again. They were refused by mistake.
+- **`project_db` `rename_folder`, `set_folder_color` and `set_clip_marks`** ignored `dryRun` and wrote. They now have a real preview.
+
+### Changes to know about
+
+- If `dry_run` and `dryRun` disagree, or the value is not clearly true or false, the call is refused with `DRY_RUN_INVALID`.
+- `dry_run: true` on an action that only reads is refused too. Leave the flag out.
+- `project_db`, `fairlight` and `offline_ref` writes refuse keys they do not know.
+
+### Validation
+
+- New `tests/test_dry_run_spelling.py` calls every action that supports a dry run with both spellings against stand-in handlers. New `resolve-advanced/test/dry-run-spelling.test.mjs`: 23 of 25 tests failed before the fix.
+- Guard tests compare the list of supported actions with the tool descriptions, and check that every project database write refuses unknown keys.
+- Not tested in a live Resolve.
+
 ## What's New in v5.14.63 — caller values cannot load code or add ffmpeg filters
 
 Security fix in the `resolve-advanced` tools. Update if an AI agent uses them.
