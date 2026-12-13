@@ -51,6 +51,13 @@ def _job(job_id="job-1", target_dir=None, filename="out.mov", **extra):
     return payload
 
 
+def _start(proj, job_id="job-1"):
+    """Start the job here, before its file is written: verify_output ties the two."""
+    proj.StartRendering.return_value = True
+    with mock.patch.object(server, "_check", return_value=(mock.Mock(), proj, None)):
+        assert server.render("start", {"job_ids": [job_id]})["success"]
+
+
 class VerifyOutputTest(unittest.TestCase):
     def _call(self, proj, params):
         with mock.patch.object(server, "_check", return_value=(mock.Mock(), proj, None)):
@@ -79,11 +86,12 @@ class VerifyOutputTest(unittest.TestCase):
             self.skipTest("ffmpeg/ffprobe not installed")
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out.mov")
+            proj = _proj([_job(target_dir=tmp)], {"JobStatus": "Complete", "CompletionPercentage": 100})
+            _start(proj)
             # 96 frames at 24fps = 4s, matching MarkIn..MarkOut (86400..86495).
             subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi",
                             "-i", "testsrc=duration=4:size=128x72:rate=24",
                             "-y", out], check=True)
-            proj = _proj([_job(target_dir=tmp)], {"JobStatus": "Complete", "CompletionPercentage": 100})
             result = self._call(proj, {"job_id": "job-1"})
         self.assertTrue(result["verified"], result)
         self.assertTrue(result["output_exists"])
@@ -151,12 +159,13 @@ class VerifyOutputStubDetectionTest(unittest.TestCase):
             self.skipTest("ffmpeg/ffprobe not installed")
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out.mov")
-            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi",
-                            "-i", "testsrc=duration=0.042:size=128x72:rate=24",
-                            "-y", out], check=True)
             tl = _timeline(start=86400, items=[(86400, 86520)])
             proj = _proj([_job(target_dir=tmp, MarkIn=86400, MarkOut=86400)],
                          {"JobStatus": "Complete"}, timeline=tl)
+            _start(proj)
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "testsrc=size=128x72:rate=24", "-frames:v", "1",
+                            "-y", out], check=True)
             result = self._call(proj, {"job_id": "job-1", "expected_frames": 1})
         self.assertTrue(result["verified"], result)
         self.assertEqual(result["warnings"], [])
@@ -283,8 +292,9 @@ class SafeQuickExportOutputCheckTest(unittest.TestCase):
 
         def _render(preset, params):
             if write_file:
-                with open(os.path.join(tmp, "out.mp4"), "wb") as fh:
-                    fh.write(b"x" * 2048)
+                subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi",
+                                "-i", "testsrc=duration=1:size=128x72:rate=24",
+                                os.path.join(tmp, "out.mp4")], check=True)
             return status
 
         proj.RenderWithQuickExport.side_effect = _render
@@ -300,11 +310,14 @@ class SafeQuickExportOutputCheckTest(unittest.TestCase):
         self.assertIn("wrote no file", result["error"])
 
     def test_success_with_file_lists_outputs(self):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(tmp, {"JobStatus": "Complete"}, write_file=True)
         self.assertTrue(result["success"], result)
         self.assertEqual(len(result["outputs"]), 1)
-        self.assertEqual(result["outputs"][0]["size_bytes"], 2048)
+        self.assertGreater(result["outputs"][0]["size_bytes"], 0)
+        self.assertAlmostEqual(result["outputs"][0]["duration_seconds"], 1.0, places=1)
 
 
 class VerifyOutputJobStatusTest(unittest.TestCase):
@@ -330,10 +343,14 @@ class VerifyOutputLocalizedStatusTest(unittest.TestCase):
     failure. CompletionPercentage and Error are locale-independent."""
 
     def _run(self, status):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
         with tempfile.TemporaryDirectory() as tmp:
-            with open(os.path.join(tmp, "out.mov"), "wb") as fh:
-                fh.write(b"x" * 1024)
             proj = _proj([_job(target_dir=tmp, MarkIn=86400, MarkOut=86400)], status)
+            _start(proj)
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "testsrc=size=128x72:rate=24", "-frames:v", "1",
+                            os.path.join(tmp, "out.mov")], check=True)
             with mock.patch.object(server, "_check", return_value=(mock.Mock(), proj, None)):
                 return server.render("verify_output", {"job_id": "job-1", "expected_frames": 1})
 

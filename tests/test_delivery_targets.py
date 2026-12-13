@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import re
 import tempfile
 import unittest
 
@@ -74,6 +75,33 @@ class TableIntegrityTest(unittest.TestCase):
                 self.assertFalse(target.has_qc_projection, f"{target.id} should have no QC projection")
                 self.assertIsNone(to_qc_spec(target))
                 self.assertIn("sequence", target.qc_skip_reason)
+
+    def test_no_target_falls_to_a_lower_bit_depth(self):
+        """The first spelling sets the depth. A lower one would render, and pass its own QC spec."""
+        def depth(text):
+            found = re.search(r"(\d+)[ -]?bits?\b|(?:_|RGB)(\d+)$", text)
+            return int(found.group(1) or found.group(2)) if found else None
+
+        self.assertEqual([depth(t) for t in ("DNxHR444_12", "DNxHR 444 12-bit", "RGB 8 bits", "RGB16", "H264")],
+                         [12, 12, 8, 16, None])
+        offenders = []
+        for target in DELIVERY_TARGETS.values():
+            promised = depth(target.codec_candidates[0])
+            for candidate in target.codec_candidates[1:]:
+                if promised and (depth(candidate) or promised) < promised:
+                    offenders.append(f"{target.id}: {candidate}")
+        self.assertEqual(offenders, [])
+
+    def test_a_12_bit_target_is_unavailable_where_only_10_bit_exists(self):
+        candidates = DELIVERY_TARGETS["dnxhr_444_master"].codec_candidates
+        ten = {"Avid DNxHR 444 10-bit": "DNxHR444_10", "DNxHR 444": "DNxHR444_10"}
+        self.assertIsNone(select_available(candidates, ten))
+        self.assertEqual(select_available(candidates, {**ten, "Avid DNxHR 444 12-bit": "DNxHR444_12"}), "DNxHR444_12")
+
+    def test_op_atom_has_no_single_file_qc(self):
+        target = DELIVERY_TARGETS["dnxhr_hq_mxf_opatom"]
+        self.assertIsNone(to_qc_spec(target))
+        self.assertIn("files of their own", target.qc_skip_reason)
 
     def test_every_target_has_a_qc_projection_or_an_explicit_reason(self):
         """A missing QC check must always be explained, never silent."""
@@ -221,6 +249,13 @@ class ResolveTargetTest(unittest.TestCase):
 
     def test_none_override_unpins_a_field(self):
         self.assertIsNone(resolve_target("youtube", {"width": None}).width)
+
+    def test_none_does_not_unpin_what_every_target_needs(self):
+        target = resolve_target("youtube", {"codec_candidates": None, "format_candidates": None, "export_video": None})
+        self.assertEqual(target, DELIVERY_TARGETS["h264_1080p_web"])
+
+    def test_a_string_false_is_false(self):
+        self.assertIs(resolve_target("youtube", {"export_audio": "false"}).export_audio, False)
 
     def test_shipped_targets_are_not_mutated_by_overrides(self):
         resolve_target("youtube", {"width": 640})
@@ -381,6 +416,16 @@ class UserTargetsTest(unittest.TestCase):
             }
         })
         self.assertEqual(set(load_user_targets(path)), {"good"})
+
+    def test_a_file_saved_with_a_bom_loads_and_a_utf16_one_does_not_raise(self):
+        text = '{"targets": {"mine": {"format": "mov", "codec": "ProRes422HQ", "codec_candidates": null}}}'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "targets.json"
+            path.write_text(text, encoding="utf-8-sig")
+            loaded = load_user_targets(path)
+            self.assertEqual(loaded["mine"].codec_candidates, ("ProRes422HQ",))
+            path.write_text(text, encoding="utf-16")
+            self.assertEqual(load_user_targets(path), {})
 
     def test_unknown_tier_falls_back_to_master(self):
         path = self._write({"targets": {"t": {"format": "MP4", "codec": "H.264", "tier": "bogus"}}})

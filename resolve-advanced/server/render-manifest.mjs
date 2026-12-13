@@ -15,12 +15,21 @@ import crypto from 'node:crypto';
 import { probeMedia } from './ffprobe-media.mjs';
 import { hasFfprobe } from './capabilities.mjs';
 
-/** sha256 of a file (streamed). Asserts bytes>0. */
+const CHUNK = 4 * 1024 * 1024;
+
+/** sha256 of a file, read in chunks: a master does not fit in one Buffer. Asserts bytes>0. */
 export function checksumFile(file) {
   const st = fs.statSync(file);
   if (!st.size) throw new Error(`checksum: '${file}' is 0 bytes (empty-green silent-lie guard)`);
   const h = crypto.createHash('sha256');
-  h.update(fs.readFileSync(file));
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(Math.min(CHUNK, st.size));
+    let n;
+    while ((n = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) h.update(chunk.subarray(0, n));
+  } finally {
+    fs.closeSync(fd);
+  }
   return { sha256: h.digest('hex'), size: st.size };
 }
 
@@ -54,7 +63,8 @@ export function buildManifest(outputs, opts = {}) {
 }
 
 /**
- * Reconcile a prior manifest against the actual files on disk NOW.
+ * Reconcile a prior manifest against the actual files on disk NOW. An output that was not there
+ * at build has no baseline: it must exist and hold bytes now, and is listed in withoutBaseline.
  * @param {object} manifest a buildManifest() result
  * @param {{probeFrames?:boolean, expectExtraIn?:string}} [opts]
  */
@@ -65,6 +75,10 @@ export function reconcileManifest(manifest, opts = {}) {
     const r = { name: e.name, path: e.path };
     if (!fs.existsSync(e.path)) {
       results.push({ ...r, status: 'missing', pass: false });
+      continue;
+    }
+    if (!fs.statSync(e.path).size) {
+      results.push({ ...r, status: 'empty', pass: false });
       continue;
     }
     const { sha256, size } = checksumFile(e.path);
@@ -81,13 +95,22 @@ export function reconcileManifest(manifest, opts = {}) {
     const pass = checksumMatch && sizeMatch && frameMatch !== false;
     results.push({ ...r, status: pass ? 'ok' : 'changed', pass, checksumMatch, sizeMatch, ...(frameMatch !== null ? { frameMatch } : {}) });
   }
+  const withoutBaseline = [];
+  for (const m of manifest.missing || []) {
+    const size = fs.existsSync(m.path) ? fs.statSync(m.path).size : null;
+    const status = size == null ? 'missing' : size ? 'present' : 'empty';
+    if (status === 'present') withoutBaseline.push(m.name);
+    results.push({ name: m.name, path: m.path, status, pass: status === 'present' });
+  }
   const failed = results.filter((r) => !r.pass);
   return {
-    pass: failed.length === 0,
+    // A manifest that expects nothing proves nothing.
+    pass: results.length > 0 && failed.length === 0,
     reconciled: results.length,
     failedCount: failed.length,
+    withoutBaseline,
     results,
     gate: 'review',
-    note: 'checksum + size + frame-count reconcile. Black-frame/duplicate-run detection is a SAMPLED live follow-up, not covered here.',
+    note: 'checksum + size + frame-count reconcile. Outputs in withoutBaseline were not there at build, so only their presence was checked. Black-frame/duplicate-run detection is a SAMPLED live follow-up, not covered here.',
   };
 }

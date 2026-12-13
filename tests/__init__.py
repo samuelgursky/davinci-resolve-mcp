@@ -51,6 +51,12 @@ if "RESOLVE_MCP_GATE_LOCK" not in os.environ:
         tempfile.mkdtemp(prefix="resolve-mcp-test-gate-"), "gate.lock"
     )
 
+# What a render start remembers about the output file: not in the user's home.
+if "RESOLVE_MCP_RENDER_STARTS" not in os.environ:
+    os.environ["RESOLVE_MCP_RENDER_STARTS"] = os.path.join(
+        tempfile.mkdtemp(prefix="resolve-mcp-test-renders-"), "render-starts.json"
+    )
+
 from . import offline_guard  # noqa: E402 - after the log redirect above
 
 offline_guard.install()

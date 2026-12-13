@@ -57,7 +57,7 @@ ALIASES: Dict[str, Tuple[str, str, str]] = {
     "status": ("resolve_control", "runtime_mode", "Show Resolve runtime and connection status."),
     "reframe": ("timeline_item_color", "smart_reframe", "Apply Smart Reframe to a timeline item."),
     "timeline-new": ("media_pool", "create_timeline", "Create a new empty timeline."),
-    "render-start": ("render", "start", "Start rendering queued jobs."),
+    "render-start": ("render", "start", "Start render jobs: name job_ids, or all=true for the whole queue."),
     "analyze": ("media_analysis", "analyze_file", "Run source-safe media analysis on a file."),
 }
 

@@ -141,7 +141,7 @@ davinci-resolve-cli ai-status --job reframe --watch --interval 1 --timeout 120 -
 | `status` | `resolve_control runtime_mode` | Check Resolve runtime & connection state |
 | `reframe` | `timeline_item_color smart_reframe` | Apply Smart Reframe to a timeline item |
 | `timeline-new` | `media_pool create_timeline` | Create a new timeline |
-| `render-start` | `render start` | Start queued render jobs |
+| `render-start` | `render start` | Start the jobs in `job_ids`, or the whole queue with `all=true` |
 | `analyze` | `media_analysis analyze_file` | Run source-safe media analysis |
 
 ---

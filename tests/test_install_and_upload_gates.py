@@ -206,6 +206,10 @@ class _FakeProject:
 
     def RenderWithQuickExport(self, preset, params=None):
         self.calls.append((preset, params))
+        folder = (params or {}).get("TargetDir")
+        if folder:
+            with open(os.path.join(folder, "export.dat"), "wb") as handle:
+                handle.write(b"exported")
         return {"status": "ok"}
 
     def GetQuickExportRenderPresets(self):

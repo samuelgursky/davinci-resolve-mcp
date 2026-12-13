@@ -18,15 +18,27 @@ All actions are under `render(action=...)`.
 | `probe_render_matrix` | Supported | Builds a format/codec/resolution compatibility matrix. |
 | `probe_render_settings` | Supported with readback boundary | Captures current format/codec, mode, jobs, render state, and settings when Resolve exposes settings readback. |
 | `validate_render_settings` | Supported | Validates supported setting keys, value types, frame ranges, and optional temp-target requirements. |
-| `safe_set_render_settings` | Supported | Validates settings before `SetRenderSettings`, reports post-set readback/coercion when available, and supports dry-run. |
-| `prepare_render_job` | Supported | Validates target directory/settings, optionally sets format/codec, applies settings, and adds a render job without starting it. |
+| `safe_set_render_settings` | Supported | Validates settings before `SetRenderSettings`, reports post-set readback/coercion when available, and supports dry-run. `restore=true` puts back only the keys it read, and is refused before any change where settings cannot be read. |
+| `prepare_render_job` | Supported | Validates target directory/settings, optionally sets format/codec, applies settings, and adds a render job without starting it. `format` and `codec` go together; `left_changed` says what stays on the Deliver page when no job was queued. |
 | `render_job_lifecycle_probe` | Supported | Adds a job, reads status, and deletes the job to validate queue lifecycle safely. |
 | `quick_export_capabilities` | Supported | Lists Quick Export presets and enforced safety guards. |
-| `safe_quick_export` | Supported dry-run | Validates temp target, forces `EnableUpload=False`, and requires `allow_render=True` before actual Quick Export execution. |
+| `safe_quick_export` | Supported dry-run | Validates temp target, forces `EnableUpload=False`, and requires `allow_render=True` before actual Quick Export execution. A failure status, no new file, or an unplayable one is `success: false`. |
 | `export_render_boundary_report` | Supported | Combines capabilities, settings snapshot, format matrix, and Quick Export capabilities. |
 | `list_delivery_targets` | Supported | Lists named render intents, optionally filtered by tier and checked against the live format/codec matrix. |
 | `resolve_delivery_target` | Supported | Resolves a named target to live format/codec ids plus its render settings and QC spec. |
 | `prepare_delivery_job` | Supported | Resolves a named target and queues a render job for it, returning the QC spec that verifies the output. |
+
+## Starting And Verifying
+
+- `start` renders the jobs in `job_ids`. The whole queue needs `all: true`;
+  Resolve itself takes a missing id list for "everything".
+- `verify_output` compares the file with what sat at that path when `start` ran
+  (kept in `render-starts.json` in the server's private state folder, so a later
+  process can read it), counts its frames or frame files, and decodes it at the
+  start, middle and end within 30 seconds. `verdict` is `verified`,
+  `contradicted` or `unverified`; a check that could not run is never a pass.
+- Bit depth is part of a delivery target: the 12-bit DNxHR 444 target is
+  unavailable where only 10-bit is offered, rather than rendering that.
 
 ## Delivery Targets
 

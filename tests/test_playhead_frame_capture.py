@@ -303,12 +303,12 @@ class _RenderCapture:
                  resolve=None, range_restore_ok=True, user_target=USER_TARGET,
                  user_name="userA", target_restore_ok=True, job_delete_ok=True,
                  existing=None, render_formats=None, codecs_for=None,
-                 subtitle_tracks=0, current_fc=_DEFAULT_FC):
+                 subtitle_tracks=0, current_fc=_DEFAULT_FC, end=86544, job_range=None):
         """Returns (result, project mock, list of SetRenderSettings payloads)."""
         resolve = resolve or _FakeResolve(page="color")
         tl = _fake_timeline(resolve)
         tl.GetStartFrame.return_value = 86400
-        tl.GetEndFrame.return_value = 86544
+        tl.GetEndFrame.return_value = end
         tl.GetMarkInOut.return_value = marks if marks is not None else {}
         proj = mock.Mock()
         state = {"TargetDir": user_target, "CustomName": user_name, "range": None,
@@ -368,6 +368,7 @@ class _RenderCapture:
                 "JobId": job_id,
                 "TargetDir": state["TargetDir"],
                 "OutputFilename": f"{state['CustomName'] or 'TL'}.mov",
+                **(job_range or {}),
             }
             return job_id
 
@@ -534,6 +535,37 @@ class CaptureRenderTest(_RenderCapture, unittest.TestCase):
         self.assertFalse(_restored_range(calls)["SelectAllFrames"])
         self.assertEqual(_restored_range(calls)["MarkIn"], 86410)
         self.assertEqual(_restored_range(calls)["MarkOut"], 86500)
+
+    def test_relative_marks_past_the_start_frame_number_are_still_relative(self):
+        # A timeline longer than 86400 frames, marked in its second hour.
+        end = 86400 + 200000
+        for marks, expected in (((10, 90000), (86410, 176400)), ((90000, 95000), (176400, 181400))):
+            with self.subTest(marks=marks):
+                out, _, calls = self._capture(
+                    {"frame": 86424}, marks={"video": {"in": marks[0], "out": marks[1]}}, end=end,
+                    job_range={"MarkIn": expected[0], "MarkOut": expected[1]})
+                self.assertIsInstance(out, Image)
+                restored = _restored_range(calls)
+                self.assertEqual((restored["MarkIn"], restored["MarkOut"]), expected)
+
+    def test_marks_nothing_can_place_are_reported(self):
+        out, _, calls = self._capture(
+            {"frame": 86424}, marks={"video": {"in": 90000, "out": 95000}}, end=86400 + 200000)
+        self.assertIn("Check the range", str(out))
+
+    def test_a_frame_outside_the_timeline_is_refused_not_clamped(self):
+        for frame in (20, 86399, 86544):
+            with self.subTest(frame=frame):
+                out, proj, calls = self._capture({"frame": frame})
+                self.assertEqual(out["error"]["code"], "INVALID_FRAME")
+                self.assertEqual(calls, [])
+                proj.AddRenderJob.assert_not_called()
+        self.assertIsInstance(self._capture({"frame": 86543})[0], Image)
+
+    def test_a_bad_max_width_is_refused_before_the_render(self):
+        out, proj, calls = self._capture({"frame": 86424, "max_width": "wide"})
+        self.assertEqual(out["error"]["code"], "INVALID_PARAM")
+        self.assertEqual(calls, [])
 
     def test_a_half_set_mark_range_is_not_treated_as_a_range(self):
         # Only an in point: restoring it as a range would invent an out point.

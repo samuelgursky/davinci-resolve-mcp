@@ -61,6 +61,11 @@ Use the lower-level path below when you need something no target covers.
 - Format AND codec accept display names or ids; both normalize against the live
   maps. A rejected pair is a hard error with the available codecs — it never
   queues a job in the previously set codec.
+- `start` needs `job_ids`, or `all: true` for the whole queue; with neither it
+  starts nothing and lists the queued jobs.
+- After a render, `verify_output(job_id)` before deleting the job. Only
+  `verdict: verified` is a pass. `contradicted` is a wrong, old or broken file;
+  `unverified` means it could not be checked, so say that.
 - Render lifecycle helpers require **temp output dirs by default**; real delivery
   paths need explicit lower-level actions.
 - `GetRenderSettings` readback is version/page dependent — the kernel validates

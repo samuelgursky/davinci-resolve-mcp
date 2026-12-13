@@ -25,7 +25,7 @@ Relevant existing render actions are:
 - `render(action="get_resolutions", params={"format": "...", "codec": "..."})`
   wraps `Project.GetRenderResolutions(format, codec)`.
 - `render(action="set_settings")`, `render(action="add_job")`, and
-  `render(action="start")` run the normal render pipeline once Resolve exposes
+  `render(action="start", params={"job_ids": [...]})` run the normal render pipeline once Resolve exposes
   the desired format/codec.
 
 After an IO encode plugin is installed and Resolve is restarted, plugin-provided

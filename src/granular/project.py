@@ -1,10 +1,12 @@
 """Project, render, cache, cloud, and project-property tools."""
 
 from src.granular.common import *  # noqa: F401,F403
-from src.utils.bool_params import recognised_bool
 from src.utils.page_lock import restoring_page
 from src.utils.project_cleanup import stop_render_before_close
 from src.utils.bool_params import coerce_bool
+from src.utils.quick_export import run_quick_export
+from src.utils.render_settings import coerce_bools
+from src.utils.render_start import StartRefused, start_render
 from src.utils.render_target import (
     missing_target_dir,
     missing_target_dir_message,
@@ -1066,8 +1068,11 @@ def get_render_job_list() -> Dict[str, Any]:
 
 
 @mcp.tool()
-def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mode: bool = False) -> Dict[str, Any]:
-    """Start rendering jobs. If no job IDs specified, renders all queued jobs.
+def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mode: bool = False,
+                         all: bool = False) -> Dict[str, Any]:
+    """Start rendering the named jobs, or with all=True the whole queue.
+
+    Without either, nothing starts and the refusal lists the queued jobs.
 
     StartRendering is state-dependent on Resolve 21.1 (api_truth
     'Project.StartRendering'): a freshly configured job can return False and
@@ -1075,8 +1080,9 @@ def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mod
     output file afterwards; this tool does not retry.
 
     Args:
-        job_ids: Optional list of job IDs to render. If None, renders all.
+        job_ids: The job IDs to render.
         is_interactive_mode: If True, enables interactive rendering mode.
+        all: True to render every job in the queue. Not together with job_ids.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -1084,11 +1090,10 @@ def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mod
     project = resolve.GetProjectManager().GetCurrentProject()
     if not project:
         return {"error": "No project currently open"}
-    if job_ids:
-        result = project.StartRendering(job_ids, is_interactive_mode)
-    else:
-        result = project.StartRendering(is_interactive_mode)
-    return {"success": bool(result)}
+    try:
+        return {"success": start_render(project, job_ids, coerce_bool(all), coerce_bool(is_interactive_mode))}
+    except StartRefused as exc:
+        return {"success": False, "error": str(exc), "queued_jobs": exc.jobs}
 
 
 @mcp.tool()
@@ -1194,18 +1199,16 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
             AlphaMode (int), NetworkOptimization (bool), ClipStartFrame (int),
             TimelineStartTimecode (str), ReplaceExistingFilesInPlace (bool),
             ExportSubtitle (bool), SubtitleFormat ("BurnIn", "EmbeddedCaptions", "SeparateFile"),
-            and the Resolve 21.1 typed keys UseUniqueFilenames (bool; "true"/"false"
-            strings are coerced, anything else is refused before the call) and
+            and the Resolve 21.1 typed keys UseUniqueFilenames (bool) and
             AudioFormat (audio file extension, e.g. "wav"; documented for
-            ExportVideo false). A True return means the settings were taken, not
+            ExportVideo false). For every bool key "true"/"false" strings are
+            coerced and anything else is refused before the call. A True return means the settings were taken, not
             that a render will succeed: verify job status and the output file
             after starting (see api_truth 'Project.StartRendering').
     """
-    if isinstance(settings, dict) and "UseUniqueFilenames" in settings:
-        coerced = recognised_bool(settings["UseUniqueFilenames"])
-        if coerced is None:
-            return {"error": "UseUniqueFilenames must be a boolean (true/false)"}
-        settings = dict(settings, UseUniqueFilenames=coerced)
+    settings, bool_errors = coerce_bools(settings)
+    if bool_errors:
+        return {"error": "; ".join(bool_errors)}
     missing_target = missing_target_dir(settings)
     if missing_target is not None:
         return {"error": missing_target_dir_message(missing_target)}
@@ -1352,8 +1355,8 @@ def get_render_resolutions(format_name: str, codec_name: str) -> Dict[str, Any]:
     """Get available render resolutions for a format/codec combination.
 
     Args:
-        format_name: Render format (e.g. 'mp4').
-        codec_name: Codec name (e.g. 'H264').
+        format_name: Render format id or display name (e.g. 'mp4', 'QuickTime').
+        codec_name: Codec id or display name (e.g. 'H264', 'H.264').
     """
     resolve = get_resolve()
     if resolve is None:
@@ -1361,7 +1364,10 @@ def get_render_resolutions(format_name: str, codec_name: str) -> Dict[str, Any]:
     project = resolve.GetProjectManager().GetCurrentProject()
     if not project:
         return {"error": "No project currently open"}
-    resolutions = project.GetRenderResolutions(format_name, codec_name)
+    # Ids, not the names Resolve shows; see set_current_render_format_and_codec.
+    format_id = render_format_id_from_formats(project.GetRenderFormats() or {}, format_name)
+    codec_id = render_codec_id_from_codecs(project.GetRenderCodecs(format_id) or {}, codec_name)
+    resolutions = project.GetRenderResolutions(format_id, codec_id)
     return {"format": format_name, "codec": codec_name, "resolutions": resolutions if resolutions else []}
 
 
@@ -1579,6 +1585,9 @@ def render_with_quick_export(
     """Render the current timeline using a Quick Export preset.
 
     Mirrors Project.RenderWithQuickExport(preset_name, {param_dict}) per docs line 179.
+    success is False when Resolve reports a failure or no playable file landed in
+    target_dir. finished is None when Resolve did not say and there is no
+    target_dir to look in.
 
     Args:
         preset_name: Name of the Quick Export preset (from get_quick_export_render_presets).
@@ -1617,15 +1626,7 @@ def render_with_quick_export(
         param_dict["VideoQuality"] = video_quality
     if enable_upload is not None:
         param_dict["EnableUpload"] = bool(enable_upload)
-    if param_dict:
-        result = project.RenderWithQuickExport(preset_name, param_dict)
-    else:
-        result = project.RenderWithQuickExport(preset_name)
-    if not result:
-        return {"success": False, "preset_name": preset_name, "error": "RenderWithQuickExport returned no status"}
-    if isinstance(result, str):
-        return {"success": False, "preset_name": preset_name, "error": result}
-    return {"success": True, "preset_name": preset_name, "status": result}
+    return {**run_quick_export(project, preset_name, param_dict), "preset_name": preset_name}
 
 
 @mcp.tool()

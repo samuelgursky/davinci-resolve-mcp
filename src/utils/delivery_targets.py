@@ -29,7 +29,8 @@ the live map, so the table survives version drift instead of silently missing.
 Nothing here is authoritative about what a given machine supports — availability
 is machine, license, and plugin dependent. Resolution happens against the live
 matrix at call time, and an unmatched target fails loudly with the available list
-rather than guessing.
+rather than guessing. A lower bit depth is not another spelling: a candidate list
+never holds one, because the render and its QC spec would both look right.
 
 ## What is deliberately NOT encoded
 
@@ -149,6 +150,8 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+
+from src.utils.bool_params import recognised_bool
 
 logger = logging.getLogger("resolve-mcp.delivery-targets")
 
@@ -522,7 +525,7 @@ DELIVERY_TARGETS: Dict[str, DeliveryTarget] = {
     ),
     "dnxhr_444_master": _dnxhr(
         "dnxhr_444_master", "444 12-bit",
-        ("DNxHR444_12", "Avid DNxHR 444 12-bit", "DNxHR 444 12-bit", "DNxHR444_10", "DNxHR 444"),
+        ("DNxHR444_12", "Avid DNxHR 444 12-bit", "DNxHR 444 12-bit"),
         "4:4:4 12-bit DNxHR. Highest DNx tier for finishing.",
     ),
     "dnxhd_1080p220_10_master": _dnxhr(
@@ -581,12 +584,12 @@ DELIVERY_TARGETS: Dict[str, DeliveryTarget] = {
     ),
     "tiff_sequence": _sequence(
         "tiff_sequence", "TIFF image sequence", ("TIFF", "tif"),
-        ("RGB 16 bits", "RGB16", "RGB 8 bits"),
+        ("RGB 16 bits", "RGB16"),
         "TIFF frames for stills-oriented or archival handoff.",
     ),
     "png_sequence": _sequence(
         "png_sequence", "PNG image sequence", ("PNG", "png"),
-        ("RGB16", "RGB 16 bits", "RGB8", "RGB 8 bits"),
+        ("RGB16", "RGB 16 bits"),
         "PNG frames for web and motion-graphics handoff.",
         notes=(
             "RGB ONLY — Resolve exposes no alpha PNG codec (21.0.4.5 offers just "
@@ -649,8 +652,10 @@ DELIVERY_TARGETS: Dict[str, DeliveryTarget] = {
         tier="broadcast",
         format_candidates=("MXF OP-Atom", "MXF_OP_Atom", "mxf_op_atom"),
         codec_candidates=("DNxHRHQ", "Avid DNxHR HQ 12-bit", "DNxHR HQ"),
-        qc_container="mxf",
-        qc_codec="dnxhd",
+        qc_skip_reason=(
+            "MXF OP-Atom writes the picture and each audio track to files of their own; "
+            "deliverable_qc probes one file. Check the set as a whole."
+        ),
         audio_channels=2,
         audio_sample_rate=48000,
         audio_bit_depth=24,
@@ -781,6 +786,21 @@ _TUPLE_KEYS = frozenset({"format_candidates", "codec_candidates"})
 # ── Live-matrix resolution ──────────────────────────────────────────────────
 
 
+#: SetRenderSettings key -> the target field it overrides.
+_SETTING_FIELDS = {
+    "FormatWidth": "width", "FormatHeight": "height", "FrameRate": "fps", "AudioSampleRate": "audio_sample_rate",
+    "AudioBitDepth": "audio_bit_depth", "ExportVideo": "export_video", "ExportAudio": "export_audio",
+    "ExportAlpha": "export_alpha",
+}
+
+
+def overrides_from_settings(settings: Any) -> Dict[str, Any]:
+    """The target overrides that say the same as these render settings."""
+    if not isinstance(settings, dict):
+        return {}
+    return {field: settings[key] for key, field in _SETTING_FIELDS.items() if settings.get(key) is not None}
+
+
 def select_available(candidates: Sequence[str], mapping: Any) -> Optional[str]:
     """Pick the first candidate present in a live {description: id} map.
 
@@ -852,7 +872,10 @@ def resolve_target(
             logger.debug("ignoring unknown delivery-target override: %s", key)
             continue
         if raw is None:
-            patch[key] = None
+            if key in _TUPLE_KEYS or key in _BOOL_KEYS:
+                logger.warning("ignoring delivery-target override %s=null: it cannot be unset", key)
+            else:
+                patch[key] = None
             continue
         try:
             if key in _TUPLE_KEYS:
@@ -861,7 +884,10 @@ def resolve_target(
             elif key in _INT_KEYS:
                 patch[key] = int(raw)
             elif key in _BOOL_KEYS:
-                patch[key] = bool(raw)
+                value = recognised_bool(raw)
+                if value is None:
+                    raise ValueError(key)
+                patch[key] = value
             elif key == "fps":
                 patch[key] = float(raw)
             elif key == "loudness_standard":
@@ -1112,11 +1138,12 @@ def load_user_targets(path: os.PathLike[str] | str) -> Dict[str, DeliveryTarget]
                               "codec": "DNxHR HQ", "width": 1920, ...}}}
     """
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        # Notepad saves UTF-8 with a BOM, which json refuses.
+        with open(path, "r", encoding="utf-8-sig") as handle:
             payload = json.load(handle)
     except FileNotFoundError:
         return {}
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         logger.warning("could not read delivery targets from %s: %s", path, exc)
         return {}
 

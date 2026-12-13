@@ -75,6 +75,8 @@ from src.utils import magic_mask_scan as _magic_mask_scan
 from src.utils import render_progress as _render_progress
 from src.utils.render_target import missing_target_dir_error as _missing_target_dir_error
 from src.utils.render_target import quick_export_upload_preview as _quick_export_upload_preview
+from src.utils import quick_export as _quick_export, render_check as _render_check, render_settings as _render_settings
+from src.utils.render_start import StartRefused as _RenderStartRefused, start_render as _start_render
 from src.utils import clip_info_tracks as _clip_info_tracks
 from src.utils.input_limits import BoundedZipFile, LimitError, read_zip_xml, read_text as read_text_bounded
 from src.utils import archive_guard
@@ -114,7 +116,6 @@ from src.utils.property_values import coerce_property_value
 from src.utils.bool_params import (
     coerce_bool as _coerce_bool,
     explicit_bool_param as _explicit_bool_param,
-    recognised_bool as _recognised_bool,
 )
 from src.utils.confirm_tokens import (
     ConfirmTokenStore as _ConfirmTokenStore,
@@ -17892,7 +17893,7 @@ def _render_check_progress(proj, p: Dict[str, Any]) -> Dict[str, Any]:
     return _ser(result)
 
 
-def _render_target_dir(proj, teardown: List[str]) -> Optional[str]:
+def _render_target_dir(proj, teardown: List[str], inherited: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """The project's current render TargetDir, read off a throwaway render job.
 
     There is no GetRenderSettings, but a queued job carries the settings it
@@ -17905,6 +17906,8 @@ def _render_target_dir(proj, teardown: List[str]) -> Optional[str]:
     render target does (AddRenderJob returns ''), and then there is nothing to
     put back. A job that was queued and could not be removed again is reported
     through `teardown`: it is the one thing this read can leave behind.
+
+    `inherited` receives the rest of the job's entry, the render range among it.
     """
     try:
         job = proj.AddRenderJob()
@@ -17917,6 +17920,8 @@ def _render_target_dir(proj, teardown: List[str]) -> Optional[str]:
         for entry in proj.GetRenderJobList() or []:
             if isinstance(entry, dict) and entry.get("JobId") == job:
                 target = entry.get("TargetDir")
+                if inherited is not None:
+                    inherited.update(entry)
                 break
     except Exception:
         target = None
@@ -18028,6 +18033,22 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
         frame = int(frame)
     except (TypeError, ValueError):
         return _err("frame must be an integer", code="INVALID_FRAME", category="invalid_input")
+    # Resolve clamps a render range to the timeline without a word (api_truth
+    # 'SetRenderSettings MarkIn/MarkOut ...'), so a frame outside it would come
+    # back as another frame under the requested number. Only for a frame the
+    # caller named: the playhead may rest just past the last one.
+    if p.get("frame") is not None or timecode is not None:
+        try:
+            first, end = int(tl.GetStartFrame()), int(tl.GetEndFrame())
+        except (TypeError, ValueError):
+            first = end = None
+        if end is not None and first < end and not first <= frame < end:
+            return _err(
+                f"Frame {frame} is outside the timeline, which runs from {first} to {end - 1}",
+                code="INVALID_FRAME", category="invalid_input",
+                remediation="frame is an absolute record frame: add the timeline's start frame to a relative one.",
+                state={"frame": frame, "first_frame": first, "last_frame": end - 1},
+            )
 
     # A directory of this capture's own, inside the shared capture folder. The
     # render is NOT given a CustomName (see the docstring), so the file comes
@@ -18117,18 +18138,18 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
     # timeline MarkIn=MarkOut=86420 rendered frame 20, and MarkIn=MarkOut=20 was
     # silently clamped to the start and rendered frame 0, one frame, no error.
     # Handing a relative range straight back would "restore" a clamped range
-    # with no signal. A mark below the timeline start is therefore relative and
-    # is offset; one at or above it was written absolute (SetMarkInOut stores
-    # whatever it is given) and is kept as-is.
+    # with no signal. SetMarkInOut stores whatever it is given, so a script may
+    # also have left absolute ones. In a timeline longer than its own start
+    # frame the numbers alone do not say which they are; the throwaway job read
+    # below carries the range Resolve itself made of them, in absolute frames.
+    marks_unsure = False
     if original_marks:
         try:
             tl_start = int(round(float(tl.GetStartFrame())))
-            original_marks = {
-                key: (int(original_marks[key]) + tl_start
-                      if int(original_marks[key]) < tl_start
-                      else int(original_marks[key]))
-                for key in ("in", "out")
-            }
+            mark_in, mark_out = int(original_marks["in"]), int(original_marks["out"])
+            offset = tl_start if mark_in < tl_start else 0
+            marks_unsure = not offset and mark_out <= int(round(float(tl.GetEndFrame()))) - tl_start
+            original_marks = {"in": mark_in + offset, "out": mark_out + offset}
         except Exception:
             original_marks = None
 
@@ -18150,7 +18171,11 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
         # in single-clip mode: in individual-clips mode a job may not queue at
         # all (generator-only timeline, 19.1.3.7), and then there is no entry
         # to read it from.
-        original_target = _render_target_dir(proj, teardown)
+        inherited: Dict[str, Any] = {}
+        original_target = _render_target_dir(proj, teardown, inherited)
+        if original_marks and isinstance(inherited.get("MarkIn"), int) and isinstance(inherited.get("MarkOut"), int):
+            original_marks = {"in": inherited["MarkIn"], "out": inherited["MarkOut"]}
+            marks_unsure = False
         codecs = proj.GetRenderCodecs("JPEG" if fmt == "jpg" else fmt.upper()) or {}
         codec = list(codecs.values())[0] if isinstance(codecs, dict) and codecs else fmt
         # The output folder goes in BEFORE the format change. Switching format
@@ -18321,6 +18346,12 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
             marks_exc = None
         except Exception as exc:
             marks_restored, marks_exc = False, exc
+        if marks_restored and marks_unsure and range_pinned:
+            teardown.append(
+                f"The render range was put back as {restored_marks['MarkIn']} to {restored_marks['MarkOut']}, "
+                "but Resolve did not say whether the timeline's marks count from the timeline start. "
+                "Check the range before the next render."
+            )
         if not marks_restored:
             logger.warning(
                 "frame capture could not restore the render range: %s",
@@ -18793,6 +18824,14 @@ def _playhead_frame_capture(p: Dict[str, Any]):
             return _err("during_playback captures the frame on screen now; timecode, frame and timeline_name "
                         "do not apply", code="INVALID_PARAM", category="invalid_input")
         return _provider_frame_capture(p, during)
+    # Here, not after the capture: every route below converts it only then, and
+    # the frame would be lost with it.
+    max_width = p.get("max_width", p.get("maxWidth"))
+    try:
+        int(max_width or 0)
+    except (TypeError, ValueError):
+        return _err(f"max_width must be an integer; got {max_width!r}", code="INVALID_PARAM",
+                    category="invalid_input")
     proj, tl, err = _get_tl()
     if err:
         return err
@@ -24220,38 +24259,15 @@ def _render_settings_warnings(settings: Dict[str, Any], version_major: Optional[
     return warnings
 
 
-#: RenderSettings keys typed `bool` in the 21.1 stub that are COERCED rather than
-#: required to be a JSON boolean: an MCP client that sends "false" means false,
-#: and forwarding the string would hand Resolve a truthy value. Only keys added
-#: alongside this helper are listed; the older bool keys keep their strict check.
+#: The key `validate_render_settings` coerces; it wants real booleans for the older
+#: ones. `set_settings` validates nothing else, so it coerces them all.
 _RENDER_COERCED_BOOL_KEYS = ("UseUniqueFilenames",)
-
-
-def _coerce_render_bool_settings(settings: Any):
-    """Return ``(settings_copy, errors)`` with the coerced bool keys normalised.
-
-    A value that does not unambiguously name a boolean is an error, never a
-    default: ``UseUniqueFilenames: "maybe"`` must not quietly become False.
-    """
-    if not isinstance(settings, dict):
-        return settings, []
-    out = dict(settings)
-    errors = []
-    for key in _RENDER_COERCED_BOOL_KEYS:
-        if key not in out:
-            continue
-        coerced = _recognised_bool(out[key])
-        if coerced is None:
-            errors.append(f"{key} must be a boolean (true/false)")
-        else:
-            out[key] = coerced
-    return out, errors
 
 
 def _validate_render_settings_payload(settings: Dict[str, Any], *, require_temp_target: bool = False):
     if not isinstance(settings, dict) or not settings:
         return None, _err("settings must be a non-empty object")
-    settings, coerce_errors = _coerce_render_bool_settings(settings)
+    settings, coerce_errors = _render_settings.coerce_bools(settings, _RENDER_COERCED_BOOL_KEYS)
     unknown = sorted(key for key in settings if key not in _RENDER_SETTING_KEYS)
     errors = list(coerce_errors)
     target_dir = settings.get("TargetDir")
@@ -24265,7 +24281,7 @@ def _validate_render_settings_payload(settings: Dict[str, Any], *, require_temp_
     elif require_temp_target:
         errors.append("TargetDir is required for this safe operation")
     for key in ("FormatWidth", "FormatHeight", "MarkIn", "MarkOut", "AudioBitDepth", "AudioSampleRate", "AddFrameHandles"):
-        if key in settings and not isinstance(settings[key], int):
+        if key in settings and (not isinstance(settings[key], int) or isinstance(settings[key], bool)):
             errors.append(f"{key} must be an integer")
     for key in ("SelectAllFrames", "ExportVideo", "ExportAudio", "ExportAlpha", "MultiPassEncode", "NetworkOptimization", "ReplaceExistingFilesInPlace", "ExportSubtitle", "UseFullExtents"):
         if key in settings and not isinstance(settings[key], bool):
@@ -24276,7 +24292,8 @@ def _validate_render_settings_payload(settings: Dict[str, Any], *, require_temp_
         errors.append("AudioFormat must be a non-empty string (an audio file extension, e.g. 'wav')")
     if "DataBurnIn" in settings and not isinstance(settings["DataBurnIn"], str):
         errors.append("DataBurnIn must be a string (a burn-in preset name, 'Same as project', or 'None')")
-    if "MarkIn" in settings and "MarkOut" in settings and settings["MarkOut"] < settings["MarkIn"]:
+    marks = [settings.get("MarkIn"), settings.get("MarkOut")]
+    if all(isinstance(mark, int) for mark in marks) and marks[1] < marks[0]:
         errors.append("MarkOut must be greater than or equal to MarkIn")
     result = {"valid": not errors, "unknown_keys": unknown, "errors": errors,
               "warnings": _render_settings_warnings(settings), "settings": dict(settings)}
@@ -24318,8 +24335,18 @@ def _safe_set_render_settings(proj, p: Dict[str, Any]):
         return {"success": False, "validation": validation}
     if _coerce_bool(p.get("dry_run")):
         return _ok(validation=validation)
-    settings = validation["settings"]  # coerced bool keys, see _coerce_render_bool_settings
+    settings = validation["settings"]  # coerced bool keys
     before = _render_settings_snapshot(proj)
+    restore = _coerce_bool(p.get("restore"))
+    if restore and not _render_settings.settings_were_read(before.get("settings")):
+        return _err(
+            "restore=true needs the current render settings so they can be put back, and Resolve does not "
+            "report them. Nothing was changed.",
+            code="RENDER_SETTINGS_UNREADABLE", category="precondition",
+            remediation="Leave restore out to apply the settings and keep them, or load a render preset "
+                        "afterwards to return to a known state.",
+            state={"before": before},
+        )
     success = bool(proj.SetRenderSettings(settings))
     after_settings = _ser(proj.GetRenderSettings()) if _has_method(proj, "GetRenderSettings") else {}
     result = {
@@ -24329,9 +24356,19 @@ def _safe_set_render_settings(proj, p: Dict[str, Any]):
         "after": after_settings,
         "diff": _settings_diff(settings, after_settings),
     }
-    if _coerce_bool(p.get("restore")) and isinstance(before.get("settings"), dict):
-        result["restore_success"] = bool(proj.SetRenderSettings(before["settings"]))
+    if restore:
+        result.update(_render_settings.restore_settings(proj, settings, before["settings"]))
     return result
+
+
+def _render_left_changed(prepared: Dict[str, Any], preset_pin: Any = None) -> List[str]:
+    """What _prepare_render_job changed on the Deliver page; only part of it can be read back."""
+    changed = sorted(prepared["settings"]) if prepared.get("settings_success") else []
+    if prepared.get("format_success"):
+        changed.append("format and codec")
+    if preset_pin or prepared.get("preset_pinned"):
+        changed.append("render preset")
+    return changed
 
 
 def _prepare_render_job(proj, p: Dict[str, Any]):
@@ -24342,6 +24379,15 @@ def _prepare_render_job(proj, p: Dict[str, Any]):
         return _err(f"target_dir does not exist: {target_dir}")
     if _coerce_bool(p.get("require_temp_target"), True) and not _render_temp_path_ok(target_dir):
         return _err("target_dir must be under the system temp directory unless require_temp_target=False")
+    half = _render_settings.missing_half(p.get("format"), p.get("codec"))
+    if half:
+        return _err(
+            f"format and codec go together: {half} is missing. No render job was queued.",
+            code="RENDER_FORMAT_CODEC_INCOMPLETE", category="invalid_input",
+            reason="Resolve sets the two as a pair, so half of it would render in the format set before.",
+            remediation="Pass both, or neither to keep the current format and codec. "
+                        "render(action='get_codecs', params={'format': ...}) lists the codecs.",
+        )
     settings = dict(p.get("settings") or {})
     settings.setdefault("TargetDir", target_dir)
     if p.get("custom_name"):
@@ -24353,7 +24399,7 @@ def _prepare_render_job(proj, p: Dict[str, Any]):
         return {"success": False, "validation": validation}
     if _coerce_bool(p.get("dry_run")):
         return _ok(validation=validation, format=p.get("format"), codec=p.get("codec"))
-    settings = validation["settings"]  # coerced bool keys, see _coerce_render_bool_settings
+    settings = validation["settings"]  # coerced bool keys
     before = _render_settings_snapshot(proj)
     # Pin the base render state before layering explicit settings on top. Without
     # this the job inherits the Deliver page's loaded preset for every key the
@@ -24404,6 +24450,10 @@ def _prepare_render_job(proj, p: Dict[str, Any]):
         "before": before,
         "settings": settings,
     }
+    if not job_id:
+        result["error"] = ("Resolve refused the render settings" if not settings_success
+                           else "Resolve did not queue the job") + "; no render job was queued."
+        result["left_changed"] = _render_left_changed(result, preset_pin)
     if preset_pin:
         result["preset_pinned"] = preset_pin
     elif settings.get("ExportVideo") is True:
@@ -24627,6 +24677,11 @@ def _prepare_delivery_job(proj, p: Dict[str, Any]):
     Target settings are the base; anything in `settings` wins, so a caller can
     pin TargetDir/CustomName (or override a dimension) without restating the target.
     """
+    # The QC spec has to describe what is rendered, so settings that win over the
+    # target win over it there too.
+    final = _delivery_targets.overrides_from_settings(p.get("settings"))
+    if final:
+        p = {**p, "overrides": {**(p.get("overrides") or {}), **final}}
     resolved, err = _resolve_delivery_target_live(proj, p)
     if err:
         return err
@@ -24662,6 +24717,8 @@ def _render_job_lifecycle_probe(proj, p: Dict[str, Any]):
         "job_id": job_id,
         "status_before_delete": status_before,
         "delete_success": delete_success,
+        # The job is gone; the settings it was queued with stay on the Deliver page.
+        "left_changed": _render_left_changed(prepared),
         "prepared": prepared,
     }
 
@@ -24712,46 +24769,22 @@ def _safe_quick_export(proj, p: Dict[str, Any]):
         return {"success": False, "validation": validation}
     if _coerce_bool(p.get("dry_run")) or not _coerce_bool(p.get("allow_render")):
         return _ok(would_render=False, preset=preset, params=params, validation=validation)
-    before = set()
-    if target_dir and os.path.isdir(target_dir):
-        before = set(os.listdir(target_dir))
-    status = _ser(proj.RenderWithQuickExport(preset, params))
-    out: Dict[str, Any] = {
-        "success": not (isinstance(status, dict) and status.get("error")),
-        "status": status,
-        "params": params,
-    }
-    # RenderWithQuickExport's status dict is trusted nowhere else in this
-    # repo's render surface anymore (issue #164 taught that lesson) — check
-    # what actually landed on disk. Best-effort: TargetDir is known, so a
-    # successful export must have produced at least one new file there.
-    if out["success"] and target_dir and os.path.isdir(target_dir):
-        new_files = sorted(set(os.listdir(target_dir)) - before)
-        outputs = []
-        for name in new_files:
-            path = os.path.join(target_dir, name)
-            if not os.path.isfile(path):
-                continue
-            rec: Dict[str, Any] = {"path": path, "size_bytes": os.path.getsize(path)}
-            probe = _ffprobe_media_summary(path)
-            if probe:
-                rec["duration_seconds"] = probe.get("duration_seconds")
-            outputs.append(rec)
-        out["outputs"] = outputs
-        if not outputs:
-            out["success"] = False
-            out["error"] = (
-                "RenderWithQuickExport reported success but wrote no file to "
-                f"{target_dir} — treat the status dict as unreliable and check "
-                "the Deliver page's render queue."
-            )
-    return out
+    out = _quick_export.run_quick_export(proj, preset, params)
+    out["params"] = params
+    for rec in out.get("outputs") or []:
+        probe = _ffprobe_media_summary(rec["path"])
+        if probe:
+            rec["duration_seconds"] = probe.get("duration_seconds")
+    return _ser(out)
 
 
 def _export_render_boundary_report(proj, p: Dict[str, Any]):
+    # Reads the render mode, which switches to Deliver; see get_mode.
+    with _restoring_page(get_resolve(), what="a render boundary report"):
+        settings = _render_settings_snapshot(proj)
     report = {
         "capabilities": _render_capabilities(proj),
-        "settings": _render_settings_snapshot(proj),
+        "settings": settings,
     }
     if _coerce_bool(p.get("include_matrix"), True):
         report["matrix"] = _probe_render_matrix(proj, {"max_pairs": p.get("max_pairs")})
@@ -24774,7 +24807,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       delete_all_jobs() -> {success}
       list_jobs() -> {jobs}
       get_job_status(job_id) -> {status}
-      verify_output(job_id, expected_frames?, expected_duration_seconds?) -> {status, output_path, output_exists, output_size_bytes, output_probe, mark_range_frames, timeline_item_extent_frames, expected_duration_seconds, duration_ratio, warnings, verified}
+      verify_output(job_id, expected_frames?, expected_duration_seconds?) -> {verdict, checks, verified, status, output_path, output_exists, output_size_bytes, output_probe, mark_range_frames, timeline_item_extent_frames, expected_duration_seconds, duration_ratio, warnings}
         JobStatus reports Complete even when the render produced a near-empty
         stub (content before the timeline start, issue #164), and Resolve
         rewrites the job's own MarkIn/MarkOut down to the collapsed extent, so
@@ -24786,7 +24819,16 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         a DELIBERATE short render (single-frame capture, excerpt) reads as a
         collapse warning unless the stated expectation matches the mark range.
         Verify BEFORE deleting the job; deleted jobs carry no TargetDir.
-      start(job_ids?, interactive?) -> {success}
+        verdict is verified only when every check passed: the file was written
+        after start ran here, it has the expected frames, and ffmpeg decodes it
+        at the start, middle and end. contradicted means a check failed, e.g.
+        an older file of the same name. unverified means one could not be made
+        (no ffmpeg, a render started in Resolve's window): not a pass, and not
+        proof of a bad file. checks gives the reason for each.
+      start(job_ids?, all?, interactive?) -> {success}
+        job_ids lists the jobs to render. all=true renders the WHOLE queue, and
+        has to be said: without either, nothing starts and the refusal lists
+        the queued jobs.
         StartRendering is state-dependent on 21.1 (api_truth
         'Project.StartRendering'): a freshly configured job can return False
         and stay Ready while an identical later job completes. Read the job
@@ -24841,7 +24883,10 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       save_preset(name) -> {success}
       delete_preset(name) -> {success}
       quick_export_presets() -> {presets}
-      quick_export(preset, params?) -> {status}
+      quick_export(preset, params?) -> {success, finished, status, outputs?, error?, note?}
+        — finished=null means Resolve did not say; give TargetDir and the file
+          itself decides. A failed export, or one that left no playable file,
+          is success=false.
         — params.EnableUpload=true uploads to the preset's service: HIGH risk
           (safe mode blocks it) and the first call returns a preview naming the
           preset and destination plus a confirm_token to send back.
@@ -24850,17 +24895,20 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       probe_render_settings() -> {format_and_codec, mode, settings, jobs, is_rendering}
       validate_render_settings(settings, require_temp_target?) -> {valid, errors, unknown_keys}
       safe_set_render_settings(settings, dry_run?, restore?, require_temp_target?) -> {success, diff}
+        restore=true is refused, with nothing changed, when Resolve cannot
+        report the current settings (no GetRenderSettings on most builds).
       prepare_render_job(target_dir, settings?, format?, codec?, custom_name?, from_preset?, dry_run?) -> {success, job_id}
         from_preset pins the base render state (LoadRenderPreset) before the
         explicit settings go on top. Without it the job inherits the Deliver
         page's loaded preset for every key not passed, which the API gives no
         way to read back — see the SetRenderSettings api_truth entry.
+        format and codec go together. When no job was queued, left_changed
+        lists what stays changed on the Deliver page.
       render_job_lifecycle_probe(target_dir, settings?, format?, codec?, custom_name?) -> {success, job_id, status_before_delete}
       quick_export_capabilities() -> {presets, safe_params, guards}
       safe_quick_export(preset, target_dir?|params?, custom_name?, dry_run?, allow_render?) -> {success, status, outputs}
-        After a live export, the files that actually landed in TargetDir are
-        listed with size and ffprobe duration; a success status that wrote no
-        file flips success to false (the issue #164 trust lesson).
+        Judged as quick_export is. The new or replaced files in TargetDir are
+        listed with size and ffprobe duration.
       export_render_boundary_report(include_matrix?, max_pairs?, include_quick_export?) -> {capabilities, settings, matrix?}
       list_delivery_targets(tier?, check_availability?) -> {targets, tiers, schema_version}
       resolve_delivery_target(target, overrides?) -> {format_id, codec_id, settings, qc_spec}
@@ -24933,6 +24981,14 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         except (TypeError, ValueError):
             mark_frames = None
         result["mark_range_frames"] = mark_frames
+        expected_frames = expected_seconds = timeline_fps = None
+        try:
+            if p.get("expected_frames") is not None:
+                expected_frames = int(p["expected_frames"])
+            elif p.get("expected_duration_seconds") is not None:
+                expected_seconds = float(p["expected_duration_seconds"])
+        except (TypeError, ValueError):
+            warnings.append("expected_frames / expected_duration_seconds is not a number and was not used.")
         tl_for_job = None
         try:
             for i in range(1, int(proj.GetTimelineCount() or 0) + 1):
@@ -24995,6 +25051,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 result["timeline_item_extent_frames"] = (
                     None if extent_lo is None else extent_hi - extent_lo
                 )
+                timeline_fps = float(str(tl_for_job.GetSetting("timelineFrameRate")))
             except Exception:
                 pass
         else:
@@ -25002,7 +25059,13 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 f"Timeline {job.get('TimelineName')!r} was not found in the "
                 "project, so item-extent cross-checks were skipped."
             )
-        if output_path:
+        sequence = _render_check.image_sequence(output_path) if output_path else None
+        if sequence:
+            # One file per frame: OutputFilename is the first of them at most, and
+            # its size and duration say nothing about the render.
+            result["output_exists"] = True
+            result["output_frame_files"] = len(sequence)
+        elif output_path:
             exists = os.path.exists(output_path)
             result["output_exists"] = exists
             if exists:
@@ -25024,8 +25087,8 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                             expected = int(p["expected_frames"]) / fps
                         except (TypeError, ValueError):
                             expected = None
-                    elif mark_frames is not None and fps:
-                        expected = mark_frames / fps
+                    elif mark_frames is not None and (timeline_fps or fps):
+                        expected = mark_frames / (timeline_fps or fps)
                     result["expected_duration_seconds"] = expected
                     if duration is not None and expected and expected > 0:
                         result["duration_ratio"] = round(duration / expected, 4)
@@ -25054,17 +25117,23 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 f"{status.get('CompletionPercentage')}%, not complete"
                 + (f": {status.get('Error')}" if status.get("Error") else "")
             )
-        result["warnings"] = warnings
-        result["verified"] = bool(
-            output_path and result.get("output_exists") and not warnings
-        )
+        checked = _render_check.check_output(job, _render_job_completed(status), _render_check.Expected(
+            expected_frames, expected_seconds, mark_frames, fps, timeline_fps))
+        warnings.extend(f"{name}: {check['detail']}" for name, check in checked["checks"].items()
+                        if check["status"] != _render_check.PASSED)
+        if checked["verdict"] == "verified" and warnings:
+            checked["verdict"] = "unverified"
+        result.update(checked, warnings=warnings, verified=checked["verdict"] == "verified")
         return result
     elif action == "start":
-        job_ids = p.get("job_ids")
-        interactive = _coerce_bool(p.get("interactive"), False)
-        if job_ids:
-            return {"success": bool(proj.StartRendering(job_ids, interactive))}
-        return {"success": bool(proj.StartRendering(interactive))}
+        try:
+            return {"success": _start_render(proj, p.get("job_ids"), _coerce_bool(p.get("all"), False),
+                                             _coerce_bool(p.get("interactive"), False))}
+        except _RenderStartRefused as exc:
+            return _err(str(exc), code="RENDER_JOBS_NOT_NAMED", category="invalid_input",
+                        reason="Without job ids Resolve renders every job in the queue.",
+                        remediation="render(action='start', params={'job_ids': [...]}), or {'all': true}.",
+                        state={"queued_jobs": exc.jobs})
     elif action == "stop":
         from src.utils.project_cleanup import stop_render_before_close
         stopped = stop_render_before_close(proj)
@@ -25162,7 +25231,14 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         # Whitelist to documented keys; SetRenderSettings silently ignores unknown
         # keys, so a typo'd setting would be dropped with no signal (P1 #6).
         settings, ignored_settings = _filter_to_keys(p["settings"], _RENDER_SETTING_KEYS)
-        settings, bool_errors = _coerce_render_bool_settings(settings)
+        if ignored_settings and not settings:
+            return _err(
+                f"None of these is a render setting: {', '.join(ignored_settings)}",
+                code="INVALID_RENDER_SETTING", category="invalid_input",
+                reason="Nothing was sent to SetRenderSettings.",
+                remediation="render(action='render_capabilities') lists supported_settings.",
+            )
+        settings, bool_errors = _render_settings.coerce_bools(settings)
         if bool_errors:
             return _err(
                 "; ".join(bool_errors),
@@ -25210,10 +25286,12 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                                              target_dir=qe_params.get("TargetDir"))
             if gate:
                 return gate
-        out = _ser(proj.RenderWithQuickExport(p["preset"], qe_params))
-        if ignored_params and isinstance(out, dict):
+        out = _quick_export.run_quick_export(proj, p["preset"], qe_params)
+        if isinstance(out["status"], dict):
+            out = {**out["status"], **out}  # Resolve's own keys stay where they were
+        if ignored_params:
             out["ignored_params"] = ignored_params
-        return out
+        return _ser(out)
     elif action == "render_capabilities":
         return _render_capabilities(proj)
     elif action == "probe_render_matrix":

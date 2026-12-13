@@ -52,12 +52,16 @@ export function verifyFiles(manifest, opts = {}) {
     const ok = sha256 === e.sha256 && size === e.size;
     results.push({ name: e.name, status: ok ? 'ok' : 'changed', pass: ok, ...(ok ? {} : { expectedSha: e.sha256, actualSha: sha256 }) });
   }
+  const compared = results.length;
+  // Asked for at seal time and not there: no checksum exists to compare with.
+  const unsealed = manifest.missing || [];
+  for (const p of unsealed) results.push({ name: path.basename(p), status: 'not_sealed', pass: false });
   const failed = results.filter((r) => !r.pass);
   return {
     pass: failed.length === 0,
-    verified: results.length,
-    expected: (manifest.files || []).length,
-    complete: results.length === (manifest.files || []).length,
+    verified: compared,
+    expected: results.length,
+    complete: unsealed.length === 0,
     results,
     failed: failed.map((r) => r.name),
   };

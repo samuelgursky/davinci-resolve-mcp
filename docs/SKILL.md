@@ -2592,11 +2592,28 @@ mutation wrappers around the raw Fusion API:
 **`render`** — Render pipeline: jobs, presets, formats, codecs.
 
 Key actions: `add_job`, `list_jobs`, `delete_job(job_id)`, `delete_all_jobs`,
-`start(job_ids?, interactive?)`, `stop`, `is_rendering`, `get_formats`,
+`start(job_ids | all, interactive?)`, `verify_output(job_id)`, `stop`, `is_rendering`, `get_formats`,
 `get_codecs(format)`, `set_format_and_codec(format, codec)`,
 `get_resolutions(format, codec)`, `set_settings(settings)`,
 `list_presets`, `load_preset(name)`, `save_preset(name)`,
 `quick_export_presets`, `quick_export(preset, params?)`
+
+`start` needs `job_ids`, or `all: true` for the whole queue. Without either it
+starts nothing and the refusal (`RENDER_JOBS_NOT_NAMED`) lists the queued jobs.
+
+After a render, and before deleting its job, call `verify_output(job_id)`. Its
+`verdict` is `verified` only when the file was written after `start` ran here,
+holds the expected frames, and decodes at the start, middle and end. `contradicted`
+means one of those is false, for example an older file of the same name.
+`unverified` means one could not be checked (no ffmpeg, a render started in
+Resolve's own window): do not report it as a pass, nor as a broken render.
+
+`quick_export` answers `success: false` when Resolve reports a failure or no
+playable file landed in `TargetDir`. `finished: null` means Resolve did not say and
+there was no `TargetDir` to look in; `finished: false` means it is still running.
+
+`safe_set_render_settings(restore=true)` is refused, with nothing changed, where
+Resolve cannot report its current settings, which is most builds.
 
 `quick_export` with `params.EnableUpload: true` sends the render to the internet
 service the preset uploads to. That call is rated HIGH (blocked in safe mode
@@ -2877,10 +2894,9 @@ render(action="probe_render_matrix")
 render(action="set_format_and_codec", params={"format": "QuickTime", "codec": "H.265 Master"})
 render(action="validate_render_settings", params={"settings": {"TargetDir": "/tmp/renders", "CustomName": "review", "SelectAllFrames": true}, "require_temp_target": true})
 render(action="prepare_render_job", params={"target_dir": "/tmp/renders", "settings": {"CustomName": "review", "SelectAllFrames": true}})
-render(action="add_job")
-render(action="list_jobs")
-render(action="start")
-render(action="is_rendering")
+render(action="start", params={"job_ids": ["<job_id from prepare_render_job>"]})
+render(action="check_progress", params={"job_id": "<job_id>"})
+render(action="verify_output", params={"job_id": "<job_id>"})
 ```
 
 For the Render / Deliver boundary map, run:

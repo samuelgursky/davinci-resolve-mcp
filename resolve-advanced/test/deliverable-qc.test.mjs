@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import {
@@ -19,7 +20,8 @@ import {
   loudnessQc,
   renderFilename,
 } from '../server/deliverable-qc.mjs';
-import { buildManifest, reconcileManifest } from '../server/render-manifest.mjs';
+import { buildManifest, checksumFile, reconcileManifest } from '../server/render-manifest.mjs';
+import { sealFiles, verifyFiles } from '../server/media-ops.mjs';
 import { expandDeliverable } from '../server/deliverable-entities.mjs';
 import { deliverableTool } from '../server/tools/deliverable.mjs';
 import { hasFfmpeg, hasFfprobe } from '../server/capabilities.mjs';
@@ -158,6 +160,57 @@ test('render_manifest build → reconcile detects a changed file', () => {
   const dirty = reconcileManifest(manifest, { probeFrames: false });
   assert.equal(dirty.pass, false);
   assert.ok(dirty.results.find((x) => x.name === 'b.bin' && x.status === 'changed'));
+});
+
+test('render_manifest reconcile fails for an expected render that never appeared', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-'));
+  const a = path.join(dir, 'a.bin');
+  const b = path.join(dir, 'b.bin');
+  fs.writeFileSync(a, 'alpha-content');
+  const manifest = buildManifest([{ path: a }, { path: b, name: 'reel 2' }], { probeFrames: false });
+  const absent = reconcileManifest(manifest, { probeFrames: false });
+  assert.equal(absent.pass, false);
+  assert.equal(absent.results.find((x) => x.name === 'reel 2').status, 'missing');
+  fs.writeFileSync(b, '');
+  assert.equal(reconcileManifest(manifest, { probeFrames: false }).results.find((x) => x.name === 'reel 2').status, 'empty');
+  // It has no baseline, so it is there, and nothing more is claimed.
+  fs.writeFileSync(b, 'bravo-content');
+  const present = reconcileManifest(manifest, { probeFrames: false });
+  assert.equal(present.pass, true);
+  assert.deepEqual(present.withoutBaseline, ['reel 2']);
+  assert.equal(reconcileManifest(buildManifest([]), { probeFrames: false }).pass, false);
+});
+
+test('a seal with a missing file does not verify as complete', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-'));
+  const a = path.join(dir, 'a.bin');
+  fs.writeFileSync(a, 'alpha-content');
+  const b = path.join(dir, 'b.bin');
+  assert.equal(verifyFiles(sealFiles([a])).pass, true);
+  for (const write of [() => {}, () => fs.writeFileSync(b, 'late')]) {
+    const seal = sealFiles([a, b]);
+    write();
+    const r = verifyFiles(seal);
+    assert.equal(r.pass, false);
+    assert.equal(r.complete, false);
+    assert.deepEqual(r.failed, ['b.bin']);
+  }
+});
+
+test('checksumFile does not read the whole file into memory', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-'));
+  const f = path.join(dir, 'big.bin');
+  const bytes = Buffer.alloc(5 * 1024 * 1024 + 3, 7);
+  fs.writeFileSync(f, bytes);
+  const real = fs.readFileSync;
+  fs.readFileSync = () => {
+    throw new Error('read whole');
+  };
+  try {
+    assert.deepEqual(checksumFile(f), { sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length });
+  } finally {
+    fs.readFileSync = real;
+  }
 });
 
 test('render_manifest guards against an empty (0-byte) output', () => {
