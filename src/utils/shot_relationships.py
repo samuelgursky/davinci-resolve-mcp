@@ -29,6 +29,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils import analysis_memory, embeddings, timeline_brain_db
+from src.utils.saved_paths import CONTENT_NOTICE, SavedFrames
 
 RELATIONSHIP_VISION_SOURCE = "vision_relationship_v1"
 RELATIONSHIP_SCHEMA_REFERENCE = "davinci_resolve_mcp.relationship_confirmation.v1"
@@ -98,9 +99,10 @@ def _write_state(project_root: str, token: str, candidates: List[Dict[str, Any]]
 def _read_state(project_root: str) -> Optional[Dict[str, Any]]:
     try:
         with open(_state_path(project_root), "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            state = json.load(handle)
     except (OSError, json.JSONDecodeError):
         return None
+    return state if isinstance(state, dict) and isinstance(state.get("candidates"), list) else None
 
 
 def _shot_rows(conn) -> Dict[str, Dict[str, Any]]:
@@ -114,20 +116,28 @@ def _shot_rows(conn) -> Dict[str, Dict[str, Any]]:
     return {str(r["shot_uuid"]): dict(r) for r in rows}
 
 
-def _rep_frame_path(conn, shot_uuid: str) -> Optional[str]:
+def _rep_frame_path(conn, shot_uuid: str, saved_frames: SavedFrames) -> Optional[str]:
     """The shot's MIDDLE sampled frame — first/last frames often catch fades
     or transition black, which makes pair review impossible."""
     rows = conn.execute(
         """
-        SELECT frame_path FROM frames
-        WHERE shot_uuid = ? AND frame_path IS NOT NULL
-        ORDER BY frame_index
+        SELECT f.frame_path, c.clip_dir FROM frames f
+        LEFT JOIN clips c ON c.clip_uuid = f.clip_uuid
+        WHERE f.shot_uuid = ? AND f.frame_path IS NOT NULL
+        ORDER BY f.frame_index
         """,
         (str(shot_uuid),),
     ).fetchall()
     if not rows:
         return None
-    return str(rows[len(rows) // 2]["frame_path"])
+    middle = rows[len(rows) // 2]
+    return saved_frames.path(middle["clip_dir"], middle["frame_path"])
+
+
+def _vision_token_for(rows: List[Dict[str, Any]]) -> str:
+    return _ma().short_hash(
+        "relationships:" + ",".join(f"{r['source_shot_uuid']}>{r['target_shot_uuid']}" for r in rows), 16,
+    )
 
 
 def _transcript_spans_boundary(conn, clip_uuid: str, boundary_seconds: float) -> bool:
@@ -258,11 +268,12 @@ def detect_shot_relationships(
 
     payload: List[Dict[str, Any]] = []
     state_rows: List[Dict[str, Any]] = []
+    saved_frames = SavedFrames(project_root)
     for index, candidate in enumerate(candidates, 1):
         src = shots[candidate["source_shot_uuid"]]
         dst = shots[candidate["target_shot_uuid"]]
-        src_frame = _rep_frame_path(conn, candidate["source_shot_uuid"])
-        dst_frame = _rep_frame_path(conn, candidate["target_shot_uuid"])
+        src_frame = _rep_frame_path(conn, candidate["source_shot_uuid"], saved_frames)
+        dst_frame = _rep_frame_path(conn, candidate["target_shot_uuid"], saved_frames)
         payload.append({
             "candidate_index": index,
             "suggested_type": candidate["suggested_type"],
@@ -285,15 +296,14 @@ def detect_shot_relationships(
             "similarity": candidate["similarity"],
         })
 
-    vision_token = ma.short_hash(
-        "relationships:" + ",".join(f"{r['source_shot_uuid']}>{r['target_shot_uuid']}" for r in state_rows), 16,
-    )
+    vision_token = _vision_token_for(state_rows)
     # Candidates live ONLY here until committed — re-detect overwrites the
     # stash, so unconfirmed candidates never linger as ghost rows.
     _write_state(project_root, vision_token, state_rows)
     frame_paths = [
         p for c in payload for p in (c["source_shot"]["frame_path"], c["target_shot"]["frame_path"]) if p
     ]
+    ignored = saved_frames.note()
     return {
         "success": True,
         "status": "pending_host_analysis",
@@ -330,6 +340,8 @@ def detect_shot_relationships(
             "candidate_index in `relationships` per the schema. Then call the "
             "tool in commit_action. Reject anything the frames don't support."
         ),
+        "content_notice": CONTENT_NOTICE,
+        **({"ignored_paths": ignored} if ignored else {}),
     }
 
 
@@ -368,7 +380,20 @@ def commit_shot_relationships(
             ),
             "expected_vision_token": expected,
         }
-    by_index = {int(c["candidate_index"]): c for c in state.get("candidates") or []}
+    candidates = state["candidates"]
+    try:
+        unchanged = _vision_token_for(candidates) == expected
+        by_index = {int(c["candidate_index"]): c for c in candidates}
+    except (KeyError, TypeError, ValueError):
+        unchanged = False
+    if not unchanged:
+        return {
+            "success": False,
+            "error": (
+                "The saved relationship-detection state does not match the token it was "
+                "issued with — run detect_shot_relationships again."
+            ),
+        }
 
     now = _now_precise()
     confirmed = 0

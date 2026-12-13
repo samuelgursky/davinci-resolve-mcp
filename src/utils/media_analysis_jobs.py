@@ -30,9 +30,11 @@ from src.utils.media_analysis import (
     normalize_path,
     plan_requires_capabilities,
     resolve_output_root,
+    saved_report_base_roots,
     stable_clip_directory,
     summarize_reports,
 )
+from src.utils.saved_paths import REPORT_PATH_MISSING, saved_report_path
 
 
 JOBS_DB_FILENAME = "jobs.sqlite"
@@ -668,6 +670,7 @@ def _saved_job_paths_mismatch(
     if coerce_bool(params.get("session_only"), False) or params.get("_session_temp_base_root"):
         return "batch jobs are never session-only"
     options = {"transcription": params.get("transcription") or {}, "vision": params.get("vision") or {}}
+    report_roots = saved_report_base_roots(root, plan.get("reuse_project_roots") or [])
     for row in rows:
         clip_plan = _read_json(row["clip_plan_json"])
         record = clip_plan.get("record")
@@ -676,6 +679,11 @@ def _saved_job_paths_mismatch(
         expected = _artifact_paths(root, record, plan.get("depth"), options)
         if clip_plan.get("artifacts") != expected:
             return f"artifact paths for clip {row['position'] + 1}"
+        reused = (clip_plan.get("existing_report") or {}).get("path")
+        if clip_plan.get("skip_execution") and reused:
+            _path, issue = saved_report_path(report_roots, reused)
+            if issue and issue != REPORT_PATH_MISSING:
+                return f"reused report for clip {row['position'] + 1}"
     return None
 
 

@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils import analysis_store, timeline_brain_db
 from src.utils.local_media import MediaInputRefused, ffmpeg_input
+from src.utils.saved_paths import CONTENT_NOTICE, SavedFrames, clip_folder
 
 DEEP_SHOT_SCHEMA_REFERENCE = "davinci_resolve_mcp.shot_deep_analysis.v1"
 DEEP_SOURCE = "vision_deep_v1"
@@ -230,11 +232,16 @@ def deepen_clip(
     # Frame plan: existing on-disk frames per shot; shots with none get
     # extraction placeholders; long shots get one extra mid-late frame.
     source = clip.get("file_path")
+    clip_dir_name = clip.get("clip_dir")
+    saved_frames = SavedFrames(project_root)
     frame_plan: List[Dict[str, Any]] = []
     total_frames = 0
     for shot in shots:
-        rows = _frames_for_shot(shot, context["frames"])
-        on_disk = [r for r in rows if r.get("frame_path") and os.path.isfile(str(r["frame_path"]))]
+        on_disk = []
+        for row in _frames_for_shot(shot, context["frames"]):
+            path = saved_frames.path(clip_dir_name, row.get("frame_path"))
+            if path:
+                on_disk.append({**row, "frame_path": path})
         start = float(shot.get("time_seconds_start") or 0.0)
         end = float(shot.get("time_seconds_end") or start)
         duration = max(0.0, end - start)
@@ -287,8 +294,7 @@ def deepen_clip(
         }
 
     # Confirmed: materialize missing frames, then build the deferred payload.
-    clip_dir_name = clip.get("clip_dir")
-    clip_dir = os.path.join(project_root, "clips", clip_dir_name) if clip_dir_name else None
+    clip_dir = clip_folder(project_root, clip_dir_name)
     shot_table: List[Dict[str, Any]] = []
     frame_metadata: List[Dict[str, Any]] = []
     frame_paths: List[str] = []
@@ -296,7 +302,7 @@ def deepen_clip(
     for plan in frame_plan:
         indices: List[int] = []
         for row in plan["rows"]:
-            path = ma.normalize_path(str(row["frame_path"]))
+            path = row["frame_path"]
             if path not in frame_paths:
                 frame_paths.append(path)
                 frame_metadata.append({
@@ -348,6 +354,7 @@ def deepen_clip(
     elif clip_dir_name:
         commit_params["clip_dir"] = clip_dir_name
 
+    ignored = saved_frames.note()
     return {
         "success": True,
         "status": "pending_host_analysis",
@@ -381,6 +388,8 @@ def deepen_clip(
             "`shots` set to that array. Skipping the commit leaves the deep pass "
             "incomplete — surface that rather than silently stopping."
         ),
+        "content_notice": CONTENT_NOTICE,
+        **({"ignored_paths": ignored} if ignored else {}),
     }
 
 
@@ -501,9 +510,9 @@ def commit_shot_vision(
 
     # Lockstep JSON export.
     export_path = None
-    clip_dir_name = context["clip"].get("clip_dir")
-    if clip_dir_name:
-        candidate = os.path.join(project_root, "clips", clip_dir_name, "analysis.json")
+    clip_dir = clip_folder(project_root, context["clip"].get("clip_dir"))
+    if clip_dir:
+        candidate = os.path.join(clip_dir, "analysis.json")
         if os.path.isfile(candidate):
             export_path = analysis_store.export_report_file(project_root, clip_uuid, candidate)
 
@@ -532,23 +541,87 @@ def commit_shot_vision(
     }
 
 
+#: The shape short_hash gives a vision token, with room for older ones.
+_VISION_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+
+
+def _dicts(value: Any) -> List[Dict[str, Any]]:
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+
+def _saved_frame_rows(report: Dict[str, Any], clip_dir_name: str, saved_frames: SavedFrames) -> List[Dict[str, Any]]:
+    """The pending report's frames that are still on disk, with rebuilt paths."""
+    motion = report.get("motion") if isinstance(report.get("motion"), dict) else {}
+    visual = report.get("visual") if isinstance(report.get("visual"), dict) else {}
+    stored = visual.get("frame_paths") if isinstance(visual.get("frame_paths"), list) else []
+    offered = [saved_frames.path(clip_dir_name, path) for path in stored]
+    for source in (_dicts(motion.get("analysis_keyframes")), _dicts(visual.get("frame_metadata")),
+                   [{"frame_path": path} for path in stored]):
+        rows = []
+        for row in source:
+            path = saved_frames.path(clip_dir_name, row.get("frame_path"))
+            # A frame cap may have left sampled frames out of the first payload.
+            if path and path in offered and path not in [r["frame_path"] for r in rows]:
+                rows.append({**row, "frame_path": path})
+        if rows:
+            return rows
+    return []
+
+
+def _reoffer_payload(
+    report: Dict[str, Any],
+    rows: List[Dict[str, Any]],
+    clip_dir: str,
+    vision_token: Optional[str],
+    summary_style: Optional[str],
+) -> Dict[str, Any]:
+    """The deferred payload for a pending report, built again by code.
+
+    Only measurements, the clip's own labels and the rebuilt frames come from
+    the report. Its stored prompt, instructions and follow-up action are never
+    repeated: whoever can edit the file could otherwise direct the host chat.
+    """
+    record = report.get("clip") if isinstance(report.get("clip"), dict) else {}
+    motion = dict(report["motion"]) if isinstance(report.get("motion"), dict) else {}
+    profile = report.get("analysis_profile") if isinstance(report.get("analysis_profile"), dict) else {}
+    cuts = motion.get("cut_analysis") if isinstance(motion.get("cut_analysis"), dict) else {}
+    motion["analysis_keyframes"] = rows
+    motion["cut_analysis"] = {
+        **cuts,
+        **{key: _dicts(cuts.get(key)) for key in ("shot_ranges", "cut_points", "flash_frame_candidates")},
+    }
+    return _ma().build_host_chat_paths_payload(
+        {key: str(record[key]) for key in ("clip_id", "media_id", "clip_name", "file_path") if record.get(key)},
+        motion,
+        {
+            "depth": profile.get("depth"),
+            "source_trust": profile.get("source_trust"),
+            "analysis_summary_style": summary_style,
+        },
+        {"clip_dir": clip_dir},
+        reissue_token=vision_token or "",
+    )
+
+
 def vision_pending_sweep(
     project_root: str,
     *,
     expire: bool = False,
     max_age_days: Optional[float] = None,
     reoffer: bool = False,
+    summary_style: Optional[str] = None,
 ) -> Dict[str, Any]:
     """List clips stuck in pending_host_analysis; optionally expire or re-offer.
 
-    Re-offer returns each clip's stored deferred payload (report["visual"])
-    after verifying its frame files still exist. Expire stamps the report
+    Re-offer builds each clip's deferred payload again from code, with the
+    frames still found inside the analysis folder. Expire stamps the report
     ``expired_host_analysis`` so pendings never linger silently.
     """
     ma = _ma()
     root = ma.normalize_path(project_root)
     clips_root = os.path.join(root, "clips")
     now = time.time()
+    saved_frames = SavedFrames(root)
     pending: List[Dict[str, Any]] = []
     expired: List[str] = []
     reoffers: List[Dict[str, Any]] = []
@@ -565,7 +638,7 @@ def vision_pending_sweep(
                         report = json.load(handle)
                 except (OSError, json.JSONDecodeError):
                     continue
-            if report.get("vision_status") != "pending_host_analysis":
+            if not isinstance(report, dict) or report.get("vision_status") != "pending_host_analysis":
                 continue
             analyzed_at = report.get("analyzed_at")
             age_days = None
@@ -573,19 +646,25 @@ def vision_pending_sweep(
             if ts:
                 age_days = round((now - ts) / 86400.0, 2)
             visual = report.get("visual") if isinstance(report.get("visual"), dict) else {}
+            clip = report.get("clip") if isinstance(report.get("clip"), dict) else {}
             frame_paths = visual.get("frame_paths") if isinstance(visual.get("frame_paths"), list) else []
-            frames_present = sum(1 for p in frame_paths if p and os.path.isfile(str(p)))
+            frame_rows = _saved_frame_rows(report, entry, saved_frames)
+            # The order commit_vision reads it in, so the token given out is the one it accepts.
+            stored_token = visual.get("vision_token") or report.get("vision_token")
+            token_ok = not stored_token or bool(_VISION_TOKEN.match(str(stored_token)))
             row = {
                 "clip_dir": entry,
-                "clip_name": (report.get("clip") or {}).get("clip_name"),
-                "clip_id": (report.get("clip") or {}).get("clip_id"),
+                "clip_name": clip.get("clip_name"),
+                "clip_id": clip.get("clip_id"),
                 "analyzed_at": analyzed_at,
                 "age_days": age_days,
-                "vision_token": report.get("vision_token") or visual.get("vision_token"),
+                "vision_token": stored_token if token_ok else None,
                 "frame_count": len(frame_paths),
-                "frames_still_on_disk": frames_present,
-                "reofferable": frames_present > 0,
+                "frames_still_on_disk": len(frame_rows),
+                "reofferable": bool(frame_rows) and token_ok,
             }
+            if not token_ok:
+                row["reoffer_blocked"] = "The saved vision_token is not one this server issues; analyze the clip again."
             pending.append(row)
             over_age = max_age_days is not None and (age_days or 0) >= float(max_age_days)
             if expire and (max_age_days is None or over_age):
@@ -598,22 +677,31 @@ def vision_pending_sweep(
                     ma._write_json(report_path, report)
                 expired.append(entry)
                 row["expired"] = True
-            elif reoffer and frames_present:
-                reoffers.append({
-                    "clip_dir": entry,
-                    "payload": visual,
-                })
+            elif reoffer and row["reofferable"]:
+                try:
+                    payload = _reoffer_payload(report, frame_rows, clip_dir, stored_token, summary_style)
+                except (TypeError, ValueError) as exc:
+                    payload = {"success": False, "error": f"The saved report is not readable: {type(exc).__name__}"}
+                if payload.get("success"):
+                    reoffers.append({"clip_dir": entry, "payload": payload})
+                else:
+                    row["reofferable"] = False
+                    row["reoffer_blocked"] = payload
     result: Dict[str, Any] = {
         "success": True,
         "project_root": root,
         "pending_count": len(pending),
         "pending": pending,
         "expired": expired,
+        "content_notice": CONTENT_NOTICE,
     }
+    ignored = saved_frames.note()
+    if ignored:
+        result["ignored_paths"] = ignored
     if reoffer:
         result["reoffers"] = reoffers
         result["note"] = (
-            "Each reoffer.payload is the original deferred host-vision payload; "
+            "Each reoffer.payload is the clip's deferred host-vision payload, built again; "
             "read its frame_paths and call its commit_action to finish the run."
         )
     return result

@@ -42,12 +42,16 @@ class EntitiesBase(unittest.TestCase):
         report_b["clip"] = dict(report_b["clip"], clip_id="22222222-0000-0000-0000-000000000002",
                                 clip_name="Second Clip.mp4", file_path="/media/second clip.mp4", media_id="cccc-dddd")
         self.clip_b = analysis_store.ingest_report(self.root, report_b, clip_dir="second-clip-mp4-bbbbbbbbbbbb")["clip_uuid"]
-        self.frames_dir = os.path.join(self.root, "frames-fake")
-        os.makedirs(self.frames_dir, exist_ok=True)
+        self.frames_dirs = {
+            self.clip_a: os.path.join(self.root, "clips", "clip-a-aaaaaaaaaaaa", "frames"),
+            self.clip_b: os.path.join(self.root, "clips", "second-clip-mp4-bbbbbbbbbbbb", "frames"),
+        }
+        for frames_dir in self.frames_dirs.values():
+            os.makedirs(frames_dir, exist_ok=True)
 
     def _add_visual_vector(self, clip_uuid: str, frame_index: int, vector: list) -> str:
         ref = f"{clip_uuid}:{frame_index}"
-        path = os.path.join(self.frames_dir, f"{clip_uuid}_{frame_index}.jpg")
+        path = os.path.join(self.frames_dirs[clip_uuid], f"{clip_uuid}_{frame_index}.jpg")
         with open(path, "wb") as handle:
             handle.write(b"fake")
         conn = timeline_brain_db.connect(self.root)

@@ -35,6 +35,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src.utils import timeline_brain_db
 from src.utils.local_media import MediaInputRefused, ffmpeg_input
+from src.utils.saved_paths import SavedFrames
 
 OLLAMA_URL = os.environ.get("DAVINCI_RESOLVE_MCP_OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_TEXT_MODEL = os.environ.get("DAVINCI_RESOLVE_MCP_EMBED_MODEL", "nomic-embed-text")
@@ -767,10 +768,16 @@ def build_embeddings(
         by_clip: Dict[str, List[Dict[str, Any]]] = {}
         for row in frame_rows:
             by_clip.setdefault(str(row["clip_uuid"]), []).append(dict(row))
+        clip_dirs = {str(r["clip_uuid"]): r["clip_dir"] for r in conn.execute("SELECT clip_uuid, clip_dir FROM clips")}
+        saved_frames = SavedFrames(project_root)
         paths: List[str] = []
         meta_v: List[Tuple[str, str, str]] = []
         for clip_uuid, rows in by_clip.items():
-            on_disk = [r for r in rows if r.get("frame_path") and os.path.isfile(str(r["frame_path"]))]
+            on_disk = []
+            for r in rows:
+                path = saved_frames.path(clip_dirs.get(clip_uuid), r.get("frame_path"))
+                if path:
+                    on_disk.append({**r, "frame_path": path})
             if len(on_disk) > max_frames_per_clip:
                 step = len(on_disk) / float(max_frames_per_clip)
                 on_disk = [on_disk[int(i * step)] for i in range(max_frames_per_clip)]
@@ -807,6 +814,9 @@ def build_embeddings(
             result["visual"] = {"success": True, "embedded": stored, "model": frame_model or rollup_model}
         else:
             result["visual"] = {"success": True, "embedded": 0, "note": "all up to date"}
+        ignored = saved_frames.note()
+        if ignored:
+            result["visual"]["ignored_paths"] = ignored
 
     if "audio" in kinds:
         caps = detect_embedding_capabilities()
@@ -891,7 +901,9 @@ def build_embeddings(
 # ── similarity search ────────────────────────────────────────────────────────
 
 
-def _hydrate(conn: sqlite3.Connection, entity_type: str, entity_uuid: str) -> Dict[str, Any]:
+def _hydrate(
+    conn: sqlite3.Connection, entity_type: str, entity_uuid: str, saved_frames: SavedFrames
+) -> Dict[str, Any]:
     if entity_type == "clip":
         row = conn.execute(
             "SELECT clip_uuid, clip_name, clip_dir, summary FROM clips WHERE clip_uuid = ?",
@@ -926,13 +938,17 @@ def _hydrate(conn: sqlite3.Connection, entity_type: str, entity_uuid: str) -> Di
         row = conn.execute(
             """
             SELECT f.clip_uuid, f.frame_index, f.time_seconds, f.frame_path,
-                   f.shot_uuid, c.clip_name
+                   f.shot_uuid, c.clip_name, c.clip_dir
             FROM frames f LEFT JOIN clips c ON c.clip_uuid = f.clip_uuid
             WHERE f.clip_uuid = ? AND f.frame_index = ?
             """,
             (clip_uuid, int(frame_index) if frame_index.lstrip("-").isdigit() else -1),
         ).fetchone()
-        return dict(row) if row else {}
+        if not row:
+            return {}
+        frame = dict(row)
+        frame["frame_path"] = saved_frames.path(frame.pop("clip_dir"), frame["frame_path"])
+        return frame
     return {}
 
 
@@ -1040,18 +1056,21 @@ def find_similar(
     scored.sort(key=lambda item: item[0], reverse=True)
 
     results = []
+    saved_frames = SavedFrames(project_root)
     for score, entity_type, entity_uuid in scored[: max(1, int(limit))]:
         entry = {
             "score": round(score, 4),
             "entity_type": entity_type,
             "entity_uuid": entity_uuid,
         }
-        entry.update(_hydrate(conn, entity_type, entity_uuid))
+        entry.update(_hydrate(conn, entity_type, entity_uuid, saved_frames))
         results.append(entry)
+    ignored = saved_frames.note()
     return {
         "success": True,
         "kind": kind,
         "model": query_model,
         "candidates_scanned": len(rows),
         "results": results,
+        **({"ignored_paths": ignored} if ignored else {}),
     }

@@ -35,6 +35,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from src.utils import analysis_caps as _analysis_caps
 from src.utils import transcription_names as _transcription_names
 from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input, local_media_input
+from src.utils.saved_paths import CONTENT_NOTICE, REPORT_PATH_OUTSIDE, ignored_paths_note, saved_report_path
 
 # A caller's transcription.model or .language was not on the allowed lists.
 TRANSCRIPTION_OPTION_REFUSED = "TRANSCRIPTION_OPTION_REFUSED"
@@ -1288,12 +1289,13 @@ def update_analysis_registry(project_root: str, report_paths: Optional[Iterable[
         report_path = entry.get("analysis_json")
         if not report_path:
             continue
-        normalized_path = normalize_path(report_path)
+        normalized_path, _issue = saved_report_path([base_root], report_path)
+        if not normalized_path:
+            continue
         preserved = {key: entry[key] for key in REGISTRY_PRESERVED_FIELDS if entry.get(key) not in (None, "", False)}
         if preserved:
             preserved_flags_by_path[normalized_path] = preserved
-        if os.path.isfile(normalized_path):
-            entries_by_path[normalized_path] = dict(entry, analysis_json=normalized_path)
+        entries_by_path[normalized_path] = dict(entry, analysis_json=normalized_path)
 
     if report_paths is None:
         candidate_paths = list(_iter_analysis_report_files(root))
@@ -1475,10 +1477,15 @@ def registry_entry_superseded_info(project_root: Any, report_path: Any) -> Optio
         return None
     normalized_path = normalize_path(report_path)
     payload = _read_analysis_registry(project_root)
+    base_roots = [_analysis_base_root_for_project_root(project_root)]
+    tail = os.path.normcase(os.path.join(os.path.basename(os.path.dirname(normalized_path)), "analysis.json"))
     for entry in payload.get("entries") or []:
         if not isinstance(entry, dict):
             continue
-        if normalize_path(entry.get("analysis_json") or "") != normalized_path:
+        # Text first: a large registry is read once per clip.
+        if not os.path.normcase(str(entry.get("analysis_json") or "")).endswith(tail):
+            continue
+        if saved_report_path(base_roots, entry.get("analysis_json"))[0] != normalized_path:
             continue
         if entry.get("superseded_by_relink"):
             return {
@@ -2374,6 +2381,9 @@ def build_plan(
         if candidate_root not in reuse_project_roots:
             reuse_project_roots.append(candidate_root)
 
+    report_base_roots = saved_report_base_roots(
+        root["project_root"], [*reuse_project_roots, reuse_project_root])
+    ignored_report_paths: set = set()
     clip_plans = []
     for record in records:
         artifacts = _artifact_paths(root["project_root"], record, depth, options)
@@ -2393,6 +2403,7 @@ def build_plan(
             clip_plan["cache_status"] = "refresh_forced"
         else:
             candidates: List[Dict[str, Any]] = []
+            ignored_candidates: List[Dict[str, Any]] = []
             for report_path in _record_analysis_report_paths(record):
                 candidate = find_reusable_report_from_path(
                     report_path,
@@ -2402,9 +2413,13 @@ def build_plan(
                     request_signature=request_signature,
                     max_report_age_days=max_report_age_days,
                     reuse_policy=reuse_policy,
+                    base_roots=report_base_roots,
                 )
-                if candidate:
-                    candidates.append(candidate)
+                if REPORT_PATH_OUTSIDE in candidate["cache_issues"]:
+                    ignored_report_paths.add(report_path)
+                    ignored_candidates.append(candidate)
+                    continue
+                candidates.append(candidate)
             registry_candidate = find_reusable_report_from_registry(
                 reuse_project_root,
                 record,
@@ -2427,6 +2442,7 @@ def build_plan(
             )
             if existing:
                 candidates.append(existing)
+            candidates = candidates or ignored_candidates
             if candidates:
                 reusable_candidates = [row for row in candidates if row.get("reusable")]
                 pool = reusable_candidates or candidates
@@ -2496,6 +2512,7 @@ def build_plan(
         "sources": reused_sources,
         "registry_path": analysis_registry_path(reuse_project_root),
     }
+    ignored = ignored_paths_note(len(ignored_report_paths))
     return {
         "success": True,
         "analysis_version": ANALYSIS_VERSION,
@@ -2526,6 +2543,7 @@ def build_plan(
         "reuse_summary": reuse_summary,
         "clips": clip_plans,
         "notes": notes,
+        **({"warnings": [ignored]} if ignored else {}),
     }
 
 
@@ -4156,16 +4174,14 @@ def _record_analysis_report_paths(record: Dict[str, Any]) -> List[str]:
         if value:
             paths.append(str(value))
 
-    deduped: List[str] = []
-    for path in paths:
-        normalized = normalize_path(path)
-        if normalized not in deduped:
-            deduped.append(normalized)
-    return deduped
+    # Kept as written: resolving a path somebody else wrote already touches it.
+    return list(dict.fromkeys(paths))
 
 
-def _analysis_project_root_from_report_path(path: str) -> Optional[str]:
-    return _analysis_report_project_root(path)
+def saved_report_base_roots(project_root: Any, reuse_project_roots: Iterable[Any] = ()) -> List[str]:
+    """Analysis folders a saved report path may point into: those this run uses, and the default."""
+    roots = [os.path.dirname(normalize_path(path)) for path in (project_root, *reuse_project_roots) if path]
+    return list(dict.fromkeys([*roots, normalize_path(default_analysis_root())]))
 
 
 def _record_analysis_provenance(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -4241,7 +4257,8 @@ def _mark_reuse_blocked(clip_plan: Dict[str, Any], record: Dict[str, Any], exist
 
 def _report_path_candidate_issue(path: str, issue: str) -> Dict[str, Any]:
     return {
-        "path": normalize_path(path),
+        # No path for one that was ignored: callers read whatever is named here.
+        "path": None if issue == REPORT_PATH_OUTSIDE else path,
         "missing_layers": [],
         "cache_issues": [issue],
         "cache_warnings": [],
@@ -4260,14 +4277,17 @@ def find_reusable_report_from_path(
     request_signature: Optional[Dict[str, Any]] = None,
     max_report_age_days: Optional[float] = None,
     reuse_policy: str = "compatible",
-) -> Optional[Dict[str, Any]]:
-    """Validate a report path published on the Resolve clip and score it for reuse."""
-    candidate_path = normalize_path(report_path)
-    project_root = _analysis_project_root_from_report_path(candidate_path)
-    if not project_root:
-        return _report_path_candidate_issue(candidate_path, "analysis_report_path_not_analysis_json_layout")
-    if not os.path.isfile(candidate_path):
-        return _report_path_candidate_issue(candidate_path, "analysis_report_path_missing")
+    base_roots: Iterable[Any],
+) -> Dict[str, Any]:
+    """Validate a report path published on the Resolve clip and score it for reuse.
+
+    The path was read from clip metadata or a saved file, so only a report
+    inside one of `base_roots` is opened.
+    """
+    candidate_path, path_issue = saved_report_path(base_roots, report_path)
+    if not candidate_path:
+        return _report_path_candidate_issue(report_path, str(path_issue))
+    project_root = _analysis_report_project_root(candidate_path)
 
     try:
         report = _read_json(candidate_path)
@@ -4320,6 +4340,7 @@ def find_reusable_report_from_registry(
     reuse_policy: str = "compatible",
 ) -> Optional[Dict[str, Any]]:
     registry = _read_analysis_registry(project_root)
+    base_roots = [_analysis_base_root_for_project_root(project_root)]
     candidates: List[Dict[str, Any]] = []
     for entry in registry.get("entries") or []:
         if not isinstance(entry, dict) or not _registry_entry_matches_record(entry, record):
@@ -4335,8 +4356,9 @@ def find_reusable_report_from_registry(
             request_signature=request_signature,
             max_report_age_days=max_report_age_days,
             reuse_policy=reuse_policy,
+            base_roots=base_roots,
         )
-        if not candidate:
+        if REPORT_PATH_OUTSIDE in candidate["cache_issues"]:
             continue
         candidate = dict(candidate)
         candidate["source"] = "analysis_registry"
@@ -4915,7 +4937,8 @@ def _build_vision_prompt_with_source_trust(
     if file_path or clip_name:
         import os as _os
         basename = _os.path.basename(file_path) if file_path else None
-        filename_line = f"\nClip filename: {basename or clip_name}"
+        # Quoted, so a line break in a file name cannot start a line of this prompt.
+        filename_line = f"\nClip filename: {json.dumps(str(basename or clip_name), ensure_ascii=False)}"
 
     preamble = (
         f"\n=== SOURCE TRUST CONTEXT ===\n"
@@ -4939,8 +4962,14 @@ def build_host_chat_paths_payload(
     motion: Dict[str, Any],
     options: Dict[str, Any],
     artifacts: Dict[str, Any],
+    *,
+    reissue_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the deferred-vision payload the host chat must complete via commit_vision.
+
+    `reissue_token` offers a saved pending run again: the payload carries that
+    run's token ("" when it had none) and the commit names the clip by its
+    analysis folder, not by the ids written in the saved report.
 
     Returns a dict with absolute frame_paths, per-frame metadata, the analysis prompt,
     the response schema, and a commit_action describing the follow-up tool call.
@@ -4981,6 +5010,8 @@ def build_host_chat_paths_payload(
         "frame_paths": frame_paths,
         "analysis_version": ANALYSIS_VERSION,
     }, sort_keys=True), length=16)
+    if reissue_token is not None:
+        vision_token = reissue_token or None
 
     motion_summary = {
         key: motion.get(key)
@@ -5036,10 +5067,13 @@ def build_host_chat_paths_payload(
         "vision_token": vision_token,
         "visual": "<host chat: fill this with JSON matching `schema`>",
     }
-    if clip_id:
-        commit_params["clip_id"] = str(clip_id)
-    if file_path:
-        commit_params["file_path"] = file_path
+    if reissue_token is not None:
+        commit_params["clip_dir"] = os.path.basename(clip_dir)
+    else:
+        if clip_id:
+            commit_params["clip_id"] = str(clip_id)
+        if file_path:
+            commit_params["file_path"] = file_path
     if project_root:
         commit_params["analysis_root"] = project_root
 
@@ -5113,7 +5147,8 @@ def build_host_chat_paths_payload(
                 "Pending visual analysis on clip {clip}. Reading frame_paths and calling "
                 "commit_vision is the only correct next action; skipping it leaves the run "
                 "in pending_host_vision_analysis."
-            ).format(clip=record.get("clip_id") or record.get("clip_name") or "<clip>"),
+            ).format(clip=commit_params.get("clip_dir") or record.get("clip_id")
+                     or json.dumps(str(record.get("clip_name") or "<clip>"), ensure_ascii=False)),
         },
         "instructions": (
             "Read every file under frame_paths as a local image using your client's "
@@ -5129,6 +5164,7 @@ def build_host_chat_paths_payload(
             "(technical/loudness/scenes/motion/transcription) are already persisted under "
             "the clip's analysis directory; commit_vision finishes the run."
         ),
+        "content_notice": CONTENT_NOTICE,
     }
     # Phase B — deep depth: each shot_descriptions entry must additionally
     # carry the per-shot field groups. The extra keys flow through
@@ -5914,6 +5950,7 @@ async def execute_plan_async(
             ),
             "blocked_clip_count": len(blocked),
             "reuse_summary": plan.get("reuse_summary"),
+            **({"warnings": list(plan["warnings"])} if plan.get("warnings") else {}),
             "clips": [
                 {
                     "record": clip.get("record"),
@@ -5970,6 +6007,7 @@ async def execute_plan_async(
         "project_root": output_root,
         "reuse_summary": plan.get("reuse_summary"),
         "clips": [],
+        **({"warnings": list(plan["warnings"])} if plan.get("warnings") else {}),
     }
     # Phase B — deep depth is opt-in with an explicit cost estimate first.
     # The per-shot field-group pass multiplies vision spend, so the first call
@@ -6860,7 +6898,7 @@ def load_report(project_root: str, report_path: Optional[str] = None, clip_dir: 
         if err:
             return {"success": False, "error": err}
     payload = _read_json(path)
-    return {"success": True, "path": path, "report": payload}
+    return {"success": True, "path": path, "content_notice": CONTENT_NOTICE, "report": payload}
 
 
 def _collect_reports_for_summary(root: str) -> Tuple[List[Dict[str, Any]], List[str], str]:
@@ -7304,6 +7342,7 @@ def build_coverage_report(
         "reuse_project_roots": plan.get("reuse_project_roots"),
         "related_project_roots": plan.get("related_project_roots"),
         "analysis_version": ANALYSIS_VERSION,
+        **({"warnings": plan["warnings"]} if plan.get("warnings") else {}),
         "notes": [
             "coverage_report is a pure read — it never triggers analysis.",
             "Editorial and color tools should call this first and lead any recommendation with `evidence_base`.",
@@ -7341,7 +7380,7 @@ def analysis_root_coverage(project_root: str) -> Dict[str, Any]:
     for entry in registry.get("entries") or []:
         if not isinstance(entry, dict) or not entry.get("superseded_by_relink"):
             continue
-        path = normalize_path(entry.get("analysis_json") or "")
+        path, _issue = saved_report_path([os.path.dirname(root)], entry.get("analysis_json"))
         if path:
             superseded_by_path[path] = {
                 "superseded_at": entry.get("superseded_at"),
@@ -7499,21 +7538,10 @@ def _iter_analysis_report_files(project_root: str) -> Iterable[str]:
     except sqlite3.Error:
         return
     for row in rows:
-        report_path = str(row[0] or "")
-        if not report_path:
+        path, _issue = saved_report_path([base_root], row[0])
+        if not path or path in seen:
             continue
-        path = normalize_path(report_path)
-        real_path = os.path.realpath(path)
-        if real_path in seen:
-            continue
-        if os.path.basename(real_path) != "analysis.json" or not os.path.isfile(real_path):
-            continue
-        try:
-            if os.path.commonpath([real_path, base_root]) != base_root:
-                continue
-        except ValueError:
-            continue
-        seen.add(real_path)
+        seen.add(path)
         yield path
 
 

@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from src.utils.saved_paths import CONTENT_NOTICE
+
 
 MEMORY_DIR_NAME = "memory"
 HEARTBEAT_FILENAME = "heartbeat.json"
@@ -741,6 +743,7 @@ def session_start_context(
 
     return {
         "project_root": project_root,
+        "content_notice": CONTENT_NOTICE,
         "analysis_base_root": analysis_base_root,
         # Soul (cross-project, user-scoped) — read first; informs perspective.
         "soul_dir": soul_dir(analysis_base_root),

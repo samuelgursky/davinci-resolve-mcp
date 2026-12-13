@@ -19,6 +19,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from src.utils import strata, timeline_brain_db
+from src.utils.saved_paths import CONTENT_NOTICE
 
 STORY_SOURCE = "story_v1"
 STORY_VERSION = "1.0.0"
@@ -169,6 +170,7 @@ def plan_story_beats(project_root: str, clip_ref: Any) -> Dict[str, Any]:
         "instructions": STORY_BEAT_INSTRUCTIONS,
         "commit_action": {"tool": "media_analysis", "action": "commit_story_beats"},
         "existing_beats": current.get("beats", []),
+        "content_notice": CONTENT_NOTICE,
     }
 
 

@@ -14904,7 +14904,7 @@ def _compact_manifest_for_response(manifest: Any, *, verbose: bool = False) -> A
             "success", "analysis_version", "schema_version",
             "vision_pending", "vision_pending_clip_count",
             "clip_count", "successful_clip_count", "failed_clip_count",
-            "caps_refusal_clip_count", "error",
+            "caps_refusal_clip_count", "error", "warnings",
             "partial_success", "completed_clip_ids", "failed_clip_ids",
             "started_at", "completed_at",
             "project_name", "project_id",
@@ -27500,6 +27500,7 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
                 expire=_media_analysis_bool(p.get("expire"), False),
                 max_age_days=p.get("max_age_days") or p.get("maxAgeDays"),
                 reoffer=_media_analysis_bool(p.get("reoffer"), False),
+                summary_style=p.get("analysis_summary_style") or p.get("analysisSummaryStyle"),
             )
         # Phase C — embeddings + similarity (local compute; no token caps).
         if action == "build_embeddings":
