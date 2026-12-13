@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.51 — granular audio pan, project save, and numbers sent as text
+
+### Fixes
+
+- **Granular `set_timeline_item_audio` moved the picture when asked to pan audio.** On a timeline item, `Pan` is the video transform, so the write succeeded and the tool reported an audio pan. `pan` is now refused before anything is written, including `volume` and `eq_enabled` in the same call.
+- **Granular `save_project` never saved.** It called a method Resolve does not have, then failed on an undefined name, and answered "Automatic save likely in effect". It now saves through `ProjectManager.SaveProject()` and reports an error if Resolve declines.
+- **Numbers sent as text were not applied.** Some clients send `"1.5"` instead of `1.5`. The granular `ti_set_property` and the main server's `timeline_item` `set_property` now convert numeric text before writing.
+- Thanks to @loathr for finding and fixing all three ([#438](https://github.com/samuelgursky/davinci-resolve-mcp/pull/438)).
+
+### Validation
+
+- Seven new tests in `tests/test_granular_pan_save_coerce.py`, run against stand-ins for Resolve.
+- Not tested in a live Resolve. That Resolve rejects numeric text is as reported.
+
 ## What's New in v5.14.50 — visual similarity for shots added after their frames
 
 ### Fixes
