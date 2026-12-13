@@ -2,6 +2,38 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v6.3.0 — safer project databases, generated files and Resolve loading
+
+### Fixes
+
+- **An interrupted or failed edit could leave a project database half changed.** Every write to a disk `Project.db` is now one transaction: take the lock, make a whole-database backup, check again that Resolve is closed, write, read back, then commit. If any step fails, the database is as it was.
+- **A name shared by two timelines, clips or folders could change the wrong one.** It is now refused, and the error lists the choices.
+- **Reading created files.** Looking at a lineage or pipeline database that did not exist made an empty one. Reading now changes nothing.
+- **A quote, bracket or line break in a name could break or change a generated file.** Text you supply is now written as data in every generated Fusion comp, script, Fuse, DCTL and LUT, so it cannot become code in them.
+- **The `media_rules` script did not run the rules it was given.** It now runs them as written, reports what failed or was skipped, and stops instead of guessing.
+- **On a Mac or PC with several accounts, another user could supply the scripting library this server loads.** The server looked at any running program called Resolve and used the library beside it. It now uses only a Resolve that you are running, and only library files that nobody but you, root or an administrator could have changed.
+- **Setup makes the same check** before it writes a Resolve path into a client's config.
+
+### Upgrading
+
+- `conform` `fix_reverse_clip` needs Resolve closed, like the other database edits.
+- `set_speed_ramp` needs `itemId` or `timeline`.
+- `list_video_items` also returns `timelineId` and `trackOrderKnown`. When `trackOrderKnown` is false, select by `itemId`.
+- In a generated comp, an input such as `"Tool.Output"` is now plain text, with a warning. To link two tools, use `connections`.
+- `media_rules` refuses options it does not know, instead of ignoring them.
+- Generated scripts put their backups in your home folder.
+- If Resolve is installed somewhere other users can write to, the server refuses it and says why. To use it anyway, name it yourself with `RESOLVE_SCRIPT_LIB` and `RESOLVE_SCRIPT_API`.
+
+### Validation
+
+- New tests interrupt writes at each step, open the database from a second program, and use duplicate names. All run on databases the tests make.
+- Not yet opened in a live Resolve after an edit by this version. PostgreSQL projects are unchanged.
+- New tests feed hostile and ordinary text through every generator and parse the result. The rules script is run against a stand-in for Resolve.
+- Not yet loaded in a live Resolve or Fusion.
+- New `tests/test_resolve_install_trust.py`, with stand-in processes and file owners. Not yet tried against a live Resolve.
+- Known limit: Blackmagic's own Mac installer leaves its scripting folder writable by the `staff` group. That folder is still accepted; refusing it would refuse every standard install.
+- On Windows the running user is checked, but file ownership is not.
+
 ## What's New in v6.2.2 — the control panel opens from chat, and never ends a program it did not start
 
 ### Fixes
