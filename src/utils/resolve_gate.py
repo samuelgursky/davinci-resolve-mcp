@@ -21,8 +21,8 @@ long it runs.
 Who is in front is kept in one record, a JSON file next to the lock file -- not
 in it, because Windows refuses reads of a locked byte range. Its top level is
 the call holding the gate. Its ``long_op`` is the long operation in progress
-(``long_resolve_op``), which has its own entry because a background job runs
-without holding the gate. Every entry carries the id of the *call* it belongs
+(``long_resolve_op``), which has its own entry because an older server on the
+same machine runs its background jobs without holding the gate. Every entry carries the id of the *call* it belongs
 to: a step nested in a call shares that call's entry, and a long operation
 started by any other thread or process has to wait for it like everybody else.
 
@@ -355,7 +355,7 @@ def long_resolve_op(label: str, timeout: Optional[float] = None) -> Iterator[Non
     One at a time on the machine. Inside one of its own, a thread just goes on.
     Any other caller waits, then gets ``ResolveGateBusy``: for at most
     ``DEFAULT_WAIT_SECONDS`` when it holds the gate, because others queue behind
-    it, and for the gate's own limit otherwise (a background job).
+    it, and for the gate's own limit otherwise.
     """
     global _long_op, _long_op_thread
     ident = threading.get_ident()

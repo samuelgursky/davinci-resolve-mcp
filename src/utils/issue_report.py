@@ -346,16 +346,14 @@ def _os_description() -> str:
     return f"{system} {platform.release()} ({platform.machine()})"
 
 
-def collect_environment(resolve_handle: Any, mcp_version: str) -> Dict[str, str]:
-    """What a maintainer needs to reproduce, read without connecting."""
+def collect_environment(resolve_handle: Any, mcp_version: str, build: str = "") -> Dict[str, str]:
+    """What a maintainer needs to reproduce, read without calling Resolve.
+
+    ``build`` is the product and version the server saw when it connected.
+    """
     env: Dict[str, str] = {"MCP server": mcp_version}
     if resolve_handle is not None:
-        try:
-            env["DaVinci Resolve"] = (
-                f"{resolve_handle.GetProductName()} {resolve_handle.GetVersionString()}"
-            )
-        except Exception:
-            env["DaVinci Resolve"] = "connected, version unreadable"
+        env["DaVinci Resolve"] = build or "connected, version unreadable"
         env["Connection"] = _connection_kind(resolve_handle)
     else:
         env["DaVinci Resolve"] = "not connected"

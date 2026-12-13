@@ -6,35 +6,39 @@ client's tool-window timeout. start_job runs such a call on a daemon thread and
 returns a short id immediately; the caller polls job_status until the job
 reports "done" (with its result) or "error" (with the message).
 
-The worker runs fn inside resolve_gate.long_resolve_op(label) so another
-Resolve-touching tool call meets the advisory "busy" answer instead of colliding
-on the single-threaded scripting bridge (job_status / list_jobs are
-connection-free and never contend). Serialization comes from that preflight, not
-from the bridge itself. Only one long operation runs at a time: a job started while
-another long operation is in progress waits its turn for as long as the gate allows
-(RESOLVE_MCP_GATE_TIMEOUT) and then ends in "error" without having run.
+The worker takes the Resolve gate like every other call, and fn is one step
+under it, so a job never runs beside a tool call or another job. A call made
+meanwhile waits for its turn and then gets the "busy" answer; job_status and
+list_jobs take no turn. A job that cannot get its own turn for as long as the
+gate allows (RESOLVE_MCP_GATE_TIMEOUT) ends in "error" without having run.
 
 Some calls only start the work and return (Resolve 21.1.1+). A job given `follow`
-stays "running" after fn returns, and each job_status / list_jobs call asks `follow`
-whether Resolve has finished. That happens on the caller's thread, so nothing polls
-Resolve in parallel with another tool call, and the busy record is not held meanwhile.
+stays "running" after fn returns and gives the gate back. Each job_status /
+list_jobs call then asks `follow` whether Resolve has finished, as a step of its
+own under the gate. When the gate is taken, or Resolve does not answer at once,
+the caller gets the last known state instead of waiting.
 
 Finished jobs are pruned once older than MAX_JOB_AGE_SECONDS on any access, so
 the registry cannot grow without bound.
 """
 from __future__ import annotations
 
+import contextvars
 import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.utils.resolve_gate import current_long_op, long_resolve_op
+from src.utils.resolve_gate import (
+    ResolveGateBusy, current_long_op, held_by_current_thread, hold, long_resolve_op,
+)
 
 # A finished job is dropped from the registry this long after it ended.
 MAX_JOB_AGE_SECONDS = 60 * 60
 # A followed job nobody asks about never ends by itself, so it is dropped after this.
 MAX_FOLLOWED_AGE_SECONDS = 24 * 60 * 60
+# How long a status call waits for Resolve's answer about a followed job.
+FOLLOW_WAIT_SECONDS = 0.5
 
 _lock = threading.Lock()
 _jobs: Dict[str, Dict[str, Any]] = {}
@@ -53,7 +57,7 @@ def _prune_locked(now: float) -> None:
 
 def _run(job_id: str, busy_label: str, fn: Callable[[], Any]) -> None:
     try:
-        with long_resolve_op(busy_label):
+        with hold(busy_label), long_resolve_op(busy_label):
             result = fn()
     except Exception as exc:
         with _lock:
@@ -76,17 +80,40 @@ def _run(job_id: str, busy_label: str, fn: Callable[[], Any]) -> None:
 
 
 def _refresh(job_id: str) -> None:
-    """Ask a followed job whether Resolve has finished. Skipped while another long call
-    holds the bridge; the last known state is returned instead."""
-    with _lock:
-        job = _jobs.get(job_id)
-        if job is None or not job["following"] or job["status"] != "running":
-            return
-        follow, result = job["follow"], job["result"]
+    """Ask a followed job whether Resolve has finished, waiting FOLLOW_WAIT_SECONDS at most.
+
+    Skipped while Resolve is in use, or still has the previous question; the last
+    known state is returned instead.
+    """
     if current_long_op() is not None:
         return
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None or not job["following"] or job["status"] != "running" or job["asking"]:
+            return
+        job["asking"] = True
+        follow, result = job["follow"], job["result"]
+    if held_by_current_thread():
+        _ask(job_id, follow, result)
+        return
+    asker = threading.Thread(
+        target=contextvars.copy_context().run, args=(_ask, job_id, follow, result),
+        name=f"bgjob-ask-{job_id}", daemon=True)
+    asker.start()
+    asker.join(FOLLOW_WAIT_SECONDS)
+
+
+def _ask(job_id: str, follow: Callable[[Any], Tuple[bool, Any, Any]], result: Any) -> None:
+    """One question to Resolve about a followed job, under the gate."""
     try:
-        finished, result, progress = follow(result)
+        with hold("job status", timeout=0):
+            finished, result, progress = follow(result)
+    except ResolveGateBusy:
+        with _lock:
+            job = _jobs.get(job_id)
+            if job is not None:
+                job["asking"] = False
+        return
     except Exception as exc:
         finished, progress = True, None
         result = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -94,13 +121,13 @@ def _refresh(job_id: str) -> None:
         job = _jobs.get(job_id)
         if job is None or job["status"] != "running":
             return
-        job["progress"], job["result"] = progress, result
+        job["progress"], job["result"], job["asking"] = progress, result, False
         if finished:
             job["status"], job["ended_at"], job["following"] = "done", time.time(), False
 
 
 def _public(job: Dict[str, Any]) -> Dict[str, Any]:
-    out = {k: v for k, v in job.items() if k not in ("follow", "following", "progress")}
+    out = {k: v for k, v in job.items() if k not in ("follow", "following", "progress", "asking")}
     if job["progress"] is not None:
         out["resolve_status"] = job["progress"]
     if job["following"]:
@@ -132,6 +159,7 @@ def start_job(label: str, fn: Callable[[], Any],
             "ended_at": None,
             "follow": follow,
             "following": False,
+            "asking": False,
             "progress": None,
         }
     threading.Thread(

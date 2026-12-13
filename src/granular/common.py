@@ -58,6 +58,7 @@ from src.utils.render_ids import (
 )
 from src.utils.resolve_connection import connect_resolve
 from src.utils import resolve_acquire as _resolve_acquire
+from src.utils import resolve_gate
 from src.utils import resolve_runtime as _resolve_runtime
 from src.utils.proc import launch_detached
 from src.utils.resolve_probe import api_constant as _api_constant, has_method
@@ -331,18 +332,24 @@ def connect_at_startup():
     is still left to `get_resolve()` on the first tool call. A missing
     DaVinciResolveScript was already reported above and skips the attempt, as
     the import failure did before.
+
+    A Resolve that another process is using right now is not waited for: the
+    server has to start answering its client, and the first tool call connects.
     """
     global resolve
     if dvr_script is None:
         return None
     try:
-        resolve = connect_resolve(dvr_script)
-        if resolve:
-            logger.info(
-                f"Connected to DaVinci Resolve: {resolve.GetProductName()} {resolve.GetVersionString()}"
-            )
-        else:
-            logger.error("Failed to get Resolve object. Is DaVinci Resolve running?")
+        with resolve_gate.hold("granular server startup", timeout=0):
+            resolve = connect_resolve(dvr_script)
+            if resolve:
+                logger.info(
+                    f"Connected to DaVinci Resolve: {resolve.GetProductName()} {resolve.GetVersionString()}"
+                )
+            else:
+                logger.error("Failed to get Resolve object. Is DaVinci Resolve running?")
+    except resolve_gate.ResolveGateBusy as exc:
+        logger.info(f"Not connecting at startup: {exc}")
     except Exception as exc:
         logger.error(f"Unexpected error initializing Resolve: {exc}")
         resolve = None

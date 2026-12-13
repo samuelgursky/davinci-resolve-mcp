@@ -294,7 +294,10 @@ class ReportIssueActionTest(unittest.TestCase):
         handle.GetProductName.return_value = "DaVinci Resolve Studio"
         handle.GetVersionString.return_value = "21.0.4.5"
         s.resolve = handle
-        out = s.resolve_control("report_issue", {"kind": "bug", "title": "t", "summary": "s"})
+        # What connecting remembers; the report must not ask Resolve again.
+        with mock.patch.object(s, "_connected_build_seen", (handle, "DaVinci Resolve Studio", "21.0.4.5")):
+            out = s.resolve_control("report_issue", {"kind": "bug", "title": "t", "summary": "s"})
+        handle.GetVersionString.assert_not_called()
         self.assertIn("| DaVinci Resolve | DaVinci Resolve Studio 21.0.4.5 |", out["body"])
         self.assertIn("| Connection | local scripting |", out["body"])
 

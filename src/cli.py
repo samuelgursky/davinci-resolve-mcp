@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.utils import confirm_tokens, private_state
+from src.utils import confirm_tokens, private_state, resolve_gate
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -37,6 +37,11 @@ EXIT_NOT_FOUND = 4
 EXIT_BLOCKED = 5
 EXIT_UNKNOWN = 6
 EXIT_TIMEOUT = 124
+
+
+# For the commands that read live objects themselves instead of calling a tool.
+# Waiting too long raises ResolveGateBusy, which main() answers.
+_RESOLVE_GATE = resolve_gate.GateLock("davinci-resolve-cli")
 
 
 class UsageError(ValueError):
@@ -926,7 +931,17 @@ def _invoke_tool(
     params: Dict[str, Any],
     timeout: Optional[float] = None,
 ) -> Any:
-    """Invoke a compound tool synchronously, guarding stdout from noisy prints."""
+    """Invoke a compound tool synchronously, guarding stdout from noisy prints.
+
+    This is a process of its own beside any running server, so a tool body takes
+    the Resolve gate here as it does in the server's own dispatch.
+    """
+    from src.server import _call_under_gate
+    from src.utils.execution_lifecycle import is_connection_free
+
+    def call():
+        return spec.fn(action=action, params=params or None)
+
     with contextlib.redirect_stdout(sys.stderr), _confirm_tokens_between_runs(params):
         if spec.is_async:
             coro = spec.fn(action=action, params=params or None)
@@ -934,7 +949,9 @@ def _invoke_tool(
                 coro = asyncio.wait_for(coro, timeout=timeout)
             return asyncio.run(coro)
         with _execution_timeout(timeout):
-            return spec.fn(action=action, params=params or None)
+            if is_connection_free(spec.name, action):
+                return call()
+            return _call_under_gate(f"{spec.name}.{action}", call)
 
 
 def _call(spec: ToolSpec, action: str, params: Dict[str, Any], timeout: Optional[float]) -> Tuple[Any, int]:
@@ -1548,7 +1565,8 @@ def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
             exit_code=EXIT_USAGE,
         )
 
-    project_obj, err = _resolve_live_api_object("project")
+    with _RESOLVE_GATE:
+        project_obj, err = _resolve_live_api_object("project")
     if project_obj is None:
         code = EXIT_NOT_CONNECTED if err == "DaVinci Resolve is not connected" else EXIT_NOT_FOUND
         return _emit(
@@ -1591,7 +1609,10 @@ def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
         unreadable: List[str] = []
         for key, method_name in available.items():
             try:
-                val = getattr(project_obj, method_name)()
+                with _RESOLVE_GATE:
+                    val = getattr(project_obj, method_name)()
+            except resolve_gate.ResolveGateBusy:
+                raise
             except Exception as exc:
                 val = None
                 sys.stderr.write(f"{method_name} failed: {exc}\n")
@@ -2205,6 +2226,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _dispatch(args, json_mode)
     except UsageError as exc:
         return _emit(_envelope(ok=False, error=str(exc)), json_mode=json_mode, exit_code=EXIT_USAGE)
+    except resolve_gate.ResolveGateBusy as exc:
+        return _emit(_envelope(ok=False, error={"code": "RESOLVE_BUSY", "message": str(exc)}),
+                     json_mode=json_mode, exit_code=EXIT_ERROR)
     except BrokenPipeError:
         raise
     except Exception as exc:
@@ -2291,7 +2315,8 @@ def _dispatch(args: List[str], json_mode: bool) -> int:
 
     if args[0] == "capabilities":
         _no_options("capabilities", args[1:])
-        return _cmd_capabilities(registry, json_mode)
+        with _RESOLVE_GATE:
+            return _cmd_capabilities(registry, json_mode)
 
     if args[0] == "search":
         return _cmd_search(registry, args[1:], json_mode)
@@ -2309,7 +2334,8 @@ def _dispatch(args: List[str], json_mode: bool) -> int:
         return _cmd_ai_status(args[1:], json_mode)
 
     if args[0] == "api":
-        return _cmd_api(args[1:], json_mode)
+        with _RESOLVE_GATE:
+            return _cmd_api(args[1:], json_mode)
 
     if args[0] in ALIASES:
         alias_tool, alias_action, _ = ALIASES[args[0]]

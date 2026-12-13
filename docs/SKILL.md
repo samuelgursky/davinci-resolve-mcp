@@ -271,8 +271,9 @@ ran. This guard catches the switch; it does not lock clients out of each other.
 For concurrent agents, pin every call and give each agent its own timeline.
 
 Calls into Resolve are serialised machine-wide. Every tool body, including
-`media_analysis`, holds one gate that is shared by this server's threads, any
-other server instance and the control panel. A second call waits its turn, in
+`media_analysis`, every `background` job and every resource read holds one gate
+that is shared by this server's threads, any other server instance, the control
+panel and the command line. A second call waits its turn, in
 arrival order. If the calls in front, in this server or another process, take
 longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds (default 30), the waiting call
 returns `RESOLVE_BUSY` and has not run. `state` names the call in front
@@ -282,6 +283,19 @@ call in front is not interrupted: a long export or analysis runs to its end.
 Retry once it finishes. Do not send several long calls at once and expect all of
 them to queue; send them one after another, use `background`, or have the
 operator raise the limit. A call cancelled while it waits never runs.
+
+Actions that need no Resolve take no turn and answer at once, also while an
+export runs: `job_status`, `list_jobs`, `api_truth`, `check_version_support`,
+`search_api` and the execution traces on `resolve_control`, all of `knowledge`,
+the reads of `setup`, `action_help`, `timeline` `list_locks`, and the listing,
+reading and validating actions of `lut`, `dctl`, `fuse_plugin` and
+`script_plugin`. Reading a resource never launches Resolve; a resource that needs
+it says it is not connected, or `RESOLVE_BUSY`.
+
+A `RESOLVE_BUSY` whose `state.stage` is `page switch` is different: the call had
+its turn, but another program kept Resolve's page for the same limit. The page was
+not switched and the call stopped there, so check what it already did before you
+send it again.
 
 Only one long operation (export, import, transcription, scene cuts and the
 like, including `background` jobs) runs at a time. A job that cannot start
@@ -1282,8 +1296,10 @@ Long AI jobs: since Resolve 21.1.1 `transcribe_audio`, `analyze_for_slate`,
 `create_subtitles` and `detect_scene_cuts` were reported to return as soon as the job
 has started (issue #446). Pass `background=true` and poll
 `resolve_control(action="job_status")`: on 21.2+ it reads `done` only when Resolve's
-own status says the job ended, with that status in `resolve_status`. Without
-`background`, `finished: false` means it is still running; do not start it again.
+own status says the job ended, with that status in `resolve_status`. `job_status`
+never waits for Resolve: while another call is using it, you get the last known state.
+Without `background`, `finished: false` means it is still running; do not start it
+again.
 
 **`media_pool_item_markers`** — Markers and flags on clips in the Media Pool.
 All actions require a `clip_id`.

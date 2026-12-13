@@ -324,15 +324,18 @@ def _run_spec_action(action: str, params: Dict[str, Any]):
 
     Imported lazily so the analysis commands stay free of the MCP/Resolve import.
     """
-    from src.server import get_resolve, _spec_action  # lazy: pulls mcp + resolve
+    from src.server import get_resolve, _call_under_gate, _spec_action  # lazy: pulls mcp + resolve
 
-    r = get_resolve()
-    if r is None:
-        return None
-    # The terminal CLI is the one place hooks may run: the person at the
-    # keyboard chose the spec file and typed --run-hooks. MCP calls never pass
-    # allow_hooks, so the server itself does not run them.
-    return _spec_action(r, r.GetProjectManager(), action, params, allow_hooks=True)
+    def run():
+        r = get_resolve()
+        if r is None:
+            return None
+        # The terminal CLI is the one place hooks may run: the person at the
+        # keyboard chose the spec file and typed --run-hooks. MCP calls never pass
+        # allow_hooks, so the server itself does not run them.
+        return _spec_action(r, r.GetProjectManager(), action, params, allow_hooks=True)
+
+    return _call_under_gate(f"project_manager.{action}", run)
 
 
 def _emit_spec_result(result, *, json_mode: bool) -> int:

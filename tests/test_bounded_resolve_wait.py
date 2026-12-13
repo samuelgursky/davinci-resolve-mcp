@@ -310,7 +310,15 @@ class OneBusyRecordTest(_Base):
         self.assertIsNone(resolve_gate.current_long_op())
 
     def test_other_calls_taking_turns_do_not_erase_a_running_job(self):
-        _, started, finish = self._job("timeline.export")
+        """An older server on this machine may run its jobs without holding the gate."""
+        started, finish = threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+
+        def run():
+            with resolve_gate.long_resolve_op("timeline.export"):
+                started.set()
+                finish.wait(HANG * 3)
+        threading.Thread(target=run, daemon=True).start()
         self.assertTrue(started.wait(HANG))
         with resolve_gate.hold("resolve_control.job_status"):
             self.assertEqual(self._child_sees(), "timeline.export")

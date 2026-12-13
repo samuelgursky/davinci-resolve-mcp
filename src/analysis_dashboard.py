@@ -12319,9 +12319,24 @@ def _gated_tool_proxy(func):
             with _RESOLVE_API_LOCK:
                 return func(*args, **kwargs)
         except _resolve_gate.ResolveGateBusy as exc:
-            return {"success": False, "error": str(exc), "code": "RESOLVE_BUSY",
-                    "busy_with": (exc.holder or {}).get("label")}
+            return _busy_payload(exc)
     return wrapper
+
+
+def _busy_payload(exc: "_resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
+    return {"success": False, "error": str(exc), "code": "RESOLVE_BUSY",
+            "busy_with": (exc.holder or {}).get("label")}
+
+
+def _busy_answer(payload: Any) -> Optional[Dict[str, Any]]:
+    """The panel's form of a RESOLVE_BUSY answer (its ``error`` is text), or None."""
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict) and error.get("code") == "RESOLVE_BUSY":
+        return {"success": False, "error": error.get("message") or "Resolve is busy.", "code": "RESOLVE_BUSY",
+                "busy_with": (error.get("state") or {}).get("busy_with")}
+    return payload if payload.get("code") == "RESOLVE_BUSY" else None
 
 
 def _bridge_requested() -> bool:
@@ -12460,6 +12475,7 @@ def _resolve_ai_features(resolve: Any) -> Dict[str, Any]:
     }
 
 
+@_serialize_resolve
 def _resolve_identity() -> Dict[str, Any]:
     resolve, error = _connect_resolve_read_only()
     if not resolve:
@@ -15781,6 +15797,9 @@ class Handler(BaseHTTPRequestHandler):
         super().end_headers()
 
     def _json(self, payload: Dict[str, Any], status: int = 200) -> None:
+        busy = _busy_answer(payload)
+        if busy is not None:
+            payload, status = busy, HTTPStatus.SERVICE_UNAVAILABLE
         raw = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -15949,6 +15968,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self._gate() or self._answered_loading():
                 return
             self._route_get()
+        except _resolve_gate.ResolveGateBusy as exc:
+            self._json(_busy_payload(exc))
         except Exception as exc:  # pragma: no cover - runtime safety for dashboard users
             self._json({"success": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -15960,6 +15981,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._set_session_cookie()
                 return
             self._route_post()
+        except _resolve_gate.ResolveGateBusy as exc:
+            self._json(_busy_payload(exc))
         except Exception as exc:  # pragma: no cover
             self._json({"success": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 

@@ -26,7 +26,9 @@ A host module provides:
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+import contextvars
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional, Tuple
 
 from src.utils import resolve_runtime as _default_runtime
 
@@ -44,6 +46,23 @@ NOT_SCRIPTABLE = (
 )
 UNDETERMINED = "Could not determine whether Resolve is running; not launching it."
 LAUNCHING = "Resolve not running, attempting to launch automatically..."
+NOT_LAUNCHING = "Resolve not running; this read does not launch it."
+
+_launch_allowed = contextvars.ContextVar("resolve_mcp_launch_allowed", default=True)
+
+
+@contextmanager
+def never_launch() -> Iterator[None]:
+    """Within the block `decide` never asks for a launch.
+
+    For reads a host makes on its own, such as MCP resources: nobody asked for an
+    application to open.
+    """
+    token = _launch_allowed.set(False)
+    try:
+        yield
+    finally:
+        _launch_allowed.reset(token)
 
 
 def decide(host: Any) -> Tuple[Optional[Any], bool]:
@@ -82,6 +101,10 @@ def decide(host: Any) -> Tuple[Optional[Any], bool]:
         return None, False
     if already_running is None:
         host.logger.warning(UNDETERMINED)
+        return None, False
+
+    if not _launch_allowed.get():
+        host.logger.info(NOT_LAUNCHING)
         return None, False
 
     host.logger.info(LAUNCHING)

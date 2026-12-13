@@ -94,6 +94,7 @@ from src.utils.resolve_probe import api_constant as _api_constant, has_method as
 from src.utils.contracts import validate as _validate_params
 from src.utils.cut_ir import build_cut_list as _build_cut_list
 from src.utils.page_lock import (
+    PageLockBusy,
     color_page_for_thumbnails as _color_page_for_thumbnails,
     edit_page_for_timeline_edits as _edit_page_for_timeline_edits,
     open_page_serialized as _open_page_serialized,
@@ -974,6 +975,17 @@ def _is_resolve_handle_live(candidate) -> bool:
         return False
 
 
+# (handle, product name, version string), read once when the handle connects, so
+# that naming the connected build later costs no Resolve call.
+_connected_build_seen: Tuple[Any, Optional[str], Optional[str]] = (None, None, None)
+
+
+def _connected_build() -> Optional[Tuple[str, str]]:
+    """(product, version string) of the Resolve connected now, without asking it."""
+    handle, product, version = _connected_build_seen
+    return (product, version) if resolve is not None and handle is resolve else None
+
+
 def _bridge_requested() -> bool:
     """Has the operator asked for the in-app bridge?
 
@@ -990,7 +1002,7 @@ def _bridge_requested() -> bool:
 
 def _try_connect():
     """Attempt to connect to Resolve once. Returns resolve object or None."""
-    global resolve
+    global resolve, _connected_build_seen
     with _resolve_lock:
         # `dvr_script` is Blackmagic's module, and it ships with the *installer*,
         # not the App Store build — a free-edition-only machine has no
@@ -1012,7 +1024,9 @@ def _try_connect():
                 candidate = connect_resolve(None)
             if candidate and _is_resolve_handle_live(candidate):
                 resolve = candidate
-                logger.info(f"Connected: {resolve.GetProductName()} {resolve.GetVersionString()}")
+                product, version = resolve.GetProductName(), resolve.GetVersionString()
+                _connected_build_seen = (candidate, product, version)
+                logger.info(f"Connected: {product} {version}")
             else:
                 resolve = None
             return resolve
@@ -1022,8 +1036,20 @@ def _try_connect():
             return None
 
 def _get_resolve_lifecycle_state() -> Optional[Dict[str, Any]]:
-    """Capture non-blocking pre-flight Resolve project and timeline metadata."""
-    global resolve
+    """Project and timeline metadata for the lifecycle hooks; None when it cannot be read now.
+
+    Under the Resolve gate like every other read. A tool call holds it already;
+    code that calls a tool body directly does not, and then a Resolve that is
+    busy is left alone rather than waited for.
+    """
+    try:
+        with resolve_gate.hold("state inspection", timeout=0):
+            return _read_resolve_lifecycle_state()
+    except resolve_gate.ResolveGateBusy:
+        return None
+
+
+def _read_resolve_lifecycle_state() -> Optional[Dict[str, Any]]:
     r = resolve
     if r is None:
         try:
@@ -1875,6 +1901,8 @@ _TIMELINE_PIN_EXTRA = frozenset({
 
 def _pin_aware(tool_name: str, action: str) -> bool:
     """Whether timeline_id / timeline_name pin this call to a timeline."""
+    if _execution_lifecycle.is_connection_free(tool_name, action):
+        return False  # pinning asks Resolve
     if (tool_name, action) in _TIMELINE_PIN_EXTRA:
         return True
     return tool_name in _TIMELINE_SCOPED_TOOLS and (tool_name, action) not in _TIMELINE_PIN_EXEMPT
@@ -2202,7 +2230,7 @@ class _CallScope:
         _call_depth.reset(self._depth_token)
 
 
-def _guard_missing_params(fn):
+def _guard_missing_params(fn, tool_name=None):
     """Tool decorator: report a missing parameter instead of leaking a KeyError.
 
     Sits *under* `@mcp.tool()` so FastMCP registers the guarded callable.
@@ -2216,6 +2244,10 @@ def _guard_missing_params(fn):
       FastMCP could not use — the tool stopped answering entirely, taking its 71
       actions with it. `inspect.iscoroutinefunction` decides which wrapper to
       build, and a test now pins that async tools are still async afterwards.
+      The async wrapper only passes the call on. Such a tool runs on the event
+      loop, where nothing here may happen: the hooks and the timeline pin call
+      Resolve. It sends its work to a worker thread, and the function that runs
+      there is guarded with this same decorator, naming the tool.
     - **The signature is not (action, params).** `media_analysis` also takes
       `ctx: Optional[Context]`, so the wrapper forwards `*args, **kwargs` rather
       than naming parameters it does not know about.
@@ -2226,51 +2258,12 @@ def _guard_missing_params(fn):
     and the envelope rides under `_operation` — see `src/utils/operation_result`
     for why it is namespaced rather than flattened.
     """
-    tool_name = getattr(fn, "__name__", "tool")
+    tool_name = tool_name or getattr(fn, "__name__", "tool")
 
     if inspect.iscoroutinefunction(fn):
         @functools.wraps(fn)
         async def wrapper(*args, **kwargs):
-            action = _guarded_action_name(args, kwargs)
-            scope = _CallScope(tool_name, action, args, kwargs)
-            try:
-                args, kwargs = scope.args, scope.kwargs
-                params = _guarded_params(args, kwargs)
-                if scope.error is not None:
-                    return _build_operation_envelope(tool_name, action, params, scope.error, duration_ms=0)
-                lifecycle = _execution_lifecycle.get_lifecycle_pipeline()
-                ctx = _execution_lifecycle.ToolCallContext(
-                    tool_name=tool_name,
-                    action=action,
-                    params=params or {},
-                )
-                decision = lifecycle.run_before(ctx)
-                if decision and not decision.proceed and decision.short_circuit_result is not None:
-                    return _build_operation_envelope(tool_name, action, params, decision.short_circuit_result, duration_ms=0)
-
-                t0 = time.perf_counter()
-                try:
-                    result = await fn(*args, **kwargs)
-                except _MissingParam as exc:
-                    result = _missing_param_error(exc, action)
-                except _TimelineChanged as exc:
-                    result = exc.error
-                except Exception as exc:
-                    duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
-                    lifecycle.run_on_error(ctx, exc, duration_ms)
-                    raise
-                finally:
-                    scope.restore()
-                duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
-                result = scope.report(result)
-                enveloped = _build_operation_envelope(
-                    tool_name, action, params, result, duration_ms=duration_ms)
-                enveloped = scope.annotate(enveloped)
-                enveloped = lifecycle.run_after(ctx, enveloped, duration_ms)
-                _record_execution_step(tool_name, action, params, result, enveloped, duration_ms)
-                return enveloped
-            finally:
-                scope.close()
+            return await fn(*args, **kwargs)
     else:
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -3843,8 +3836,8 @@ def _call_under_gate(label: str, call, on_busy=None):
         return on_busy(answer) if on_busy else answer
 
 
-async def _run_gated_off_loop(label: str, fn, *args):
-    """Run ``fn(*args)`` in a worker thread under the Resolve gate.
+async def _run_gated_off_loop(label: str, fn, *args, connection_free: bool = False):
+    """Run ``fn(*args)`` in a worker thread, under the Resolve gate unless it never calls Resolve.
 
     The async tool's counterpart of _install_threaded_tool_dispatch's wrapper:
     the event loop keeps servicing the transport, and a client cancellation is
@@ -3854,6 +3847,8 @@ async def _run_gated_off_loop(label: str, fn, *args):
     from anyio.lowlevel import checkpoint_if_cancelled
 
     try:
+        if connection_free:
+            return await anyio.to_thread.run_sync(lambda: fn(*args))
         return await anyio.to_thread.run_sync(_call_under_gate, label, lambda: fn(*args))
     finally:
         await checkpoint_if_cancelled()
@@ -3885,6 +3880,12 @@ def _gate_busy_error(exc: "resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
     Names the call in front (with its client on a networked server) and, when it
     differs, the long operation that call is in.
     """
+    if isinstance(exc, PageLockBusy):
+        return _err(
+            str(exc), code="RESOLVE_BUSY", category="busy",
+            remediation="Check what this call already did, then retry it once the page is free.",
+            state={"waited_seconds": round(exc.waited, 1), "stage": "page switch"},
+        )
     holder = exc.holder or {}
     label = holder.get("label") or "another process"
     operation = holder.get("operation")
@@ -20369,7 +20370,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           check before submitting.
       job_status(job_id) -> {id, label, status, result?, error?, started_at, ended_at}
         — poll a background job started by a long op run with background=True
-          (no connection needed). status is running, done, or error.
+          (no connection needed). status is running, done, or error. Never waits:
+          while Resolve is in use it answers with the last known state.
       list_jobs() -> {jobs}  — compact status of every known background job
         (no connection needed).
       get_page() -> {page}
@@ -20504,11 +20506,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     elif action == "api_truth":
         facts = lookup_api_truth(p.get("query"))
         live_version = p.get("resolve_version")
-        if not live_version and resolve is not None:
-            try:
-                live_version = resolve.GetVersionString()
-            except Exception:
-                live_version = None
+        if not live_version:
+            live_version = (_connected_build() or (None, None))[1]
         result = {
             "verified_on": _API_TRUTH_VERIFIED_ON,
             "count": len(facts),
@@ -20534,11 +20533,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         # prose. Answers `unknown` unless a gate is recorded — see
         # utils/resolve_versions.py for why that default is the load-bearing one.
         live_version = p.get("resolve_version")
-        if not live_version and resolve is not None:
-            try:
-                live_version = resolve.GetVersionString()
-            except Exception:
-                live_version = None
+        if not live_version:
+            live_version = (_connected_build() or (None, None))[1]
         if not live_version:
             return _err(
                 "No Resolve version available",
@@ -20589,7 +20585,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             )
         environment = None
         if _setup_bool(p.get("include_environment", p.get("includeEnvironment")), True):
-            environment = _issue_report.collect_environment(resolve, VERSION)
+            environment = _issue_report.collect_environment(
+                resolve, VERSION, build=" ".join(str(part) for part in _connected_build() or ()))
         draft = _issue_report.build_issue(
             kind,
             title,
@@ -26897,9 +26894,11 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
     if resolve_gate.held_by_current_thread():
         # This thread already holds the gate (the control panel calling the tool
         # directly from inside a gated block): a worker could never take it.
-        return _media_analysis_sync(action, params, ctx)
+        return _media_analysis_guarded(action, params, ctx)
     label = _client_gate_label(f"media_analysis.{action}" if action else "media_analysis")
-    return await _run_gated_off_loop(label, _media_analysis_sync, action, params, ctx)
+    return await _run_gated_off_loop(
+        label, _media_analysis_guarded, action, params, ctx,
+        connection_free=_execution_lifecycle.is_connection_free("media_analysis", action))
 
 
 @_destructive_op("media_analysis")
@@ -28157,6 +28156,12 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
         "get_ai_governance",
         "set_ai_governance",
     ])
+
+
+# What media_analysis runs in its worker thread: the body, with the guard every
+# other tool has around it. The state hook and the timeline pin call Resolve, so
+# they belong in here, behind the gate.
+_media_analysis_guarded = _guard_missing_params(_media_analysis_sync, "media_analysis")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -38683,16 +38688,6 @@ def _report_dispatch_problem(message: str) -> None:
         pass
 
 
-# Actions that never call Resolve and must not hold its gate. The control panel
-# is a separate process that takes the gate itself; a launch that held it while
-# waiting for the panel to answer could stall the panel's own Resolve reads.
-_GATE_FREE_ACTIONS = frozenset({
-    ("resolve_control", "open_control_panel"),
-    ("resolve_control", "close_control_panel"),
-    ("resolve_control", "control_panel_status"),
-})
-
-
 def _install_threaded_tool_dispatch(fastmcp) -> int:
     """Run synchronous tool bodies in a worker thread instead of inline on the
     event loop.
@@ -38758,7 +38753,7 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
                 f"{tool_name}.{kwargs.get('action')}" if kwargs.get("action") else tool_name)
 
             def call():
-                if (tool_name, kwargs.get("action")) in _GATE_FREE_ACTIONS:
+                if _execution_lifecycle.is_connection_free(tool_name, kwargs.get("action")):
                     return fn(**kwargs)
                 return _call_under_gate(label, lambda: fn(**kwargs), lambda answer: _fits(tool, answer))
             try:
@@ -38801,6 +38796,57 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             f"Threaded tool dispatch left {len(left_inline)} tool(s) running inline on MCP SDK "
             f"{_mcp_sdk_version()}: {', '.join(left_inline)}")
     logger.info(f"Threaded tool dispatch installed for {wrapped} tools")
+    return wrapped
+
+
+# Resources that never call Resolve, so reading one takes no turn at its gate.
+_CONNECTION_FREE_RESOURCES = frozenset({
+    "status://mcp_version",
+    "status://caps_preset",
+    "knowledge://topics",
+    "analysis://recent_reports",
+    "capabilities://installed_tools",
+    "capabilities://install_guidance",
+})
+
+
+def _install_threaded_resource_dispatch(fastmcp) -> int:
+    """Read resources in a worker thread under the Resolve gate, never launching Resolve.
+
+    The SDK calls a resource function on the event loop, and a host may read one
+    whenever it likes: without this the read would run beside a tool call, freeze
+    the transport for as long as Resolve takes, and open Resolve when it is closed.
+    A read that cannot get its turn answers RESOLVE_BUSY.
+
+    Uses the SDK's `ResourceManager._resources` / `_templates` and their `fn`
+    (verified on mcp 1.30). A shape that no longer fits is reported, as for tools.
+    """
+    manager = getattr(fastmcp, "_resource_manager", None)
+    registered = [getattr(manager, name, None) for name in ("_resources", "_templates")]
+
+    def _offloaded(fn, uri):
+        def read(**kwargs):
+            with _resolve_acquire.never_launch():
+                return fn(**kwargs)
+
+        @functools.wraps(fn)
+        async def read_off_thread(**kwargs):
+            return await _run_gated_off_loop(
+                f"resource {uri}", lambda: read(**kwargs), connection_free=uri in _CONNECTION_FREE_RESOURCES)
+        return read_off_thread
+
+    wrapped, left_inline = 0, []
+    for entries in registered:
+        for uri, entry in (entries if isinstance(entries, dict) else {}).items():
+            try:
+                entry.fn = _offloaded(entry.fn, uri)
+                wrapped += 1
+            except Exception as exc:  # unexpected SDK shape: the original stays in place
+                left_inline.append(f"{uri} ({exc})")
+    if left_inline or not all(isinstance(entries, dict) for entries in registered):
+        _report_dispatch_problem(
+            f"Resource reads NOT moved off the event loop on MCP SDK {_mcp_sdk_version()}: "
+            f"{', '.join(left_inline) or 'its resources are not where this server expects them'}")
     return wrapped
 
 
@@ -38870,6 +38916,7 @@ if __name__ == "__main__":
     logger.info(f"Result envelope mode: {_apply_persisted_envelope_mode()}")
     start_background_update_check(VERSION, project_dir, logger, env=_setup_update_env())
     _install_threaded_tool_dispatch(mcp)
+    _install_threaded_resource_dispatch(mcp)
 
     # --transport stdio (default) | sse | streamable-http, plus --host/--port for
     # the networked modes. Networked modes bind loopback by default and require a
@@ -38894,6 +38941,7 @@ if __name__ == "__main__":
 
         connect_at_startup()
         _install_threaded_tool_dispatch(granular_mcp)
+        _install_threaded_resource_dispatch(granular_mcp)
         if transport != "stdio":
             from src.utils.mcp_transport import run_networked
             logger.info(f"Starting granular server ({transport} transport)")

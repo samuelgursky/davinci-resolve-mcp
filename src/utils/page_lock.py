@@ -8,6 +8,10 @@ separate server processes) drive one Resolve, concurrent page switches corrupt
 each other. This primitive serializes the critical section, so it must be in
 place before any concurrent-agent feature ships.
 
+A caller waits for both locks together at most as long as for the Resolve gate
+(RESOLVE_MCP_GATE_TIMEOUT), then gets PageLockBusy. It never switches the page
+without its turn.
+
 - Intra-process: a reentrant lock (nested page_lock() calls are safe).
 - Inter-process: a best-effort advisory file lock around the OUTERMOST section
   (fcntl). On platforms without fcntl (Windows) the inter-process guard is a
@@ -26,6 +30,7 @@ import time
 from contextlib import contextmanager
 
 from src.utils.private_state import open_private, shared_temp_path
+from src.utils.resolve_gate import ResolveGateBusy, default_timeout
 
 logger = logging.getLogger("resolve-mcp.page-lock")
 
@@ -43,19 +48,44 @@ _LOCKFILE = shared_temp_path("davinci_resolve_mcp_page.lock")
 # the same process would block on the first, deadlocking nested page_lock()s.
 _depth = 0
 _fh = None
+_POLL_SECONDS = 0.05
+
+
+class PageLockBusy(ResolveGateBusy):
+    """Another call kept Resolve's page for longer than this one may wait."""
+
+    def __init__(self, waited):
+        super().__init__("page switch", waited, None)
+        self.args = (f"Resolve is busy: another call kept its page for the {waited:.0f}s this one waited."
+                     " The page was not switched, and this call stopped there.",)
+
+
+def _lock_file(handle, start, limit):
+    """Take the file lock, or raise PageLockBusy at the limit."""
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            waited = time.monotonic() - start
+            if waited >= limit:
+                raise PageLockBusy(waited) from None
+            time.sleep(_POLL_SECONDS)
 
 
 @contextmanager
 def page_lock():
     """Hold the page-switch lock for the duration of the block (reentrant)."""
     global _depth, _fh
-    _INTRA.acquire()
+    start, limit = time.monotonic(), default_timeout()
+    if not _INTRA.acquire(timeout=min(limit, threading.TIMEOUT_MAX)):
+        raise PageLockBusy(time.monotonic() - start)
     _depth += 1
     try:
         if _depth == 1 and _HAS_FCNTL:
             try:
                 _fh = os.fdopen(open_private(_LOCKFILE, os.O_WRONLY), "w", encoding="utf-8")
-                fcntl.flock(_fh, fcntl.LOCK_EX)
+                _lock_file(_fh, start, limit)
             except OSError:
                 # Advisory lock is best-effort; never block real work on it.
                 if _fh is not None:
@@ -121,28 +151,11 @@ def restore_page(resolve, page, *, what, attempts=PAGE_RESTORE_ATTEMPTS,
     returned.
     """
     outcome = {"target": page, "restored": False, "page": None, "attempts": 0}
-    error = None
-    with page_lock():
-        for attempt in range(1, max(1, int(attempts)) + 1):
-            current = _read_page(resolve)
-            if current == page:
-                outcome.update(restored=True, page=current)
-                break
-            try:
-                opened = bool(resolve.OpenPage(page))
-                error = None if opened else "OpenPage returned False"
-            except Exception as exc:
-                opened, error = False, f"OpenPage raised {exc}"
-            outcome["attempts"] = attempt
-            current = _read_page(resolve)
-            outcome["page"] = current
-            if current == page or (opened and current is None):
-                outcome["restored"] = True
-                break
-            if opened:
-                error = f"OpenPage returned True but Resolve is on {current!r}"
-            if attempt < attempts:
-                time.sleep(delay)
+    try:
+        with page_lock():
+            error = _restore_attempts(resolve, page, outcome, attempts, delay)
+    except PageLockBusy as exc:
+        error = str(exc)
     if not outcome["restored"]:
         outcome["error"] = error or "OpenPage did not take"
         logger.warning(
@@ -150,6 +163,32 @@ def restore_page(resolve, page, *, what, attempts=PAGE_RESTORE_ATTEMPTS,
             page, what, outcome["error"], outcome["page"], outcome["attempts"],
         )
     return outcome
+
+
+def _restore_attempts(resolve, page, outcome, attempts, delay):
+    """The switches and readbacks of restore_page; fills `outcome`, returns the last error."""
+    error = None
+    for attempt in range(1, max(1, int(attempts)) + 1):
+        current = _read_page(resolve)
+        if current == page:
+            outcome.update(restored=True, page=current)
+            break
+        try:
+            opened = bool(resolve.OpenPage(page))
+            error = None if opened else "OpenPage returned False"
+        except Exception as exc:
+            opened, error = False, f"OpenPage raised {exc}"
+        outcome["attempts"] = attempt
+        current = _read_page(resolve)
+        outcome["page"] = current
+        if current == page or (opened and current is None):
+            outcome["restored"] = True
+            break
+        if opened:
+            error = f"OpenPage returned True but Resolve is on {current!r}"
+        if attempt < attempts:
+            time.sleep(delay)
+    return error
 
 
 @contextmanager
