@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.53 — refuse calls that could damage other clips, grades or analysis
+
+Four calls could change or delete more than they were asked to. They now refuse with an explanation. These are stop-gaps: each refusal goes away when the call itself is fixed.
+
+### Fixes
+
+- **`drp` `relink_media`** could also move clips you did not name when they shared a folder or file name with the one you did. It now refuses in that case, and when a clip's stored path cannot be read.
+- **`drp` `repoint_media`** now refuses unless the project holds one media file and you pass one mapping.
+- **Attaching a LUT to a `drx` node** replaced the node's other corrections. It now refuses a node that holds anything besides a LUT. Put the LUT on an empty node.
+- **`media_analysis` session-only runs** delete their folder when they finish without keeping artifacts. A run pointed at a folder that already held saved analysis deleted that too. It is now refused with `session_root_in_use`. The default settings keep artifacts and were not affected.
+- **`media_analysis` `build_index`** accepted any `index_path` and overwrote the file there. Only the default path is accepted now.
+
+### Validation
+
+- New tests for each refusal, with controls for the calls that must still work: `resolve-advanced/test/stopgap-refusals.test.mjs` and `tests/test_analysis_stopgap_refusals.py`. They failed before the fixes.
+- A session-only run through the `media_analysis` tool, with the project stubbed: new and repeated runs complete and clean up, and a run over saved analysis is refused with every file still there.
+- Not tested in a live Resolve. No Resolve call changed; the refusals happen before any file is written.
+
 ## What's New in v5.14.52 — the main server refuses audio pan too
 
 ### Fixes
