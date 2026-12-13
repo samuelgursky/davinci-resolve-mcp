@@ -2,6 +2,17 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.58 — silence at the start of a file is no longer mispaired
+
+### Fixes
+
+- **Silence detection could pair each start with the wrong end** (#443, thanks @sarankumar1325). When a file is silent from the first sample, ffmpeg can report a slightly negative start time. That line was skipped, so the opening silence was lost and later ones were mismatched. It now counts as 0.
+- The same error is fixed in the advanced server's silence splitting and 2-pop detection.
+
+### Validation
+
+- New parser tests for both servers use the ffmpeg output from the report. We did not reproduce a negative start with ffmpeg here.
+
 ## What's New in v5.14.57 — semicolon timecodes are exact at 24, 25 and 50 fps
 
 ### Fixes
