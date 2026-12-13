@@ -3058,8 +3058,10 @@ def _timecode_to_frame_id(timecode, fps):
         return None, _err(f"timecode frame component must be between 0 and {nominal_fps - 1}")
 
     total_frames = ((hours * 3600 + minutes * 60 + seconds) * nominal_fps) + frames
-    if drop_frame:
-        drop_frames = int(round(nominal_fps * 0.0666666667))
+    # Drop-frame is only defined at 29.97 and 59.94 (30 and 60 nominal), as in
+    # utils.multicam.timecode_to_frames; elsewhere a semicolon drops nothing.
+    if drop_frame and nominal_fps in (30, 60):
+        drop_frames = 2 if nominal_fps == 30 else 4
         total_minutes = hours * 60 + minutes
         total_frames -= drop_frames * (total_minutes - total_minutes // 10)
     return total_frames, None
@@ -3210,11 +3212,11 @@ def _frame_id_to_timecode(
 ) -> str:
     nominal_fps = max(1, int(round(float(fps))))
     frame = max(0, int(frame))
-    if drop_frame:
+    if drop_frame and nominal_fps in (30, 60):
         # Inverse of the drop-frame arithmetic in _timecode_to_frame_id: 2 (30
         # fps) or 4 (60 fps) frame numbers are skipped each minute except every
         # tenth minute.
-        drop = int(round(nominal_fps * 0.0666666667))
+        drop = 2 if nominal_fps == 30 else 4
         if drop > 0:
             per_minute = nominal_fps * 60 - drop
             per_ten = per_minute * 10 + drop
