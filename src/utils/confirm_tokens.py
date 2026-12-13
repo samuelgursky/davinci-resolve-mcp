@@ -17,7 +17,8 @@ Tokens live in the process that issued them. The compound server and the granula
 (`--full`) server are separate processes and therefore hold separate stores; a
 token from one is not honoured by the other, which is what the CONFIRM_TOKEN_INVALID
 message says out loud. Sharing this module shares the *implementation*, never the
-state.
+state. The command line is the one exception: each of its commands is a process, so
+src/cli.py hands a token's record from the command that printed it to the next one.
 
 That distinction is the reason this file exists. Both servers reach
 `TimelineItem.CopyGrades`, which replaces a target's whole node graph and leaves no
@@ -66,7 +67,7 @@ def token_supplied(params: Any) -> bool:
     return isinstance(params, dict) and any(key in params for key in TOKEN_PARAM_KEYS)
 
 
-def _supplied_token(params: Any) -> Optional[str]:
+def usable_token(params: Any) -> Optional[str]:
     """The token string passed under either spelling, or None if none usable was passed.
 
     Anything but one non-blank string is unusable: a non-string, a blank, or the two
@@ -314,7 +315,7 @@ class ConfirmTokenStore:
         """
         if not self.required():
             return None
-        token = _supplied_token(params)
+        token = usable_token(params)
         if token is None:
             if token_supplied(params):
                 message = (
@@ -423,7 +424,7 @@ class ConfirmTokenStore:
         """
         if not self.required():
             return True
-        token = _supplied_token(params)
+        token = usable_token(params)
         if token is None:
             return False
         current_client = client_session.current_client_id()

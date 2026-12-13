@@ -387,7 +387,8 @@ def apply_spec(
 
     Hooks execute only when `run_hooks=True` AND a `run_hook` callable is given —
     arbitrary shell from a spec stays opt-in. Failures accumulate when
-    `continue_on_error`; otherwise the first failure raises `SpecError`.
+    `continue_on_error`; otherwise the first failure raises `SpecError`. A project
+    that cannot be opened always raises.
     """
     live = executor.live_state()
     plan = plan_spec(spec, live)
@@ -397,13 +398,13 @@ def apply_spec(
     failures: List[Dict[str, Any]] = []
     applied: List[Dict[str, Any]] = []
 
-    def _record(ok: bool, target: str, detail: str = "") -> None:
+    def _record(ok: bool, target: str, detail: str = "", *, required: bool = False) -> None:
         entry = {"target": target, "detail": detail}
         if ok:
             applied.append(entry)
         else:
             failures.append(entry)
-            if not continue_on_error:
+            if required or not continue_on_error:
                 raise SpecError(
                     f"apply failed at {target}",
                     state={"project": spec.project, "failures": failures, "applied": applied},
@@ -417,7 +418,9 @@ def apply_spec(
             _record(bool(run_hook(h)), f"hook:before:{h.name or h.command}")
 
     # Project + settings
-    _record(bool(executor.ensure_project(spec.project)), f"project:{spec.project}")
+    # Everything below writes to the open project. When this one did not open, that
+    # is whichever project was open before, so no option continues past it.
+    _record(bool(executor.ensure_project(spec.project)), f"project:{spec.project}", required=True)
     desired = effective_settings(spec)
     for key in _ordered_setting_keys(list(desired)):
         if _settings_equal((live.get("settings") or {}).get(key, ""), desired[key]):

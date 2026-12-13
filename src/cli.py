@@ -10,17 +10,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
+import functools
+import hashlib
 import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from src.utils import confirm_tokens, private_state
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -28,7 +35,13 @@ EXIT_USAGE = 2
 EXIT_NOT_CONNECTED = 3
 EXIT_NOT_FOUND = 4
 EXIT_BLOCKED = 5
+EXIT_UNKNOWN = 6
 EXIT_TIMEOUT = 124
+
+
+class UsageError(ValueError):
+    """The command line or batch input is wrong. Nothing was run."""
+
 
 _ACTION_LINE_RE = re.compile(
     r"^\s{2,}([a-z0-9_]+)\(([^)]*)\)(?:\s*->\s*([^—\n]+?))?(?:\s+—\s+(.*))?$"
@@ -130,26 +143,33 @@ def _load_server():
     return server_module, TOOL_ACTIONS
 
 
+def _split_params(raw: str) -> List[str]:
+    """Split a signature on its commas, leaving ``source={scope, ...}`` in one piece."""
+    parts, depth = [""], 0
+    for char in raw:
+        depth += (char in "{[") - (char in "}]")
+        if char == "," and depth <= 0:
+            parts.append("")
+        else:
+            parts[-1] += char
+    return parts
+
+
 def _parse_action_params(raw_params: str) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
     """Split an action signature's parameter list into required and optional names."""
-    if not raw_params.strip():
-        return (), ()
     required: List[str] = []
     optional: List[str] = []
-    for token in raw_params.split(","):
-        cleaned = token.strip()
-        if not cleaned or cleaned == "...":
-            continue
-        if cleaned.endswith("?"):
-            opt_name = cleaned[:-1].strip()
-            if opt_name and opt_name != "...":
-                optional.append(opt_name)
-        elif "=" in cleaned:
-            opt_name = cleaned.split("=", 1)[0].strip()
-            if opt_name and opt_name != "...":
-                optional.append(opt_name)
-        else:
-            required.append(cleaned)
+    for part in _split_params(raw_params):
+        declared, _, default = re.sub(r"\s*\|\s*", "|", part.strip()).partition("=")
+        for token in declared.split():
+            # `dry_run?/dryRun?` is one parameter under two spellings.
+            names = [n.strip("?") for n in re.split(r"[|/]", token)]
+            name = "|".join(n for n in names if n.isidentifier())
+            if not name:
+                continue
+            # `key={...}` describes the shape of a required object; any other `=` is a default.
+            is_optional = "?" in token or (default and not default.lstrip().startswith("{"))
+            (optional if is_optional else required).append(name)
     return tuple(required), tuple(optional)
 
 
@@ -298,8 +318,26 @@ def _read_package_version() -> str:
     return "0.0.0"
 
 
-def _coerce_value(raw: str) -> Any:
+#: Parameters that name or describe something. Their value is text whatever it looks
+#: like: a timeline called `001` or `true` is not the number 1 or a boolean.
+_TEXT_PARAM_RE = re.compile(
+    r"(?:^|_)(?:id|name|path|dir|folder|file|text|note|notes|label|title|comment|description"
+    r"|reason|query|token|prefix|suffix|custom_data)$"
+)
+
+
+def _is_text_param(key: str) -> bool:
+    snake = re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", key).lower()
+    # A marker's frame_id is a frame number, and require_temp_path is a switch.
+    if snake == "frame_id" or snake.startswith(("require_", "allow_", "include_", "is_", "use_")):
+        return False
+    return bool(_TEXT_PARAM_RE.search(snake))
+
+
+def _coerce_value(raw: str, key: str = "") -> Any:
     """Coerce CLI flag values into bool, int, float, JSON, or string."""
+    if _is_text_param(key):
+        return raw
     low = raw.lower()
     if low == "true":
         return True
@@ -312,7 +350,8 @@ def _coerce_value(raw: str) -> Any:
             return json.loads(raw)
         except json.JSONDecodeError:
             return raw
-    if re.fullmatch(r"-?\d+", raw):
+    # A leading zero is part of a reel or scene number, not of a quantity.
+    if re.fullmatch(r"-?(0|[1-9]\d*)", raw):
         try:
             return int(raw)
         except ValueError:
@@ -325,6 +364,27 @@ def _coerce_value(raw: str) -> Any:
     return raw
 
 
+#: Options that are on or off. `--yes=false` is not a way to say no.
+_SWITCHES = ("-h", "--help", "--describe", "--if-not-exists", "--yes", "-y", "--json", "--human")
+
+
+def _number(raw: str, flag: str, kind: Any = float, minimum: Optional[float] = None) -> Any:
+    try:
+        value = kind(raw)
+    except ValueError:
+        raise UsageError(f"{flag} needs a number, not {raw!r}") from None
+    if minimum is not None and not value >= minimum:
+        raise UsageError(f"{flag} must be >= {minimum:g}")
+    return value
+
+
+def _timeout_value(raw: str) -> float:
+    value = _number(raw, "--timeout")
+    if not value > 0:
+        raise UsageError("--timeout must be greater than 0")
+    return value
+
+
 def _parse_action_flags(tokens: List[str]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Parse ``--params``, ``--dry-run``, ``--yes``, ``--json``, ``--human``, and ``--key value`` flags."""
     meta: Dict[str, Any] = {
@@ -332,7 +392,6 @@ def _parse_action_flags(tokens: List[str]) -> Tuple[Dict[str, Any], Dict[str, An
         "yes": False,
         "json_override": None,
         "describe": False,
-        "help": False,
         "timeout": None,
         "fields": None,
         "limit": None,
@@ -344,9 +403,7 @@ def _parse_action_flags(tokens: List[str]) -> Tuple[Dict[str, Any], Dict[str, An
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok in ("-h", "--help"):
-            meta["help"] = True
-        elif tok == "--describe":
+        if tok == "--describe":
             meta["describe"] = True
         elif tok == "--dry-run":
             meta["dry_run"] = True
@@ -370,18 +427,12 @@ def _parse_action_flags(tokens: List[str]) -> Tuple[Dict[str, Any], Dict[str, An
             raw_l = tok.split("=", 1)[1] if "=" in tok else _next_val(tokens, i, "--limit")
             if "=" not in tok:
                 i += 1
-            limit_val = int(raw_l)
-            if limit_val < 1:
-                raise ValueError("--limit must be >= 1")
-            meta["limit"] = limit_val
+            meta["limit"] = _number(raw_l, "--limit", int, 1)
         elif tok == "--offset" or tok.startswith("--offset="):
             raw_o = tok.split("=", 1)[1] if "=" in tok else _next_val(tokens, i, "--offset")
             if "=" not in tok:
                 i += 1
-            offset_val = int(raw_o)
-            if offset_val < 0:
-                raise ValueError("--offset must be >= 0")
-            meta["offset"] = offset_val
+            meta["offset"] = _number(raw_o, "--offset", int, 0)
         elif tok == "--pick" or tok.startswith("--pick="):
             raw_p = tok.split("=", 1)[1] if "=" in tok else _next_val(tokens, i, "--pick")
             if "=" not in tok:
@@ -393,10 +444,7 @@ def _parse_action_flags(tokens: List[str]) -> Tuple[Dict[str, Any], Dict[str, An
             raw_t = tok.split("=", 1)[1] if "=" in tok else _next_val(tokens, i, "--timeout")
             if "=" not in tok:
                 i += 1
-            timeout_val = float(raw_t)
-            if timeout_val <= 0:
-                raise ValueError("--timeout must be greater than 0")
-            meta["timeout"] = timeout_val
+            meta["timeout"] = _timeout_value(raw_t)
         elif tok == "--params" or tok.startswith("--params="):
             raw_json = tok.split("=", 1)[1] if "=" in tok else _next_val(tokens, i, "--params")
             if "=" not in tok:
@@ -407,43 +455,118 @@ def _parse_action_flags(tokens: List[str]) -> Tuple[Dict[str, Any], Dict[str, An
             if not isinstance(loaded, dict):
                 raise ValueError("--params must decode to a JSON object")
             params.update(loaded)
+        elif tok.split("=", 1)[0] in _SWITCHES:
+            raise UsageError(f"{tok.split('=', 1)[0]} takes no value")
         elif tok.startswith("--"):
             if "=" in tok:
                 key, val = tok[2:].split("=", 1)
-                params[key.replace("-", "_")] = _coerce_value(val)
+                key = key.replace("-", "_")
+                params[key] = _coerce_value(val, key)
             else:
                 key = tok[2:].replace("-", "_")
                 if i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
-                    params[key] = _coerce_value(tokens[i + 1])
+                    params[key] = _coerce_value(tokens[i + 1], key)
                     i += 1
+                elif _is_text_param(key):
+                    raise UsageError(f"Missing value after {tok}")
                 else:
                     params[key] = True
         else:
-            raise ValueError(f"Unexpected positional argument: {tok!r}. Use --flag value or --params '{{...}}'.")
+            raise UsageError(f"Unexpected positional argument: {tok!r}. Use --flag value or --params '{{...}}'.")
         i += 1
     return meta, params
 
 
 def _next_val(tokens: List[str], idx: int, flag: str) -> str:
-    if idx + 1 >= len(tokens):
-        raise ValueError(f"Missing value after {flag}")
+    # `--pick --dry-run` is a missing value, not a path called "--dry-run": taking it
+    # would turn a preview into a real run. `--pick=--x` still passes such a value.
+    if idx + 1 >= len(tokens) or tokens[idx + 1].startswith("--"):
+        raise UsageError(f"Missing value after {flag}")
     return tokens[idx + 1]
+
+
+#: Options of this command line that no tool action reads. Passed to an action they
+#: would be dropped, and the edit made without the snapshot or the range asked for.
+_CLI_ONLY_OPTIONS = frozenset({
+    "snapshot", "continue_on_error", "if_not_exists", "describe", "help", "yes",
+    "from_item", "to_item",
+})
+#: A misspelling of one of these is an edit the caller believed was guarded.
+_GUARD_OPTIONS = ("dry_run", "snapshot", "if_not_exists", "continue_on_error", "describe", "confirm_token")
+
+
+@functools.lru_cache(maxsize=1)
+def _server_words() -> frozenset:
+    """Every identifier in the server's source.
+
+    Action docs leave out some parameters and aliases, so an undocumented name is
+    not proof of a mistake. A name that appears nowhere in the code that would have
+    to read it is.
+    """
+    words: set = set()
+    for path in Path(__file__).resolve().parent.rglob("*.py"):
+        if path.name != Path(__file__).name:
+            words.update(re.findall(r"[A-Za-z_]\w*", path.read_text(encoding="utf-8", errors="replace")))
+    return frozenset(words)
+
+
+def _documented(action: ActionSpec) -> set:
+    return {alt for param in action.required + action.optional for alt in _expand_alternatives(param)}
+
+
+def _check_param_names(action: ActionSpec, params: Dict[str, Any]) -> None:
+    """Refuse a parameter nothing reads, before the action runs without it."""
+    documented = _documented(action)
+    folded = {name.replace("_", "").lower() for name in documented}
+    for key in params:
+        if key.replace("_", "").lower() in folded:
+            continue
+        if key in _CLI_ONLY_OPTIONS:
+            raise UsageError(f"{key!r} is an option of the command line, not of {action.name!r}. "
+                             "Nothing was run. See 'davinci-resolve-cli --help' for where it goes.")
+        guard = [] if key in _GUARD_OPTIONS or key == "dryRun" else [
+            g for g in _GUARD_OPTIONS
+            if difflib.SequenceMatcher(None, key.replace("_", "").lower(), g.replace("_", "")).ratio() >= 0.8]
+        if guard or key not in _server_words():
+            close = guard or difflib.get_close_matches(
+                key, documented | {"track_type", "track_index", "item_index", "timeline_item_id"}, 1)
+            hint = f" Did you mean {close[0]!r}?" if close else ""
+            raise UsageError(f"Unknown option {key!r} for {action.name!r}.{hint} Nothing was run.")
+
+
+def _unwrap(result: Any) -> Any:
+    """The action's own answer, when the operator chose the `pure` result envelope."""
+    if isinstance(result, dict) and {"operation", "execution_id", "verification", "result"} <= set(result):
+        return result["result"]
+    return result
+
+
+#: Error categories and codes that mean the call was refused before it changed anything.
+_USAGE_CATEGORIES = ("validation", "invalid_argument", "invalid_input", "invalid_params", "dry_run_unavailable")
+_TARGET_MOVED_CODES = ("project_changed", "timeline_changed", "timeline_pin_lost")
 
 
 def _classify_exit_code(result: Any) -> int:
     """Map a tool result dictionary to a semantic CLI exit code."""
+    result = _unwrap(result)
     if not isinstance(result, dict):
         return EXIT_OK
-    if result.get("success", True) and not result.get("error"):
-        return EXIT_OK
+    if result.get("status") == "confirmation_required" or (
+        # A write that turned itself into a preview because nobody confirmed it.
+        result.get("confirmation_required") is True and "dry_run" in result
+    ):
+        return EXIT_BLOCKED
+    if not result.get("error"):
+        if result.get("success", True) is None or result.get("finished", True) is None:
+            return EXIT_UNKNOWN
+        if result.get("success", True):
+            return EXIT_OK
     err_obj = result.get("error") if isinstance(result.get("error"), dict) else result
     category = str(err_obj.get("category") or result.get("category") or "").lower()
     code = str(err_obj.get("code") or result.get("code") or "").lower()
     err_text = str(err_obj.get("message") or result.get("error") or "").lower()
     if category == "not_connected" or "not_connected" in code or "bridge_unavailable" in code:
         return EXIT_NOT_CONNECTED
-    if category == "not_found" or "not found" in err_text:
-        return EXIT_NOT_FOUND
     if (
         result.get("confirm_token")
         or result.get("requires_confirmation")
@@ -451,7 +574,15 @@ def _classify_exit_code(result: Any) -> int:
         or "blocked" in category
     ):
         return EXIT_BLOCKED
-    if category in ("validation", "invalid_argument") or "missing required" in err_text:
+    if code in _TARGET_MOVED_CODES:
+        # Found while checking the token, nothing had run. Found later, part of the edit may have.
+        stage = (err_obj.get("state") or {}).get("stage")
+        return EXIT_BLOCKED if stage == "confirm_token validation" else EXIT_UNKNOWN
+    if category == "timeout":
+        return EXIT_TIMEOUT
+    if category == "not_found" or "not found" in err_text:
+        return EXIT_NOT_FOUND
+    if category in _USAGE_CATEGORIES or "missing required" in err_text:
         return EXIT_USAGE
     return EXIT_ERROR
 
@@ -462,13 +593,23 @@ def _emit(
     json_mode: bool,
     exit_code: int,
 ) -> int:
-    if json_mode:
-        sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False, default=str) + "\n")
+    if json_mode or payload.get("status") == "ok":
+        shown = payload if json_mode else payload.get("data")
+        text = json.dumps(shown, indent=2, ensure_ascii=False, default=str)
+        try:
+            text.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+        except UnicodeEncodeError:
+            # Redirected output on Windows uses the ANSI code page. Failing here would
+            # report an edit that has already been made as an error.
+            text = json.dumps(shown, indent=2, default=str)
+        sys.stdout.write(text + "\n")
+        if not json_mode:
+            for warning in payload.get("warnings") or ():
+                sys.stderr.write(f"Warning: {warning}\n")
     else:
-        if payload.get("status") == "ok":
-            sys.stdout.write(json.dumps(payload.get("data"), indent=2, ensure_ascii=False, default=str) + "\n")
-        else:
-            sys.stderr.write(f"Error ({exit_code}): {payload.get('error')}\n")
+        sys.stderr.write(f"Error ({exit_code}): {payload.get('error')}\n")
+        for command in payload.get("next_actions") or ():
+            sys.stderr.write(f"Next: {command}\n")
     sys.stdout.flush()
     return exit_code
 
@@ -483,6 +624,7 @@ def _envelope(
     error: Any = None,
     next_actions: Optional[List[str]] = None,
     pagination: Optional[Dict[str, Any]] = None,
+    warnings: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     env: Dict[str, Any] = {
         "status": "ok" if ok else "error",
@@ -495,6 +637,8 @@ def _envelope(
     }
     if pagination is not None:
         env["pagination"] = pagination
+    if warnings:
+        env["warnings"] = warnings
     return env
 
 
@@ -590,6 +734,47 @@ def _apply_output_transforms(
     return transformed, pagination
 
 
+_USAGE: Dict[str, str] = {
+    "tools": "Usage: davinci-resolve-cli tools [--json]\n",
+    "doctor": "Usage: davinci-resolve-cli doctor [--json]\n",
+    "inspect": "Usage: davinci-resolve-cli inspect [--json]\n",
+    "capabilities": "Usage: davinci-resolve-cli capabilities [--json]\n",
+    "search": "Usage: davinci-resolve-cli search <query> [--limit N] [--json]\n",
+    "openapi": "Usage: davinci-resolve-cli openapi [--out FILE] [--json]\n",
+    "batch": (
+        "Usage: davinci-resolve-cli batch [--file PATH | --stdin] "
+        "[--snapshot] [--continue-on-error] [--dry-run] [--timeout SEC] [--json]\n"
+        "Each step is {\"tool\": ..., \"action\": ..., \"params\": {...}}. A failed snapshot or project\n"
+        "switch stops the run. A step that needs confirming carries its own params.confirm_token.\n"
+    ),
+    "for-each": (
+        "Usage: davinci-resolve-cli for-each <tool> <action> "
+        "[--track-type video|audio|subtitle] [--track-index N] [--from-item N] [--to-item N] "
+        "[--snapshot] [--continue-on-error] [--dry-run] [--timeout SEC] [--flag val ...]\n"
+        "The action must be one that works on a single timeline item.\n"
+    ),
+    "ai-status": (
+        "Usage: davinci-resolve-cli ai-status "
+        "[--job reframe|transcribe|subtitles|scene_cuts|slate|quick_export|all] "
+        "[--watch] [--interval SEC] [--timeout SEC] [--json]\n"
+    ),
+}
+
+
+def _print_usage(command: str, json_mode: bool) -> int:
+    text = _USAGE[command]
+    if json_mode:
+        return _emit(_envelope(ok=True, tool=command, data={"help": text}), json_mode=True, exit_code=EXIT_OK)
+    sys.stdout.write(text)
+    return EXIT_OK
+
+
+def _no_options(command: str, args: List[str]) -> None:
+    extra = [a for a in args if a not in ("--json", "--human")]
+    if extra:
+        raise UsageError(f"Unknown option {extra[0]!r} for {command!r}")
+
+
 def _root_help() -> str:
     alias_lines = "\n".join(
         f"  {name:<16} -> {tool} {action}  ({desc})"
@@ -605,21 +790,23 @@ def _root_help() -> str:
         "  davinci-resolve-cli <tool> --help\n"
         "  davinci-resolve-cli <tool> <action> --describe\n"
         "  davinci-resolve-cli <tool> <action> [--flag value ...] [--params JSON|-] [--fields a,b] [--limit N] [--offset N] [--pick path] [--if-not-exists] [--dry-run] [--yes] [--json]\n"
-        "  davinci-resolve-cli batch [--file PATH | --stdin] [--snapshot] [--continue-on-error] [--dry-run] [--yes]\n"
-        "  davinci-resolve-cli for-each <tool> <action> [--track-type video|audio|subtitle] [--track-index N] [--from-item N] [--to-item N] [--snapshot] [--continue-on-error] [--dry-run] [--yes]\n"
+        "  davinci-resolve-cli batch [--file PATH | --stdin] [--snapshot] [--continue-on-error] [--dry-run]\n"
+        "  davinci-resolve-cli for-each <tool> <action> [--track-type video|audio|subtitle] [--track-index N] [--from-item N] [--to-item N] [--snapshot] [--continue-on-error] [--dry-run]\n"
         "  davinci-resolve-cli ai-status [--job reframe|transcribe|subtitles|scene_cuts|slate|quick_export|all] [--watch] [--interval SEC] [--timeout SEC] [--json]\n"
         "  davinci-resolve-cli api methods <object> [--pattern REGEX]   (read-only listing)\n"
         "  davinci-resolve-cli openapi [--out FILE]\n\n"
         "Shortcuts:\n"
         f"{alias_lines}\n\n"
+        "--help in any position prints help and runs nothing.\n\n"
         "Exit codes:\n"
         "  0   Success\n"
-        "  1   General/application error\n"
-        "  2   Invalid usage, syntax, or missing required parameter\n"
+        "  1   Failed: the action ran, or tried to, and reported an error\n"
+        "  2   Invalid usage: unknown option, bad value, or missing parameter; nothing was run\n"
         "  3   DaVinci Resolve not running or bridge disconnected\n"
         "  4   Target resource not found\n"
-        "  5   Blocked by safety/confirmation gate (retry with --yes)\n"
-        "  124 Timeout\n"
+        "  5   Refused by the confirmation gate or safe mode; nothing was changed\n"
+        "  6   Cannot tell whether it worked; check in Resolve before running it again\n"
+        "  124 Timed out; cannot tell whether it finished\n"
     )
 
 
@@ -632,15 +819,33 @@ def _wants_json(args: List[str], default_json: bool) -> bool:
     return default_json
 
 
-def _suggest_next_actions(tool: str, action: str, exit_code: int, result: Any) -> List[str]:
+def _command_line(tool: str, action: str, params: Optional[Dict[str, Any]], *extra: str) -> str:
+    """The command that repeats this call, quoted for the shell of this platform."""
+    words = ["davinci-resolve-cli", tool, action]
+    params = {k: v for k, v in (params or {}).items() if k not in confirm_tokens.TOKEN_PARAM_KEYS}
+    if params:
+        words += ["--params", json.dumps(params, ensure_ascii=False)]
+    words += extra
+    return subprocess.list2cmdline(words) if sys.platform == "win32" else shlex.join(words)
+
+
+def _suggest_next_actions(
+    tool: str, action: str, exit_code: int, result: Any, params: Optional[Dict[str, Any]] = None,
+) -> List[str]:
     """Build actionable CLI follow-up commands for common error exit codes."""
+    result = _unwrap(result)
     if exit_code == EXIT_NOT_CONNECTED:
         return ["davinci-resolve-cli status --json"]
     if exit_code == EXIT_BLOCKED:
         if isinstance(result, dict) and result.get("confirm_token"):
             token = result["confirm_token"]
-            return [f"davinci-resolve-cli {tool} {action} --confirm-token {token}"]
-        return [f"davinci-resolve-cli {tool} {action} --yes"]
+            return [_command_line(tool, action, params, "--confirm-token", token)]
+        if isinstance(result, dict) and result.get("confirmation_required") is True:
+            return [_command_line(tool, action, params, "--yes")]
+        error = result.get("error") if isinstance(result, dict) else None
+        if isinstance(error, dict) and str(error.get("code") or "").startswith(("CONFIRM_TOKEN", "PROJECT_", "TIMELINE_")):
+            return [_command_line(tool, action, params)]  # a fresh preview and token
+        return []
     if exit_code == EXIT_USAGE:
         return [f"davinci-resolve-cli {tool} {action} --describe"]
     return []
@@ -666,6 +871,55 @@ def _execution_timeout(seconds: Optional[float]):
         signal.signal(sigalrm, prev_handler)
 
 
+def _token_file(token: str) -> Path:
+    # Named by digest: a token is a one-time password, and one typed by the caller
+    # must not choose the path that is read.
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return Path(private_state.private_state_dir()) / "cli-confirm-tokens" / f"{digest}.json"
+
+
+@contextlib.contextmanager
+def _confirm_tokens_between_runs(params: Dict[str, Any]):
+    """Let a token one command printed be spent by the next command.
+
+    The server keeps its tokens in memory and each command is its own process, so
+    without this a gated action could be previewed here and never confirmed. Only the
+    record moves: the server's own check still decides whether the token is live and
+    matches this action, these params, this project and timeline.
+    """
+    import src.server as server_module
+
+    store = server_module._CONFIRM_TOKEN_STORE
+    token = confirm_tokens.usable_token(params)
+    if token is not None:
+        path = _token_file(token)
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            path.unlink()  # of two commands with one token, only the one that removes it has it
+        except (OSError, ValueError):
+            record = None
+        if isinstance(record, dict):
+            with store.lock:
+                store.tokens[token] = record
+    try:
+        yield
+    finally:
+        with store.lock:
+            left = dict(store.tokens)
+        for issued, record in left.items():
+            path = _token_file(issued)
+            try:
+                for old in path.parent.glob("*.json"):
+                    if time.time() - old.stat().st_mtime > store.ttl_seconds:
+                        old.unlink()
+                private_state.write_private_json(str(path), record)
+            except OSError as exc:
+                sys.stderr.write(f"The confirm token could not be saved, so a later command cannot use it: {exc}\n")
+                continue
+            with store.lock:
+                store.tokens.pop(issued, None)
+
+
 def _invoke_tool(
     spec: ToolSpec,
     action: str,
@@ -673,7 +927,7 @@ def _invoke_tool(
     timeout: Optional[float] = None,
 ) -> Any:
     """Invoke a compound tool synchronously, guarding stdout from noisy prints."""
-    with contextlib.redirect_stdout(sys.stderr):
+    with contextlib.redirect_stdout(sys.stderr), _confirm_tokens_between_runs(params):
         if spec.is_async:
             coro = spec.fn(action=action, params=params or None)
             if timeout is not None:
@@ -681,6 +935,18 @@ def _invoke_tool(
             return asyncio.run(coro)
         with _execution_timeout(timeout):
             return spec.fn(action=action, params=params or None)
+
+
+def _call(spec: ToolSpec, action: str, params: Dict[str, Any], timeout: Optional[float]) -> Tuple[Any, int]:
+    """Run one action. Returns its result, or a description of what was raised, and the exit code."""
+    try:
+        result = _invoke_tool(spec, action, params, timeout=timeout)
+        return result, _classify_exit_code(result)
+    except (TimeoutError, asyncio.TimeoutError) as exc:  # two classes before Python 3.11
+        what = str(exc) or f"Timed out after {timeout:g}s"
+        return f"{what}. {spec.name}.{action} may have finished: check before running it again.", EXIT_TIMEOUT
+    except Exception as exc:
+        return str(exc) or type(exc).__name__, EXIT_ERROR
 
 
 def _cmd_tools(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
@@ -696,25 +962,32 @@ def _cmd_tools(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
     return EXIT_OK
 
 
+def _may_write_export(path: Path) -> bool:
+    """A new file, or an earlier export to refresh. Never a file that is something else."""
+    if not os.path.lexists(path):
+        return bool(path.name)
+    try:
+        return path.is_file() and "openapi" in json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _cmd_openapi(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) -> int:
     """Export an OpenAPI 3.1.0 JSON specification covering all compound tools."""
-    if "-h" in args or "--help" in args:
-        help_text = "Usage: davinci-resolve-cli openapi [--out FILE] [--json]\n"
-        if json_mode:
-            return _emit(_envelope(ok=True, data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
-        sys.stdout.write(help_text)
-        return EXIT_OK
-
     out_path: Optional[str] = None
-    if "--out" in args:
-        idx = args.index("--out")
-        if idx + 1 >= len(args):
-            return _emit(
-                _envelope(ok=False, error="Missing path after --out"),
-                json_mode=json_mode,
-                exit_code=EXIT_USAGE,
-            )
-        out_path = args[idx + 1]
+    i = 0
+    while i < len(args):
+        if args[i] == "--out":
+            out_path = _next_val(args, i, "--out")
+            i += 1
+        elif args[i].startswith("--out="):
+            out_path = args[i].split("=", 1)[1]
+        else:
+            _no_options("openapi", [args[i]])
+        i += 1
+    if out_path is not None and not _may_write_export(Path(out_path)):
+        raise UsageError(f"{out_path!r} exists and is not an OpenAPI export, so it was not replaced. "
+                         "Choose a new file name.")
 
     spec_doc = build_openapi_spec(registry)
     rendered = json.dumps(spec_doc, indent=2, ensure_ascii=False)
@@ -748,10 +1021,11 @@ def _cmd_tool_help(tool_name: str, tool_spec: ToolSpec, json_mode: bool) -> int:
 
 
 # Idempotent creation checks: (tool, action) -> (list_tool, list_action, list_key, name_param)
+# gallery.create_still_album is not here: Resolve names the album itself, so there is
+# no name to look for and every run would add another one.
 _IDEMPOTENT_CHECKS: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {
     ("media_pool", "create_timeline"): ("timeline", "list", "timelines", "name"),
     ("project_manager_folders", "create"): ("project_manager_folders", "list", "folders", "name"),
-    ("gallery", "create_still_album"): ("gallery", "get_still_albums", "albums", "name"),
 }
 
 
@@ -760,24 +1034,24 @@ def _check_already_exists(
     tool_name: str,
     action_name: str,
     params: Dict[str, Any],
-) -> Optional[Dict[str, Any]]:
-    """Return existing resource metadata when --if-not-exists finds a matching name."""
-    spec_info = _IDEMPOTENT_CHECKS.get((tool_name, action_name))
-    if not spec_info:
-        return None
-    list_tool, list_action, list_key, name_param = spec_info
+) -> Tuple[Optional[Dict[str, Any]], Any, int]:
+    """(existing resource or None, error, exit code) for --if-not-exists.
+
+    An error means the list could not be read, so nothing may be created.
+    """
+    list_tool, list_action, list_key, name_param = _IDEMPOTENT_CHECKS[(tool_name, action_name)]
+    res, exit_code = _call(registry[list_tool], list_action, {}, None)
+    if exit_code != EXIT_OK:
+        return None, res, exit_code
+    items = (_unwrap(res) or {}).get(list_key)
+    if not isinstance(items, list):
+        return None, f"{list_tool}.{list_action} did not list {list_key}, so nothing was created.", EXIT_UNKNOWN
     target_name = params.get(name_param)
-    if not target_name or list_tool not in registry:
-        return None
-    res = _invoke_tool(registry[list_tool], list_action, {})
-    if not isinstance(res, dict) or not res.get("success", True):
-        return None
-    items = res.get(list_key) or []
     for item in items:
         item_name = item.get("name") if isinstance(item, dict) else str(item)
         if item_name == target_name:
-            return {"already_exists": True, "skipped": True, "name": target_name, "existing": item}
-    return None
+            return {"already_exists": True, "skipped": True, "name": target_name, "existing": item}, None, EXIT_OK
+    return None, None, EXIT_OK
 
 
 def _parse_batch_payload(raw_text: str) -> List[Dict[str, Any]]:
@@ -802,62 +1076,146 @@ def _parse_batch_payload(raw_text: str) -> List[Dict[str, Any]]:
     return steps
 
 
+#: Keys a step may carry for the person reading the file.
+_STEP_ANNOTATIONS = {"comment", "description", "id", "label", "name", "note"}
+
+
 def _validate_batch_steps(
     registry: Dict[str, ToolSpec],
     steps: List[Dict[str, Any]],
-    *,
-    force_yes: bool,
 ) -> List[Tuple[str, str, Dict[str, Any]]]:
     """Validate all batch steps upfront before executing anything."""
     validated: List[Tuple[str, str, Dict[str, Any]]] = []
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
-            raise ValueError(f"Step #{idx}: must be an object")
+            raise UsageError(f"Step #{idx}: must be an object")
         t_name = step.get("tool")
         a_name = step.get("action")
         if t_name in ALIASES and not a_name:
             t_name, a_name, _ = ALIASES[t_name]
         if not t_name or t_name not in registry:
-            raise ValueError(f"Step #{idx}: unknown tool {t_name!r}")
+            raise UsageError(f"Step #{idx}: unknown tool {t_name!r}")
         t_spec = registry[t_name]
         if not a_name or a_name not in t_spec.actions:
-            raise ValueError(f"Step #{idx}: unknown action {a_name!r} for tool {t_name!r}")
+            raise UsageError(f"Step #{idx}: unknown action {a_name!r} for tool {t_name!r}")
         raw_params = step.get("params") or {}
         if not isinstance(raw_params, dict):
-            raise ValueError(f"Step #{idx}: 'params' must be an object")
+            raise UsageError(f"Step #{idx}: 'params' must be an object")
         p = dict(raw_params)
         act_spec = t_spec.actions[a_name]
+        documented = _documented(act_spec)
+        for key in step:
+            if key not in {"tool", "action", "params"} and (key in documented or key not in _STEP_ANNOTATIONS):
+                raise UsageError(f"Step #{idx} ({t_name}.{a_name}): unknown key {key!r}. "
+                                 "What the action reads goes inside 'params'.")
+        try:
+            _check_param_names(act_spec, p)
+        except UsageError as exc:
+            raise UsageError(f"Step #{idx} ({t_name}.{a_name}): {exc}") from None
         missing = _missing_required(act_spec.required, p)
         if missing:
-            raise ValueError(f"Step #{idx} ({t_name}.{a_name}): missing required parameter(s): {', '.join(missing)}")
-        if force_yes:
-            known = set(act_spec.required) | set(act_spec.optional)
-            if "confirm" in known:
-                p.setdefault("confirm", True)
-            if "force" in known:
-                p.setdefault("force", True)
+            raise UsageError(f"Step #{idx} ({t_name}.{a_name}): missing required parameter(s): {', '.join(missing)}")
         validated.append((t_name, a_name, p))
     return validated
 
 
+_NO_BLANKET_YES = (
+    "--yes would confirm every step at once. Confirm each step that needs it instead: put the "
+    "confirm_token from its preview, or \"confirm\": true where the action takes it, in its own params."
+)
+
+#: Actions that choose what the steps after them act on.
+_TARGET_SWITCHES: Dict[Tuple[str, str], str] = {
+    ("project_manager", "load"): "project",
+    ("project_manager", "create"): "project",
+    ("project_manager", "close"): "project",
+    ("project_manager", "apply_spec"): "project",
+    ("project_manager", "safe_project_create"): "project",
+    ("project_manager", "safe_set_current_database"): "project",
+    ("project_manager_cloud", "load"): "project",
+    ("project_manager_cloud", "create"): "project",
+    ("project_manager_database", "set_current"): "project",
+    ("project_manager_folders", "open"): "project",
+    ("project_manager_folders", "goto_root"): "project",
+    ("project_manager_folders", "goto_parent"): "project",
+    ("timeline", "set_current"): "timeline",
+    ("timeline", "duplicate"): "timeline",
+    ("timeline", "create_variant_from_ranges"): "timeline",
+    ("timeline", "import_timeline_checked"): "timeline",
+    ("timeline", "import_from_drp"): "timeline",
+    ("media_pool", "create_timeline"): "timeline",
+    ("media_pool", "create_timeline_from_clips"): "timeline",
+    ("media_pool", "import_timeline"): "timeline",
+    ("media_pool", "setup_multicam_timeline"): "timeline",
+    ("timeline_versioning", "rollback"): "timeline",
+    ("edit_engine", "execute_selects"): "timeline",
+    ("edit_engine", "execute_tighten"): "timeline",
+    ("edit_engine", "execute_silence_ripple"): "timeline",
+    ("media_pool", "set_current_folder"): "bin",
+    ("gallery", "set_current_album"): "album",
+}
+
+
+def _run_steps(
+    registry: Dict[str, ToolSpec],
+    plan: List[Tuple[str, str, Dict[str, Any]]],
+    *,
+    snapshot_reason: Optional[str],
+    continue_on_error: bool,
+    timeout: Optional[float],
+) -> Tuple[Dict[str, Any], int, List[str]]:
+    """Run a validated plan. Returns (report, exit code, next actions)."""
+    results: List[Dict[str, Any]] = []
+    report: Dict[str, Any] = {"total": len(plan), "executed": 0, "success_count": 0, "failure_count": 0,
+                              "snapshot": None, "results": results}
+    if snapshot_reason is not None:
+        report["snapshot"], exit_code = _call(
+            registry["timeline_versioning"], "archive_current", {"reason": snapshot_reason}, timeout)
+        if exit_code != EXIT_OK:
+            # A failed archive can also leave the archive copy as the current timeline.
+            report["stopped"] = "The snapshot failed, so no step was run."
+            return report, exit_code, []
+
+    final_exit, next_actions = EXIT_OK, []
+    lost: Optional[Tuple[str, int]] = None  # (what could not be selected, by which step)
+    for idx, (tool, action, params) in enumerate(plan):
+        entry: Dict[str, Any] = {"index": idx, "tool": tool, "action": action}
+        results.append(entry)
+        switches = _TARGET_SWITCHES.get((tool, action))
+        if lost and switches not in (lost[0], "project") and not (lost[0] == "timeline" and params.get("timeline_id")):
+            entry.update(status="skipped", exit_code=None, data=None,
+                         error=f"Step #{lost[1]} did not select its {lost[0]}, so this would act on another one.")
+            continue
+        result, exit_code = _call(registry[tool], action, params, timeout)
+        ok = exit_code == EXIT_OK
+        entry.update(status="ok" if ok else "error", exit_code=exit_code,
+                     data=result if ok else None, error=None if ok else result)
+        report["executed"] += 1
+        report["success_count" if ok else "failure_count"] += 1
+        if ok:
+            lost = None if switches else lost
+            continue
+        if final_exit == EXIT_OK:
+            final_exit = exit_code
+            next_actions = _suggest_next_actions(tool, action, exit_code, result, params)
+        if not continue_on_error:
+            break
+        if switches == "project":
+            report["stopped"] = (f"Step #{idx} did not open its project, so the steps after it would "
+                                 "have changed the project that was open before.")
+            break
+        if switches:
+            lost = (switches, idx)
+    return report, final_exit, next_actions
+
+
 def _cmd_batch(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) -> int:
     """Execute a multi-step edit batch in one Python process with optional timeline snapshot."""
-    if "-h" in args or "--help" in args:
-        help_text = (
-            "Usage: davinci-resolve-cli batch [--file PATH | --stdin] "
-            "[--snapshot] [--continue-on-error] [--dry-run] [--yes] [--timeout SEC] [--json]\n"
-        )
-        if json_mode:
-            return _emit(_envelope(ok=True, tool="batch", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
-        sys.stdout.write(help_text)
-        return EXIT_OK
-
     file_path: Optional[str] = None
     use_stdin = False
     snapshot = False
     continue_on_error = False
     dry_run = False
-    yes = False
     timeout: Optional[float] = None
 
     i = 0
@@ -876,14 +1234,12 @@ def _cmd_batch(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) 
         elif tok == "--dry-run":
             dry_run = True
         elif tok in ("--yes", "--force", "-y"):
-            yes = True
+            raise UsageError(_NO_BLANKET_YES)
         elif tok == "--timeout" or tok.startswith("--timeout="):
             raw_t = tok.split("=", 1)[1] if "=" in tok else _next_val(args, i, "--timeout")
             if "=" not in tok:
                 i += 1
-            timeout = float(raw_t)
-            if timeout <= 0:
-                return _emit(_envelope(ok=False, tool="batch", error="--timeout must be > 0"), json_mode=json_mode, exit_code=EXIT_USAGE)
+            timeout = _timeout_value(raw_t)
         elif tok in ("--json", "--human"):
             pass
         else:
@@ -898,7 +1254,7 @@ def _cmd_batch(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) 
         else:
             raise ValueError("Provide --file PATH or pipe JSON/NDJSON with --stdin")
         raw_steps = _parse_batch_payload(raw_input)
-        plan = _validate_batch_steps(registry, raw_steps, force_yes=yes)
+        plan = _validate_batch_steps(registry, raw_steps)
     except Exception as exc:
         return _emit(_envelope(ok=False, tool="batch", error=str(exc)), json_mode=json_mode, exit_code=EXIT_USAGE)
 
@@ -919,80 +1275,22 @@ def _cmd_batch(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) 
             exit_code=EXIT_OK,
         )
 
-    snapshot_info: Optional[Any] = None
-    if snapshot and "timeline_versioning" in registry:
-        snapshot_info = _invoke_tool(
-            registry["timeline_versioning"],
-            "archive_current",
-            {"reason": "davinci-resolve-cli batch --snapshot"},
-            timeout=timeout,
-        )
-
-    results: List[Dict[str, Any]] = []
-    success_count = 0
-    failure_count = 0
-    final_exit = EXIT_OK
-
-    for idx, (t_name, a_name, p) in enumerate(plan):
-        try:
-            res = _invoke_tool(registry[t_name], a_name, p, timeout=timeout)
-            step_exit = _classify_exit_code(res)
-        except TimeoutError as exc:
-            res = {"error": str(exc)}
-            step_exit = EXIT_TIMEOUT
-        except Exception as exc:
-            res = {"error": str(exc)}
-            step_exit = EXIT_ERROR
-
-        step_ok = step_exit == EXIT_OK
-        if step_ok:
-            success_count += 1
-        else:
-            failure_count += 1
-            if final_exit == EXIT_OK:
-                final_exit = step_exit
-        results.append(
-            {
-                "index": idx,
-                "tool": t_name,
-                "action": a_name,
-                "status": "ok" if step_ok else "error",
-                "exit_code": step_exit,
-                "data": res if step_ok else None,
-                "error": None if step_ok else res,
-            }
-        )
-        if not step_ok and not continue_on_error:
-            break
-
-    batch_payload = {
-        "total": len(plan),
-        "executed": len(results),
-        "success_count": success_count,
-        "failure_count": failure_count,
-        "snapshot": snapshot_info,
-        "results": results,
-    }
+    report, exit_code, next_actions = _run_steps(
+        registry, plan, snapshot_reason="davinci-resolve-cli batch --snapshot" if snapshot else None,
+        continue_on_error=continue_on_error, timeout=timeout)
+    ok = exit_code == EXIT_OK
     return _emit(
-        _envelope(
-            ok=failure_count == 0,
-            tool="batch",
-            data=batch_payload if failure_count == 0 else None,
-            error=None if failure_count == 0 else batch_payload,
-        ),
+        _envelope(ok=ok, tool="batch", data=report if ok else None, error=None if ok else report,
+                  next_actions=next_actions),
         json_mode=json_mode,
-        exit_code=final_exit,
+        exit_code=exit_code,
     )
 
 
 def _cmd_search(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) -> int:
     """Search across all CLI tool actions and local Resolve knowledge guides."""
-    if not args or args[0] in ("-h", "--help"):
-        help_text = "Usage: davinci-resolve-cli search <query> [--limit N] [--json]\n"
-        if json_mode:
-            return _emit(_envelope(ok=True, tool="search", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
-        sys.stdout.write(help_text)
-        return EXIT_OK
+    if not args:
+        return _print_usage("search", json_mode)
 
     limit = 20
     terms: List[str] = []
@@ -1003,9 +1301,11 @@ def _cmd_search(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool)
             raw_l = tok.split("=", 1)[1] if "=" in tok else _next_val(args, i, "--limit")
             if "=" not in tok:
                 i += 1
-            limit = max(1, int(raw_l))
+            limit = _number(raw_l, "--limit", int, 1)
         elif tok in ("--json", "--human"):
             pass
+        elif tok.startswith("--"):
+            _no_options("search", [tok])
         else:
             terms.append(tok.lower())
         i += 1
@@ -1205,18 +1505,7 @@ def _cmd_capabilities(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
 
 def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
     """Query Resolve 21.2+ asynchronous AI/QuickExport job status methods (version-safe)."""
-    if args and args[0] in ("-h", "--help"):
-        help_text = (
-            "Usage: davinci-resolve-cli ai-status "
-            "[--job reframe|transcribe|subtitles|scene_cuts|slate|quick_export|all] "
-            "[--watch] [--interval SEC] [--timeout SEC] [--json]\n"
-        )
-        if json_mode:
-            return _emit(_envelope(ok=True, tool="ai-status", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
-        sys.stdout.write(help_text)
-        return EXIT_OK
-
-    from src.utils.resolve_ai_jobs import STATUS_METHODS, is_running
+    from src.utils.resolve_ai_jobs import STATUS_METHODS, is_running, state_of
 
     job = "all"
     watch = False
@@ -1236,12 +1525,12 @@ def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
             raw_i = tok.split("=", 1)[1] if "=" in tok else _next_val(args, i, "--interval")
             if "=" not in tok:
                 i += 1
-            interval = max(0.1, float(raw_i))
+            interval = max(0.1, _number(raw_i, "--interval"))
         elif tok == "--timeout" or tok.startswith("--timeout="):
             raw_t = tok.split("=", 1)[1] if "=" in tok else _next_val(args, i, "--timeout")
             if "=" not in tok:
                 i += 1
-            timeout = max(0.1, float(raw_t))
+            timeout = max(0.1, _timeout_value(raw_t))
         elif tok in ("--json", "--human"):
             pass
         else:
@@ -1294,14 +1583,45 @@ def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
         )
 
     deadline = time.monotonic() + timeout
+    seen_running: set = set()
+    missed = 0
     while True:
         statuses: Dict[str, Any] = {}
         any_running = False
+        unreadable: List[str] = []
         for key, method_name in available.items():
-            val = getattr(project_obj, method_name)()
+            try:
+                val = getattr(project_obj, method_name)()
+            except Exception as exc:
+                val = None
+                sys.stderr.write(f"{method_name} failed: {exc}\n")
             statuses[key] = val
             if is_running(val):
                 any_running = True
+                seen_running.add(key)
+            elif val is None or (not isinstance(val, dict) and not state_of(val)):
+                unreadable.append(key)
+
+        # A job that was running and now answers nothing has not been seen to end:
+        # this is what a Resolve that quit or lost its connection looks like.
+        if len(unreadable) == len(available) or seen_running.intersection(unreadable):
+            missed += 1
+            if watch and missed < 3 and time.monotonic() < deadline:
+                time.sleep(interval)
+                continue
+            return _emit(
+                _envelope(
+                    ok=False,
+                    tool="ai-status",
+                    error={"code": "STATUS_UNREADABLE",
+                           "message": f"Resolve gave no status for {', '.join(unreadable)}, so it cannot be "
+                                      "told whether the job has finished.",
+                           "statuses": statuses},
+                ),
+                json_mode=json_mode,
+                exit_code=EXIT_UNKNOWN,
+            )
+        missed = 0
 
         if not watch or not any_running:
             return _emit(
@@ -1327,18 +1647,36 @@ def _cmd_ai_status(args: List[str], json_mode: bool) -> int:
         time.sleep(min(interval, max(0.05, deadline - time.monotonic())))
 
 
+#: Tools whose actions work on the one item that track_type, track_index and item_index name.
+_ITEM_TOOLS = ("timeline_item", "timeline_item_markers", "timeline_item_color",
+               "timeline_item_fusion", "timeline_item_takes")
+#: Their actions that take a list, a plan or nothing. Run per item, each would repeat the whole
+#: job; the grade copies would write every clip's grade over the same targets in turn.
+_NOT_ITEM_ACTIONS = frozenset({
+    ("timeline_item_color", "grade_capabilities"),
+    ("timeline_item_color", "color_group_capabilities"),
+    ("timeline_item_color", "gallery_capabilities"),
+    ("timeline_item_color", "bulk_match_to_hero"),
+    ("timeline_item_color", "propose_grade"),
+    ("timeline_item_color", "apply_trace_plan"),
+    ("timeline_item_color", "copy_grades"),
+    ("timeline_item_color", "safe_copy_grade"),
+    ("timeline_item_color", "action_help"),
+})
+
+
+def _works_on_one_item(tool: str, action: ActionSpec, params: Dict[str, Any]) -> bool:
+    if tool in _ITEM_TOOLS:
+        return (tool, action.name) not in _NOT_ITEM_ACTIONS
+    if tool == "graph":
+        return params.get("source") == "item" and action.name != "action_help"
+    return "item_index" in _documented(action)
+
+
 def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) -> int:
     """Apply any timeline-item action across items on a track with optional range and snapshot."""
-    if not args or args[0] in ("-h", "--help"):
-        help_text = (
-            "Usage: davinci-resolve-cli for-each <tool> <action> "
-            "[--track-type video|audio|subtitle] [--track-index N] [--from-item N] [--to-item N] "
-            "[--snapshot] [--continue-on-error] [--dry-run] [--yes] [--timeout SEC] [--flag val ...]\n"
-        )
-        if json_mode:
-            return _emit(_envelope(ok=True, tool="for-each", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
-        sys.stdout.write(help_text)
-        return EXIT_OK
+    if not args:
+        return _print_usage("for-each", json_mode)
 
     if args[0] in ALIASES:
         a_tool, a_action, _ = ALIASES[args[0]]
@@ -1375,17 +1713,17 @@ def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: boo
             raw_ti = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--track-index")
             if "=" not in tok:
                 i += 1
-            track_index = int(raw_ti)
+            track_index = _number(raw_ti, "--track-index", int)
         elif tok == "--from-item" or tok.startswith("--from-item="):
             raw_fi = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--from-item")
             if "=" not in tok:
                 i += 1
-            from_item = max(0, int(raw_fi))
+            from_item = _number(raw_fi, "--from-item", int, 0)
         elif tok == "--to-item" or tok.startswith("--to-item="):
             raw_ti2 = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--to-item")
             if "=" not in tok:
                 i += 1
-            to_item = int(raw_ti2)
+            to_item = _number(raw_ti2, "--to-item", int, 0)
         elif tok == "--snapshot":
             snapshot = True
         elif tok == "--continue-on-error":
@@ -1394,18 +1732,30 @@ def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: boo
             passthrough.append(tok)
         i += 1
 
-    try:
-        meta, base_params = _parse_action_flags(passthrough)
-    except Exception as exc:
-        return _emit(_envelope(ok=False, tool="for-each", error=str(exc)), json_mode=json_mode, exit_code=EXIT_USAGE)
+    meta, base_params = _parse_action_flags(passthrough)
+    action_spec = registry[a_tool].actions[a_action]
+    if meta["describe"]:
+        return _describe_action(a_tool, registry[a_tool], action_spec, json_mode)
+    if meta["yes"]:
+        raise UsageError(_NO_BLANKET_YES)
+    for option, unused in (("fields", None), ("limit", None), ("offset", 0), ("pick", None), ("if_not_exists", False)):
+        if meta[option] != unused:
+            raise UsageError(f"for-each does not take --{option.replace('_', '-')}")
+    for key in ("track_type", "track_index", "item_index", "timeline_item_id", "timelineItemId"):
+        if key in base_params:
+            raise UsageError(f"for-each chooses the item itself and cannot take {key!r}. "
+                             "Use --track-type, --track-index, --from-item and --to-item.")
+    if not _works_on_one_item(a_tool, action_spec, base_params):
+        raise UsageError(f"{a_tool}.{a_action} does not work on a single timeline item, so for-each would "
+                         "repeat the same call once per clip. Run it on its own.")
+    _validate_batch_steps(registry, [{"tool": a_tool, "action": a_action, "params": base_params}])
 
-    items_res = _invoke_tool(
+    items_res, items_exit = _call(
         registry["timeline"],
         "get_items_in_track",
         {"track_type": track_type, "track_index": track_index},
-        timeout=meta["timeout"],
+        meta["timeout"],
     )
-    items_exit = _classify_exit_code(items_res)
     if items_exit != EXIT_OK:
         return _emit(
             _envelope(
@@ -1418,7 +1768,7 @@ def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: boo
             exit_code=items_exit,
         )
 
-    raw_items = items_res.get("items") if isinstance(items_res, dict) else []
+    raw_items = (_unwrap(items_res) or {}).get("items") or []
     total_items = len(raw_items or [])
     upper = total_items - 1 if to_item is None else min(to_item, total_items - 1)
     indices = [idx for idx in range(from_item, upper + 1)] if total_items > 0 and upper >= from_item else []
@@ -1469,68 +1819,20 @@ def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: boo
             exit_code=EXIT_OK,
         )
 
-    plan = _validate_batch_steps(registry, steps, force_yes=meta["yes"])
-    snapshot_info: Optional[Any] = None
-    if snapshot and "timeline_versioning" in registry:
-        snapshot_info = _invoke_tool(
-            registry["timeline_versioning"],
-            "archive_current",
-            {"reason": f"davinci-resolve-cli for-each {a_tool}.{a_action} --snapshot"},
-            timeout=meta["timeout"],
-        )
-
-    results: List[Dict[str, Any]] = []
-    success_count = 0
-    failure_count = 0
-    final_exit = EXIT_OK
-    for idx, (t_name, act_name, p) in enumerate(plan):
-        try:
-            res = _invoke_tool(registry[t_name], act_name, p, timeout=meta["timeout"])
-            step_exit = _classify_exit_code(res)
-        except TimeoutError as exc:
-            res = {"error": str(exc)}
-            step_exit = EXIT_TIMEOUT
-        except Exception as exc:
-            res = {"error": str(exc)}
-            step_exit = EXIT_ERROR
-        step_ok = step_exit == EXIT_OK
-        if step_ok:
-            success_count += 1
-        else:
-            failure_count += 1
-            if final_exit == EXIT_OK:
-                final_exit = step_exit
-        results.append({
-            "item_index": p["item_index"],
-            "status": "ok" if step_ok else "error",
-            "exit_code": step_exit,
-            "data": res if step_ok else None,
-            "error": None if step_ok else res,
-        })
-        if not step_ok and not continue_on_error:
-            break
-
-    payload = {
-        "target": f"{a_tool}.{a_action}",
-        "track_type": track_type,
-        "track_index": track_index,
-        "matched_count": len(plan),
-        "executed": len(results),
-        "success_count": success_count,
-        "failure_count": failure_count,
-        "snapshot": snapshot_info,
-        "results": results,
-    }
+    plan = _validate_batch_steps(registry, steps)
+    report, exit_code, next_actions = _run_steps(
+        registry, plan, snapshot_reason=f"davinci-resolve-cli for-each {a_tool}.{a_action} --snapshot" if snapshot else None,
+        continue_on_error=continue_on_error, timeout=meta["timeout"])
+    for entry in report["results"]:
+        entry["item_index"] = plan[entry["index"]][2]["item_index"]
+    payload = {"target": f"{a_tool}.{a_action}", "track_type": track_type, "track_index": track_index,
+               "matched_count": report.pop("total"), **report}
+    ok = exit_code == EXIT_OK
     return _emit(
-        _envelope(
-            ok=failure_count == 0,
-            tool="for-each",
-            action=f"{a_tool}.{a_action}",
-            data=payload if failure_count == 0 else None,
-            error=None if failure_count == 0 else payload,
-        ),
+        _envelope(ok=ok, tool="for-each", action=f"{a_tool}.{a_action}",
+                  data=payload if ok else None, error=None if ok else payload, next_actions=next_actions),
         json_mode=json_mode,
-        exit_code=final_exit,
+        exit_code=exit_code,
     )
 
 
@@ -1593,6 +1895,16 @@ def _resolve_live_api_object(
     return None, f"Unsupported object {obj_name!r}. Valid: {', '.join(_SUPPORTED_API_OBJECTS)}"
 
 
+_USAGE["api"] = (
+    "Usage:\n"
+    "  davinci-resolve-cli api methods <object> [--pattern REGEX] "
+    "[--track-type video] [--track-index 1] [--item-index 0] [--json]\n"
+    f"Objects: {', '.join(_SUPPORTED_API_OBJECTS)}\n"
+    "Lists what the connected Resolve build exposes. It does not call anything:\n"
+    "use a tool action (davinci-resolve-cli search <query>) to do work.\n"
+)
+
+
 def _cmd_api(args: List[str], json_mode: bool) -> int:
     """List the methods a live Resolve object has on the connected build. Read-only.
 
@@ -1603,19 +1915,8 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
     them and cannot be risk-rated at all. A Resolve method with no tool action
     is a missing action: open an issue or a PR for it.
     """
-    help_text = (
-        "Usage:\n"
-        "  davinci-resolve-cli api methods <object> [--pattern REGEX] "
-        "[--track-type video] [--track-index 1] [--item-index 0] [--json]\n"
-        f"Objects: {', '.join(_SUPPORTED_API_OBJECTS)}\n"
-        "Lists what the connected Resolve build exposes. It does not call anything:\n"
-        "use a tool action (davinci-resolve-cli search <query>) to do work.\n"
-    )
-    if not args or args[0] in ("-h", "--help"):
-        if json_mode:
-            return _emit(_envelope(ok=True, tool="api", data={"help": help_text}), json_mode=True, exit_code=EXIT_OK)
-        sys.stdout.write(help_text)
-        return EXIT_OK
+    if not args:
+        return _print_usage("api", json_mode)
 
     subcmd = args[0]
     if subcmd == "call":
@@ -1711,12 +2012,17 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
             exit_code=code,
         )
 
+    from src.utils.resolve_bridge_client import BridgeProxy
     from src.utils.resolve_probe import has_method
 
-    methods = sorted(
-        name for name in dir(target_obj)
-        if not name.startswith("_") and has_method(target_obj, name)
-    )
+    if isinstance(target_obj, BridgeProxy):
+        # dir() of a proxy shows the proxy's own helpers, not what Resolve offers.
+        methods = sorted(target_obj._methods(refresh=True))
+    else:
+        methods = sorted(
+            name for name in dir(target_obj)
+            if not name.startswith("_") and has_method(target_obj, name)
+        )
     if matcher:
         methods = [m for m in methods if matcher.search(m)]
     return _emit(
@@ -1725,6 +2031,28 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
         json_mode=json_mode,
         exit_code=EXIT_OK,
     )
+
+
+#: Documented as taking dry_run, but only part of the work honours it: commit_vision
+#: stores the analysis and spends its token, and dry_run reaches the metadata write alone.
+_PARTIAL_DRY_RUN = frozenset({("media_analysis", "commit_vision")})
+
+
+def _describe_action(tool_name: str, tool_spec: ToolSpec, action_spec: ActionSpec, json_mode: bool) -> int:
+    describe_payload = action_spec.to_dict(tool_name)
+    if tool_spec.conventions:
+        describe_payload["conventions"] = list(tool_spec.conventions)
+    return _emit(
+        _envelope(ok=True, tool=tool_name, action=action_spec.name, data=describe_payload),
+        json_mode=json_mode,
+        exit_code=EXIT_OK,
+    )
+
+
+def _changes_something(tool_name: str, action_name: str) -> bool:
+    from src.utils.destructive_hook import DESTRUCTIVE_ACTIONS_BY_TOOL
+
+    return action_name in DESTRUCTIVE_ACTIONS_BY_TOOL.get(tool_name, frozenset())
 
 
 def _execute_action(
@@ -1737,9 +2065,15 @@ def _execute_action(
 ) -> int:
     """Parse flags, validate inputs/safety rails, invoke the tool, and emit structured output."""
     action_spec = tool_spec.actions[action_name]
+    documented = _documented(action_spec)
     fallback_json = _wants_json(tail_args, default_json)
     try:
         meta, params = _parse_action_flags(tail_args)
+        if not meta["describe"]:
+            _check_param_names(action_spec, params)
+            if meta["if_not_exists"] and (tool_name, action_name) not in _IDEMPOTENT_CHECKS:
+                supported = ", ".join(" ".join(pair) for pair in _IDEMPOTENT_CHECKS)
+                raise UsageError(f"--if-not-exists works only with: {supported}")
     except Exception as exc:
         return _emit(
             _envelope(ok=False, tool=tool_name, action=action_name, error=str(exc)),
@@ -1748,15 +2082,14 @@ def _execute_action(
         )
 
     json_mode = default_json if meta["json_override"] is None else bool(meta["json_override"])
-    if meta["describe"] or meta["help"]:
-        describe_payload = action_spec.to_dict(tool_name)
-        if tool_spec.conventions:
-            describe_payload["conventions"] = list(tool_spec.conventions)
-        return _emit(
-            _envelope(ok=True, tool=tool_name, action=action_name, data=describe_payload),
-            json_mode=json_mode,
-            exit_code=EXIT_OK,
-        )
+    if meta["describe"]:
+        return _describe_action(tool_name, tool_spec, action_spec, json_mode)
+
+    if meta["fields"] and "fields" in documented:
+        # Here `fields` chooses what is written. Trimming the output with it instead
+        # would write every field and show only the ones that were asked for.
+        params.setdefault("fields", meta["fields"])
+        meta["fields"] = None
 
     missing = _missing_required(action_spec.required, params)
     if missing:
@@ -1774,14 +2107,20 @@ def _execute_action(
         )
 
     if meta["yes"]:
-        all_known = set(action_spec.required) | set(action_spec.optional)
-        if "confirm" in all_known:
+        if "confirm" in documented:
             params.setdefault("confirm", True)
-        if "force" in all_known:
+        if "force" in documented:
             params.setdefault("force", True)
 
     if meta["if_not_exists"] and not meta["dry_run"]:
-        existing = _check_already_exists(registry, tool_name, action_name, params)
+        existing, problem, exit_code = _check_already_exists(registry, tool_name, action_name, params)
+        if problem is not None:
+            return _emit(
+                _envelope(ok=False, tool=tool_name, action=action_name, error=problem,
+                          next_actions=_suggest_next_actions(tool_name, action_name, exit_code, problem)),
+                json_mode=json_mode,
+                exit_code=exit_code,
+            )
         if existing is not None:
             return _emit(
                 _envelope(ok=True, tool=tool_name, action=action_name, data=existing),
@@ -1790,7 +2129,7 @@ def _execute_action(
             )
 
     if meta["dry_run"]:
-        if "dry_run" in action_spec.optional or "dry_run" in action_spec.required:
+        if "dry_run" in documented and (tool_name, action_name) not in _PARTIAL_DRY_RUN:
             params["dry_run"] = True
         else:
             return _emit(
@@ -1808,25 +2147,15 @@ def _execute_action(
                 exit_code=EXIT_OK,
             )
 
-    try:
-        result = _invoke_tool(tool_spec, action_name, params, timeout=meta["timeout"])
-    except TimeoutError as exc:
-        return _emit(
-            _envelope(ok=False, tool=tool_name, action=action_name, dry_run=meta["dry_run"], error=str(exc)),
-            json_mode=json_mode,
-            exit_code=EXIT_TIMEOUT,
-        )
-    except Exception as exc:
-        return _emit(
-            _envelope(ok=False, tool=tool_name, action=action_name, dry_run=meta["dry_run"], error=str(exc)),
-            json_mode=json_mode,
-            exit_code=EXIT_ERROR,
-        )
-
-    exit_code = _classify_exit_code(result)
+    result, exit_code = _call(tool_spec, action_name, params, meta["timeout"])
     ok = exit_code == EXIT_OK
     pagination: Optional[Dict[str, Any]] = None
     out_data = result if ok else None
+    warnings: List[str] = []
+    ignored = _unwrap(result).get("ignored_params") if ok and isinstance(_unwrap(result), dict) else None
+    if ignored:
+        warnings.append(f"{tool_name}.{action_name} does not read: {', '.join(map(str, ignored))}")
+    error = None if ok else result
     if ok:
         try:
             out_data, pagination = _apply_output_transforms(
@@ -1837,17 +2166,12 @@ def _execute_action(
                 pick=meta["pick"],
             )
         except KeyError as exc:
-            return _emit(
-                _envelope(
-                    ok=False,
-                    tool=tool_name,
-                    action=action_name,
-                    dry_run=meta["dry_run"],
-                    error=f"--pick error: {exc}",
-                ),
-                json_mode=json_mode,
-                exit_code=EXIT_USAGE,
-            )
+            # The action has run. An edit reported as a usage error would be run again.
+            out_data, pagination, problem = result, None, f"--pick error: {exc}"
+            if _changes_something(tool_name, action_name):
+                warnings.append(f"{problem}. The action itself succeeded; its whole result is shown.")
+            else:
+                ok, exit_code, error = False, EXIT_USAGE, problem
 
     return _emit(
         _envelope(
@@ -1856,9 +2180,10 @@ def _execute_action(
             action=action_name,
             dry_run=meta["dry_run"],
             data=out_data,
-            error=None if ok else result,
-            next_actions=[] if ok else _suggest_next_actions(tool_name, action_name, exit_code, result),
+            error=error,
+            next_actions=[] if ok else _suggest_next_actions(tool_name, action_name, exit_code, result, params),
             pagination=pagination,
+            warnings=warnings,
         ),
         json_mode=json_mode,
         exit_code=exit_code,
@@ -1868,10 +2193,31 @@ def _execute_action(
 def main(argv: Optional[List[str]] = None) -> int:
     """CLI entrypoint."""
     args = list(sys.argv[1:] if argv is None else argv)
-    default_json = not sys.stdout.isatty()
-    json_mode = _wants_json(args, default_json)
+    json_mode = _wants_json(args, not sys.stdout.isatty())
+    try:
+        return _dispatch(args, json_mode)
+    except UsageError as exc:
+        return _emit(_envelope(ok=False, error=str(exc)), json_mode=json_mode, exit_code=EXIT_USAGE)
+    except BrokenPipeError:
+        raise
+    except Exception as exc:
+        return _emit(
+            _envelope(ok=False, error={"code": "UNEXPECTED_ERROR", "message": f"{type(exc).__name__}: {exc}"}),
+            json_mode=json_mode,
+            exit_code=EXIT_ERROR,
+        )
 
-    if not args or args[0] in ("-h", "--help"):
+
+def _dispatch(args: List[str], json_mode: bool) -> int:
+    default_json = not sys.stdout.isatty()
+    # Anywhere on the line, and before anything else is looked at: someone who typed
+    # --help after an edit command must not get the edit.
+    wants_help = any(a in ("-h", "--help") for a in args)
+    words = [a for a in args if a not in ("-h", "--help", "--json", "--human")] if wants_help else args
+    if wants_help and words and words[0] in _USAGE:
+        return _print_usage(words[0], json_mode)
+
+    if not words or (wants_help and words[0].startswith("-")):
         if "--json" in args:
             return _emit(
                 _envelope(ok=True, data={"help": _root_help(), "aliases": list(ALIASES)}),
@@ -1889,8 +2235,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return EXIT_OK
 
     if args[0] == "doctor":
+        _no_options("doctor", args[1:])
         return _cmd_doctor(json_mode)
 
+    args = words
     # Built from the server itself on every run, so it cannot disagree with it.
     try:
         registry = build_registry()
@@ -1927,12 +2275,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     if args[0] == "tools":
+        _no_options("tools", args[1:])
         return _cmd_tools(registry, json_mode)
 
     if args[0] == "inspect":
+        _no_options("inspect", args[1:])
         return _cmd_inspect(registry, json_mode)
 
     if args[0] == "capabilities":
+        _no_options("capabilities", args[1:])
         return _cmd_capabilities(registry, json_mode)
 
     if args[0] == "search":
@@ -1971,7 +2322,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     tool_spec = registry[tool_name]
-    if len(args) < 2 or args[1] in ("-h", "--help", "actions"):
+    if wants_help and len(args) > 1 and args[1] in tool_spec.actions:
+        return _describe_action(tool_name, tool_spec, tool_spec.actions[args[1]], json_mode)
+    if wants_help or len(args) < 2 or args[1] == "actions":
         return _cmd_tool_help(tool_name, tool_spec, json_mode)
 
     action_name = args[1]

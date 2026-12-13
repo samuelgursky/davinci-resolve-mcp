@@ -55,9 +55,9 @@ davinci-resolve-cli openapi --out openapi.json
 
 Protect the agent's context window from large timeline or media-pool payloads:
 
-- **`--fields a,b,c`:** Recursively project only the selected keys from output objects/lists.
+- **`--fields a,b,c`:** Recursively project only the selected keys from output objects/lists. `media_analysis publish_clip_metadata` has a `fields` parameter of its own, which chooses what is **written**; there the flag sets that.
 - **`--limit N` and `--offset M`:** Paginate list responses and attach a `pagination` block (`total`, `limit`, `offset`, `count`, `has_more`, `next_offset`).
-- **`--pick dotted.path`:** Extract a nested field directly (supports list indices like `topics.0.topic`). Exits with code `2` if the path does not exist.
+- **`--pick dotted.path`:** Extract a nested field directly (supports list indices like `topics.0.topic`). On a read, exits with code `2` if the path does not exist. After an edit, the edit has been made, so the exit code stays `0`, the whole result is shown and `warnings` says the path was not found.
 
 ```bash
 davinci-resolve-cli knowledge topics --fields topic,category --limit 5 --offset 0 --json
@@ -69,10 +69,13 @@ davinci-resolve-cli knowledge topics --pick topics.0.topic --json
 ## Safety Rails, Idempotency & Batch Execution
 
 - **`--dry-run`:** Validates tool, action, and required arguments and previews execution without mutating Resolve.
-- **`--yes` / `--force`:** Non-interactive bypass for confirmation-gated actions (never hangs on TTY prompts).
-- **`--if-not-exists`:** Skips creation when a matching resource already exists (`media_pool create_timeline`, `project_manager_folders create`, `gallery create_still_album`).
-- **`--timeout <seconds>`:** Enforces an execution deadline (`SIGALRM` / `asyncio.wait_for`), returning exit code `124` on timeout.
+- **`--yes` / `--force`:** Sets `confirm` (and `force`) on the one action it is typed with, where that action takes them. It does not confirm an action that asks for a token, and `batch` and `for-each` refuse it: see [Confirming a gated action](#confirming-a-gated-action).
+- **`--if-not-exists`:** Skips creation when a resource of that name already exists (`media_pool create_timeline`, `project_manager_folders create`). If the existing ones cannot be listed, nothing is created. Any other action refuses the option; a still album is named by Resolve itself, so there is nothing to look for.
+- **`--timeout <seconds>`:** Enforces an execution deadline (`SIGALRM` / `asyncio.wait_for`), returning exit code `124` on timeout. The action may still have finished: check before running it again.
 - **`--params JSON | -`:** Pass nested JSON objects directly or via `stdin`.
+- **`--help` (or `-h`), anywhere on the line:** Prints help and runs nothing: no edit, no connection to Resolve, no launch. To pass those characters as a value, write `--name=--help`.
+- **Unknown or misplaced options are errors** (exit code `2`, nothing run): a misspelled parameter, `--snapshot` on a single action, an option whose value is missing (`--pick --dry-run`). A value that starts with `--` is passed with `=`.
+- **Names, ids, paths and text stay as typed:** `--name 001` is the name `001`, not the number 1. Other values are read as numbers, booleans or JSON when they look like one.
 - **`batch` (`--file PATH | --stdin`):** Pre-validates all steps upfront, optionally archives a timeline snapshot via `timeline_versioning.archive_current` (`--snapshot`), and executes every step in one Python process:
 
 ```bash
@@ -84,13 +87,32 @@ davinci-resolve-cli batch --stdin --snapshot --dry-run --json <<'EOF'
 EOF
 ```
 
-Supports both JSON arrays and NDJSON (one JSON object per line), plus `--continue-on-error` for resilient partial-success reports.
+Supports both JSON arrays and NDJSON (one JSON object per line), plus `--continue-on-error` for resilient partial-success reports. A step holds `tool`, `action` and `params`, and may carry a `comment`, `description`, `id`, `label`, `name` or `note` for the reader. Any other key is an error: a parameter outside `params` would not reach the action.
+
+Some failures stop the run even with `--continue-on-error`, because the steps after them would change the wrong thing:
+
+- **The `--snapshot` fails** (there is no current timeline, for one): no step runs.
+- **A step that opens or creates a project, or selects a database or project folder, fails:** the run stops there. `davinci-resolve-mcp batch apply --continue-on-error` stops at the same point.
+- **A step that selects or creates a timeline, bin or still album fails:** later steps are reported as `skipped` until one selects that kind of thing again. A step that names its own `timeline_id` still runs.
+
+The report's `stopped` field says why a run ended early.
+
+### Confirming a gated action
+
+An action that cannot be undone answers the first call with a preview and a one-time `confirm_token` (exit code `5`, nothing changed). Read the preview, then repeat the same command with that token. `next_actions` holds the whole command:
+
+```bash
+davinci-resolve-cli media_pool delete_timelines --timeline-ids '["<id>"]'
+davinci-resolve-cli media_pool delete_timelines --timeline-ids '["<id>"]' --confirm-token <token>
+```
+
+The token works once, for 5 minutes, and only for that action with those parameters in the same project and timeline. Between the two commands its record is kept in `~/.davinci-resolve-mcp`, readable only by you. In a batch file, each step that needs confirming carries its own `confirm_token` in its `params`. There is no option that confirms everything, and safe mode refuses a risky action whether or not it carries a token.
 
 ---
 
 ## Track fan-out (`for-each`), method listing and job status
 
-Apply a timeline-item action across all (or a range of) items on a track with `--snapshot` and `--dry-run`:
+Apply a timeline-item action across all (or a range of) items on a track with `--snapshot` and `--dry-run`. The action must work on one item; one that takes a list or acts on the whole timeline is refused, because it would be repeated once per clip:
 
 ```bash
 davinci-resolve-cli for-each timeline_item_color smart_reframe \
@@ -143,9 +165,12 @@ When `--json` is passed (or when `stdout` is not a TTY), `stdout` emits strictly
 | Exit Code | Meaning | Typical `next_actions` Hint |
 |---|---|---|
 | `0` | Success | — |
-| `1` | General/application error | — |
-| `2` | Invalid syntax, unknown tool/action, missing required param, or bad `--pick` | `--describe` |
+| `1` | Failed: the action ran, or tried to, and reported an error | — |
+| `2` | Invalid usage: unknown or misplaced option, bad value, unknown tool/action, missing required param. Nothing was run. Also a `--pick` path not found in what was read | `--describe` |
 | `3` | DaVinci Resolve not running or bridge disconnected | `davinci-resolve-cli status --json` |
 | `4` | Target resource not found | — |
-| `5` | Blocked by confirmation/safety gate | `--confirm-token <token>` or `--yes` |
-| `124` | Execution timeout exceeded (`--timeout`) | — |
+| `5` | Refused by the confirmation gate or safe mode. Nothing was changed | the same command with `--confirm-token <token>`, or `--yes` |
+| `6` | Cannot tell whether it worked: Resolve did not answer, or the timeline changed part way. Check in Resolve before running it again | — |
+| `124` | Timed out (`--timeout`). Cannot tell whether it finished; check before running it again | — |
+
+`batch` and `for-each` exit with the code of the first step that did not succeed; every step's own code is in the report.
