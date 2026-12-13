@@ -1185,6 +1185,13 @@ identity write records the clip's paths before and after in
 `timeline_versioning(action="media_pool_changes")`; Resolve itself keeps no
 record of the old path.
 
+Start TC: `set_clip_property` with `key="Start TC"` on a clip that is in use
+returns a `confirm_token` and the timelines that use it, because items already
+cut keep their old source timecode and were reported to go offline (issue #447).
+The listing stops after 10 seconds and says so in `used_in.complete`; uses inside
+compound or multicam clips are not listed. Unused clips are written straight
+away. The reply gives Start TC before and after.
+
 **`media_pool_item_markers`** — Markers and flags on clips in the Media Pool.
 All actions require a `clip_id`.
 

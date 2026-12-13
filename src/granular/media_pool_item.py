@@ -1,6 +1,7 @@
 """MediaPoolItem operations and metadata helpers."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.media_analysis import mark_registry_stale_for_clip as _mark_analysis_registry_stale
 
 resolve = ResolveProxy()
@@ -607,21 +608,40 @@ def clear_clip_color(clip_id: str) -> Dict[str, Any]:
 
 @mcp.tool()
 @granular_destructive_op()
-def set_clip_property(clip_id: str, property_name: str, property_value: str) -> Dict[str, Any]:
+def set_clip_property(clip_id: str, property_name: str, property_value: str,
+                      confirm_token: Optional[str] = None) -> Dict[str, Any]:
     """Set a property on a Media Pool clip.
 
     Args:
         clip_id: Unique ID of the clip.
         property_name: Property name (e.g. 'Clip Name', 'Comments', 'Description').
         property_value: Value to set.
+        confirm_token: Token from this tool's own confirmation_required response, which
+            it returns for 'Start TC' on a clip that is already in use.
     """
-    _, mp, err = _get_mp()
+    project, mp, err = _get_mp()
     if err:
         return err
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
+    before_tc = None
+    if _start_tc_guard.is_start_tc(property_name):
+        before_tc = _start_tc_guard.current_start_tc(clip)
+        if _start_tc_guard.needs_confirmation(clip, property_value):
+            params = {"clip_id": clip_id, "property_name": property_name, "property_value": property_value}
+            if not confirm_token and CONFIRM_TOKENS.required():
+                return CONFIRM_TOKENS.issue(
+                    action="set_clip_property", params=params,
+                    preview=_start_tc_guard.build_preview("set_clip_property", project, clip, property_value))
+            blocked = CONFIRM_TOKENS.consume(
+                action="set_clip_property", params={**params, "confirm_token": confirm_token})
+            if blocked:
+                return blocked
     result = clip.SetClipProperty(property_name, property_value)
+    if before_tc is not None:
+        return {"success": bool(result),
+                "start_tc": {"before": before_tc, "after": _start_tc_guard.current_start_tc(clip)}}
     return {"success": bool(result)}
 
 

@@ -46,6 +46,7 @@ for p in [current_dir, project_dir]:
         sys.path.insert(0, p)
 
 from src.utils.resolve211_encryption import encrypt_dctl
+from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
 from src.utils.resolve211_blanking import validate_blanking
 from src.utils.resolve211_alignment import auto_align
@@ -25639,7 +25640,9 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           absent from empty); the string form passes Resolve's own answer
           through unchanged, which is "" or null depending on the getter
           and build (get_clip_property returns null on Studio 19.1.3.7).
-      set_clip_property(clip_id, key, value) -> {success}
+      set_clip_property(clip_id, key, value, confirm_token?) -> {success}
+        — Start TC on a clip that is in use returns confirmation_required with the
+          timelines that use it; re-call with the confirm_token to apply it.
       get_clip_color(clip_id) -> {color}
       set_clip_color(clip_id, color) -> {success}
       clear_clip_color(clip_id) -> {success}
@@ -25687,7 +25690,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           behavior the clip will still be selected — editor double-clicks to load.
     """
     p = _params(params)
-    _, _, mp, err = _get_mp()
+    _, proj, mp, err = _get_mp()
     if err:
         return err
 
@@ -25850,11 +25853,25 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             return key_err
         return {"properties": _ser(value)}
     elif action == "set_clip_property":
+        before_tc = None
+        if _start_tc_guard.is_start_tc(p["key"]):
+            before_tc = _start_tc_guard.current_start_tc(clip)
+            if _start_tc_guard.needs_confirmation(clip, p["value"]):
+                action_key = "media_pool_item.set_clip_property"
+                if not (p.get("confirm_token") or p.get("confirmToken")) and _confirm_token_required():
+                    return _issue_confirm_token(
+                        action=action_key, params=p, timeline=None,
+                        preview=_start_tc_guard.build_preview(action_key, proj, clip, p["value"]))
+                blocked = _consume_confirm_token(action=action_key, params=p, timeline=None)
+                if blocked:
+                    return blocked
         ok = bool(clip.SetClipProperty(p["key"], p["value"]))
         if ok:
             silent = _verify_clip_property_writeback(clip, p["key"], p["value"])
             if silent:
                 return silent
+        if before_tc is not None:
+            return {"success": ok, "start_tc": {"before": before_tc, "after": _start_tc_guard.current_start_tc(clip)}}
         return {"success": ok}
     elif action == "get_clip_color":
         return {"color": clip.GetClipColor()}

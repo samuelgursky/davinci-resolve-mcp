@@ -3376,6 +3376,23 @@ API_TRUTH: List[Dict[str, Any]] = [
         "issue": 437,
     },
     {
+        "symbol": "MediaPoolItem.SetClipProperty('Start TC') on a clip already in use",
+        "object": "MediaPoolItem",
+        "signature": "(propertyName, propertyValue) -> bool",
+        "reality": "Changing Start TC after a clip was cut into timelines or "
+                   "multicams was reported to take those uses offline: items "
+                   "keep their old source timecode range and lose their media "
+                   "pool item, and relinking does not help because the file did "
+                   "not move. Reported in issue #447 from Studio 21.2.1.7 on "
+                   "macOS; not measured here.",
+        "recommended": "Set Start TC before cutting the clip in. set_clip_property "
+                       "asks for a confirm token when the clip's Usage is above "
+                       "zero or cannot be read, and lists the timelines.",
+        "tags": ["media-pool", "timecode", "offline", "reported"],
+        "issue": 447,
+        "mitigation": ["start_tc_guard.needs_confirmation"],
+    },
+    {
         "symbol": "TimelineItem.SetCDL (write-only, no GetCDL)",
         "object": "TimelineItem",
         "signature": "({NodeIndex, Slope, Offset, Power, Saturation}) -> bool",
