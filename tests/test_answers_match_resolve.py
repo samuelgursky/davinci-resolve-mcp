@@ -123,7 +123,8 @@ class CreateFromClipInfosTest(OnFakeResolve):
         self.rows[1]["record_frame"] = 5  # on top of the first: nothing is placed, an item is still returned
         result = self.create()
         self.assertEqual((result["placed_count"], result["clip_info_count"], result["partial"]), (1, 2, True))
-        self.assertIs(result["verified"], False)
+        self.assertEqual((result["success"], result["verified"]), (False, False))
+        self.assertEqual(result["error"]["code"], "TIMELINE_BUILD_INCOMPLETE")
         self.assertIn("New", self.names())
 
     def test_a_full_build_is_verified(self):

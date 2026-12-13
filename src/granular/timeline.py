@@ -3,10 +3,12 @@
 from src.granular.common import *  # noqa: F401,F403
 
 from src.utils import screen_notes
+from src.utils.marker_moves import COLOR_HINT, empty_selector_error
 from src.utils.page_lock import color_page_for_thumbnails, restoring_page
 from src.utils.resolve_writes import set_current_timeline as switch_timeline, describe_switch_failure
+from src.utils.replace_item import item_id
 from src.granular.compound import compound, counted
-from src.granular.targets import every_color, track_items_by_ids
+from src.granular.targets import track_items_by_ids
 from src.utils.studio_only import studio_refusal
 from src.granular.thumbnail import fit_thumbnail
 
@@ -545,12 +547,15 @@ def timeline_delete_markers_by_color(color: str) -> Dict[str, Any]:
     """Delete all timeline markers of a specific color.
 
     Args:
-        color: Color of markers to delete. Use '' to delete all.
+        color: Color of markers to delete. Use 'All' to delete every marker.
     """
     _, tl, err = _get_timeline()
     if err:
         return err
-    return _write(tl, "DeleteMarkersByColor", every_color(color))
+    refusal = empty_selector_error(color, "color", hint=COLOR_HINT)
+    if refusal:
+        return {"error": refusal}
+    return _write(tl, "DeleteMarkersByColor", color)
 
 
 @mcp.tool()
@@ -578,8 +583,9 @@ def timeline_delete_marker_by_custom_data(custom_data: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    if not custom_data:
-        return {"error": "custom_data is empty: every marker without custom data would match"}
+    refusal = empty_selector_error(custom_data, "custom_data")
+    if refusal:
+        return {"error": refusal}
     return _write(tl, "DeleteMarkerByCustomData", custom_data)
 
 
@@ -1108,8 +1114,12 @@ def create_timeline_from_clips(
                 return row_err
             built.append(row)
         appended = mp.AppendToTimeline(built)
-        if not appended:
-            return {"success": False, "error": "Failed to append clip_infos to created timeline"}
+        placed = sum(1 for item in (appended or []) if item_id(item))
+        if placed < len(built):
+            return {"success": False, "timeline_name": tl.GetName(), "timeline_id": tl.GetUniqueId(),
+                    "placed": placed, "requested": len(built),
+                    "error": f"Timeline {name!r} was created, but only {placed} of {len(built)} clips were "
+                             "placed. Delete it before trying again, or append what is missing to it."}
     elif clip_ids:
         root = mp.GetRootFolder()
         clips = []

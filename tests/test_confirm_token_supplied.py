@@ -67,6 +67,7 @@ def _world(tmp: str):
     item.GetMediaPoolItem.return_value = clip
     item.GetLinkedItems.return_value = []
     item.GetFusionCompCount.return_value = 0
+    item.GetTakesCount.return_value = 0
     hero = mock.MagicMock(name="hero")
     hero.GetUniqueId.return_value = "hero-1"
     hero.GetName.return_value = "hero"

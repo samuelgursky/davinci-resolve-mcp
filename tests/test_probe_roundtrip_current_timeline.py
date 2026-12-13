@@ -73,7 +73,7 @@ class ProbeRestoresCurrentTimelineTest(unittest.TestCase):
                 return {"success": False, "error": "import refused"}
             proj.timelines.append(self.imported)
             proj.current = self.imported
-            return {"success": True, "id": "A roundtrip"}
+            return {"success": True, "id": "A roundtrip", "created_new": True}
 
         patches = [
             mock.patch.object(server, "_render_temp_path_ok", return_value=True),

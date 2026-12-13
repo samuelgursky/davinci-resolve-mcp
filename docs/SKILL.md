@@ -2088,7 +2088,8 @@ too, and `apply_spec` stops.
   Transitions, Fusion comps and keyframes are never carried. Everything that
   can fail is tried before anything is deleted: the slot must still hold the
   planned clip, the alternate must be in the Media Pool, the tracks unlocked,
-  and the alternate is placed on a temporary track first. The preview's
+  and the alternate is placed on a temporary track first and read back (start,
+  length, media, first frame). The preview's
   `would_remove` names every item that goes. Linked sound (only what Resolve
   reports as linked) is swapped when it comes from the same file and lies
   inside the slot; sound from another file is left alone; sound that runs past
@@ -2324,11 +2325,16 @@ Key actions:
   `grades`, `takes`, and `keyframes`; `transitions` is accepted but reported
   unsupported because Resolve's public scripting API does not expose transition
   cloning. `copy_keyframes=True` adds the `keyframes` group.
-- `copy_clips(...)` / `move_clips(...)` — same safe append path; `move_clips`
-  deletes only sources whose duplicate was VERIFIED live on the timeline
-  (AppendToTimeline can return null-id items — e.g. into an occupied span — and
-  unverified sources are kept with a warning; see api_truth
-  'AppendToTimeline null-id'). NEVER use `move_clips` to open a gap for an
+- `copy_clips(...)` / `move_clips(...)` — same safe append path. `move_clips`
+  carries every property group unless `copy_properties` narrows it, and deletes a
+  source only after its copy read back with the same place, source range, look and
+  markers. Otherwise the copy is taken out, the source stays, `success` is false
+  and the row has `failed_checks`; a copy that could not be taken out is named in
+  `left_on_timeline`. Something Resolve would not answer counts as not checked,
+  so the source stays. Refused before anything moves: a retimed clip
+  (`RETIME_NOT_CARRIED`), an id that matches nothing, and a clip with linked
+  items the call does not mention (`LINKED_ITEMS_NOT_INCLUDED`: pass
+  `include_linked`, true or false). NEVER use `move_clips` to open a gap for an
   insert; that is `ripple_insert`'s job.
 - `ripple_insert(clip_infos, record_frame|record_timecode, record_frame_mode?,
   dry_run?, confirm_token?)` — insert media-pool source ranges at a record point
@@ -2350,7 +2356,8 @@ Key actions:
   tracks only (`all_tracks=True` clears every track of the copied types), then
   copy the exact range segment. A destination item only partly inside the range
   needs `allow_partial_item_delete=True`; a destination that overlaps the source
-  is refused. `deleted_destination_items` names what was removed
+  is refused, and so is a range with any segment that cannot be copied
+  (`RANGE_COPY_BLOCKED`). `deleted_destination_items` names what was removed
 - `lift_range` — delete whole items in a range; partial overlaps are refused,
   each named with track and range, unless `allow_partial_item_delete=True`
   (which deletes the whole item) because Resolve does not expose a safe
@@ -2418,7 +2425,10 @@ structure, interchange, comparison, missing-media, and relink-planning helpers:
 - `compare_timelines(right_timeline_id?|right_timeline_index?|left_snapshot?, right_snapshot?)`
   — `match: null` with `unread` means a part could not be read, so nothing is claimed
 - `probe_interchange_roundtrip(format?, output_dir?, cleanup_imported?)` — a write: it
-  imports the exported file as a new timeline and deletes that timeline again
+  imports the exported file as a new timeline and deletes that timeline again.
+  Cleanup deletes only a timeline this import created. Resolve can hand back one
+  that was already there; the timeline import actions report that as `created_new: false`,
+  or `null` when it cannot be told. Relinking also runs only on a new timeline
 - `detect_missing_media(sanitized?|sanitize_paths?, omit_raw_paths?)`
 - `build_relink_plan(search_roots, max_depth?, max_seconds?, max_files_scanned?, skip_search_when_volume_missing?, sanitized?)`
 - `conform_boundary_report`
@@ -2502,6 +2512,11 @@ timeline, timeline item, and media pool item scopes: `annotation_capabilities`,
 `move_annotations`, `sync_marker_custom_data`, `clear_annotations_by_scope`,
 `export_review_report`, and `annotation_boundary_report`. See
 `docs/kernels/review-annotation-kernel.md` for the live-tested scope and boundary map.
+`move_annotations` deletes a source marker only after its copy reads back; the
+others stay and are listed in `not_moved`.
+
+Every marker delete (and `clear_annotations_by_scope`) refuses an empty `color`
+or `custom_data` with `EMPTY_MARKER_SELECTOR`. `color="All"` deletes them all.
 
 For `add`, omit `frame`/`timecode` to create the marker at the current playhead.
 The timeline decides whether a timecode is drop-frame, not the `:` or `;` typed; a
@@ -3344,7 +3359,8 @@ scale-to-fit.
 `timeline(action="replace_source_range", params={"timeline_item_id": ...,
 "source_start": N})` rebuilds the item at the same record frame through a
 temporary track, carrying grade, transform, crop, composite and scaling, and
-verifies start, end and duration exactly. It is confirm-token gated, archives
+verifies start, end and duration exactly. The original is deleted only after the
+temporary copy matches it. It is confirm-token gated, archives
 the timeline first, and refuses a locked track unless `unlock_track=true`.
 
 **Resolve API object lifetimes** — Objects like timelines, clips, and color groups

@@ -35,6 +35,7 @@ class ImportTimelineWhitelistTest(unittest.TestCase):
         fake_mp = mock.Mock()
         fake_mp.ImportTimelineFromFile.side_effect = lambda path, opts: captured.update(opts=opts) or fake_tl
         fake_proj = mock.Mock()
+        fake_proj.GetTimelineCount.return_value = 0
         with mock.patch.object(s, "_check", return_value=(mock.Mock(), fake_proj, None)), \
              mock.patch.object(s, "_get_mp", return_value=(mock.Mock(), fake_proj, fake_mp, None)):
             fake_mp.GetRootFolder.return_value = mock.Mock()

@@ -316,13 +316,14 @@ class ValuesTest(OnStubResolve):
         self.assertEqual(answer["type"], "video")
         self.assertIn("transform", answer)
 
-    def test_an_empty_colour_clears_every_colour(self):
+    def test_every_colour_is_cleared_when_asked(self):
+        """No colour means every flag; markers have to be named, or "All" said."""
         for tool, arguments, method in (
                 ("clear_clip_flags", {"clip_id": "clip-1"}, "ClearFlags"),
                 ("ti_clear_flags", {}, "ClearFlags"),
-                ("delete_clip_markers_by_color", {"clip_id": "clip-1", "color": ""}, "DeleteMarkersByColor"),
-                ("ti_delete_markers_by_color", {"color": ""}, "DeleteMarkersByColor"),
-                ("timeline_delete_markers_by_color", {"color": ""}, "DeleteMarkersByColor")):
+                ("delete_clip_markers_by_color", {"clip_id": "clip-1", "color": "All"}, "DeleteMarkersByColor"),
+                ("ti_delete_markers_by_color", {"color": "All"}, "DeleteMarkersByColor"),
+                ("timeline_delete_markers_by_color", {"color": "All"}, "DeleteMarkersByColor")):
             with self.subTest(tool):
                 self.world.calls.clear()
                 for owner in (self.world.clips[0], self.world.items[0], self.world.current):

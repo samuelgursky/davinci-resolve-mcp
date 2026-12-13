@@ -13,6 +13,7 @@ class RawCopyGradesConfirmationTest(unittest.TestCase):
         self.timeline = self.resolve.timeline
         self.source = self.timeline.add_item("source", 86400, 24, uid="source-1")
         self.target = self.timeline.add_item("target", 86424, 24, uid="target-1")
+        self.timeline.add_item("target", 86448, 24, uid="target-2")
         compound._CONFIRM_TOKENS.clear()
         self.patches = [
             mock.patch.object(compound, "_check", return_value=(mock.Mock(), mock.Mock(), None)),
@@ -67,7 +68,7 @@ class RawCopyGradesConfirmationTest(unittest.TestCase):
         changed = compound.timeline_item_color(
             "copy_grades",
             {
-                "target_ids": ["target-1", "missing-1"],
+                "target_ids": ["target-1", "target-2"],
                 "acknowledge_trap": True,
                 "confirm_token": token,
             },
@@ -92,6 +93,12 @@ class RawCopyGradesConfirmationTest(unittest.TestCase):
         out = compound.timeline_item_color("copy_grades", {"target_ids": ["target-1"]})
 
         self.assertEqual(out["retry_with"], {"acknowledge_trap": True})
+        self.assertNotIn("confirm_token", out)
+        self.assertEqual(self._copies(), [])
+
+    def test_one_missing_target_refuses_them_all(self):
+        out = compound.timeline_item_color("copy_grades", self._params(target_ids=["target-1", "gone"]))
+        self.assertEqual(out["error"]["state"]["missing"], ["gone"])
         self.assertNotIn("confirm_token", out)
         self.assertEqual(self._copies(), [])
 

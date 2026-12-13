@@ -21,7 +21,7 @@ All actions are under `media_pool(action=...)`.
 | `probe_ingest_item` | Supported | Read-only metadata/property/annotation/audio snapshot for clip IDs or selected clips. |
 | `safe_import_media` | Supported | Validates existing paths, optionally targets a Media Pool folder, supports dry-run, then calls `ImportMedia(paths)`. |
 | `safe_import_sequence` | Supported | Validates printf-style sequence patterns and frame ranges before calling `ImportMedia([{clipInfo}])`. |
-| `safe_import_folder` | Supported dry-run | Validates folder paths before `ImportFolderFromFile`; dry-run is recommended unless importing Resolve folder exports intentionally. |
+| `safe_import_folder` | Supported dry-run | Validates the .drb file or folder path before `ImportFolderFromFile`; dry-run is recommended unless importing Resolve folder exports intentionally. |
 | `setup_multicam_timeline` | Supported setup helper | Creates a stacked multicam prep timeline from Media Pool clips, with one angle per video track and optional matching audio tracks. |
 | `organize_clips` | Supported | Moves clips to an existing or optionally created Media Pool folder. |
 | `copy_metadata` | Supported | Copies Resolve metadata and optional third-party metadata from one clip to target clips. |

@@ -1,7 +1,9 @@
 """Timeline item property, keyframe, and clip-level tools."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.utils.marker_moves import COLOR_HINT, empty_selector_error
 from src.utils.property_values import coerce_property_value
+from src.utils.replace_item import take_extents
 from src.utils.clip_colors import clip_color_refusal
 from src.utils import fusion_input_policy
 from src.granular.targets import every_color
@@ -1496,13 +1498,16 @@ def ti_delete_markers_by_color(color: str, item_index: int = 0, track_type: str 
     """Delete markers by color on a timeline item.
 
     Args:
-        color: Color to delete. '' for all.
+        color: Color to delete. 'All' for every marker.
         item_index: 0-based item index. Default: 0.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return _write(item, "DeleteMarkersByColor", every_color(color))
+    refusal = empty_selector_error(color, "color", hint=COLOR_HINT)
+    if refusal:
+        return {"error": refusal}
+    return _write(item, "DeleteMarkersByColor", color)
 
 
 @mcp.tool()
@@ -1532,6 +1537,9 @@ def ti_delete_marker_by_custom_data(custom_data: str, item_index: int = 0, track
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
+    refusal = empty_selector_error(custom_data, "custom_data")
+    if refusal:
+        return {"error": refusal}
     return _write(item, "DeleteMarkerByCustomData", custom_data)
 
 
@@ -1611,7 +1619,7 @@ def ti_clear_flags(color: str = "", item_index: int = 0, track_type: str = "vide
     """Clear flags from a timeline item.
 
     Args:
-        color: Color to clear, or '' for all.
+        color: Color to clear, or 'All' for every flag.
         item_index: 0-based item index. Default: 0.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
@@ -1918,15 +1926,18 @@ def ti_set_cdl(cdl: Dict[str, Any], item_index: int = 0, track_type: str = "vide
 
 
 @mcp.tool()
-def ti_add_take(media_pool_item_id: str, start_frame: int = 0, end_frame: int = 0, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
+def ti_add_take(media_pool_item_id: str, start_frame: Optional[int] = None, end_frame: Optional[int] = None, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Add a take to a timeline item.
 
     Args:
         media_pool_item_id: Unique ID of the MediaPoolItem to use as take.
-        start_frame: First source frame.
-        end_frame: Last source frame. Leave both at 0 for the whole clip.
+        start_frame: First source frame. Give both frames or neither.
+        end_frame: Last source frame. Leave both out, or both at 0, for the whole clip.
         item_index: 0-based item index. Default: 0.
     """
+    extents, refusal = take_extents(start_frame, end_frame)
+    if refusal:
+        return {"error": refusal}
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
@@ -1936,7 +1947,7 @@ def ti_add_take(media_pool_item_id: str, start_frame: int = 0, end_frame: int = 
     mpi = _find_clip_by_id(mp.GetRootFolder(), media_pool_item_id)
     if not mpi:
         return {"error": f"MediaPoolItem {media_pool_item_id} not found"}
-    return _write(item, "AddTake", mpi, *((start_frame, end_frame) if start_frame or end_frame else ()))
+    return _write(item, "AddTake", mpi, *extents)
 
 
 @mcp.tool()

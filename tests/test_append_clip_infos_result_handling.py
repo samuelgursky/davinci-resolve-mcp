@@ -8,7 +8,6 @@ from src.server import (
     _timeline_edit_kernel_capabilities,
     _timeline_item_probe,
     _find_next_gap_record_frame,
-    _find_appended_timeline_item_summary,
     _get_selected_timeline_items,
     _normalize_include_linked,
     _normalize_copy_properties,
@@ -16,6 +15,7 @@ from src.server import (
     _resolve_duplicate_track_index,
     _serialize_appended_timeline_item,
 )
+from src.utils.replace_item import new_item
 
 
 class TimelineItemStub:
@@ -441,33 +441,15 @@ class AppendClipInfosResultHandlingTest(unittest.TestCase):
         self.assertIsNone(info)
         self.assertIn("error", err)
 
-    def test_find_appended_timeline_item_summary_recovers_id_from_target_track(self):
+    def test_new_item_recovers_a_thin_return_from_what_changed_on_the_track(self):
         mpi = MediaPoolItemWithIdStub("media-1")
         original = AppendedTimelineItemStub(mpi, unique_id="timeline-item-source")
         appended = AppendedTimelineItemStub(mpi, unique_id="timeline-item-new")
-        summary = _find_appended_timeline_item_summary(
-            TimelineWithTrackStub([original, appended]),
-            target_track_index=2,
-            record_frame=105,
-            duration=60,
-            source_media_pool_item=mpi,
-            source_timeline_item_id="timeline-item-source",
-        )
-        self.assertEqual(summary, {"timeline_item_id": "timeline-item-new", "name": "duplicate.mov"})
 
-    def test_find_appended_timeline_item_summary_recovers_audio_id(self):
-        mpi = MediaPoolItemWithIdStub("media-1")
-        appended = AppendedTimelineItemStub(mpi, unique_id="audio-item-new")
-        summary = _find_appended_timeline_item_summary(
-            TimelineWithTrackStub([appended]),
-            track_type="audio",
-            target_track_index=2,
-            record_frame=105,
-            duration=60,
-            source_media_pool_item=mpi,
-        )
-
-        self.assertEqual(summary, {"timeline_item_id": "audio-item-new", "name": "duplicate.mov"})
+        self.assertEqual(new_item([original], [original, appended]), (appended, None))
+        found, reason = new_item([original], [original])
+        self.assertIsNone(found)
+        self.assertIn("0 new clips", reason)
 
     def test_resolve_duplicate_track_index_supports_track_above_default(self):
         dest, err = _resolve_duplicate_track_index(1, "track_above", {})

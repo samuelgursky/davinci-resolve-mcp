@@ -579,7 +579,13 @@ class Takes(unittest.TestCase):
             return len(self.takes)
 
         def GetTakeByIndex(self, index):
-            return {"mediaPoolItem": self.takes[index - 1], "startFrame": 0, "endFrame": 9}
+            clip = self.takes[index - 1]
+            return {"mediaPoolItem": mock.Mock(GetUniqueId=lambda: clip), "startFrame": 0, "endFrame": 9}
+
+        def DeleteTakeByIndex(self, index):
+            self.takes.pop(index - 1)
+            self.selected -= self.selected > index
+            return True
 
         def GetSelectedTakeIndex(self):
             return self.selected
@@ -587,7 +593,7 @@ class Takes(unittest.TestCase):
         def AddTake(self, clip, *_range):
             if self.seeds and not self.takes:
                 self.takes.append("own clip")
-            self.takes.append(clip)
+            self.takes.append(clip.GetUniqueId())
             return True
 
         def SelectTakeByIndex(self, index):
@@ -598,14 +604,14 @@ class Takes(unittest.TestCase):
         for seeds in (False, True):
             with self.subTest(seeds=seeds):
                 copy = self.Holder(seeds=seeds)
-                out = s._copy_takes(self.Holder(["a", "b", "c"], selected=2), copy)
+                out = s._replace_item.copy_takes(self.Holder(["a", "b", "c"], selected=2), copy)
                 self.assertTrue(out["success"], out)
-                self.assertEqual(copy.takes[copy.selected - 1], "b")
+                self.assertEqual((copy.takes, copy.selected), (["a", "b", "c"], 2))
 
     def test_a_selection_that_failed_is_reported(self):
         copy = self.Holder()
         copy.SelectTakeByIndex = lambda index: False
-        self.assertFalse(s._copy_takes(self.Holder(["a"], selected=1), copy)["success"])
+        self.assertFalse(s._replace_item.copy_takes(self.Holder(["a"], selected=1), copy)["success"])
 
 
 if __name__ == "__main__":

@@ -189,20 +189,47 @@ class HelperTest(unittest.TestCase):
     def test_readback_going_blind_only_after_the_retry_is_not_success(self):
         items = [FakeItem("a")]
         tl = FlakyTimeline(items, [(False, False), (False, False)])
-        original = s._timeline_items_presence
-        seen = []
+        real = tl.DeleteClips
 
-        def blind_second_time(timeline, targets, ids=None):
-            seen.append(1)
-            if len(seen) == 1:
-                return original(timeline, targets, ids)
-            return "unknown"
+        def delete(targets, ripple):
+            if tl.calls == 1:
+                tl.blind = "raise"
+            return real(targets, ripple)
 
-        with mock.patch.object(s, "_timeline_items_presence",
-                               side_effect=blind_second_time):
-            ok = s._timeline_delete_clips_verified(tl, items, False)
+        tl.DeleteClips = delete
+        ok = s._timeline_delete_clips_verified(tl, items, False)
         self.assertFalse(ok)
         self.assertEqual(tl.calls, 2)
+
+    def test_a_partial_delete_retries_only_what_is_left(self):
+        # The deleted item's handle stops answering, as a dead Resolve handle does.
+        first, second = FakeItem("a"), FakeItem("b")
+        tl = FlakyTimeline([first, second], [])
+        batches = []
+
+        def delete(targets, ripple):
+            batches.append([item.uid for item in targets])
+            tl.video.remove(targets[0])
+            if len(batches) == 1:
+                first.uid = None
+                return False
+            return True
+
+        tl.DeleteClips = delete
+        self.assertTrue(s._timeline_delete_clips_verified(tl, [first, second], False))
+        self.assertEqual(batches, [["a", "b"], ["b"]])
+
+    def test_a_landed_delete_is_recognised_when_the_handles_are_dead(self):
+        item = FakeItem("a")
+        tl = FlakyTimeline([item, FakeItem("other")], [])
+
+        def delete(targets, ripple):
+            tl.video.remove(item)
+            item.uid = None
+            return False
+
+        tl.DeleteClips = delete
+        self.assertTrue(s._timeline_delete_clips_verified(tl, [item], False))
 
 
 class FakeResolve:

@@ -321,6 +321,15 @@ class MulticamSetupTests(unittest.TestCase):
         self.assertEqual([row["trackIndex"] for row in pool.appended], [1, 1, 2, 2])
         self.assertEqual(pool.appended[0]["recordFrame"], 108000)
 
+    def test_a_dropped_angle_is_reported_and_not_blamed_on_another(self):
+        for answer in (lambda out: out[:1], lambda out: out + out[:1]):
+            pool = MediaPoolStub(self.root)
+            place = pool.AppendToTimeline
+            pool.AppendToTimeline = lambda infos: answer(place(infos))
+            result = _setup_multicam_timeline(ProjectStub(), pool, {"name": "MC", "clip_ids": ["a", "b"]})
+            self.assertTrue(all("setup_row" not in item for item in result["items"]))
+            self.assertEqual(result["success"], len(result["items"]) >= 2)
+
 
 if __name__ == "__main__":
     unittest.main()

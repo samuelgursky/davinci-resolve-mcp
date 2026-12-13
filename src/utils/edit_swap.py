@@ -3,8 +3,9 @@
 Resolve cannot replace an item's media and keep its place, so a swap deletes and
 re-appends. Everything that can fail is tried first: the target is checked
 against the plan, the alternate is found, and it is placed for real on a
-temporary track, at the slot's own start and length. Only then is anything
-deleted, and only whole items that lie inside the slot, named by id. The
+temporary track, and read back: the slot's own start and length, the planned
+media, the planned first frame. Only then is anything deleted, and only whole
+items that lie inside the slot, named by id. The
 temporary copy stays until the swap has landed, because it also carries the
 outgoing item's look across.
 
@@ -16,7 +17,7 @@ from __future__ import annotations
 import contextlib
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.utils import edit_ripple
+from src.utils import edit_ripple, replace_item
 
 
 class SwapRefused(Exception):
@@ -141,12 +142,9 @@ def recovery(host: Any, project_root: str, tl: Any) -> Dict[str, Any]:
 def _source_info(host: Any, item: Any, media: Any, start: int, track: int, kind: int,
                  fps: Any) -> Dict[str, Any]:
     """clipInfo that puts an existing item back as it was."""
-    first, origin = host._timeline_item_source_start_with_origin(item)
     media_fps = host._media_item_source_fps(media) or fps
     length = host._frame_int(item.GetEnd()) - host._frame_int(item.GetStart())
-    if kind == 2 and origin == "GetLeftOffset" and first is not None:
-        first = int(round(first * media_fps / fps))
-    first = int(first or 0)
+    first = int(host._source_start_in_media_frames(item, kind, media_fps, fps) or 0)
     return {"mediaPoolItem": media, "startFrame": first,
             "endFrame": first + edit_ripple.source_length(length, media_fps, fps),
             "recordFrame": start, "trackIndex": track, "mediaType": kind}
@@ -171,11 +169,14 @@ def perform(host: Any, proj: Any, tl: Any, ready: Dict[str, Any], *, project_roo
                _source_info(host, item, host._timeline_item_media_pool_item(item),
                             host._frame_int(item.GetStart()), index, 2, fps))
               for index, item in ready["audio"]]
-    look = host._slip_property_snapshot(target) if inherit else {}
+    wanted = {"start": start, "duration": duration, "source_start": picture["startFrame"],
+              "media_pool_item_id": new_id}
+    look_keys = [key for group in host._SLIP_COPY_GROUPS for key in host._DUPLICATE_COPY_PROPERTY_KEYS.get(group, ())]
+    lost: set = set()
     steps: Dict[str, Any] = {}
 
     def append(info: Dict[str, Any]):
-        return host._slip_append(mp, tl, info, duration=duration, ratio=ratio, mpi_id=new_id, resolve=resolve)
+        return host._slip_append(mp, tl, info, duration=duration, ratio=ratio, resolve=resolve)
 
     def delete(items: List[Any]) -> bool:
         return bool(host._timeline_delete_clips_verified(tl, items, False, resolve=resolve))
@@ -183,6 +184,11 @@ def perform(host: Any, proj: Any, tl: Any, ready: Dict[str, Any], *, project_roo
     def carry(source: Any, onto: Any, step: str) -> None:
         steps[f"grades_{step}"] = host._copy_grades_checked(source, onto, resolve)
         steps[f"properties_{step}"] = host._copy_duplicate_item_state(source, onto, list(host._SLIP_COPY_GROUPS))
+        look = replace_item.property_check(source, onto, look_keys)
+        lost.update(look.get("mismatches", ["unreadable"] if look["state"] == replace_item.UNKNOWN else []))
+
+    def placement(item: Any) -> List[Dict[str, Any]]:
+        return replace_item.placement_checks(item, host._timeline_item_summary(item), **wanted)
 
     def failed(message: str, code: str, **extra: Any) -> Dict[str, Any]:
         return {"success": False, "error": message, "code": code, "steps": steps, **extra}
@@ -195,35 +201,44 @@ def perform(host: Any, proj: Any, tl: Any, ready: Dict[str, Any], *, project_roo
         temp = count + 1
 
         def drop_temp(item: Any) -> bool:
-            if item is not None and not delete([item]):
-                return False
-            # Only ever the track added above, and only while it is still the last.
-            return host._timeline_track_count(tl, "video") == temp and bool(tl.DeleteTrack("video", temp))
+            return (item is None or delete([item])) and host._drop_temp_track(tl, temp)
 
         rehearsal, info, steps["rehearsal"] = append({**picture, "trackIndex": temp})
         if rehearsal is None:
             return failed("The alternate could not be placed at the slot's start and length, so the original was "
                           "left where it is.", "SWAP_REHEARSAL_FAILED", temp_track_removed=drop_temp(None))
+        checks = placement(rehearsal)
+        grade_refused = False
         if inherit:
             carry(target, rehearsal, "to_temp")
-            if not steps["grades_to_temp"]["success"]:
-                return failed("The outgoing item's grade could not be copied, so the original was left where it is.",
-                              "SWAP_GRADE_FAILED", temp_track_removed=drop_temp(rehearsal))
+            grade_refused = not steps["grades_to_temp"]["success"]
+            checks.append(replace_item.check(
+                "grades", replace_item.FAILED if grade_refused else replace_item.OK))
         # Last look before anything goes: the items must still be the ones checked.
         doomed = [target] + [item for _, item in ready["audio"]]
         if host._timeline_items_presence(tl, doomed) == "absent":
             return failed("The item is no longer on the timeline.", "PLAN_STALE",
                           temp_track_removed=drop_temp(rehearsal))
-        if not delete(doomed):
-            left = host._timeline_items_by_ids(tl, host._timeline_item_ids(doomed))
-            if len(left) == len(doomed):
-                return failed("Resolve refused to delete the original; the timeline is as it was.",
-                              "SWAP_DELETE_FAILED", temp_track_removed=drop_temp(rehearsal))
-            if left:
-                return failed("Resolve deleted only some of the items that had to go. The alternate is on the "
-                              f"temporary track V{temp}; nothing was placed in the slot.",
-                              "SWAP_DELETE_INCOMPLETE", still_there=host._timeline_item_ids(left),
+        outcome, = host._settle_timeline_replacements(
+            tl, [replace_item.Replacement(doomed, [rehearsal], checks)], resolve=resolve)
+        if not outcome["deleted"]:
+            if outcome["stage"] == "delete" and outcome["copy_removed"] is False and "originals_not_found" in outcome:
+                return failed("Resolve deleted only some of the items that had to go, or did not say which are left. "
+                              f"The alternate is on the temporary track V{temp}; nothing was placed in the slot.",
+                              "SWAP_DELETE_INCOMPLETE",
+                              still_there=host._timeline_item_ids(host._timeline_items_by_ids(
+                                  tl, [row["timeline_item_id"] for row in ready["would_remove"]])),
                               recovery=recovery(host, project_root, tl))
+            message, code = (
+                ("Resolve refused to delete the original; the timeline is as it was.", "SWAP_DELETE_FAILED")
+                if outcome["stage"] == "delete" else
+                ("The outgoing item's grade could not be copied, so the original was left where it is.",
+                 "SWAP_GRADE_FAILED") if grade_refused else
+                ("The alternate did not land as planned (" + replace_item.describe_unmet(outcome["failed_checks"])
+                 + "), so the original was left where it is.", "SWAP_REHEARSAL_FAILED"))
+            return failed(message, code, failed_checks=outcome["failed_checks"],
+                          left_on_timeline=outcome["left_on_timeline"],
+                          temp_track_removed=bool(outcome["copy_removed"]) and drop_temp(None))
         steps["removed"] = len(doomed)
 
         def restore() -> Dict[str, Any]:
@@ -234,7 +249,7 @@ def perform(host: Any, proj: Any, tl: Any, ready: Dict[str, Any], *, project_roo
                 delete(host._timeline_items_by_ids(tl, here))
             returned, _info, attempts = host._slip_append(
                 mp, tl, original, duration=duration, ratio=(original["endFrame"] - original["startFrame"]) / duration,
-                mpi_id=ready["media_id"], resolve=resolve)
+                resolve=resolve)
             sound_back = all(bool(host._guarded_append(mp, tl, [sound])) for *_, sound in sounds)
             back["original_media_back_in_slot"] = returned is not None
             back["original_sound_back_in_slot"] = sound_back if sounds else None
@@ -247,10 +262,13 @@ def perform(host: Any, proj: Any, tl: Any, ready: Dict[str, Any], *, project_roo
         placed: List[Tuple[Any, str]] = []
         final, info, steps["final"] = append({**info, "trackIndex": track})
         placed.append((final, "video"))
-        if final is None:
+        unmet = replace_item.unmet(placement(final)) if final is not None else []
+        if final is None or unmet:
             restored = restore()
-            return failed("The original was deleted and the alternate could not be placed in its slot.",
-                          "SWAP_APPEND_FAILED", recovery=restored, temp_track_removed=drop_temp(rehearsal))
+            return failed("The original was deleted and the alternate could not be placed in its slot"
+                          + (f": {replace_item.describe_unmet(unmet)}." if unmet else "."),
+                          "SWAP_APPEND_FAILED", failed_checks=unmet, recovery=restored,
+                          temp_track_removed=drop_temp(rehearsal))
         audio_placed, new_audio = [], []
         for index, a_start, a_end, old in sounds:
             # The new sound fills exactly what the old sound filled, so it can
@@ -287,7 +305,6 @@ def perform(host: Any, proj: Any, tl: Any, ready: Dict[str, Any], *, project_roo
     if inherit:
         if not steps["grades_to_final"]["success"]:
             warnings.append("The grade did not reach the new item; check it, or copy it from the archived version.")
-        lost = host._slip_property_mismatches(look, final)
         if lost:
             warnings.append(f"Properties that did not carry over: {sorted(lost)}.")
     if steps.get("linked") is False:

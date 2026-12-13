@@ -32,6 +32,7 @@ class Pool:
     def ImportTimelineFromFile(self, path, options): note("import"); return Timeline() if S["imports"] else None
     def DeleteTimelines(self, timelines): return True
 class Timeline:
+    def GetUniqueId(self): return "imported"
     def GetStartFrame(self): return 0
     def GetItemListInTrack(self, kind, index): return []
 class Project:

@@ -29,9 +29,9 @@ All actions are exposed through `timeline_markers`.
 | `probe_annotations` | Snapshot markers, flags, clip color, ids, and names for one scope or the current timeline context. |
 | `normalize_marker_payload` | Normalize frame aliases, timecode, color, name/label, note/comment, duration, and custom data aliases. |
 | `copy_annotations` | Copy markers between annotation scopes, optionally carrying flags and clip color. |
-| `move_annotations` | Copy markers, then clear source markers when the source exposes marker deletion. |
+| `move_annotations` | Copy markers, then delete each source marker whose copy reads back. The rest stay and are listed in `not_moved`. |
 | `sync_marker_custom_data` | Update marker custom data for timeline, timeline item, or media pool item scope. |
-| `clear_annotations_by_scope` | Clear markers by color/custom data and optionally clear flags and clip color. |
+| `clear_annotations_by_scope` | Clear markers by color/custom data and optionally clear flags and clip color. An empty color or custom data is refused; `"All"` clears every marker. |
 | `export_review_report` | Return a read-only annotation report with optional capability metadata. |
 | `annotation_boundary_report` | Return capabilities plus a live annotation snapshot. |
 

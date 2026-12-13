@@ -18,6 +18,7 @@ import collections
 import os
 import sys
 import functools
+import html
 import inspect
 import json
 import logging
@@ -50,7 +51,6 @@ for p in [current_dir, project_dir]:
 from src.utils.resolve211_encryption import encrypt_dctl
 from src.utils.slate_analysis import analyze as _run_slate_analysis
 from src.utils import resolve_ai_jobs as _resolve_ai_jobs
-from src.utils import whole_set as _whole_set
 from src.utils import screen_notes as _screen_notes
 from src.utils.studio_only import studio_refusal
 from src.utils import app_control
@@ -101,8 +101,11 @@ from src.utils import typed_api_search
 from src.utils import lut_files
 from src.utils import log_paths
 from src.utils import operator_settings as _operator_settings
+from src.utils import marker_moves as _marker_moves
+from src.utils import replace_item as _replace_item
 from src.utils import resolve_writes as _resolve_writes
 from src.utils import node_tools as _node_tools
+from src.utils import timeline_imports as _timeline_imports
 from src.utils import playback_guard as _playback_guard
 from src.utils import transport_provider as _transport_provider
 from src.utils.mcp_stdio import run_fastmcp_stdio
@@ -3341,11 +3344,14 @@ def _marker_custom_data(p: Dict[str, Any], action: str, *, empty_clears: bool = 
     With `empty_clears` an empty string is the way to clear a marker's own, but it has to be said.
     """
     custom = _first_param(p, "custom_data", "customData")
-    if custom is None:
-        return None, _err(f"{action} requires custom_data", category="invalid_input")
-    if custom == "" and not empty_clears:
-        return None, _err(f"{action} needs a custom_data that is not empty: every marker without one would match",
-                          category="invalid_input")
+    if empty_clears:
+        if custom is None:
+            return None, _err(f"{action} requires custom_data; pass an empty string to clear it. Nothing was changed",
+                              category="invalid_input")
+        return custom, None
+    refusal = _marker_moves.empty_selector_error(custom, "custom_data")
+    if refusal:
+        return None, _err(f"{action}: {refusal}", code="EMPTY_MARKER_SELECTOR", category="invalid_input")
     return custom, None
 
 
@@ -3679,30 +3685,6 @@ def _add_marker(target, marker: Dict[str, Any]):
     return out
 
 
-def _replace_marker(target, marker: Dict[str, Any], custom_data: str) -> Dict[str, Any]:
-    """Put `marker` in place of the one with the same custom data; if it cannot be added, the old one goes back."""
-    try:
-        old = next(({"frame": frame, **found} for frame, found in (target.GetMarkers() or {}).items()
-                    if found.get("customData") == custom_data), None)
-        # A refused delete leaves the old marker, and AddMarker would then be blamed for the taken frame.
-        deleted = target.DeleteMarkerByCustomData(custom_data)
-    except Exception as exc:
-        return {"success": False, "reason": f"The existing marker could not be replaced: {exc}"}
-    if not deleted:
-        return {"success": False, "reason": "replace_existing was requested but DeleteMarkerByCustomData refused; "
-                                            "the existing marker is still there and nothing was replaced"}
-    result = _add_marker(target, marker)
-    if result.get("success"):
-        return result
-    restored = bool(old) and _add_marker(target, {
-        "frame": old["frame"], "color": old.get("color"), "name": old.get("name", ""), "note": old.get("note", ""),
-        "duration": old.get("duration", 1), "custom_data": custom_data}).get("success") is True
-    return {"success": False, "old_marker_restored": restored, "add_result": result,
-            "reason": "The new marker could not be added. " + (
-                "The old one was put back." if restored else "The old one was deleted and could not be put back."),
-            **({} if restored else {"old_marker": _ser(old)})}
-
-
 _ANNOTATION_KERNEL_ACTIONS = [
     "annotation_capabilities",
     "probe_annotations",
@@ -3887,9 +3869,11 @@ def _copy_annotations(tl, p: Dict[str, Any], *, move: bool = False):
         return {"success": True, "copied": 0, "warnings": ["Source has no markers"]}
     warnings = []
     copied = 0
+    pairs = []
     for frame, data in (markers or {}).items():
         marker = _marker_from_existing(frame, data)
         result = _add_marker(target, marker)
+        pairs.append((marker["frame"], marker["frame"], bool(result.get("success")), marker["color"]))
         if result.get("success"):
             copied += 1
         else:
@@ -3903,17 +3887,26 @@ def _copy_annotations(tl, p: Dict[str, Any], *, move: bool = False):
         if color and not _took(target, "SetClipColor", color):
             warnings.append({"clip_color": color, "result": "SetClipColor returned false"})
     cleared = None
-    if move and copied:
-        clear_color = p.get("clear_color", "All")
-        cleared = _took(source, "DeleteMarkersByColor", clear_color) if _has_method(source, "DeleteMarkersByColor") else False
+    not_moved = []
+    if move:
+        clear_color = str(p.get("clear_color") or "All").strip().lower()
+        moving = [pair[:3] for pair in pairs if clear_color == "all" or pair[3].lower() == clear_color]
+        for pair, outcome in zip(moving, _marker_moves.move_markers(source, target, moving)):
+            if not outcome["deleted"]:
+                not_moved.append({"frame": pair[0], "error": _replace_item.describe_outcome(outcome),
+                                  "left_on_target": outcome["left_on_timeline"]})
+                if outcome["copy_removed"]:
+                    copied -= 1
+        cleared = bool(moving) and not not_moved
     return {
-        "success": copied == len(markers),
+        "success": copied == len(markers) and not not_moved,
         "copied": copied,
         "source_scope": source_scope,
         "target_scope": target_scope,
         "frame_mapping": "direct",
         "warnings": warnings,
         "cleared_source": cleared,
+        **({"not_moved": not_moved} if not_moved else {}),
     }
 
 
@@ -3938,22 +3931,39 @@ def _clear_annotations_by_scope(tl, p: Dict[str, Any]):
     target, err = _annotation_target(scope, p, tl=tl)
     if err:
         return err
-    if "custom_data" in p or "customData" in p:
+    selectors = [key for key in ("custom_data", "customData", "color") if key in p]
+    clear_flags = _coerce_bool(p.get("clear_flags"))
+    clear_clip_color = _coerce_bool(p.get("clear_clip_color"))
+    custom = None
+    color = p.get("color", "All" if _coerce_bool(p.get("all")) else None)
+    if "custom_data" in selectors or "customData" in selectors:
         # An empty one names no marker. It must not fall through to every marker below.
         custom, custom_err = _marker_custom_data(p, "clear_annotations_by_scope")
         if custom_err:
             return custom_err
+    elif color is not None or selectors or not (clear_flags or clear_clip_color):
+        refusal = _marker_moves.empty_selector_error(
+            color, "The marker selector",
+            hint=". Pass color, custom_data, or all=true for every marker")
+        if refusal:
+            return _err(refusal, code="EMPTY_MARKER_SELECTOR", category="invalid_input")
+    if custom is not None:
         if not _has_method(target, "DeleteMarkerByCustomData"):
             return _err(f"{scope} does not expose DeleteMarkerByCustomData")
         return _write(target, "DeleteMarkerByCustomData", custom)
-    color = p.get("color", "All" if _coerce_bool(p.get("all"), True) else "Blue")
-    if not _has_method(target, "DeleteMarkersByColor"):
-        return _err(f"{scope} does not expose DeleteMarkersByColor")
-    result = {**_write(target, "DeleteMarkersByColor", color), "color": color}
-    if _coerce_bool(p.get("clear_flags")) and _has_method(target, "ClearFlags"):
-        result["flags_cleared"] = _took(target, "ClearFlags", p.get("flag_color", "All"))
-    if _coerce_bool(p.get("clear_clip_color")) and _has_method(target, "ClearClipColor"):
+    result: Dict[str, Any] = {"success": True}
+    if color is not None:
+        if not _has_method(target, "DeleteMarkersByColor"):
+            return _err(f"{scope} does not expose DeleteMarkersByColor")
+        result = {**_write(target, "DeleteMarkersByColor", color), "color": color}
+    if clear_flags and _has_method(target, "ClearFlags"):
+        result["flags_cleared"] = _took(target, "ClearFlags", p.get("flag_color") or "All")
+    if clear_clip_color and _has_method(target, "ClearClipColor"):
         result["clip_color_cleared"] = _took(target, "ClearClipColor")
+    if color is None:
+        # Only flags and/or the clip color were asked for.
+        result["success"] = all(result.get(key) for key, asked in (
+            ("flags_cleared", clear_flags), ("clip_color_cleared", clear_clip_color)) if asked)
     return result
 
 
@@ -5139,6 +5149,14 @@ def _timeline_item_source_start_with_origin(item):
         return None, None
 
 
+def _source_start_in_media_frames(item, media_type, media_fps, timeline_fps):
+    """The item's in point counted in its media's rate, the unit clipInfo startFrame takes."""
+    start, origin = _timeline_item_source_start_with_origin(item)
+    if start is not None and origin == "GetLeftOffset" and int(media_type or 0) == 2 and media_fps and timeline_fps:
+        return _frame_math.source_offset(start, media_fps, timeline_fps)
+    return start
+
+
 def _timeline_item_source_start(item):
     return _timeline_item_source_start_with_origin(item)[0]
 
@@ -5577,9 +5595,7 @@ def _append_clip_info_from_timeline_item(
         return None, _err("invalid timeline duration")
     media_fps = _media_item_source_fps(mpi) if timeline_fps else None
     if source_start is None:
-        src_start, origin = _timeline_item_source_start_with_origin(item)
-        if origin == "GetLeftOffset" and int(media_type) == 2 and media_fps and src_start is not None:
-            src_start = _frame_math.source_offset(src_start, media_fps, timeline_fps)
+        src_start = _source_start_in_media_frames(item, media_type, media_fps, timeline_fps)
     else:
         src_start = _frame_int(source_start)
     if src_start is None:
@@ -5605,70 +5621,6 @@ def _append_clip_info_from_timeline_item(
     if blocked:
         return None, blocked
     return info, None
-
-
-def _find_appended_timeline_item_summary(
-    tl,
-    *,
-    track_type: str = "video",
-    target_track_index: int,
-    record_frame: int,
-    duration: int,
-    source_media_pool_item,
-    source_timeline_item_id: Optional[str] = None,
-    present_before=(),
-):
-    """Recover an appended item's id by scanning the target track after append.
-
-    `present_before`: the items on that track before the append. An identical clip
-    that was already there is not the new one.
-
-    Resolve can occasionally return a thin object from AppendToTimeline that
-    lacks GetUniqueId/GetName even though the edit succeeded. The timeline track
-    itself usually contains the real item handle immediately after the append.
-    """
-    source_media_id = _safe_media_pool_item_id(source_media_pool_item)
-    try:
-        items = tl.GetItemListInTrack(track_type, target_track_index) or []
-    except Exception:
-        return None
-    old_ids = {_safe_timeline_item_id(item) for item in present_before} - {None, ""}
-    matches = []
-    for item in items:
-        item_id = _safe_timeline_item_id(item)
-        if (source_timeline_item_id and item_id == source_timeline_item_id) or item_id in old_ids:
-            continue
-        try:
-            start = _frame_int(item.GetStart())
-            end = _frame_int(item.GetEnd())
-        except Exception:
-            continue
-        if start != record_frame or start is None or end is None:
-            continue
-        item_duration = None
-        if _has_method(item, "GetDuration"):
-            try:
-                item_duration = _frame_int(item.GetDuration())
-            except Exception:
-                item_duration = None
-        if item_duration is None:
-            item_duration = end - start
-        if item_duration != duration:
-            continue
-        item_mpi = _timeline_item_media_pool_item(item)
-        if source_media_id:
-            if _safe_media_pool_item_id(item_mpi) != source_media_id:
-                continue
-        elif item_mpi is not source_media_pool_item:
-            continue
-        matches.append(item)
-    if not matches:
-        return None
-    item = matches[-1]
-    return {
-        "timeline_item_id": _safe_timeline_item_id(item),
-        "name": _safe_timeline_item_name(item),
-    }
 
 
 _DUPLICATE_PLACEMENTS = {
@@ -5987,14 +5939,29 @@ def _get_selected_timeline_items(tl):
     return [], warnings
 
 
-def _copy_property_group(source_item, duplicate_item, keys: List[str]):
+def _bulk_properties(item) -> Dict[str, Any]:
+    """GetProperty() with no key: every supported value in one call, or {}."""
+    values = _replace_item.read(item, "GetProperty")
+    return values if isinstance(values, dict) else {}
+
+
+def _copy_property_group(source_item, duplicate_item, keys: List[str],
+                         source_values=None, duplicate_values=None):
+    """Copy property keys; values already equal on the duplicate are not written."""
+    source_values = source_values or {}
+    duplicate_values = duplicate_values or {}
     details = {}
     for key in keys:
-        try:
-            value = source_item.GetProperty(key)
-        except Exception as exc:
-            details[key] = {"success": False, "error": f"GetProperty failed: {exc}"}
+        if source_values.get(key) is not None and duplicate_values.get(key) == source_values[key]:
+            details[key] = True
             continue
+        value = source_values.get(key)
+        if value is None:
+            try:
+                value = source_item.GetProperty(key)
+            except Exception as exc:
+                details[key] = {"success": False, "error": f"GetProperty failed: {exc}"}
+                continue
         if value is None:
             details[key] = {"success": True, "copied": False, "reason": "source value is unavailable"}
             continue
@@ -6035,9 +6002,13 @@ def _copy_clip_color(source_item, duplicate_item):
 
 def _copy_enabled_state(source_item, duplicate_item):
     try:
-        enabled = bool(source_item.GetClipEnabled())
+        enabled = source_item.GetClipEnabled()
     except Exception as exc:
         return {"success": False, "error": f"GetClipEnabled failed: {exc}"}
+    if enabled is None:
+        # Reading None as "disabled" would switch the duplicate off.
+        return {"success": False, "error": "GetClipEnabled returned nothing"}
+    enabled = bool(enabled)
     try:
         return {**_write(duplicate_item, "SetClipEnabled", enabled), "enabled": enabled}
     except Exception as exc:
@@ -6136,7 +6107,7 @@ def _copy_voice_isolation(source_item, duplicate_item):
     except Exception as exc:
         return {"success": False, "error": f"GetVoiceIsolationState failed: {exc}"}
     if not state:
-        state = {"isEnabled": False, "amount": 0}
+        return {"success": True, "copied": False, "reason": "the source reports no voice isolation state"}
     try:
         return {**_write(duplicate_item, "SetVoiceIsolationState", state), "state": _ser(state)}
     except Exception as exc:
@@ -6152,7 +6123,13 @@ def _copy_fusion_comps(source_item, duplicate_item):
         return {"success": True, "copied": 0}
     copied = 0
     failed = []
-    with tempfile.TemporaryDirectory(prefix="mcp_fusion_copy_") as tmp_dir:
+    # Resolve cannot write into the system temp directory on every platform.
+    base = _resolve_safe_dir(tempfile.gettempdir())
+    try:
+        os.makedirs(base, exist_ok=True)
+    except OSError as exc:
+        return {"success": False, "error": f"no folder Resolve can write to: {exc}"}
+    with tempfile.TemporaryDirectory(prefix="mcp_fusion_copy_", dir=base) as tmp_dir:
         for index in range(1, count + 1):
             path = os.path.join(tmp_dir, f"fusion_comp_{index}.setting")
             try:
@@ -6175,66 +6152,10 @@ def _copy_fusion_comps(source_item, duplicate_item):
     return {"success": not failed, "copied": copied, "failed": failed}
 
 
-def _copy_grades(source_item, duplicate_item):
-    try:
-        return _write(source_item, "CopyGrades", [duplicate_item])
-    except Exception as exc:
-        return {"success": False, "error": f"CopyGrades failed: {exc}"}
-
-
-def _copy_takes(source_item, duplicate_item):
-    try:
-        count = int(source_item.GetTakesCount() or 0)
-    except Exception as exc:
-        return {"success": False, "error": f"GetTakesCount failed: {exc}"}
-    if count <= 0:
-        return {"success": True, "copied": 0}
-    copied = 0
-    copied_from = []
-    failed = []
-    for index in range(1, count + 1):
-        try:
-            take = source_item.GetTakeByIndex(index)
-        except Exception as exc:
-            failed.append({"index": index, "error": f"GetTakeByIndex failed: {exc}"})
-            continue
-        if not isinstance(take, dict):
-            failed.append({"index": index, "error": "take payload is not an object"})
-            continue
-        clip = take.get("mediaPoolItem")
-        if not clip:
-            failed.append({"index": index, "error": "take has no mediaPoolItem"})
-            continue
-        try:
-            added = _took(duplicate_item, "AddTake", clip, take.get("startFrame", 0), take.get("endFrame", 0))
-        except Exception as exc:
-            failed.append({"index": index, "error": f"AddTake failed: {exc}"})
-            continue
-        if added:
-            copied += 1
-            copied_from.append(index)
-        else:
-            failed.append({"index": index, "error": "AddTake returned false"})
-    # The first AddTake also starts a take selector, which may already hold the
-    # item's own clip as take 1. Counting what is there finds the right number.
-    result = {"success": not failed, "copied": copied, "failed": failed}
-    try:
-        selected = int(source_item.GetSelectedTakeIndex() or 0)
-        extra = int(duplicate_item.GetTakesCount() or 0) - copied
-        if extra > 0:
-            result["takes_already_there"] = extra
-        if selected > 0:
-            if selected not in copied_from or extra < 0:
-                raise ValueError("the selected take is not on the new item")
-            if not duplicate_item.SelectTakeByIndex(copied_from.index(selected) + 1 + extra):
-                raise ValueError("SelectTakeByIndex returned false")
-    except Exception as exc:
-        result["success"] = False
-        result["selection_error"] = str(exc)
-    return result
-
-
 def _copy_keyframes(source_item, duplicate_item, properties: Optional[List[str]] = None):
+    if not _has_method(source_item, "GetKeyframeCount"):
+        return {"success": False, "copied": 0, "failed": [], "not_exposed": True,
+                "error": "this Resolve build has no TimelineItem keyframe calls"}
     properties = properties or list(_DUPLICATE_KEYFRAME_PROPERTIES)
     copied = 0
     failed = []
@@ -6265,8 +6186,14 @@ def _copy_keyframes(source_item, duplicate_item, properties: Optional[List[str]]
     return {"success": not failed, "copied": copied, "failed": failed, "unavailable": unavailable}
 
 
-def _copy_duplicate_item_state(source_item, duplicate_item, groups: List[str]):
+def _copy_duplicate_item_state(source_item, duplicate_item, groups: List[str], *, resolve=None):
+    """Copy state groups. `resolve` lets a refused CopyGrades retry on the Color page."""
     results = {}
+    source_values: Dict[str, Any] = {}
+    duplicate_values: Dict[str, Any] = {}
+    if any(group in _DUPLICATE_COPY_PROPERTY_KEYS for group in groups):
+        source_values = _bulk_properties(source_item)
+        duplicate_values = _bulk_properties(duplicate_item)
     copy_order = [
         "transform",
         "crop",
@@ -6292,7 +6219,9 @@ def _copy_duplicate_item_state(source_item, duplicate_item, groups: List[str]):
     ordered_groups.extend(group for group in groups if group not in ordered_groups)
     for group in ordered_groups:
         if group in _DUPLICATE_COPY_PROPERTY_KEYS:
-            results[group] = _copy_property_group(source_item, duplicate_item, _DUPLICATE_COPY_PROPERTY_KEYS[group])
+            results[group] = _copy_property_group(
+                source_item, duplicate_item, _DUPLICATE_COPY_PROPERTY_KEYS[group],
+                source_values, duplicate_values)
         elif group == "clip_color":
             results[group] = _copy_clip_color(source_item, duplicate_item)
         elif group == "enabled":
@@ -6308,9 +6237,9 @@ def _copy_duplicate_item_state(source_item, duplicate_item, groups: List[str]):
         elif group == "fusion":
             results[group] = _copy_fusion_comps(source_item, duplicate_item)
         elif group == "grades":
-            results[group] = _copy_grades(source_item, duplicate_item)
+            results[group] = _copy_grades_checked(source_item, duplicate_item, resolve)
         elif group == "takes":
-            results[group] = _copy_takes(source_item, duplicate_item)
+            results[group] = _replace_item.copy_takes(source_item, duplicate_item)
         elif group == "keyframes":
             results[group] = _copy_keyframes(source_item, duplicate_item)
         elif group == "transitions":
@@ -6367,7 +6296,38 @@ def _timeline_item_ids(items):
     return ids
 
 
-def _timeline_items_presence(tl, items, item_ids=None):
+def _timeline_survivors(tl, ids) -> Tuple[set, bool]:
+    """(which of `ids` are still on the timeline, whether every track was read)."""
+    wanted = {uid for uid in ids if uid}
+    seen = set()
+    tracks_walked = 0
+    complete = True
+    for track_type in ("video", "audio", "subtitle"):
+        try:
+            track_count = int(tl.GetTrackCount(track_type))
+        except Exception:
+            # None lands here too: no answer is not "no tracks".
+            complete = False
+            continue
+        for index in range(1, track_count + 1):
+            try:
+                track_items = tl.GetItemListInTrack(track_type, index)
+            except Exception:
+                track_items = None
+            if track_items is None:
+                complete = False
+                continue
+            tracks_walked += 1
+            for track_item in track_items:
+                uid = _safe_timeline_item_id(track_item)
+                if uid in wanted:
+                    seen.add(uid)
+                elif uid is None:
+                    complete = False
+    return seen, complete and tracks_walked > 0
+
+
+def _timeline_items_presence(tl, items, *, ids=None):
     """Are these timeline items still on the timeline? present/absent/unknown.
 
     'absent' is a positive finding: every item was identifiable and a
@@ -6375,41 +6335,16 @@ def _timeline_items_presence(tl, items, item_ids=None):
     could not enumerate a single track, or items whose unique ID cannot be
     read all yield 'unknown' — the readback saw nothing, which is not the
     same as nothing being there. Callers must never treat 'unknown' as
-    verified-gone. `item_ids` are ids read earlier: a deleted item may no longer
-    answer for its own.
+    verified-gone. Pass `ids` read before a delete: the handle of a deleted
+    item may not answer any more.
     """
-    target_ids = []
-    unreadable_item = False
-    for item_id in (item_ids if item_ids is not None else map(_safe_timeline_item_id, items)):
-        if item_id:
-            target_ids.append(item_id)
-        else:
-            unreadable_item = True
-    target_ids = set(target_ids)
-
-    tracks_walked = 0
-    walk_failed = False
-    for track_type in ("video", "audio", "subtitle"):
-        try:
-            track_count = int(tl.GetTrackCount(track_type) or 0)
-        except Exception:
-            walk_failed = True
-            continue
-        for index in range(1, track_count + 1):
-            try:
-                track_items = tl.GetItemListInTrack(track_type, index) or []
-            except Exception:
-                walk_failed = True
-                continue
-            tracks_walked += 1
-            for track_item in track_items:
-                # A sighting is definitive even if another track failed.
-                if _safe_timeline_item_id(track_item) in target_ids:
-                    return "present"
-
-    if walk_failed or tracks_walked == 0 or unreadable_item or not target_ids:
-        return "unknown"
-    return "absent"
+    if ids is None:
+        ids = [_safe_timeline_item_id(item) for item in items]
+    seen, complete = _timeline_survivors(tl, ids)
+    if seen:
+        # A sighting is definitive even if another track failed.
+        return "present"
+    return "absent" if complete and ids and all(ids) else "unknown"
 
 
 def _timeline_locked_tracks(tl, tracks) -> List[str]:
@@ -6498,20 +6433,20 @@ def _timeline_delete_clips_checked(tl, items, ripple, *, resolve=None) -> Dict[s
     A True is read back as well. One that left every item in place is a failure;
     when the tracks cannot be read it stands, marked unverified.
 
-    ripple=True caveat: a retry is not idempotent in principle. If the first
-    call deleted some items and left others, the readback reports 'present'
-    for the survivors and the retry passes the original list back in — stale
-    handles to already-deleted items included. That could not be made to
-    misbehave against a fake; it is recorded, not resolved.
+    The IDs are read before the first call, because a deleted item's handle may
+    not answer afterwards, and the retry passes only the items still there.
     """
-    item_ids = [_safe_timeline_item_id(item) for item in items]
+    ids = [_safe_timeline_item_id(item) for item in items]
 
     def _delete_with_readback():
+        left = items
         for _attempt in range(2):
-            accepted = bool(tl.DeleteClips(items, ripple))
-            presence = _timeline_items_presence(tl, items, item_ids)
+            accepted = bool(tl.DeleteClips(left, ripple))
+            presence = _timeline_items_presence(tl, items, ids=ids)
             if accepted or presence != "present":
                 break
+            survivors, _complete = _timeline_survivors(tl, ids)
+            left = [item for item, uid in zip(items, ids) if uid is None or uid in survivors]
         if not accepted and presence != "absent":
             return {"success": False}
         return _unchanged_is_an_error(_report_write(
@@ -6591,6 +6526,89 @@ def _linked_items_for_duplicate(item, include_types):
     return out, warnings
 
 
+def _timeline_items_from_ids(tl, clip_ids, *, verb, track_types=("video", "audio", "subtitle")):
+    """Resolve timeline item unique IDs to items. Returns (items, error).
+
+    The timeline side of `_clips_from_ids`: one id that matches nothing refuses
+    the whole batch, so an edit never runs on the part that happened to resolve.
+    """
+    if not isinstance(clip_ids, (list, tuple)) or not clip_ids:
+        return None, _err(
+            "clip_ids must be a non-empty list of timeline item unique IDs",
+            code="INVALID_CLIP_IDS", category="invalid_input",
+            remediation='Pass clip_ids as a list, e.g. params={"clip_ids": ["<id>"]}.')
+    wanted = list(dict.fromkeys(str(cid) for cid in clip_ids))
+    by_id = {}
+    for track_type in track_types:
+        for track_index in range(1, _timeline_track_count(tl, track_type) + 1):
+            if len(by_id) == len(wanted):
+                break
+            for item in (tl.GetItemListInTrack(track_type, track_index) or []):
+                uid = _safe_timeline_item_id(item)
+                if uid in wanted:
+                    by_id.setdefault(uid, item)
+    unresolved = [cid for cid in wanted if cid not in by_id]
+    if unresolved:
+        return None, _err(
+            f"Timeline item(s) not found: {', '.join(unresolved)}",
+            code="CLIP_NOT_FOUND", category="invalid_input",
+            reason=(f"{len(unresolved)} of {len(wanted)} clip_ids matched no item on "
+                    f"{'/'.join(track_types)} tracks of this timeline; nothing was {verb}."),
+            remediation="List the items with timeline get_items and pass only ids that still exist.",
+            state={"unresolved_clip_ids": unresolved,
+                   "resolved_clip_ids": [cid for cid in wanted if cid in by_id]})
+    return [by_id[cid] for cid in wanted], None
+
+
+def _placed_item_row(item) -> Dict[str, Any]:
+    """What is left on the timeline, in words a person can find it by."""
+    track, _ = _timeline_item_track_info(item)
+    return {
+        "timeline_item_id": _safe_timeline_item_id(item),
+        "name": _safe_timeline_item_name(item),
+        "track": f"{track[0]}:{track[1]}" if track else None,
+        "start": _replace_item.read_int(item, "GetStart"),
+        "end": _replace_item.read_int(item, "GetEnd"),
+    }
+
+
+def _settle_timeline_replacements(tl, replacements, *, ripple=False, resolve=None):
+    """`replace_item.settle` on timeline items: verified deletes, track readback."""
+    ids = {id(item): _safe_timeline_item_id(item)
+           for replacement in replacements for item in (*replacement.originals, *replacement.copies)}
+    return _replace_item.settle(
+        replacements,
+        delete=lambda items: _timeline_delete_clips_verified(tl, items, ripple, resolve=resolve),
+        remove=lambda items: _timeline_delete_clips_verified(tl, items, False, resolve=resolve),
+        gone=lambda item: {"absent": True, "present": False}.get(
+            _timeline_items_presence(tl, [item], ids=[ids[id(item)]])),
+        describe=_placed_item_row,
+    )
+
+
+def _other_grade_versions(item) -> List[str]:
+    """Local grade version names besides the active one. CopyGrades carries none of them."""
+    names = _replace_item.read(item, "GetVersionNameList", 0)
+    if not isinstance(names, (list, tuple)) or len(names) < 2:
+        return []
+    current = _replace_item.read(item, "GetCurrentVersion")
+    active = current.get("versionName") if isinstance(current, dict) else None
+    return [str(name) for name in names if name != active]
+
+
+def _is_retimed(tl, source_summary: Dict[str, Any]) -> bool:
+    """Whether the item plays its media at another speed, which a fresh append does not.
+
+    The two frame rates explain a source span that differs from the timeline
+    length; what they leave over is a speed change.
+    """
+    start, end, duration = (source_summary.get(k) for k in ("source_start", "source_end", "duration"))
+    media_fps, timeline_fps = source_summary.get("source_fps"), _timeline_fps(tl)[0]
+    if None in (start, end, duration) or end - start == duration or not media_fps or not timeline_fps:
+        return False
+    return abs(end - start - _frame_math.source_offset(duration, media_fps, timeline_fps)) > 1
+
+
 def _append_and_recover_timeline_item(
     mp,
     tl,
@@ -6603,13 +6621,26 @@ def _append_and_recover_timeline_item(
     source_timeline_item_id: Optional[str] = None,
     source_start: Optional[int] = None,
     source_end: Optional[int] = None,
+    resolve=None,
+    replacement=None,
 ):
+    """Append a copy of a timeline item, find it on its track and read it back.
+
+    `replacement` (a replace_item.Replacement) asks for the full comparison a
+    deletion depends on; it collects the copy, the checks, and anything left on
+    the track that cannot be addressed.
+    """
     media_type = _timeline_media_type(track_type)
     if media_type is None:
         return None, None, _err(f"Cannot append unsupported track type {track_type!r}")
 
     source_track_info, _ = _timeline_item_track_info(source_item)
     source_summary = _timeline_item_summary(source_item, track_info=source_track_info)
+    whole_clip = source_end is None
+    if whole_clip and replacement is not None and _is_retimed(tl, source_summary):
+        return None, None, _err(
+            "The clip has a speed change, which a copy would not carry; it was left where it is",
+            code="RETIME_NOT_CARRIED", category="unsupported")
     info, ierr = _append_clip_info_from_timeline_item(
         source_item,
         dest_track,
@@ -6621,61 +6652,49 @@ def _append_and_recover_timeline_item(
     )
     if ierr:
         return None, None, ierr
-    duration = int(info["endFrame"]) - int(info["startFrame"])
     media_fps, timeline_fps = _source_rates(tl, info["mediaPoolItem"])
-    if media_fps:
-        duration = _frame_math.timeline_length(duration, media_fps, timeline_fps)
-    try:
-        present_before = tl.GetItemListInTrack(track_type, dest_track) or []
-    except Exception:
-        present_before = []
-    try:
-        out = _guarded_append(mp, tl, [info])
-    except _TimelineChanged as exc:
-        return None, None, exc.error
-    except Exception as exc:
-        return None, None, _err(str(exc))
-    if not out or len(out) < 1:
-        return None, None, _err("AppendToTimeline returned no item")
 
-    ser, serr = _serialize_appended_timeline_item(out[0], 0, allow_empty_timeline_item_id=True)
-    if serr:
-        return None, None, serr
-    if not ser.get("timeline_item_id"):
-        recovered = _find_appended_timeline_item_summary(
-            tl,
-            track_type=track_type,
-            target_track_index=dest_track,
-            record_frame=int(info["recordFrame"]),
-            duration=duration,
-            source_media_pool_item=info["mediaPoolItem"],
-            source_timeline_item_id=source_timeline_item_id,
-            present_before=present_before,
-        )
-        if recovered and recovered.get("timeline_item_id"):
-            ser = recovered
+    def length_of(frames: int) -> int:
+        return _frame_math.timeline_length(frames, media_fps, timeline_fps) if media_fps else frames
 
-    duplicate_item = None
-    if ser.get("timeline_item_id"):
-        duplicate_item = _find_timeline_item_by_id(tl, ser["timeline_item_id"])
-    if duplicate_item is None:
-        out_item_id = _safe_timeline_item_id(out[0])
-        if out_item_id:
-            duplicate_item = out[0]
+    duration = length_of(int(info["endFrame"]) - int(info["startFrame"]))
+    if replacement is not None and whole_clip and source_summary["duration"]:
+        duration = source_summary["duration"]  # a stand-in has to be as long as what it replaces
 
-    duplicate_summary = _timeline_item_summary(duplicate_item, track_info=(track_type, dest_track)) if duplicate_item else {
-        "timeline_item_id": ser.get("timeline_item_id"),
-        "name": ser.get("name"),
-        "track_type": track_type,
-        "track_index": dest_track,
-        "start": int(info["recordFrame"]),
-        "end": int(info["recordFrame"]) + duration,
-        "duration": duration,
-        "source_start": int(info["startFrame"]),
-        "source_end": int(info["endFrame"]),
-        "media_pool_item_id": _safe_media_pool_item_id(info["mediaPoolItem"]),
-        "media_pool_item_name": _safe_media_pool_item_name(info["mediaPoolItem"]),
-    }
+    for attempts_left in reversed(range(_SLIP_APPEND_ATTEMPTS)):
+        before = _replace_item.read(tl, "GetItemListInTrack", track_type, dest_track)
+        if before is _replace_item.UNREAD and replacement is not None:
+            return None, None, _err("The target track could not be read, so a copy on it could not be checked")
+        before = before if isinstance(before, (list, tuple)) else []
+        try:
+            out = _guarded_append(mp, tl, [info])
+        except _TimelineChanged as exc:
+            return None, None, exc.error
+        except Exception as exc:
+            return None, None, _err(str(exc))
+        if not out or len(out) < 1:
+            return None, None, _err("AppendToTimeline returned no item")
+        ser, serr = _serialize_appended_timeline_item(out[0], 0, allow_empty_timeline_item_id=True)
+        if serr:
+            return None, None, serr
+        after = _replace_item.read(tl, "GetItemListInTrack", track_type, dest_track)
+        after_unread = after is _replace_item.UNREAD
+        after = after if isinstance(after, (list, tuple)) else []
+        duplicate_item, not_found = _replace_item.new_item(before, after, ser.get("timeline_item_id"))
+        if duplicate_item is None or replacement is None or not media_fps or media_fps == timeline_fps \
+                or not attempts_left:
+            break
+        got_start = _replace_item.read_int(duplicate_item, "GetStart")
+        got_duration = _timeline_item_duration(duplicate_item)
+        if got_start != int(info["recordFrame"]) or got_duration in (None, duration):
+            break
+        # A source rate other than the timeline's can land a frame off (see
+        # _slip_append). Take the copy out and correct the source end.
+        if not _timeline_delete_clips_verified(tl, [duplicate_item], False, resolve=resolve):
+            break
+        shortfall = duration - got_duration
+        step = _frame_math.source_offset(shortfall, media_fps, timeline_fps) or (1 if shortfall > 0 else -1)
+        info = {**info, "endFrame": int(info["endFrame"]) + step}
 
     warnings = []
     copied_properties = {}
@@ -6683,17 +6702,57 @@ def _append_and_recover_timeline_item(
         if duplicate_item is None:
             warnings.append("Could not reacquire duplicate item; copy_properties were skipped")
         else:
-            copied_properties = _copy_duplicate_item_state(source_item, duplicate_item, copy_properties)
+            copied_properties = _copy_duplicate_item_state(
+                source_item, duplicate_item, copy_properties, resolve=resolve)
 
-    # AppendToTimeline can return items with unreadable ids (notably when the
-    # target span is occupied). A duplicate counts as verified only when a live
-    # item or a real id was recovered — delete_sources callers must never remove
-    # a source on the strength of a synthetic summary.
-    duplicate_verified = duplicate_item is not None or bool(ser.get("timeline_item_id"))
+    # Read after the state was copied: a speed or a take can change the length.
+    if duplicate_item is not None:
+        duplicate_summary = _timeline_item_summary(duplicate_item, track_info=(track_type, dest_track))
+        ser = {"timeline_item_id": duplicate_summary["timeline_item_id"], "name": duplicate_summary["name"]}
+        checks = _replace_item.placement_checks(
+            duplicate_item,
+            {**duplicate_summary, "source_start": _source_start_in_media_frames(
+                duplicate_item, media_type, media_fps, timeline_fps)},
+            start=int(info["recordFrame"]), duration=duration,
+            source_start=int(info["startFrame"]),
+            media_pool_item_id=source_summary["media_pool_item_id"])
+    else:
+        ser = {"timeline_item_id": None, "name": ser.get("name")}
+        duplicate_summary = {
+            **ser,
+            "track_type": track_type,
+            "track_index": dest_track,
+            "start": int(info["recordFrame"]),
+            "end": int(info["recordFrame"]) + duration,
+            "duration": duration,
+            "source_start": int(info["startFrame"]),
+            "source_end": int(info["endFrame"]),
+            "media_pool_item_id": _safe_media_pool_item_id(info["mediaPoolItem"]),
+            "media_pool_item_name": _safe_media_pool_item_name(info["mediaPoolItem"]),
+        }
+        checks = [_replace_item.check("copy", _replace_item.FAILED, reason=not_found)]
+
+    # A copy counts as verified only when it is on the target track and sits
+    # where it was sent: AppendToTimeline can return an item that was never
+    # placed (notably when the target span is occupied), or one it placed short.
+    duplicate_verified = not _replace_item.unmet(checks)
     if not duplicate_verified:
         warnings.append(
-            "duplicate could not be verified on the timeline (null-id item, recovery found no match)"
+            "duplicate could not be verified on the timeline: " + (
+                not_found if duplicate_item is None
+                else _replace_item.describe_unmet(_replace_item.unmet(checks)))
         )
+    if replacement is not None:
+        if duplicate_item is not None:
+            replacement.copies.append(duplicate_item)
+            checks += _replace_item.state_checks(
+                source_item, duplicate_item, copied_properties,
+                [key for group in copy_properties for key in _DUPLICATE_COPY_PROPERTY_KEYS.get(group, ())])
+        elif after_unread or len(after) > len(before):
+            replacement.unaddressable.append({
+                "timeline_item_id": None, "track": f"{track_type}:{dest_track}",
+                "start": int(info["recordFrame"]), "reason": not_found})
+        replacement.checks.extend(checks)
     result = {
         "clip_id": source_timeline_item_id,
         "source_clip_id": source_timeline_item_id,
@@ -6710,11 +6769,56 @@ def _append_and_recover_timeline_item(
     return result, duplicate_item, None
 
 
+#: State groups an audio item does not have.
+_PICTURE_COPY_GROUPS = {"grades", "fusion", "cache", "takes"}
+
+_KEYFRAMES_NOT_READABLE = (
+    "Inspector keyframes cannot be read on this Resolve build, so keyframes on a moved clip "
+    "are not carried and not reported; the archived timeline version keeps them"
+)
+
+
+def _linked_items_left_behind(entries, moving_ids):
+    """Refusal for a move that says nothing about the clips' linked items, or None."""
+    rows = []
+    for entry in entries:
+        linked = _replace_item.read(entry["item"], "GetLinkedItems")
+        if linked is _replace_item.UNREAD:
+            rows.append({"clip_id": entry["clip_id"], "linked_items": None})
+            continue
+        left = [item for item in (linked or []) if _safe_timeline_item_id(item) not in moving_ids]
+        if left:
+            rows.append({"clip_id": entry["clip_id"], "linked_items": [_placed_item_row(i) for i in left]})
+    if not rows:
+        return None
+    return _err(
+        f"{len(rows)} clip(s) have linked items this move does not mention; nothing was moved",
+        code="LINKED_ITEMS_NOT_INCLUDED", category="invalid_input",
+        reason="Moving a clip alone breaks its link, and the linked items stay where they are. "
+               "linked_items is null where Resolve could not be asked.",
+        remediation="Pass include_linked=true to move linked audio too, or include_linked=false "
+                    "to move only the named clips.",
+        state={"clips": rows})
+
+
+def _relinked_check(items, linked, error) -> Dict[str, Any]:
+    if not linked:
+        return _replace_item.check("links", _replace_item.FAILED, reason=error or "SetClipsLinked was refused")
+    found = _replace_item.read(items[0], "GetLinkedItems")
+    if found is _replace_item.UNREAD:
+        return _replace_item.check("links", _replace_item.UNKNOWN)
+    found_ids = {_safe_timeline_item_id(item) for item in (found or [])}
+    missing = [uid for uid in map(_safe_timeline_item_id, items[1:]) if uid not in found_ids]
+    return _replace_item.check("links", _replace_item.FAILED if missing else _replace_item.OK,
+                               **({"missing": missing} if missing else {}))
+
+
 def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_sources: bool = False, resolve=None):
     ids = p.get("clip_ids") or p.get("ids")
     selected = _coerce_bool(p.get("selected"), False)
     if ids is not None and not isinstance(ids, list):
         return _err("duplicate_clips requires clip_ids (list of timeline item unique IDs)")
+    raw_properties = p.get("copy_properties", p.get("copyProperties"))
     if not ids and not selected:
         return _err("duplicate_clips requires clip_ids or selected=True")
 
@@ -6722,10 +6826,15 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
     placement, placement_err = _normalize_duplicate_placement(p.get("placement"), has_offset)
     if placement_err:
         return placement_err
-    copy_properties, copy_err = _normalize_copy_properties(p.get("copy_properties", p.get("copyProperties")))
+    # A move that names no properties carries everything: the original is deleted,
+    # so whatever the copy lacks is lost. A list (even an empty one) is a choice.
+    carry_all = delete_sources and raw_properties is None
+    copy_properties, copy_err = _normalize_copy_properties(True if carry_all else raw_properties)
     if copy_err:
         return copy_err
-    if _coerce_bool(p.get("copy_keyframes", p.get("copyKeyframes")), False) and "keyframes" not in copy_properties:
+    keyframes_named = _coerce_bool(p.get("copy_keyframes", p.get("copyKeyframes")), False) or (
+        not carry_all and "keyframes" in copy_properties and len(copy_properties) < len(_DUPLICATE_COPY_ALL))
+    if keyframes_named and "keyframes" not in copy_properties:
         copy_properties.append("keyframes")
     try:
         offset = int(p.get("record_frame_offset", p.get("recordFrameOffset", 0)))
@@ -6739,9 +6848,11 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
     source_entries: List[Dict[str, Any]] = []
     seen_ids = set()
     if ids:
-        for cid in ids:
-            sid = str(cid)
-            source_entries.append({"clip_id": sid, "item": _find_timeline_item_by_id(tl, sid)})
+        items, ids_err = _timeline_items_from_ids(tl, ids, verb="moved" if delete_sources else "duplicated")
+        if ids_err:
+            return ids_err
+        for sid, item in zip(dict.fromkeys(str(cid) for cid in ids), items):
+            source_entries.append({"clip_id": sid, "item": item})
             seen_ids.add(sid)
     selection_warnings: List[str] = []
     if selected:
@@ -6760,8 +6871,13 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
 
     include_types = _normalize_include_linked(p.get("include_linked", p.get("includeLinked")))
     relink = _coerce_bool(p.get("relink", p.get("restore_linked", p.get("restoreLinked"))), bool(include_types))
+    if delete_sources and "include_linked" not in p and "includeLinked" not in p:
+        blocked = _linked_items_left_behind(source_entries, seen_ids)
+        if blocked:
+            return blocked
+    timeline_start = _timeline_start_frame(tl)
     results: List[Dict[str, Any]] = []
-    source_delete_items = []
+    moves: List[Tuple[Dict[str, Any], Any]] = []
 
     for entry in source_entries:
         item = entry.get("item")
@@ -6807,6 +6923,12 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
             results.append({"clip_id": sid, "success": False, "error": record_err.get("error", str(record_err))})
             continue
 
+        if timeline_start is not None and record_frame < timeline_start:
+            results.append({"clip_id": sid, "success": False,
+                            "error": f"record frame {record_frame} is before the timeline starts ({timeline_start})"})
+            continue
+
+        replacement = _replace_item.Replacement(originals=[item]) if delete_sources else None
         primary_result, primary_duplicate, primary_err = _append_and_recover_timeline_item(
             mp,
             tl,
@@ -6816,6 +6938,8 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
             record_frame=record_frame,
             copy_properties=copy_properties,
             source_timeline_item_id=sid,
+            resolve=resolve,
+            replacement=replacement,
         )
         if primary_err:
             results.append({"clip_id": sid, "success": False, "error": primary_err.get("error", str(primary_err))})
@@ -6827,7 +6951,6 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
         linked_items, linked_warnings = _linked_items_for_duplicate(item, include_types)
         linked_results = []
         duplicate_link_items = [primary_duplicate] if primary_duplicate else []
-        original_link_items = [item]
 
         for linked_item in linked_items:
             linked_id = _safe_timeline_item_id(linked_item)
@@ -6873,15 +6996,19 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
                 track_type=linked_track_type,
                 dest_track=linked_dest_track,
                 record_frame=linked_record_frame,
-                copy_properties=copy_properties,
+                copy_properties=[group for group in copy_properties
+                                 if linked_track_type == "video" or group not in _PICTURE_COPY_GROUPS],
                 source_timeline_item_id=linked_id,
+                resolve=resolve,
+                replacement=replacement,
             )
             if linked_err:
                 linked_results.append({"clip_id": linked_id, "success": False, "error": linked_err.get("error", str(linked_err))})
                 continue
             linked_result["placement"] = placement
             linked_results.append(linked_result)
-            original_link_items.append(linked_item)
+            if replacement is not None:
+                replacement.originals.append(linked_item)
             if linked_duplicate:
                 duplicate_link_items.append(linked_duplicate)
 
@@ -6890,26 +7017,38 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
         if linked_warnings:
             primary_result.setdefault("warnings", []).extend(linked_warnings)
 
+        link_error = None
         if relink and len(duplicate_link_items) > 1:
             try:
                 primary_result["linked"] = _took(tl, "SetClipsLinked", duplicate_link_items, True)
             except Exception as exc:
-                primary_result.setdefault("warnings", []).append(f"SetClipsLinked failed: {exc}")
+                link_error = f"SetClipsLinked failed: {exc}"
+                primary_result.setdefault("warnings", []).append(link_error)
 
-        if delete_sources:
-            # Only queue sources for deletion when every duplicate (primary and
-            # linked) was verified live on the timeline. Synthetic/null-id
-            # duplicates dropped 26 clips in the Portugal 2026-08-19 session.
-            linked_rows = primary_result.get("linked_results") or []
-            entry_verified = bool(primary_result.get("duplicate_verified")) and all(
-                row.get("success") and row.get("duplicate_verified") for row in linked_rows
-            )
-            if entry_verified:
-                source_delete_items.extend(original_link_items if include_types else [item])
-            else:
-                primary_result.setdefault("warnings", []).append(
-                    "source NOT deleted: duplicate(s) could not be verified on the timeline"
-                )
+        if replacement is not None:
+            checks = replacement.checks
+            for row in linked_results:
+                if not row.get("success"):
+                    checks.append(_replace_item.check(
+                        "linked_items", _replace_item.FAILED, clip_id=row.get("clip_id"), reason=row.get("error")))
+            if linked_warnings:
+                checks.append(_replace_item.check("linked_items", _replace_item.UNKNOWN, reason=linked_warnings))
+            if relink and len(duplicate_link_items) > 1:
+                checks.append(_relinked_check(duplicate_link_items, primary_result.get("linked"), link_error))
+            keyframes = [row.get("copied_properties", {}).get("keyframes") or {}
+                         for row in [primary_result, *linked_results]]
+            if any(row.get("not_exposed") for row in keyframes):
+                if keyframes_named:
+                    checks.append(_replace_item.check("keyframes", _replace_item.UNKNOWN,
+                                                      reason="this Resolve build has no keyframe calls"))
+                elif _KEYFRAMES_NOT_READABLE not in selection_warnings:
+                    selection_warnings.append(_KEYFRAMES_NOT_READABLE)
+            if "grades" in copy_properties:
+                versions = _other_grade_versions(item)
+                if versions:
+                    primary_result.setdefault("warnings", []).append(
+                        "only the active grade version was carried; not carried: " + ", ".join(versions))
+            moves.append((primary_result, replacement))
 
         results.append(primary_result)
 
@@ -6917,32 +7056,28 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
     if selection_warnings:
         out["warnings"] = selection_warnings
     if delete_sources:
-        successful_source_ids = {
-            result.get("source_clip_id")
-            for result in results
-            if result.get("success")
-            and result.get("duplicate_verified")
-            and result.get("source_clip_id")
-        }
-        delete_items = []
-        seen_delete_ids = set()
-        for item in source_delete_items:
-            item_id = _safe_timeline_item_id(item)
-            if not item_id or item_id in seen_delete_ids:
+        deleted_ids = []
+        outcomes = _settle_timeline_replacements(
+            tl, [replacement for _, replacement in moves],
+            ripple=_coerce_bool(p.get("ripple")), resolve=resolve) if moves else []
+        for (row, _replacement), outcome in zip(moves, outcomes):
+            if outcome["deleted"]:
+                deleted_ids.append(row["source_clip_id"])
+                deleted_ids.extend(linked["source_clip_id"] for linked in row.get("linked_results") or [])
                 continue
-            if item_id in successful_source_ids or include_types:
-                delete_items.append(item)
-                seen_delete_ids.add(item_id)
-        if delete_items:
-            try:
-                out["deleted_sources"] = _timeline_delete_clips_verified(tl, delete_items, _coerce_bool(p.get("ripple")), resolve=resolve)
-                out["deleted_source_ids"] = _timeline_item_ids(delete_items)
-            except Exception as exc:
-                out["deleted_sources"] = False
-                out["delete_error"] = str(exc)
+            row["success"] = False
+            row["error"] = _replace_item.describe_outcome(outcome)
+            row["stage"] = outcome["stage"]
+            row["failed_checks"] = outcome["failed_checks"]
+            row["copy_removed"] = outcome["copy_removed"]
+            row["left_on_timeline"] = outcome["left_on_timeline"]
+            row.setdefault("warnings", []).append("source NOT deleted: " + row["error"])
+        out["success"] = bool(results) and all(row.get("success") for row in results)
+        out["deleted_sources"] = bool(deleted_ids)
+        if deleted_ids:
+            out["deleted_source_ids"] = deleted_ids
         else:
-            out["deleted_sources"] = False
-            out["delete_error"] = "No successfully duplicated source items to delete"
+            out["delete_error"] = "No original was deleted; see results[].error"
     return out
 
 
@@ -6996,64 +7131,13 @@ def _ripple_public_row(row):
 #: not do. Keyframes are absent because 19.x has no keyframe API to copy them.
 _SLIP_COPY_GROUPS = ["transform", "crop", "composite", "scaling", "dynamic_zoom",
                      "stabilization", "clip_color", "enabled", "flags", "markers"]
-#: Property groups read back on the final item and compared to the original.
-_SLIP_VERIFY_GROUPS = ("transform", "crop", "composite", "scaling")
 #: AppendToTimeline attempts per placement. The first uses the exclusive
 #: endFrame; a length that lands a frame off (the mixed-fps floor, api_truth
 #: 'MediaPool.AppendToTimeline with mixed-fps sources') is corrected and retried.
 _SLIP_APPEND_ATTEMPTS = 3
 
 
-def _slip_property_snapshot(item) -> Dict[str, Any]:
-    snapshot = {}
-    for group in _SLIP_VERIFY_GROUPS:
-        for key in _DUPLICATE_COPY_PROPERTY_KEYS[group]:
-            try:
-                snapshot[key] = item.GetProperty(key)
-            except Exception:
-                snapshot[key] = None
-    return snapshot
-
-
-def _slip_property_mismatches(expected: Dict[str, Any], item) -> Dict[str, Any]:
-    mismatches = {}
-    for key, want in expected.items():
-        if want is None:
-            continue
-        try:
-            got = item.GetProperty(key)
-        except Exception:
-            got = None
-        try:
-            same = abs(float(got) - float(want)) < 1e-4
-        except (TypeError, ValueError):
-            same = got == want
-        if not same:
-            mismatches[key] = {"expected": want, "got": got}
-    return mismatches
-
-
-def _slip_item_at(tl, track_index: int, record_frame: int, mpi_id: Optional[str]):
-    """The video item starting at record_frame on a track (newest on a tie)."""
-    try:
-        items = tl.GetItemListInTrack("video", track_index) or []
-    except Exception:
-        return None
-    found = None
-    for candidate in items:
-        try:
-            if _frame_int(candidate.GetStart()) != record_frame:
-                continue
-        except Exception:
-            continue
-        if mpi_id and _safe_media_pool_item_id(_timeline_item_media_pool_item(candidate)) != mpi_id:
-            continue
-        found = candidate
-    return found
-
-
-def _slip_append(mp, tl, info: Dict[str, Any], *, duration: int, ratio: float,
-                 mpi_id: Optional[str], resolve=None):
+def _slip_append(mp, tl, info: Dict[str, Any], *, duration: int, ratio: float, resolve=None):
     """Append one clipInfo and PROVE it landed at the right start and length.
 
     Returns (item, final_info, attempts). A wrong-length append is deleted and
@@ -7068,8 +7152,10 @@ def _slip_append(mp, tl, info: Dict[str, Any], *, duration: int, ratio: float,
     track_index = int(info["trackIndex"])
     for _attempt in range(_SLIP_APPEND_ATTEMPTS):
         # The returned handles can be thin (api_truth 'MediaPool.AppendToTimeline
-        # (null-id timeline items)'), so the track is read back for the item;
-        # the return is kept only as evidence in the attempt log.
+        # (null-id timeline items)'), so the new item is found on the track, by
+        # what the append changed there. Matching on position alone could pick up
+        # the clip being replaced.
+        before = tl.GetItemListInTrack("video", track_index) or []
         try:
             returned = _guarded_append(mp, tl, [dict(info)])
         except _TimelineChanged:
@@ -7077,10 +7163,11 @@ def _slip_append(mp, tl, info: Dict[str, Any], *, duration: int, ratio: float,
         except Exception as exc:
             attempts.append({"endFrame": info["endFrame"], "error": f"AppendToTimeline raised: {exc}"})
             return None, info, attempts
-        landed = _slip_item_at(tl, track_index, record, mpi_id)
+        landed, not_found = _replace_item.new_item(
+            before, tl.GetItemListInTrack("video", track_index) or [],
+            _safe_timeline_item_id(returned[0]) if returned else None)
         if landed is None:
-            attempts.append({"endFrame": info["endFrame"], "returned": bool(returned),
-                             "error": "nothing landed at the record frame"})
+            attempts.append({"endFrame": info["endFrame"], "returned": bool(returned), "error": not_found})
             return None, info, attempts
         got_start = _frame_int(landed.GetStart())
         got_end = _frame_int(landed.GetEnd())
@@ -7139,6 +7226,36 @@ def _copy_grades_checked(source_item, target_item, resolve=None) -> Dict[str, An
 
     out["source_nodes"], out["target_nodes"] = _nodes(source_item), _nodes(target_item)
     return out
+
+
+def _copy_and_check(source_item, copy_item, wanted: Dict[str, Any], resolve):
+    """Carry the slip groups and the grade over, then compare the two clips."""
+    copied = _copy_duplicate_item_state(
+        source_item, copy_item, ["grades", *_SLIP_COPY_GROUPS], resolve=resolve)
+    checks = _replace_item.placement_checks(
+        copy_item, _timeline_item_summary(copy_item), **wanted)
+    checks += _replace_item.state_checks(
+        source_item, copy_item, copied,
+        [key for group in _SLIP_COPY_GROUPS for key in _DUPLICATE_COPY_PROPERTY_KEYS.get(group, ())])
+    return copied, checks
+
+
+def _drop_temp_track(tl, track_index: int) -> bool:
+    """Delete the temporary video track this call added, once it reads back empty.
+
+    DeleteTrack takes every clip on the track with it, and the number names
+    another track once someone has added or removed one: it goes only while it
+    is still the last.
+    """
+    items = _replace_item.read(tl, "GetItemListInTrack", "video", track_index)
+    if not isinstance(items, (list, tuple)) or items or _timeline_track_count(tl, "video") != track_index:
+        return False
+    return _took(tl, "DeleteTrack", "video", track_index)
+
+
+def _temp_track_note(report: Dict[str, Any], track_index: int) -> str:
+    return "" if report["temp_track_removed"] else (
+        f". The temporary video track {track_index} is still there; check it before deleting it")
 
 
 def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -> Dict[str, Any]:
@@ -7216,27 +7333,34 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
 
     blockers = []
     linked_audio = []
-    get_linked = getattr(item, "GetLinkedItems", None)
-    if callable(get_linked):
-        try:
-            for linked in get_linked() or []:
-                info, _ = _timeline_item_track_info(linked)
-                if info and info[0] == "audio":
-                    linked_audio.append(_safe_timeline_item_id(linked))
-        except Exception:
-            pass
+    linked_items = _replace_item.read(item, "GetLinkedItems")
+    if linked_items is _replace_item.UNREAD:
+        if not _coerce_bool(p.get("ignore_linked")):
+            blockers.append("the item's linked clips could not be read "
+                            "(pass ignore_linked=true to slip the video alone)")
+        linked_items = []
+    for linked in linked_items or []:
+        info, _ = _timeline_item_track_info(linked)
+        if info and info[0] == "audio":
+            linked_audio.append(_safe_timeline_item_id(linked))
+    asked_length = source_end - source_start
+    if media_fps and tl_fps:
+        asked_length = _frame_math.timeline_length(asked_length, media_fps, tl_fps)
+    if p.get("source_end") is not None and abs(asked_length - duration) > 1:
+        blockers.append(f"source_start..source_end is {asked_length} timeline "
+                        f"frames and the item is {duration}; leave source_end out, or make the lengths match")
     if linked_audio and not _coerce_bool(p.get("ignore_linked")):
         blockers.append("the item has linked audio, which would not be slipped "
                         "(pass ignore_linked=true to slip the video alone)")
-    try:
-        comps = int(item.GetFusionCompCount() or 0) if _has_method(item, "GetFusionCompCount") else 0
-    except Exception:
-        comps = 0
-    if comps:
-        blockers.append(f"the item carries {comps} Fusion comp(s), which this rebuild does not carry")
+    for what, method in (("Fusion comp(s)", "GetFusionCompCount"), ("take(s)", "GetTakesCount")):
+        count = _replace_item.read_int(item, method) if _has_method(item, method) else 0
+        if count is None:
+            blockers.append(f"Resolve did not say how many {what} the item has, "
+                            "and this rebuild does not carry them")
+        elif count:
+            blockers.append(f"the item carries {count} {what}, which this rebuild does not carry")
     locked = _timeline_locked_tracks(tl, [track_info])
     unlock = _coerce_bool(p.get("unlock_track"))
-    original_props = _slip_property_snapshot(item)
     plan = {
         "timeline_item_id": str(item_id),
         "track": f"video:{track_index}",
@@ -7248,6 +7372,7 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
         "not_carried": ["retime", "Inspector keyframes", "Fusion comps", "transitions"],
         "track_locked": bool(locked),
         "linked_audio": linked_audio,
+        "other_grade_versions": _other_grade_versions(item),
         "blockers": blockers,
     }
     if locked and not unlock:
@@ -7285,8 +7410,6 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
     report: Dict[str, Any] = {"plan": plan, "steps": {}}
     steps = report["steps"]
     unlocked = False
-    temp_index = None
-    temp_item = None
     page_guard = _edit_page_for_timeline_edits(resolve) if resolve is not None else contextlib.nullcontext()
     try:
         with page_guard:
@@ -7298,95 +7421,94 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
             # 1. new range on the temporary track
             temp_item, info, steps["temp_append"] = _slip_append(
                 mp, tl, {**base_info, "trackIndex": temp_index},
-                duration=duration, ratio=ratio, mpi_id=mpi_id, resolve=resolve)
+                duration=duration, ratio=ratio, resolve=resolve)
             if temp_item is None:
-                report["temp_track_removed"] = _took(tl, "DeleteTrack", "video", temp_index)
-                temp_index = None
+                report["temp_track_removed"] = _drop_temp_track(tl, temp_index)
                 return _err("The new source range could not be placed at the item's record frame; "
-                            "nothing was changed",
+                            "the original was not touched" + _temp_track_note(report, temp_index),
                             code="SLIP_APPEND_FAILED", category="api_error", state=report)
-            # 2. grade and sizing onto the temporary copy
-            steps["grades_to_temp"] = _copy_grades_checked(item, temp_item, resolve)
-            if not steps["grades_to_temp"]["success"]:
-                report["temp_removed"] = bool(
-                    _timeline_delete_clips_verified(tl, [temp_item], False, resolve=resolve))
-                report["temp_track_removed"] = _took(tl, "DeleteTrack", "video", temp_index)
-                return _err("The grade could not be copied to the new range, so the original was kept",
-                            code="SLIP_GRADE_COPY_FAILED", category="api_error", retryable=True,
-                            remediation="Open the Color page and try again.", state=report)
-            steps["props_to_temp"] = _copy_duplicate_item_state(item, temp_item, list(_SLIP_COPY_GROUPS))
-            # 3. the original goes
-            if locked:
+            # 2. grade and sizing onto the temporary copy, then compare it
+            wanted = {"start": start, "duration": duration, "source_start": source_start,
+                      "media_pool_item_id": mpi_id}
+            steps["props_to_temp"], checks = _copy_and_check(item, temp_item, wanted, resolve)
+            steps["grades_to_temp"] = steps["props_to_temp"]["grades"]
+            # 3. the original goes, only on a match
+            if locked and not _replace_item.unmet(checks):
                 unlocked = _took(tl, "SetTrackLock", "video", track_index, False)
                 steps["unlocked"] = unlocked
-            if not _timeline_delete_clips_verified(tl, [item], False, resolve=resolve):
-                report["temp_removed"] = bool(
-                    _timeline_delete_clips_verified(tl, [temp_item], False, resolve=resolve))
-                report["temp_track_removed"] = _took(tl, "DeleteTrack", "video", temp_index)
-                temp_index = temp_item = None
-                return _err("DeleteClips refused the original; the timeline is as it was",
-                            code="SLIP_DELETE_FAILED", category="api_error", state=report)
+            outcome, = _settle_timeline_replacements(
+                tl, [_replace_item.Replacement([item], [temp_item], checks)], resolve=resolve)
+            if not outcome["deleted"]:
+                report.update(outcome)
+                report["temp_track_removed"] = bool(outcome["copy_removed"]) and _drop_temp_track(
+                    tl, temp_index)
+                if not steps["grades_to_temp"]["success"]:
+                    return _err(
+                        "The grade could not be copied to the new range, so the original was kept"
+                        + _temp_track_note(report, temp_index),
+                        code="SLIP_GRADE_COPY_FAILED", category="api_error", retryable=True,
+                        remediation="Open the Color page and try again.", state=report)
+                return _err(
+                    _replace_item.describe_outcome(outcome) + _temp_track_note(report, temp_index),
+                    code="SLIP_DELETE_FAILED" if outcome["stage"] == "delete" else "SLIP_COPY_MISMATCH",
+                    category="api_error", retryable=False, state=report)
             steps["original_deleted"] = True
-            # 4. the final copy on the original track
+            # 4. the final copy on the original track, 5. grade and sizing onto it
             final_item, info, steps["final_append"] = _slip_append(
                 mp, tl, {**info, "trackIndex": track_index},
-                duration=duration, ratio=ratio, mpi_id=mpi_id, resolve=resolve)
-            if final_item is None:
+                duration=duration, ratio=ratio, resolve=resolve)
+            replacement = _replace_item.Replacement([temp_item], keep_copies=True)
+            if final_item is not None:
+                steps["props_to_final"], replacement.checks = _copy_and_check(
+                    temp_item, final_item, wanted, resolve)
+                steps["grades_to_final"] = steps["props_to_final"]["grades"]
+                replacement.copies.append(final_item)
+            # 6. the temporary copy goes, only once the final one matches it
+            outcome, = _settle_timeline_replacements(tl, [replacement], resolve=resolve)
+            steps["temp_removed"] = outcome["deleted"]
+            if not outcome["deleted"] and outcome["stage"] != "delete":
+                grade_refused = final_item is not None and not steps["grades_to_final"]["success"]
                 return _err(
-                    "The original was deleted but the final copy could not be placed. The "
-                    f"temporary copy on video track {temp_index} carries the new range with the "
+                    "The original was deleted, and the final copy on its track "
+                    + ("could not be placed." if final_item is None else
+                       f"did not match: {_replace_item.describe_unmet(outcome['failed_checks'])}.")
+                    + f" The checked copy on video track {temp_index} carries the new range with the "
                     "grade and sizing: move it down, or restore the archived timeline version.",
-                    code="SLIP_FINAL_APPEND_FAILED", category="api_error", retryable=False,
-                    state={**report, "recovery": {"temp_track": temp_index,
-                                                  "temp_item_id": _safe_timeline_item_id(temp_item)}},
-                )
-            # 5. grade and sizing onto the final copy
-            steps["grades_to_final"] = _copy_grades_checked(temp_item, final_item, resolve)
-            steps["props_to_final"] = _copy_duplicate_item_state(temp_item, final_item, list(_SLIP_COPY_GROUPS))
-            if not steps["grades_to_final"]["success"]:
-                return _err(
-                    "The new range is in place but its grade could not be copied. The temporary copy on "
-                    f"video track {temp_index} still carries the grade, so it was left there.",
-                    code="SLIP_GRADE_COPY_FAILED", category="api_error", retryable=False,
-                    remediation="Copy the grade from the temporary copy to the new item on the Color page, "
-                                "then delete the temporary track.",
-                    state={**report, "timeline_item_id": _safe_timeline_item_id(final_item),
+                    code=("SLIP_FINAL_APPEND_FAILED" if final_item is None else
+                          "SLIP_GRADE_COPY_FAILED" if grade_refused else "SLIP_FINAL_MISMATCH"),
+                    category="api_error", retryable=False,
+                    state={**report, **outcome,
                            "recovery": {"temp_track": temp_index,
                                         "temp_item_id": _safe_timeline_item_id(temp_item)}},
                 )
-            # 6. the temporary copy and its track go
-            steps["temp_removed"] = bool(_timeline_delete_clips_verified(tl, [temp_item], False, resolve=resolve))
-            steps["temp_track_removed"] = _took(tl, "DeleteTrack", "video", temp_index)
-            if steps["temp_track_removed"]:
-                temp_index = None
+            if not outcome["deleted"]:
+                report["left_on_timeline"] = [_placed_item_row(temp_item)]
+            steps["temp_track_removed"] = outcome["deleted"] and _drop_temp_track(tl, temp_index)
     finally:
         if unlocked:
             report["track_relocked"] = _took(tl, "SetTrackLock", "video", track_index, True)
 
     final_start, final_end = _frame_int(final_item.GetStart()), _frame_int(final_item.GetEnd())
-    final_duration = _timeline_item_duration(final_item, final_start, final_end)
-    final_source = _timeline_item_source_start(final_item)
-    timing = {"start": final_start, "end": final_end, "duration": final_duration,
-              "source_start": final_source, "source_end_exclusive": info["endFrame"]}
-    timing_ok = (final_start, final_end, final_duration) == (start, end, duration)
-    mismatches = _slip_property_mismatches(original_props, final_item)
+    timing = {"start": final_start, "end": final_end,
+              "duration": _timeline_item_duration(final_item, final_start, final_end),
+              "source_start": _timeline_item_source_start(final_item),
+              "source_end_exclusive": info["endFrame"]}
     warnings = []
-    if not timing_ok:
-        warnings.append(f"Record timing moved: expected {start}..{end} ({duration}), "
-                        f"got {final_start}..{final_end} ({final_duration}).")
-    if final_source is not None and final_source != source_start:
-        warnings.append(f"Source start reads {final_source}, not {source_start}.")
-    if mismatches:
-        warnings.append(f"Properties that did not come back: {sorted(mismatches)}.")
-    if not steps.get("temp_removed") or not steps.get("temp_track_removed"):
+    if p.get("source_end") is not None and info["endFrame"] != source_end:
+        warnings.append(f"source_end became {info['endFrame']}, not {source_end}: the source and timeline "
+                        "rates differ, and that is the end that fills the item's length.")
+    if not steps["temp_removed"] or not steps["temp_track_removed"]:
         warnings.append(f"The temporary copy or its track (video {temp_index}) was not removed.")
     if unlocked and not report.get("track_relocked"):
         warnings.append(f"video track {track_index} was unlocked for the swap and could not be locked again.")
+    versions = plan["other_grade_versions"]
+    if versions:
+        warnings.append("only the active grade version was carried; not carried: " + ", ".join(versions))
     return _ok(
         timeline_item_id=_safe_timeline_item_id(final_item),
         replaced_timeline_item_id=str(item_id),
-        verified=timing_ok and not mismatches and final_source in (None, source_start),
-        timing=timing, property_mismatches=mismatches, warnings=warnings,
+        verified=True,
+        timing=timing, warnings=warnings,
         note="Prove the new range with timeline_frame capture at the item's frames.",
         **report,
     )
@@ -7590,6 +7712,8 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
         except Exception:
             full_props = {}
         row["props"] = {k: full_props[k] for k in _RIPPLE_RESTORE_PROPERTY_KEYS if k in full_props}
+        # A fresh append is always enabled.
+        row["disabled"] = _replace_item.read(row["item"], "GetClipEnabled") is False
         try:
             if row["item"].GetLinkedItems():
                 linked_tail_ids.append(row["clip_id"])
@@ -7719,6 +7843,19 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
             pinned=_same_timeline(_pinned_timeline.get(), tl))
     with _edit_page_for_timeline_edits(resolve):
         if tail_items and not _timeline_delete_clips_verified(tl, tail_items, False, resolve=resolve):
+            gone = [row for row in tail_rows if _timeline_items_presence(
+                tl, [row["item"]], ids=[row["clip_id"]]) != "present"]
+            if gone:
+                return _err(
+                    f"ripple_insert stopped: Resolve deleted only part of the tail. {len(gone)} of "
+                    f"{len(tail_rows)} later item(s) are gone or could not be read back, and nothing "
+                    "was placed",
+                    code="RIPPLE_DELETE_PARTIAL",
+                    category="resolve_api",
+                    retryable=False,
+                    remediation="Restore the archived timeline version (timeline_versioning list_versions).",
+                    state={"deleted_items": [_ripple_public_row(row) for row in gone]},
+                )
             return _err(
                 "ripple_insert aborted before any change: tail items could not be removed "
                 "for re-placement (delete readback still finds them)",
@@ -7781,13 +7918,21 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
                     if item_start is not None:
                         slot[item_start] = item
         for row in tail_rows:
-            if not row.get("props"):
+            if not row.get("props") and not row["disabled"]:
                 continue
             new_item = by_track.get((row["track_type"], row["track_index"]), {}).get(row["start"] + shift)
             if new_item is None:
                 restore_failures += 1
                 continue
             applied_any = False
+            if row["disabled"]:
+                if (_replace_item.did(new_item, "SetClipEnabled", False)
+                        and _replace_item.read(new_item, "GetClipEnabled") is False):
+                    applied_any = True
+                else:
+                    restore_failures += 1
+                    failures.append({**_ripple_public_row(row), "stage": "disable",
+                                     "error": "the shifted clip was disabled and could not be disabled again"})
             for key, value in row["props"].items():
                 if value is None:
                     continue
@@ -7815,7 +7960,8 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
             {"start": row["start"], "duration": row["duration"], "role": "head"})
     for row in tail_rows:
         expected.setdefault((row["track_type"], row["track_index"]), []).append(
-            {"start": row["start"] + shift, "duration": row["duration"], "role": "shifted"})
+            {"start": row["start"] + shift, "duration": row["duration"], "role": "shifted",
+             "source_start": int(row["info"]["startFrame"])})
     for summary in insert_summaries:
         media_type = summary["media_type"]
         track_type = "video" if media_type == 1 else "audio"
@@ -7827,13 +7973,22 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
         live = {}
         for item in (tl.GetItemListInTrack(track_type, track_index) or []):
             row = _ripple_item_row(item, track_type, track_index)
-            live[row["start"]] = row["duration"]
+            live[row["start"]] = (row["duration"], item)
         after_counts[f"{track_type}:{track_index}"] = len(
             tl.GetItemListInTrack(track_type, track_index) or [])
         for exp in rows:
-            if live.get(exp["start"]) != exp["duration"]:
+            found_duration, found_item = live.get(exp["start"], (None, None))
+            found_source = None
+            if found_item is not None and exp.get("source_start") is not None:
+                found_source = _source_start_in_media_frames(
+                    found_item, _timeline_media_type(track_type),
+                    *_source_rates(tl, _timeline_item_media_pool_item(found_item)))
+                if found_source != exp["source_start"] and _replace_item.read_int(
+                        found_item, "GetLeftOffset") == exp["source_start"]:
+                    found_source = exp["source_start"]
+            if found_duration != exp["duration"] or found_source != exp.get("source_start"):
                 missing.append({"track": f"{track_type}:{track_index}", **exp,
-                                "found_duration": live.get(exp["start"])})
+                                "found_duration": found_duration, "found_source_start": found_source})
     success = not failures and not missing
     result = {
         "success": success,
@@ -7981,9 +8136,36 @@ def _timeline_copy_range_impl(proj, tl, p: Dict[str, Any], *, overwrite: bool = 
         return _err("Failed to get MediaPool")
 
     duration = end - start
+    timeline_start = _timeline_start_frame(tl)
+    planned = []
+    for track_type, source_track, item, overlap_start, overlap_end in items:
+        dest_track, track_err = _resolve_duplicate_track_index(source_track, "same_time", p, track_type=track_type)
+        record_frame = dest_start + (overlap_start - start)
+        problem = None
+        if _timeline_media_type(track_type) is None:
+            problem = f"unsupported track type {track_type!r}"
+        elif track_err:
+            problem = track_err.get("error", str(track_err))
+        elif not 1 <= dest_track <= _timeline_track_count(tl, track_type):
+            problem = f"{track_type} track {dest_track} does not exist"
+        elif timeline_start is not None and record_frame < timeline_start:
+            problem = f"record frame {record_frame} is before the timeline starts ({timeline_start})"
+        else:
+            info, info_err = _append_clip_info_from_timeline_item(
+                item, dest_track, record_frame=record_frame, media_type=_timeline_media_type(track_type),
+                timeline_fps=_timeline_fps(tl)[0])
+            if info_err:
+                problem = info_err.get("error", str(info_err))
+        planned.append((track_type, dest_track, item, overlap_start, overlap_end, record_frame, problem))
     deleted = None
     removed_rows = []
     if overwrite:
+        # The destination is cleared first, so every copy has to be possible.
+        problems = [{"clip_id": _safe_timeline_item_id(row[2]), "name": _safe_timeline_item_name(row[2]),
+                     "error": row[-1]} for row in planned if row[-1]]
+        if problems:
+            return _err(f"{len(problems)} of {len(planned)} source item(s) cannot be copied; nothing was changed",
+                        code="RANGE_COPY_BLOCKED", category="invalid_input", state={"items": problems})
         dest_end = dest_start + duration
         # Only the tracks the copies land on, unless the caller asks for every
         # track of the copied types.
@@ -8054,21 +8236,12 @@ def _timeline_copy_range_impl(proj, tl, p: Dict[str, Any], *, overwrite: bool = 
                 }
 
     results = []
-    for track_type, source_track, item, overlap_start, overlap_end in items:
-        media_type = _timeline_media_type(track_type)
-        if media_type is None:
-            results.append({"clip_id": _safe_timeline_item_id(item), "success": False, "error": f"unsupported track type {track_type!r}"})
-            continue
-        dest_track, track_err = _resolve_duplicate_track_index(source_track, "same_time", p, track_type=track_type)
-        if track_err:
-            results.append({"clip_id": _safe_timeline_item_id(item), "success": False, "error": track_err.get("error", str(track_err))})
+    for track_type, dest_track, item, overlap_start, overlap_end, record_frame, problem in planned:
+        if problem:
+            results.append({"clip_id": _safe_timeline_item_id(item), "success": False, "error": problem})
             continue
         item_source_start, origin = _timeline_item_source_start_with_origin(item)
-        item_start = _frame_int(item.GetStart())
-        if item_source_start is None or item_start is None:
-            results.append({"clip_id": _safe_timeline_item_id(item), "success": False, "error": "could not resolve source trim"})
-            continue
-        offset, length = overlap_start - item_start, overlap_end - overlap_start
+        offset, length = overlap_start - _frame_int(item.GetStart()), overlap_end - overlap_start
         media_fps, timeline_fps = _source_rates(tl, _timeline_item_media_pool_item(item))
         if media_fps:
             if origin == "GetLeftOffset" and track_type == "audio":  # already in timeline frames
@@ -8077,7 +8250,6 @@ def _timeline_copy_range_impl(proj, tl, p: Dict[str, Any], *, overwrite: bool = 
             length = _frame_math.source_length(length, media_fps, timeline_fps)
         source_start = item_source_start + offset
         source_end = source_start + length
-        record_frame = dest_start + (overlap_start - start)
         result, _, append_err = _append_and_recover_timeline_item(
             mp,
             tl,
@@ -8105,6 +8277,11 @@ def _timeline_copy_range_impl(proj, tl, p: Dict[str, Any], *, overwrite: bool = 
     if overwrite:
         out["deleted_destination_overlaps"] = bool(deleted)
         out["deleted_destination_items"] = removed_rows
+        out["success"] = all(
+            row.get("success") and row.get("duplicate_verified") is not False for row in results)
+        if not out["success"]:
+            out["error"] = ("not every copy was placed and verified (see results); the replaced items are in "
+                            "deleted_destination_items and in the archived timeline version")
     return out
 
 
@@ -9183,6 +9360,9 @@ def _timeline_apply_look_to_items(tl, p: Dict[str, Any]) -> Dict[str, Any]:
     target_ids = p.get("target_ids") or p.get("timeline_item_ids") or []
     if not isinstance(target_ids, list) or not target_ids:
         return _err("apply_look_to_items requires target_ids: non-empty list of video timeline item IDs")
+    if p.get("cdl") is None and not (p.get("copy_from_item_id") or p.get("source_item_id")):
+        return _err("apply_look_to_items needs a look: pass cdl, copy_from_item_id, or both",
+                    category="invalid_input")
     targets, missing = _timeline_items_by_ids_report(tl, target_ids, track_types=("video",))
     target_summaries = [_timeline_item_summary(item) for item in targets]
     dry_run = _coerce_bool(p.get("dry_run"), False)
@@ -9215,7 +9395,7 @@ def _timeline_apply_look_to_items(tl, p: Dict[str, Any]) -> Dict[str, Any]:
             node_index = out["cdl"]["validation"]["cdl"]["NodeIndex"]
             out["node_preflight"] = [
                 {"timeline_item_id": _safe_timeline_item_id(item),
-                 **_cdl_node_preflight(item, node_index)[1]}
+                 **_cdl_node_preflight(source_item or item, node_index)[1]}
                 for item in targets
             ]
         return out
@@ -9223,6 +9403,17 @@ def _timeline_apply_look_to_items(tl, p: Dict[str, Any]) -> Dict[str, Any]:
         out["success"] = False
         return out
     results = []
+    # CopyGrades replaces the target's whole node graph, so it goes first.
+    if source_item is not None:
+        try:
+            out["copy_grades"] = _took(source_item, "CopyGrades", targets)
+        except Exception as exc:
+            out["copy_grades"] = False
+            out["copy_grades_error"] = str(exc)
+        if not out["copy_grades"] and cdl is not None:
+            out["success"] = False
+            out["error"] = "CopyGrades was refused, so the CDL was not applied either"
+            return out
     if cdl is not None:
         normalized = out["cdl"]["normalized"]
         node_index = out["cdl"]["validation"]["cdl"]["NodeIndex"]
@@ -9245,12 +9436,6 @@ def _timeline_apply_look_to_items(tl, p: Dict[str, Any]) -> Dict[str, Any]:
                 row["error"] = str(exc)
             results.append(row)
     out["cdl_results"] = results
-    if source_item is not None:
-        try:
-            out["copy_grades"] = _took(source_item, "CopyGrades", targets)
-        except Exception as exc:
-            out["copy_grades"] = False
-            out["copy_grades_error"] = str(exc)
     out["success"] = (
         all(_coerce_bool(row.get("set_cdl"), True) for row in results)
         and (source_item is None or bool(out.get("copy_grades")))
@@ -9319,6 +9504,14 @@ def _variant_audio_summary(built):
     if audio == 0:
         summary["warning"] = "video-only (no audio): add ranges with track_type='audio' to carry sound"
     return summary
+
+
+def _variant_is_short(accounting: Dict[str, Any]) -> bool:
+    """Whether the variant was read back with fewer items than the plan asked for."""
+    return any(
+        accounting[placed] is not None and accounting[placed] < accounting[planned]
+        for placed, planned in (("variant_video_items", "planned_video_ranges"),
+                                ("variant_audio_items", "planned_audio_ranges")))
 
 
 def _variant_audio_accounting(variant: Dict[str, Any], *, planned_video: int,
@@ -10063,12 +10256,19 @@ def _drt_expected_media_paths(path: str):
                 if re.search(r"SeqContainer/.+\.xml$", n) or re.search(r"/SeqContainer\d*\.xml$", n):
                     xml = zf.read(n).decode("utf-8", "replace")
                     for m in re.finditer(r"<MediaFilePath>([^<]+)</MediaFilePath>", xml):
-                        paths.add(m.group(1))
+                        paths.add(html.unescape(m.group(1)))
     except LimitError:
         raise
     except Exception:
         return None
     return paths or None
+
+
+def _comparable_media_path(path: str) -> str:
+    """One spelling per file: Windows paths vary in slashes and letter case."""
+    if _media_path_form(path) == "windows":
+        return path.replace("\\", "/").casefold()
+    return path
 
 
 def _timeline_cross_link_check(tl, expected_paths):
@@ -10088,12 +10288,23 @@ def _timeline_cross_link_check(tl, expected_paths):
                         actual.add(str(fp))
                 except Exception:
                     pass
-    missing = sorted(x for x in expected_paths if x not in actual)
+    found = {_comparable_media_path(x) for x in actual}
+    missing = sorted(x for x in expected_paths if _comparable_media_path(x) not in found)
     return {"expected": sorted(expected_paths), "actual": sorted(actual), "missing": missing}
 
 
+def _media_file_missing(mpi) -> Optional[bool]:
+    """Whether a Media Pool Item names a file that is not there; None when it names none."""
+    path = _replace_item.read(mpi, "GetClipProperty", "File Path")
+    if not isinstance(path, str) or not path:
+        return None
+    return not _media_exists(path)[0]
+
+
 def _timeline_media_coverage(tl) -> Dict[str, Any]:
-    """Count how many timeline items are linked to a Media Pool Item vs. offline.
+    """Count how many timeline items are linked to media vs. offline.
+
+    Offline is an item with no Media Pool Item, or one whose file is missing.
 
     An FCP7/FCPXML imported timeline whose media did not link has items with no
     backing Media Pool Item — this surfaces that honestly instead of claiming a
@@ -10101,6 +10312,7 @@ def _timeline_media_coverage(tl) -> Dict[str, Any]:
     """
     total = 0
     linked = 0
+    offline_by_clip: Dict[Any, bool] = {}
     for track_type in ("video", "audio"):
         try:
             count = int(tl.GetTrackCount(track_type) or 0)
@@ -10110,10 +10322,15 @@ def _timeline_media_coverage(tl) -> Dict[str, Any]:
             for item in (tl.GetItemListInTrack(track_type, i) or []):
                 total += 1
                 try:
-                    if item.GetMediaPoolItem():
-                        linked += 1
+                    mpi = item.GetMediaPoolItem()
                 except Exception:
-                    pass
+                    continue
+                if not mpi:
+                    continue
+                key = _safe_media_pool_item_id(mpi) or id(mpi)
+                if key not in offline_by_clip:
+                    offline_by_clip[key] = _media_file_missing(mpi) is True
+                linked += not offline_by_clip[key]
     return {"total": total, "linked": linked, "offline": total - linked}
 
 
@@ -10145,7 +10362,8 @@ def _binary_post_import_relink(tl, mp, search_roots):
     roots = [r for r in (search_roots or []) if isinstance(r, str) and os.path.isdir(r)]
     if not roots:
         return {"attempted": False, "reason": "no existing search roots", "roots": search_roots or []}
-    items = _collect_media_pool_items(tl)
+    # A clip whose file is in place may be in use elsewhere in the project.
+    items = [mpi for mpi in _collect_media_pool_items(tl) if _media_file_missing(mpi) is not False]
     if not items:
         return {"attempted": False, "reason": "no Media Pool Items to relink", "roots": roots}
     before = _timeline_media_coverage(tl)
@@ -10424,7 +10642,7 @@ def _import_timeline_checked(proj, mp, p: Dict[str, Any]):
     search_roots = p.get("relink_search_roots") or p.get("search_roots")
     if isinstance(search_roots, str):
         search_roots = [search_roots]
-    if search_roots and not sanitize and not is_binary:
+    if search_roots and not sanitize and not is_binary and not is_json:
         sanitize = True  # relinking is meaningless without the sanitize/rewrite pass
 
     sanitize_report = None
@@ -10482,11 +10700,7 @@ def _import_timeline_checked(proj, mp, p: Dict[str, Any]):
         return out
 
     def _work():
-        before_ids = set()
-        for index in range(1, int(proj.GetTimelineCount() or 0) + 1):
-            tl_existing = proj.GetTimelineByIndex(index)
-            if tl_existing:
-                before_ids.add(str(tl_existing.GetUniqueId()))
+        before = _timeline_imports.timeline_ids(proj)
         imported = mp.ImportTimelineFromFile(import_path, options)
 
         # Resolve's API returns None even when it created an (offline) timeline. Detect
@@ -10496,7 +10710,7 @@ def _import_timeline_checked(proj, mp, p: Dict[str, Any]):
         if not imported:
             for index in range(1, int(proj.GetTimelineCount() or 0) + 1):
                 t = proj.GetTimelineByIndex(index)
-                if t and str(t.GetUniqueId()) not in before_ids:
+                if t and str(t.GetUniqueId()) not in before[0]:
                     imported = t
         if not imported:
             if is_binary:
@@ -10551,16 +10765,8 @@ def _import_timeline_checked(proj, mp, p: Dict[str, Any]):
             )
 
         imported_id = str(imported.GetUniqueId())
-        media = _timeline_media_coverage(imported)
-        # AAF fuzzy-relink parity: when search roots are given for a binary import, relink through
-        # the media pool after import (the XML path-rewrite relink can't run on a binary file).
-        relink_result = None
-        if is_binary and search_roots:
-            relink_result = _binary_post_import_relink(imported, mp, search_roots)
-            if relink_result.get("after"):
-                media = relink_result["after"]
-        created_new = imported_id not in before_ids
-        if requested_name and not created_new:
+        created_new = _timeline_imports.created_new(imported, before)
+        if requested_name and created_new is False:
             # The caller asked for a NEW timeline by name and got an existing
             # one back — the interchange file's internal sequence name matched
             # it and Resolve ignored the option (issue #171). success:true with
@@ -10581,6 +10787,21 @@ def _import_timeline_checked(proj, mp, p: Dict[str, Any]):
                 ),
                 state={"existing_name": imported.GetName(), "existing_id": imported_id},
             )
+        media = _timeline_media_coverage(imported)
+        # AAF fuzzy-relink parity: when search roots are given for a binary import, relink through
+        # the media pool after import (the XML path-rewrite relink can't run on a binary file).
+        relink_result = None
+        if is_binary and search_roots:
+            if created_new:
+                relink_result = _binary_post_import_relink(imported, mp, search_roots)
+                if relink_result.get("after"):
+                    media = relink_result["after"]
+            else:
+                relink_result = {
+                    "attempted": False,
+                    "reason": ("the import returned a timeline that was already in the project" if created_new is False
+                               else "could not tell whether the import created this timeline"),
+                }
         out = _ok(
             name=imported.GetName(),
             id=imported_id,
@@ -10816,12 +11037,25 @@ def _import_from_drp(proj, mp, p: Dict[str, Any]):
         return _err(f"No SeqContainer entries found in {drp_path} — is this a .drp/.drt?", category="invalid_input")
 
     # Selection: by name(s), by 0-based index(es), or ALL when neither is given.
-    want_names = p.get("timelineNames") or p.get("timeline_names")
+    # An empty selection is a selection gone wrong, not a request for everything.
+    want_names = _first_param(p, "timelineNames", "timeline_names")
     if isinstance(want_names, str):
-        want_names = [want_names]
-    want_indexes = p.get("timelineIndexes") or p.get("timeline_indexes")
-    if isinstance(want_indexes, int):
-        want_indexes = [want_indexes]
+        want_names = [want_names] if want_names else []
+    want_indexes = _first_param(p, "timelineIndexes", "timeline_indexes")
+    if want_indexes is not None:
+        raw_indexes = want_indexes if isinstance(want_indexes, (list, tuple)) else [want_indexes]
+        try:
+            if any(isinstance(i, bool) for i in raw_indexes):
+                raise ValueError(want_indexes)
+            want_indexes = [int(i) for i in raw_indexes]
+        except (TypeError, ValueError):
+            return _err(f"timelineIndexes must be whole numbers starting at 0, got {want_indexes!r}",
+                        category="invalid_input")
+    for key, value in (("timelineNames", want_names), ("timelineIndexes", want_indexes)):
+        if value is not None and not value:
+            return _err(f"{key} is empty, so no timeline was selected; nothing was imported",
+                        category="invalid_input",
+                        remediation=f"Name the timelines to import, or leave {key} out to import all of them.")
 
     selected: List[Dict[str, Any]] = []
     available = [{"name": c["name"], "kind": c.get("kind"), "index": c["index"]} for c in containers]
@@ -10841,7 +11075,7 @@ def _import_from_drp(proj, mp, p: Dict[str, Any]):
             selected.append(c)
     elif want_indexes:
         for i in want_indexes:
-            match = next((c for c in containers if c["index"] == int(i)), None)
+            match = next((c for c in containers if c["index"] == i), None)
             if not match:
                 return _err(f"timelineIndex {i} out of range (0..{len(containers) - 1})", category="invalid_input")
             selected.append(match)
@@ -11222,7 +11456,17 @@ def _probe_interchange_roundtrip(proj, mp, tl, p: Dict[str, Any]):
         comparison = _compare_timeline_snapshots(_timeline_conform_snapshot(tl, p), _timeline_conform_snapshot(imported_tl, p))
     cleanup_result = None
     if _coerce_bool(p.get("cleanup_imported"), True) and imported_tl:
-        cleanup_result = _delete_timeline_checked(proj, mp, imported_tl)
+        if import_result.get("created_new") is True:
+            cleanup_result = _delete_timeline_checked(proj, mp, imported_tl)
+        else:
+            cleanup_result = {
+                "success": False,
+                "reason": ("Nothing was deleted: the import returned a timeline that was already in the project, "
+                           "so this compared the timeline with itself or an older copy"
+                           if import_result.get("created_new") is False else
+                           "Nothing was deleted: could not tell whether the import created this timeline "
+                           "or it was already in the project"),
+            }
     return {
         "success": True,
         "format": spec["requested"],
@@ -11592,20 +11836,25 @@ def _build_relink_plan(tl, p: Dict[str, Any]):
             "execution_note": "Mount the missing source volume or pass skip_search_when_volume_missing=false to scan approved roots.",
         }
     candidates = []
-    rows_by_basename: Dict[str, List[Dict[str, Any]]] = {}
+    # One row per missing file. Cards share file names, so two files can need the
+    # same search; their candidates are then all listed and marked ambiguous.
+    rows_by_basename: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for row in missing_report.get("missing", []):
         # A sanitized report drops `file_path`; its sanitized form keeps the
         # filename and the root's form, which is all the search needs.
         path = row.get("file_path") or row.get("file_path_sanitized")
         wanted = _media_path_basename(path or row.get("media_pool_item_name") or row.get("name"))
         if wanted:
-            rows_by_basename.setdefault(wanted, []).append(row)
-    for wanted, rows in rows_by_basename.items():
+            rows_by_basename.setdefault(wanted, {}).setdefault(str(path or wanted), []).append(row)
+    searches = {
+        wanted: _bounded_basename_matches(
+            wanted, search_roots, {**p, "all_matches": True} if len(by_path) > 1 else p)
+        for wanted, by_path in rows_by_basename.items()
+    }
+    for wanted, rows in ((wanted, rows) for wanted, by_path in rows_by_basename.items()
+                         for rows in by_path.values()):
         row = rows[0]
-        matches = []
-        scan = {"files_scanned": 0, "dirs_scanned": 0, "stopped_reason": None}
-        if wanted:
-            matches, scan = _bounded_basename_matches(wanted, search_roots, p)
+        matches, scan = searches[wanted]
         sanitized_matches = [_sanitize_media_path(path) for path in matches]
         candidates.append(
             {
@@ -11616,6 +11865,7 @@ def _build_relink_plan(tl, p: Dict[str, Any]):
                 "candidate_paths": [] if _coerce_bool(p.get("sanitize_paths")) or _coerce_bool(p.get("sanitized")) else matches,
                 "candidate_paths_sanitized": sanitized_matches,
                 "candidate_count": len(matches),
+                "ambiguous": len(matches) > 1 or len(rows_by_basename[wanted]) > 1,
                 "scan": scan,
             }
         )
@@ -11626,7 +11876,7 @@ def _build_relink_plan(tl, p: Dict[str, Any]):
         "search_roots_sanitized": [_sanitize_media_path(root, keep_filename=False) for root in search_roots],
         "candidate_count": sum(1 for row in candidates if row["candidate_count"]),
         "missing_count": missing_report.get("missing_count", 0),
-        "unique_missing_basename_count": len(candidates),
+        "unique_missing_basename_count": len(rows_by_basename),
         "diagnosis": diagnosis,
         "candidates": candidates,
         "execution_note": "Review this plan, then use media_pool.safe_relink with explicit synthetic or approved paths if desired.",
@@ -12741,11 +12991,19 @@ def _setup_multicam_timeline(proj, mp, p: Dict[str, Any]):
         item_out, item_err = _serialize_appended_timeline_item(item, index, allow_empty_timeline_item_id=True)
         if item_err:
             return item_err
-        item_out["setup_row"] = append_rows[index]
+        if len(appended) == len(append_rows):
+            item_out["setup_row"] = append_rows[index]
         items_out.append(item_out)
+    placed = _placed_count(appended)
+    short = {} if placed >= len(append_rows) else {
+        "success": False,
+        "error": (f"Only {placed} of {len(append_rows)} angles were placed. Items are not matched to angles, "
+                  "because Resolve does not say which one it dropped; compare the tracks with append_rows."),
+    }
 
     return {
         **plan,
+        **short,
         "dry_run": False,
         "timeline_name": new_tl.GetName(),
         "timeline_id": new_tl.GetUniqueId(),
@@ -14486,7 +14744,7 @@ def _apply_sync_event_markers(proj, detection: Dict[str, Any], p: Dict[str, Any]
         marker["frame"] = int(marker["frame"])
         marker["duration"] = max(1, int(marker.get("duration") or 1))
         custom_data = marker.get("custom_data") or marker.get("customData") or ""
-        existing = None
+        replacing = False
         if custom_data and _has_method(clip, "GetMarkerByCustomData"):
             try:
                 existing = clip.GetMarkerByCustomData(custom_data)
@@ -14495,7 +14753,9 @@ def _apply_sync_event_markers(proj, detection: Dict[str, Any], p: Dict[str, Any]
             if existing and not replace_existing:
                 skipped.append({"clip_id": clip_id, "frame": marker["frame"], "reason": "Marker already exists", "custom_data": custom_data})
                 continue
-        result = _replace_marker(clip, marker, custom_data) if existing else _add_marker(clip, marker)
+            replacing = bool(existing)
+        result = (_marker_moves.replace_by_custom_data(clip, marker, _add_marker) if replacing
+                  else _add_marker(clip, marker))
         if result.get("success"):
             added.append({
                 "clip_id": clip_id,
@@ -14869,7 +15129,7 @@ def _apply_media_analysis_clip_markers(clip, markers: List[Dict[str, Any]], p: D
     failed = []
     for marker in markers:
         custom_data = marker.get("custom_data") or ""
-        existing = None
+        replacing = False
         if custom_data and _has_method(clip, "GetMarkerByCustomData"):
             try:
                 existing = clip.GetMarkerByCustomData(custom_data)
@@ -14878,10 +15138,12 @@ def _apply_media_analysis_clip_markers(clip, markers: List[Dict[str, Any]], p: D
             if existing and not replace_existing:
                 skipped.append({"frame": marker.get("frame"), "name": marker.get("name"), "reason": "Marker already exists", "custom_data": custom_data})
                 continue
-        result = _replace_marker(clip, marker, custom_data) if existing else _add_marker(clip, marker)
+            replacing = bool(existing)
+        result = (_marker_moves.replace_by_custom_data(clip, marker, _add_marker) if replacing
+                  else _add_marker(clip, marker))
         if result.get("success"):
             added.append({"frame": result.get("frame"), "name": marker.get("name"), "custom_data": custom_data})
-        elif result.get("reason") and "already exists" in str(result.get("reason")).lower():
+        elif not replacing and "already exists" in str(result.get("reason") or "").lower():
             skipped.append({"frame": marker.get("frame"), "name": marker.get("name"), "reason": result.get("reason")})
         else:
             failed.append({"marker": marker, "result": result})
@@ -16531,6 +16793,14 @@ def _imported_clip_summaries(items):
 MAX_SEQUENCE_FRAMES = 1_000_000
 
 
+def _imported_clips_result(items) -> Dict[str, Any]:
+    summary = _imported_clip_summaries(items)
+    if not summary["imported"]:
+        return {"success": False, **summary,
+                "error": "Resolve imported nothing: the format may be unsupported, or the media is already in the pool"}
+    return _ok(**summary)
+
+
 def _format_sequence_path(pattern: str, index: int):
     if re.search(r"%[^a-zA-Z%]*\d{3}", str(pattern)):
         return None  # %999999999d asks for a gigabyte of padding
@@ -16649,7 +16919,7 @@ def _safe_import_media(mp, p: Dict[str, Any]):
     if folder_err:
         return folder_err
     try:
-        return _ok(**_imported_clip_summaries(mp.ImportMedia(paths) or []))
+        return _imported_clips_result(mp.ImportMedia(paths))
     finally:
         _restore_current_folder(mp, previous)
 
@@ -16783,14 +17053,15 @@ def _safe_import_sequence(mp, p: Dict[str, Any]):
     if folder_err:
         return folder_err
     try:
-        return _ok(**_imported_clip_summaries(mp.ImportMedia([info]) or []))
+        return _imported_clips_result(mp.ImportMedia([info]))
     finally:
         _restore_current_folder(mp, previous)
 
 
 def _safe_import_folder(mp, p: Dict[str, Any]):
+    # ImportFolderFromFile reads an exported bin (.drb), not a folder of media.
     path = p.get("path")
-    path_err = _path_error(path, must_be_dir=True)
+    path_err = _path_error(path)
     if path_err:
         return _err(path_err)
     if _coerce_bool(p.get("dry_run")):
@@ -17792,12 +18063,21 @@ def _compare_timeline_append_readback(before, observed, expected_count: int):
     }
 
 
-def _append_to_timeline_with_verification(proj, mp, append_payload, requested: Dict[str, Any], expected_count: int):
+def _placed_count(appended) -> int:
+    """How many of AppendToTimeline's returned items were placed.
+
+    An item that could not go where it was sent comes back without an id.
+    """
+    return sum(1 for item in (appended or []) if _safe_timeline_item_id(item))
+
+
+def _append_to_timeline_with_verification(proj, mp, append_payload, requested: Dict[str, Any], expected_count: int,
+                                          *, tl=None):
     blocked = _subtitle_append_block(append_payload)
     if blocked:
         return None, None, None, blocked
     raw_result = {"value": None}
-    expected_tl = _pinned_timeline.get() or proj.GetCurrentTimeline()
+    expected_tl = tl or _pinned_timeline.get() or proj.GetCurrentTimeline()
     before = _timeline_append_readback_snapshot(proj)
 
     def mutate():
@@ -17819,7 +18099,22 @@ def _append_to_timeline_with_verification(proj, mp, append_payload, requested: D
         intent=requested,
         label="media_pool.append_to_timeline",
     )
+    # One clip with sound is two timeline items, so the item count can reach the
+    # expected number with clips missing. The returned items are one per clip at least.
+    placed = _placed_count(raw_result["value"])
+    if placed < expected_count:
+        verification["verified"] = False
     return raw_result["value"], verification, before, None
+
+
+def _note_short_append(out: Dict[str, Any], result, expected_count: int) -> Dict[str, Any]:
+    placed = _placed_count(result)
+    if placed < expected_count:
+        out["success"] = False
+        out["placed"] = placed
+        out["error"] = (f"Only {placed} of {expected_count} clips were placed. Do not send the same call again: "
+                        "it would place the others twice. Read the timeline and append only what is missing.")
+    return out
 
 
 def _append_to_timeline_verified_operation(requested: Dict[str, Any], verification: Dict[str, Any], before):
@@ -26721,18 +27016,31 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
             tl = mp.CreateEmptyTimeline(create_name)
             if not tl:
                 return _err("Failed to create timeline from clip_infos")
-            discard = functools.partial(_discard_empty_timeline, proj, mp, tl, previous)
+            created = _timeline_ref(tl)
+
+            def left_behind(error, placed=0):
+                """`error`, saying which timeline it left; an empty one is taken back first."""
+                error = error if isinstance(error.get("error"), dict) else _err(str(error.get("error")))
+                if not placed:
+                    error = _discard_empty_timeline(proj, mp, tl, previous, error)
+                state = error["error"].setdefault("state", {})
+                if isinstance(state, dict):
+                    if not placed:
+                        state["timeline_removed"] = "timeline_left" not in error
+                    state.update({"timeline": created, "placed": placed, "requested": len(raw)})
+                return error
+
             switch_err = _set_current_timeline_checked(
                 proj, tl, what="appending the clip_infos")
             if switch_err:
-                return discard(switch_err)
+                return left_behind(switch_err)
             ensure_err = _clip_info_tracks.ensure_tracks(tl, needed_tracks)
             if ensure_err:
-                return discard(_err(
+                return left_behind(_err(
                     f"Timeline {tl.GetName()!r} was created but the tracks the clip_infos "
                     f"name could not be added: {ensure_err}",
                     code="ADD_TRACK_FAILED", category="api_error",
-                    state={"timeline": tl.GetName(), "needed": needed_tracks},
+                    state={"timeline": created, "needed": needed_tracks},
                 ))
             timeline_start = _timeline_start_frame(tl)
             built = []
@@ -26742,16 +27050,26 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
                 row, row_err = _build_append_clip_info_dict(
                     root, append_ci, i, timeline_start, timeline=tl)
                 if row_err:
-                    return discard(row_err)
+                    return left_behind(row_err)
                 built.append(row)
-            appended = _guarded_append(mp, tl, built, proj=proj)
+            try:
+                appended = _guarded_append(mp, tl, built, proj=proj)
+            except _TimelineChanged as exc:
+                return left_behind(exc.error)
             if not appended:
-                return discard(_err("Failed to append clip_infos to created timeline"))
+                return left_behind(_err("Failed to append clip_infos to created timeline"))
             landed = _clip_infos_landed(tl, built)
             if not landed["success"]:
-                return discard({**landed, **_err(
+                return left_behind({**landed, **_err(
                     "Resolve accepted the clip_infos and the new timeline holds none of them",
                     code="WRITE_NOT_APPLIED", category="resolve_api_failed")})
+            placed = landed.get("placed_count", _placed_count(appended))
+            if placed < len(built):
+                return left_behind({**landed, **_err(
+                    f"Timeline {tl.GetName()!r} was created, but only {placed} of {len(built)} clips were placed",
+                    code="TIMELINE_BUILD_INCOMPLETE", category="api_error", retryable=False,
+                    remediation="Delete that timeline before trying again, or append what is missing to it."),
+                    "success": False, "partial": True, "verified": False, "placed_count": placed}, placed)
             out = _ok(
                 name=tl.GetName(),
                 id=tl.GetUniqueId(),
@@ -26814,10 +27132,12 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         options, ignored_opts = _filter_to_keys(p.get("options", {}), _IMPORT_TIMELINE_OPTION_KEYS)
 
         def _work():
+            before = _timeline_imports.timeline_ids(proj)
             tl = mp.ImportTimelineFromFile(p["path"], options)
             if not tl:
                 return _err("Failed to import timeline")
-            result = _ok(name=tl.GetName())
+            result = _ok(name=tl.GetName(), id=tl.GetUniqueId(),
+                         created_new=_timeline_imports.created_new(tl, before))
             if ignored_opts:
                 result["ignored_options"] = ignored_opts
             return result
@@ -26831,16 +27151,14 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
                     if "timeline_names" in p else "")
             return _err("delete_timelines requires 'timeline_ids', a non-empty"
                         " list of timeline unique IDs" + hint)
-        count = proj.GetTimelineCount()
-        timelines = []
-        for i in range(1, count + 1):
+        by_id = {}
+        for i in range(1, (proj.GetTimelineCount() or 0) + 1):
             tl = proj.GetTimelineByIndex(i)
-            if tl and tl.GetUniqueId() in ids:
-                timelines.append(tl)
-        missing = _whole_set.missing_ids(ids, timelines)
-        if missing:
-            return _err(_whole_set.not_found_text(missing, "Timeline(s)"), code="TIMELINE_NOT_FOUND",
-                        category="invalid_input")
+            if tl:
+                by_id[str(tl.GetUniqueId())] = tl
+        timelines, refusal = _replace_item.batch_from_ids(by_id, ids, "timeline_ids", "deleted")
+        if refusal:
+            return _err(refusal, code="TIMELINE_NOT_FOUND", category="invalid_input")
         bound = _frozen_targets(_confirm_targets.timeline(x) for x in timelines)
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
@@ -26896,6 +27214,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
                 built,
                 requested,
                 len(built),
+                tl=current_tl,
             )
             if blocked:
                 return blocked
@@ -26905,11 +27224,12 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
                     locked_tracks=_append_target_locked_tracks(proj, built))
             items_out = []
             for i, item in enumerate(result):
-                item_out, item_err = _serialize_appended_timeline_item(item, i)
+                item_out, item_err = _serialize_appended_timeline_item(
+                    item, i, allow_empty_timeline_item_id=True)
                 if item_err:
                     return item_err
                 items_out.append(item_out)
-            out = _ok(count=len(result), items=items_out)
+            out = _note_short_append(_ok(count=len(result), items=items_out), result, len(built))
             out["verified_operation"] = _append_to_timeline_verified_operation(
                 requested,
                 verification,
@@ -26936,6 +27256,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
             clips,
             requested,
             len(clips),
+            tl=current_tl,
         )
         if blocked:
             return blocked
@@ -26943,7 +27264,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
             return _append_to_timeline_failed(
                 "Failed to append clip_ids to timeline", result, requested, verification, before,
                 locked_tracks=_append_target_locked_tracks(proj))
-        out = _ok(count=len(result))
+        out = _note_short_append(_ok(count=len(result)), result, len(clips))
         out["verified_operation"] = _append_to_timeline_verified_operation(
             requested,
             verification,
@@ -27947,8 +28268,9 @@ def media_pool_item_markers(action: str, params: Optional[Dict[str, Any]] = None
             return frame_err
         return {"data": clip.GetMarkerCustomData(frame)}
     elif action == "delete_by_color":
-        if not p.get("color"):
-            return _err("delete_by_color requires color")
+        refusal = _marker_moves.empty_selector_error(p.get("color"), "color", hint=_marker_moves.COLOR_HINT)
+        if refusal:
+            return _err(refusal, code="EMPTY_MARKER_SELECTOR", category="invalid_input")
         return _write(clip, "DeleteMarkersByColor", p["color"])
     elif action == "delete_at_frame":
         frame, frame_err = _marker_frame_from_params(p)
@@ -30803,7 +31125,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             source_fps = _media_item_source_fps(row["mediaPoolItem"])
             record_cursor += (_edit_ripple_mod.timeline_length(source_frames, source_fps, selects_fps)
                               if source_fps and selects_fps else source_frames)
-        appended = _guarded_append(mp, tl, built) if built else None
+        requested = len(plan.get("clip_infos") or [])
+        placed = _placed_count(_guarded_append(mp, tl, built)) if built else 0
+        complete = requested > 0 and placed >= requested
         readback = _edit_engine_capture(tl)
         # A diff against a source timeline is meaningless for a fresh assembly;
         # a usage-snapshot summary is the structural readback that fits.
@@ -30829,20 +31153,24 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                 after_value=readback.get("clip_count"),
                 rationale=plan.get("summary"),
                 params={"plan_id": plan.get("plan_id")},
-                result_summary={"appended": len(built), "build_errors": build_errors},
+                result_summary={"appended": placed, "requested": requested, "build_errors": build_errors},
             )
         except Exception:
             pass
         _edit_engine_mod.mark_plan_executed(project_root, plan["plan_id"], {
             "timeline_name": tl.GetName(),
-            "appended": len(built),
+            "appended": placed,
+            "requested": requested,
+            "complete": complete,
             "build_errors": build_errors,
             **readback,
         })
         return {
-            "success": bool(appended),
+            "success": complete,
+            **({} if complete else {"error": f"Only {placed} of {requested} selects were placed on {tl.GetName()!r}"}),
             "timeline_name": tl.GetName(),
-            "appended": len(built),
+            "appended": placed,
+            "requested": requested,
             "build_errors": build_errors,
             "readback": readback,
             "plan_id": plan.get("plan_id"),
@@ -31122,6 +31450,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         inline or as a `filters` dict. Live filters: track_type, track_index,
         name_contains, duration_lt, duration_gt (frames). No clip enumeration needed.
       delete_clips(clip_ids, ripple?) -> {success}  — clip_ids: list of unique IDs.
+        One id that matches nothing refuses the whole batch (CLIP_NOT_FOUND), here and
+        in set_clips_linked, duplicate/move_clips, create_compound_clip and create_fusion_clip.
         Refuses with TRACK_LOCKED (naming the tracks) when a target sits on a locked
         track: Resolve answers that with a bare False, and SetProperty still writes there.
         DESTRUCTIVE. ripple=True is CATASTROPHIC (closes the gap; cannot be selectively undone).
@@ -31138,15 +31468,19 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         include_linked=True duplicates linked audio and restores link state.
         # example: action_help(name='<action_name>')
       copy_clips(...) -> {results, count} — alias for duplicate_clips.
-      move_clips(...) -> {results, count, deleted_sources} — duplicate, then delete VERIFIED duplicated sources.
-        Sources whose duplicate cannot be re-verified on the timeline are NOT deleted
-        (AppendToTimeline can return null-id items, e.g. into an occupied span).
+      move_clips(...) -> {success, results, count, deleted_sources} — copy, compare, then delete the source.
+        Carries every property group unless copy_properties narrows it. A source is deleted only
+        when its copy read back with the same place, source range, look and markers; otherwise
+        the copy is taken out, the source stays, and the row says why (failed_checks), or names
+        what is still on the timeline (left_on_timeline). Refused before anything moves: a retimed clip, and
+        a clip with linked items this call does not mention (LINKED_ITEMS_NOT_INCLUDED).
         NEVER use move_clips to open a gap for an insert — that is what ripple_insert is for.
       replace_source_range(timeline_item_id, source_start|slip_frames, source_end?, unlock_track?, ignore_linked?, dry_run?, confirm_token?) -> {success, verified, timing, steps}
         Slip a video item to a new source range at the same record frame, keeping grade,
         transform, crop, composite and scaling. 19.x has no slip/trim API, so it rebuilds:
-        temp-track append -> CopyGrades -> delete original -> final append -> CopyGrades ->
-        re-apply properties -> drop temp. Start/end/duration verified exactly; a length a frame
+        temp-track copy, compared with the original -> delete original -> final append, compared
+        again -> drop temp. A copy that does not match leaves the original in place; a final copy that
+        does not match leaves the checked one on the temp track. Start/end/duration verified exactly; a length a frame
         off (mixed-fps) is corrected and retried. Locked track: TRACK_LOCKED unless
         unlock_track=true (re-locked after). Confirm-token gated, timeline archived first.
         Not carried: retime, Inspector keyframes, Fusion comps (refused), linked audio.
@@ -31174,7 +31508,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       overwrite_range(start_frame, end_frame, record_frame, all_tracks?, allow_partial_item_delete?, ...) -> {results, count, deleted_destination_items}
         Clears only the destination tracks the copies land on (all_tracks=True: every
         track of the copied types). A destination item only partly inside the range, or
-        a destination overlapping the source, is refused by name; nothing changes.
+        a destination overlapping the source, is refused by name; nothing changes. So is a
+        range with any segment that cannot be copied (RANGE_COPY_BLOCKED).
       lift_range(start_frame, end_frame, allow_partial_item_delete?, ripple?) -> {success, deleted, removed}
         DESTRUCTIVE. Deletes timeline items whose record-frame range overlaps [start,end].
         An item only partly inside is refused (named, with track and range) unless
@@ -31325,7 +31660,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         match is null when a part could not be read
       probe_interchange_roundtrip(format?, output_dir?, cleanup_imported?) -> {success, export, import, comparison, cleanup, current_timeline}
         Puts back the timeline that was current when it started (the import makes
-        its copy current); current_timeline.restored says whether that took.
+        its copy current); current_timeline.restored says whether that took. Cleanup deletes
+        only a timeline this import created, never one Resolve handed back.
       detect_missing_media(sanitized?|sanitize_paths?, omit_raw_paths?) -> {missing, missing_count, diagnosis}
       build_relink_plan(search_roots, max_depth?, max_seconds?, max_files_scanned?, skip_search_when_volume_missing?, sanitized?) -> {candidates, diagnosis}
       conform_boundary_report(...) -> {capabilities, timeline, gaps_overlaps, source_ranges, missing_media}
@@ -31631,18 +31967,9 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         items = tl.GetItemListInTrack(track_type, track_index)
         return {"items": _describe_track_items(items, track_type)}
     elif action == "delete_clips":
-        # Find timeline items by unique IDs
-        ids_set = set(p["clip_ids"])
-        found = []
-        for tt in ["video", "audio", "subtitle"]:
-            for ti in range(1, tl.GetTrackCount(tt) + 1):
-                for it in (tl.GetItemListInTrack(tt, ti) or []):
-                    if it.GetUniqueId() in ids_set:
-                        found.append(it)
-        missing = _whole_set.missing_ids(p["clip_ids"], found)
-        if missing:
-            return _err(_whole_set.not_found_text(missing, "Timeline item(s)"), code="CLIP_NOT_FOUND",
-                        category="invalid_input")
+        found, ids_err = _timeline_items_from_ids(tl, p["clip_ids"], verb="deleted")
+        if ids_err:
+            return ids_err
         locked = _timeline_locked_tracks(tl, _items_tracks(found))
         if locked:
             return _track_locked_refusal(locked, "DeleteClips")
@@ -31668,17 +31995,10 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                 return blocked
         return _timeline_delete_clips_checked(tl, found, ripple, resolve=get_resolve())
     elif action == "set_clips_linked":
-        ids_set = set(p["clip_ids"])
-        found = []
-        for tt in ["video", "audio"]:
-            for ti in range(1, tl.GetTrackCount(tt) + 1):
-                for it in (tl.GetItemListInTrack(tt, ti) or []):
-                    if it.GetUniqueId() in ids_set:
-                        found.append(it)
-        missing = _whole_set.missing_ids(p["clip_ids"], found)
-        if missing:
-            return _err(_whole_set.not_found_text(missing, "Timeline item(s)"), code="CLIP_NOT_FOUND",
-                        category="invalid_input")
+        found, ids_err = _timeline_items_from_ids(
+            tl, p["clip_ids"], verb="linked" if p["linked"] else "unlinked", track_types=("video", "audio"))
+        if ids_err:
+            return ids_err
         return _write(tl, "SetClipsLinked", found, p["linked"])
     elif action == "duplicate":
         # Resolve makes the copy current. Callers duplicate to keep a backup and
@@ -31765,27 +32085,15 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
     elif action == "bulk_set_title_text":
         return _timeline_bulk_set_title_text(tl, p)
     elif action == "create_compound_clip":
-        ids_set = set(p["clip_ids"])
-        found = []
-        for tt in ["video", "audio", "subtitle"]:
-            for ti in range(1, (tl.GetTrackCount(tt) or 0) + 1):
-                for it in (tl.GetItemListInTrack(tt, ti) or []):
-                    if it.GetUniqueId() in ids_set:
-                        found.append(it)
-        if not found:
-            return _err("None of the provided clip IDs were found in the timeline")
+        found, ids_err = _timeline_items_from_ids(tl, p["clip_ids"], verb="combined")
+        if ids_err:
+            return ids_err
         result = tl.CreateCompoundClip(found, p.get("info", {}))
         return _ok() if result else _err("Failed to create compound clip")
     elif action == "create_fusion_clip":
-        ids_set = set(p["clip_ids"])
-        found = []
-        for tt in ["video", "audio", "subtitle"]:
-            for ti in range(1, (tl.GetTrackCount(tt) or 0) + 1):
-                for it in (tl.GetItemListInTrack(tt, ti) or []):
-                    if it.GetUniqueId() in ids_set:
-                        found.append(it)
-        if not found:
-            return _err("None of the provided clip IDs were found in the timeline")
+        found, ids_err = _timeline_items_from_ids(tl, p["clip_ids"], verb="combined")
+        if ids_err:
+            return ids_err
         result = tl.CreateFusionClip(found)
         return _ok() if result else _err("Failed to create Fusion clip")
     elif action == "import_into_timeline":
@@ -32214,7 +32522,7 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
       get_by_custom_data(custom_data) -> {markers}
       update_custom_data(frame|frame_id|frameId|timecode, custom_data) -> {success}
       get_custom_data(frame|frame_id|frameId|timecode) -> {data}
-      delete_by_color(color) -> {success}
+      delete_by_color(color) -> {success}  — 'All' for every marker; an empty color is refused
       delete_at_frame(frame|frame_id|frameId|timecode) -> {success}
       delete_by_custom_data(custom_data) -> {success}
       get_current_timecode() -> {timecode}
@@ -32226,9 +32534,11 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
       probe_annotations(scope?, ...) -> {scopes, count}
       normalize_marker_payload(frame|timecode?, color?, name?, note?, duration?, custom_data?) -> {marker}
       copy_annotations(source={scope,...}, target={scope,...}, include_flags?, include_clip_color?) -> {success}
-      move_annotations(source={scope,...}, target={scope,...}) -> {success}
+      move_annotations(source={scope,...}, target={scope,...}) -> {success, copied, not_moved?}
+        Deletes a source marker only after its copy reads back; the rest stay and are in not_moved.
       sync_marker_custom_data(scope?, frame|timecode, custom_data, ...) -> {success}
       clear_annotations_by_scope(scope?, color?, custom_data?, all?, clear_flags?, clear_clip_color?) -> {success}
+        all=True or color='All' clears every marker; an empty color or custom_data is refused.
       export_review_report(scope?, include_capabilities?) -> {title, annotations, capabilities?}
       annotation_boundary_report(scope?) -> {capabilities, annotations}
     """
@@ -32313,8 +32623,9 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
             return frame_err
         return {"data": tl.GetMarkerCustomData(frame)}
     elif action == "delete_by_color":
-        if not p.get("color"):
-            return _err("delete_by_color requires color")
+        refusal = _marker_moves.empty_selector_error(p.get("color"), "color", hint=_marker_moves.COLOR_HINT)
+        if refusal:
+            return _err(refusal, code="EMPTY_MARKER_SELECTOR", category="invalid_input")
         return _write(tl, "DeleteMarkersByColor", p["color"])
     elif action == "delete_at_frame":
         frame, frame_err = _marker_frame_from_params(p, tl=tl)
@@ -32663,18 +32974,12 @@ def timeline_ai(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             "timeline_ai.detect_scene_cuts", p, proj, "scene_cuts", lambda: _write(tl, "DetectSceneCuts")
         )
     elif action == "analyze_dolby_vision":
-        clip_ids = p.get("clip_ids", [])
+        # Resolve analyzes every clip when it is handed an empty list.
         items = []
-        if clip_ids:
-            for tt in ["video"]:
-                for ti in range(1, tl.GetTrackCount(tt) + 1):
-                    for it in (tl.GetItemListInTrack(tt, ti) or []):
-                        if it.GetUniqueId() in clip_ids:
-                            items.append(it)
-            missing = _whole_set.missing_ids(clip_ids, items)
-            if missing:
-                return _err(_whole_set.not_found_text(missing, "Video item(s)"), code="CLIP_NOT_FOUND",
-                            category="invalid_input")
+        if p.get("clip_ids") is not None:
+            items, ids_err = _timeline_items_from_ids(tl, p["clip_ids"], verb="analyzed", track_types=("video",))
+            if ids_err:
+                return ids_err
         analysis_type = p.get("analysis_type")
         return _run_maybe_background(
             "timeline_ai.analyze_dolby_vision", p,
@@ -33153,8 +33458,9 @@ def timeline_item_markers(action: str, params: Optional[Dict[str, Any]] = None) 
             return frame_err
         return {"data": item.GetMarkerCustomData(frame)}
     elif action == "delete_by_color":
-        if not p.get("color"):
-            return _err("delete_by_color requires color")
+        refusal = _marker_moves.empty_selector_error(p.get("color"), "color", hint=_marker_moves.COLOR_HINT)
+        if refusal:
+            return _err(refusal, code="EMPTY_MARKER_SELECTOR", category="invalid_input")
         return _write(item, "DeleteMarkersByColor", p["color"])
     elif action == "delete_at_frame":
         frame, frame_err = _marker_frame_from_params(p)
@@ -35429,12 +35735,13 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
             targets, missing = _timeline_items_for_grade_copy(tl, target_ids)
         else:
             targets, missing = [], sorted(set(target_ids or []))
-        if not targets:
+        if missing or not targets:
             return _err(
-                "copy_grades resolved no target items; nothing would be copied.",
+                f"copy_grades found {len(targets)} of {len(targets) + len(missing)} target items; "
+                "nothing was copied.",
                 code="NO_COPY_GRADE_TARGETS",
                 category="invalid_input",
-                remediation="Pass at least one target_ids value that exists on the current timeline.",
+                remediation="Pass only target_ids that exist on a video track of the current timeline.",
                 state={"target_ids": list(target_ids or []), "missing": missing},
             )
         bound = _grade_copy_binding(item, targets)
@@ -35444,7 +35751,6 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
                 "warning": "Replaces the entire node graph on every successfully resolved target item.",
                 "target_count": len(targets),
                 "target_ids": [target.GetUniqueId() for target in targets],
-                "missing": missing,
             }
             return _issue_confirm_token(
                 action="timeline_item_color.copy_grades", params=p, preview=preview, bound_state=bound)
@@ -35528,6 +35834,7 @@ def timeline_item_takes(action: str, params: Optional[Dict[str, Any]] = None) ->
 
     Actions:
       add(clip_id, start_frame?, end_frame?, ...) -> {success}
+        Give both frames or neither; with neither, the whole clip is added.
       get_count(...) -> {count}
       get_selected_index(...) -> {index}
       get_by_index(index, ...) -> {take}
@@ -35552,13 +35859,17 @@ def timeline_item_takes(action: str, params: Optional[Dict[str, Any]] = None) ->
         clip = _find_clip(mp.GetRootFolder(), p["clip_id"])
         if not clip:
             return _err(f"Clip not found: {p['clip_id']}")
-        return _write(item, "AddTake", clip, p.get("start_frame", 0), p.get("end_frame", 0))
+        extents, extents_err = _replace_item.take_extents(p.get("start_frame"), p.get("end_frame"))
+        if extents_err:
+            return _err(extents_err, category="invalid_input")
+        return _write(item, "AddTake", clip, *extents)
     elif action == "get_count":
         return {"count": item.GetTakesCount()}
     elif action == "get_selected_index":
         return {"index": item.GetSelectedTakeIndex()}
     elif action == "get_by_index":
-        return _ser(item.GetTakeByIndex(p["index"]))
+        take = item.GetTakeByIndex(p["index"])
+        return _ser(take) if take else _err(f"No take at index {p['index']} (takes are counted from 1)")
     elif action == "select":
         return _write(item, "SelectTakeByIndex", p["index"])
     elif action == "delete":

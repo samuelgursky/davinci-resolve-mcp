@@ -33,6 +33,10 @@ class Marked:
         frame = next((f for f, marker in self.markers.items() if marker["customData"] == custom), None)
         return self.markers.pop(frame, None) is not None
 
+    def DeleteMarkerAtFrame(self, frame):
+        self.calls.append(("delete_at", frame))
+        return self.markers.pop(frame, None) is not None
+
     def DeleteMarkersByColor(self, color):
         self.calls.append(("colour", color))
         self.markers.clear()

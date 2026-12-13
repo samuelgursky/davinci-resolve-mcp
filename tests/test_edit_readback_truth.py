@@ -67,6 +67,9 @@ class Clip:
     def GetDuration(self):
         return self.length
 
+    def GetSourceStartFrame(self):
+        return 0
+
     def GetMediaPoolItem(self):
         return self.media
 
@@ -91,8 +94,7 @@ class DuplicateTest(unittest.TestCase):
 
         with mock.patch.object(server, "_append_clip_info_from_timeline_item", return_value=(info, None)), \
              mock.patch.object(server, "_guarded_append", append), \
-             mock.patch.object(server, "_timeline_item_track_info", return_value=(("video", 1), None)), \
-             mock.patch.object(server, "_timeline_item_summary", return_value={}):
+             mock.patch.object(server, "_timeline_item_track_info", return_value=(("video", 1), None)):
             row, _, err = server._append_and_recover_timeline_item(
                 mock.Mock(), tl, Clip("source", start=0, media=media), track_type="video",
                 dest_track=1, record_frame=100, copy_properties=[], source_timeline_item_id="source")

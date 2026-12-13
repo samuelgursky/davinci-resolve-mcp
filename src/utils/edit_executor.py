@@ -134,6 +134,8 @@ def run_variant(host: Any, proj: Any, project_root: str, p: Dict[str, Any], kind
         except Exception as diff_exc:
             structural_diff = {"error": f"{type(diff_exc).__name__}: {diff_exc}"}
     missing = variant.get("missing_ranges")
+    accounting = host._variant_audio_accounting(variant, planned_video=video_ranges, planned_audio=audio_ranges)
+    short = host._variant_is_short(accounting)
     with_settings = {"settings": settings} if kind == "silence_ripple" else {}
     try:
         host._brain_edits.log_brain_edit(
@@ -161,6 +163,7 @@ def run_variant(host: Any, proj: Any, project_root: str, p: Dict[str, Any], kind
     include_details = host._media_analysis_bool(p.get("include_details", p.get("includeDetails")), False)
     host._edit_engine_mod.mark_plan_executed(project_root, plan["plan_id"], {
         "variant_timeline": variant.get("name") or variant_name,
+        "complete": not missing and not short,
         "keep_ranges": len(keep_ranges),
         "lifts": len(lifts),
         "before": before,
@@ -195,9 +198,7 @@ def run_variant(host: Any, proj: Any, project_root: str, p: Dict[str, Any], kind
             ),
             # variant_* count PLACED items, re-read from the variant;
             # variant["audio"] counts requested ranges.
-            "audio_accounting": host._variant_audio_accounting(
-                variant, planned_video=video_ranges, planned_audio=audio_ranges,
-            ),
+            "audio_accounting": accounting,
         },
         "plan_id": plan.get("plan_id"),
     }
@@ -213,4 +214,7 @@ def run_variant(host: Any, proj: Any, project_root: str, p: Dict[str, Any], kind
         result["readback"]["ranges_verified"] = "unknown: the new timeline could not be read back"
     else:
         result["readback"]["ranges_verified"] = True
+    if short and not missing:
+        result.update(success=False,
+                      error="The variant has fewer items than planned: " + accounting["note"])
     return result

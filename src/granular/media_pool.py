@@ -1,6 +1,7 @@
 """Media pool operations and MediaPool API tools."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.utils.timeline_imports import created_new, timeline_ids
 from src.utils.multicam import build_multicam_setup_plan, project_frame_rate
 from src.utils.clip_info_tracks import MAX_NEW_TIMELINE_TRACKS
 from src.granular.compound import compound, counted
@@ -460,16 +461,21 @@ def import_timeline_from_file(file_path: str, import_options: Optional[Dict[str,
     Args:
         file_path: Absolute path to the timeline file.
         import_options: Optional dict of import options.
+
+    `created_new` is false when Resolve handed back a timeline that was already
+    in the project, and null when that could not be told.
     """
-    _, mp, err = _get_mp()
+    project, mp, err = _get_mp()
     if err:
         return err
+    before = timeline_ids(project)
     if import_options:
         tl = mp.ImportTimelineFromFile(file_path, import_options)
     else:
         tl = mp.ImportTimelineFromFile(file_path)
     if tl:
-        return {"success": True, "timeline_name": tl.GetName(), "unique_id": tl.GetUniqueId()}
+        return {"success": True, "timeline_name": tl.GetName(), "unique_id": tl.GetUniqueId(),
+                "created_new": created_new(tl, before)}
     return {"success": False, "error": f"Failed to import timeline from '{file_path}'"}
 
 

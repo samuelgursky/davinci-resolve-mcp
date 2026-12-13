@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 from src.utils.proc import safe_run
 from src.utils.resolve_writes import set_current_timeline, describe_switch_failure, unique_id
+from src.utils.timeline_imports import created_new, timeline_ids
 from src.utils.title_library import find_subtitle_preset
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -248,7 +249,6 @@ def _revise(resolve, project, timeline, params, safe_dir, *, dry_run, build, che
     existing = [project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount() + 1)]
     if any(entry.GetName() == name for entry in existing):
         return {"success": False, "error": "revision_name already exists"}
-    existing_ids = {unique_id(entry) for entry in [timeline, *existing]}
     try:
         before = _inventory(timeline, edited_track)
     except RuntimeError as exc:
@@ -272,11 +272,12 @@ def _revise(resolve, project, timeline, params, safe_dir, *, dry_run, build, che
                       "restart_required": False}
             return result
         # Native imports remap IDs and carry the original media references.
+        known_ids, complete = timeline_ids(project)
+        timelines_before = (known_ids | {str(unique_id(timeline))}, complete)
         imported = project.GetMediaPool().ImportTimelineFromFile(str(output), {"importSourceClips": False})
         if not imported:
             raise RuntimeError("Resolve refused the patched native timeline")
-        imported_id = unique_id(imported)
-        if not imported_id or imported_id in existing_ids:
+        if created_new(imported, timelines_before) is not True:
             # An import can answer with a timeline that was already there; never rename that one.
             imported = None
             raise RuntimeError("Resolve did not return a new timeline for the import; nothing was renamed")

@@ -1,6 +1,7 @@
 """MediaPoolItem operations and metadata helpers."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.utils.marker_moves import COLOR_HINT, empty_selector_error
 from src.utils import slate_analysis as _slate_analysis
 from src.utils import start_tc_guard as _start_tc_guard
 from src.granular.compound import compound
@@ -408,7 +409,7 @@ def delete_clip_markers_by_color(clip_id: str, color: str) -> Dict[str, Any]:
 
     Args:
         clip_id: Unique ID of the clip.
-        color: Color of markers to delete. Use '' to delete all.
+        color: Color of markers to delete. Use 'All' to delete every marker.
     """
     _, mp, err = _get_mp()
     if err:
@@ -416,7 +417,10 @@ def delete_clip_markers_by_color(clip_id: str, color: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    return _write(clip, "DeleteMarkersByColor", every_color(color))
+    refusal = empty_selector_error(color, "color", hint=COLOR_HINT)
+    if refusal:
+        return {"error": refusal}
+    return _write(clip, "DeleteMarkersByColor", color)
 
 
 @mcp.tool()
@@ -452,8 +456,9 @@ def delete_clip_marker_by_custom_data(clip_id: str, custom_data: str) -> Dict[st
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    if not custom_data:
-        return {"error": "custom_data is empty: every marker without custom data would match"}
+    refusal = empty_selector_error(custom_data, "custom_data")
+    if refusal:
+        return {"error": refusal}
     return _write(clip, "DeleteMarkerByCustomData", custom_data)
 
 

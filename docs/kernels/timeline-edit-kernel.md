@@ -61,8 +61,11 @@ Supported placement controls:
 - `record_frame`
 - `record_frame_offset`
 
-`copy_clips` is an alias for duplication. `move_clips` duplicates successfully
-first, then deletes the original source items.
+`copy_clips` is an alias for duplication. `move_clips` copies first, compares the
+copy with the original (place, source range, properties, grade, markers, takes),
+and deletes the original only when everything matches. On a mismatch, or when
+Resolve would not answer, the copy is removed and the original stays.
+`replace_source_range` and `edit_engine` swaps use the same sequence.
 
 ### Linked audio
 

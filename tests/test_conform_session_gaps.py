@@ -527,7 +527,7 @@ class _SlipItem:
         return True
 
     def GetNodeGraph(self):
-        return None
+        return mock.Mock(GetNumNodes=lambda: 2)
 
     def GetClipColor(self):
         return ""
