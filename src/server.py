@@ -847,7 +847,7 @@ edits audio files with no Resolve open. Plan/measure offline, apply live.
   PATH — GPL, not bundled). Align/loudness-measure not yet vendored.
 
 Timeline audio SetProperty for level/pan/EQ does not work — 'Volume'/'Gain'
-return false and 'Pan' writes the video transform, not the audio pan; the
+return false, and 'Pan' is the video transform, so the audio actions refuse it; the
 public API exposes no Fairlight faders or automation curves. safe_set_audio_properties
 and timeline_item set_audio return a `known_limitation` block pointing at the
 fix: bake the gain into a rendered copy of the source, or apply a saved
@@ -9058,7 +9058,7 @@ def _audio_mix_capability_report(proj, mp, tl, p: Dict[str, Any]) -> Dict[str, A
     audio_props = item.get("audio_properties") or {}
     unavailable = [key for key, value in audio_props.items() if value is None or isinstance(value, dict)]
     report["mix_recommendations"] = {
-        "item_property_writes": "probe_with_safe_set_audio_properties_before relying on item-level Volume/Pan changes",
+        "item_property_writes": "probe_with_safe_set_audio_properties_before relying on item-level Volume changes; audio Pan is refused",
         "unavailable_or_readonly_probe_values": unavailable,
         "fallbacks": [
             "Use track enable/lock/name and voice-isolation helpers where available.",
@@ -10713,7 +10713,7 @@ def _audio_capabilities():
         "partially_supported": {
             "voice_isolation": "Track/item voice isolation depends on Resolve version, license, page state, and audio content.",
             "transcription_subtitles": "Transcription and subtitle generation can be asynchronous and may require installed AI components.",
-            "audio_property_writes": "Level/pan/EQ writes are not honoured: SetProperty('Volume'/'Gain') returns False and 'Pan' writes the video transform. AudioSyncOffset writes do work. safe_set_audio_properties returns a known_limitation block with the bake / Fairlight-preset workaround.",
+            "audio_property_writes": "Level/pan/EQ writes are not honoured: SetProperty('Volume'/'Gain') returns False, and 'Pan' is the video transform, so audio writes refuse it. AudioSyncOffset writes do work. safe_set_audio_properties returns a known_limitation block with the bake / Fairlight-preset workaround.",
             "auto_sync": "AutoSyncAudio depends on media content, channel layout, and selected sync settings.",
         },
         "unsupported": {
@@ -10820,7 +10820,8 @@ def _audio_write_limitation(written: Dict[str, Any]) -> Optional[Dict[str, Any]]
     value, and the way around it is a different task: bake the gain into the
     media, or drive Fairlight. Level/EQ keys are flagged only when the write
     failed, so a build that honours them is not contradicted; Pan is always
-    flagged, because its success is the misleading case.
+    flagged, because its success is the misleading case. Callers refuse Pan
+    before writing (see _audio_pan_refusal).
     """
     hit = sorted({
         k for k, ok in written.items()
@@ -10836,7 +10837,8 @@ def _audio_write_limitation(written: Dict[str, Any]) -> Optional[Dict[str, Any]]
             "Resolve's scripting API cannot set audio clip or track level, pan, "
             "EQ, or automation. SetProperty writes the video transform only: "
             "'Volume'/'Level'/'Gain' return False, and 'Pan' is the video "
-            "transform key so it returns True while the audio pan is unchanged."
+            "transform key: writing it moves the picture and leaves the audio "
+            "pan unchanged, so it is refused before any write."
         ),
         "workarounds": [
             "Bake the level into a rendered copy of the source (ffmpeg "
@@ -10860,6 +10862,31 @@ def _audio_write_limitation(written: Dict[str, Any]) -> Optional[Dict[str, Any]]
     return out
 
 
+def _audio_pan_refusal(requested) -> Optional[Dict[str, Any]]:
+    """Refuse an audio write that asks for 'Pan', before anything is written.
+
+    On a TimelineItem 'Pan' is the video transform key. SetProperty accepts it,
+    so an audio pan request would shift the picture and report success. The
+    whole call is refused, so a combined Volume + Pan request is never half done.
+    """
+    if "Pan" not in requested:
+        return None
+    out = _err(
+        "Audio pan cannot be set through Resolve's scripting API. 'Pan' on a "
+        "timeline item is the video transform, so writing it would move the "
+        "picture. Nothing was written.",
+        code="AUDIO_PAN_UNSUPPORTED", category="unsupported", retryable=False,
+        remediation=(
+            "Set audio pan on the Fairlight page, or (Resolve 20.2.2+) save a "
+            "Fairlight preset in the UI and apply it with project_settings "
+            "apply_fairlight_preset. Leave Pan out to write the other keys. To "
+            "move the picture on purpose, use timeline_item set_transform."
+        ),
+    )
+    out["known_limitation"] = _audio_write_limitation({"Pan": False})
+    return out
+
+
 def _safe_set_audio_properties(tl, p: Dict[str, Any]):
     item, err = _audio_item_from_params(tl, p)
     if err:
@@ -10872,6 +10899,9 @@ def _safe_set_audio_properties(tl, p: Dict[str, Any]):
     invalid = [key for key in properties if key not in _AUDIO_PROPERTY_KEYS]
     if invalid:
         return _err(f"Unsupported audio propertie(s): {', '.join(invalid)}")
+    refusal = _audio_pan_refusal(properties)
+    if refusal:
+        return refusal
     original = {}
     for key in properties:
         try:
@@ -10901,10 +10931,9 @@ def _safe_set_audio_properties(tl, p: Dict[str, Any]):
         results[key] = row
     success = all(row.get("write") for row in results.values())
     out = {"success": success, "results": results}
-    # 'Volume' never writes and 'Pan' moves the video transform, not the audio
-    # pan — so a bare {"write": false} (or a Pan that "succeeds" inertly) leaves
-    # the caller guessing. Attach the ledger entry and the bake / preset route
-    # whenever one of those keys was in play.
+    # 'Volume' never writes, and a bare {"write": false} leaves the caller
+    # guessing. Attach the ledger entry and the bake / preset route. ('Pan' was
+    # already refused above.)
     limitation = _audio_write_limitation(
         {k: row.get("write") for k, row in results.items()}
     )
@@ -30888,10 +30917,10 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       get_composite(...) -> {Opacity, CompositeMode}
       set_composite(Opacity?, CompositeMode?, ...) -> {success}
       get_audio(...) -> {Volume, Pan, AudioSyncOffset, ...}
-      set_audio(Volume?, Pan?, ...) -> {success, known_limitation?}
-        — Resolve ignores Volume/Pan/EQ writes on audio; those return a
+      set_audio(Volume?, AudioSyncOffset?, ...) -> {success, known_limitation?}
+        — Resolve ignores Volume writes on audio; those return a
           `known_limitation` block (bake gain into the media, or apply a
-          Fairlight preset). AudioSyncOffset / AudioSyncOffsetIsManual do work.
+          Fairlight preset). Pan is refused: it is the video transform. AudioSyncOffset / AudioSyncOffsetIsManual do work.
       get_keyframes(property, ...) -> {property, count, keyframes}
       add_keyframe(property, frame, value, ...) -> {success}
       modify_keyframe(property, frame, new_value?, new_frame?, ...) -> {success}
@@ -31153,7 +31182,10 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         keys = ["Volume", "Pan", "AudioSyncOffsetIsManual", "AudioSyncOffset"]
         return {k: item.GetProperty(k) for k in keys}
     elif action == "set_audio":
-        valid = {"Volume", "Pan", "AudioSyncOffsetIsManual", "AudioSyncOffset"}
+        refusal = _audio_pan_refusal(p)
+        if refusal:
+            return refusal
+        valid = {"Volume", "AudioSyncOffsetIsManual", "AudioSyncOffset"}
         results = {}
         for k, v in p.items():
             if k in valid:
@@ -31161,8 +31193,8 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         if not results:
             return _err(f"Specify one or more of: {', '.join(sorted(valid))}")
         out = _ok(**results)
-        # Volume/Pan writes go nowhere on audio (see _audio_write_limitation);
-        # AudioSyncOffset does work, so only flag when a level/pan key was asked.
+        # Volume writes go nowhere on audio (see _audio_write_limitation);
+        # AudioSyncOffset does work, so only flag when a level key was asked.
         limitation = _audio_write_limitation(results)
         if limitation:
             out["known_limitation"] = limitation

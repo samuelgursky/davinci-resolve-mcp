@@ -195,7 +195,7 @@ The compound server's `timeline_item` tool includes dedicated actions for common
 | **Transform** | `get_transform`, `set_transform` | Pan, Tilt, ZoomX/Y, RotationAngle, AnchorPointX/Y, Pitch, Yaw, FlipX/Y |
 | **Crop** | `get_crop`, `set_crop` | CropLeft, CropRight, CropTop, CropBottom, CropSoftness, CropRetain |
 | **Composite** | `get_composite`, `set_composite` | Opacity, CompositeMode |
-| **Audio** | `get_audio`, `set_audio` | Volume, Pan, AudioSyncOffset |
+| **Audio** | `get_audio`, `set_audio` | Volume, AudioSyncOffset (audio Pan is refused) |
 | **Keyframes** | `get_keyframes`, `add_keyframe`, `modify_keyframe`, `delete_keyframe`, `set_keyframe_interpolation` | property, frame, value, interpolation (Linear, Bezier, EaseIn, EaseOut, EaseInOut) |
 
 The installer uses the compound server by default. To use the full server:

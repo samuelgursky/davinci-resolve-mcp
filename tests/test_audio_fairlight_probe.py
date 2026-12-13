@@ -1,5 +1,7 @@
 import unittest
+from unittest import mock
 
+from src import server
 from src.server import (
     _audio_capabilities,
     _audio_mapping_report,
@@ -230,17 +232,42 @@ class AudioFairlightProbeTest(unittest.TestCase):
         self.assertTrue(lim["workarounds"])
         self.assertIn("Fairlight audio levels", lim["ledger"]["symbol"])
 
-    def test_pan_write_flagged_even_when_setproperty_returns_true(self):
-        # 'Pan' is the video-transform key: SetProperty returns True while the
-        # audio pan is untouched. success is True, but the limitation must
-        # still be surfaced so the caller does not trust the no-op.
-        timeline = TimelineStub()
-        result = _safe_set_audio_properties(
-            timeline, {"properties": {"Pan": 0.5}, "restore": False}
-        )
+    def test_pan_is_refused_before_anything_is_written(self):
+        # 'Pan' is the video transform: SetProperty accepts it and moves the
+        # picture, so neither audio action may pass it on, alone or combined.
+        def safe(item, props, **extra):
+            timeline = TimelineStub()
+            timeline.item = item
+            return _safe_set_audio_properties(timeline, {"properties": props, **extra})
 
+        def set_audio(item, props):
+            with mock.patch.object(server, "_get_tl", return_value=(None, None, None)), \
+                 mock.patch.object(server, "_get_item", return_value=(TimelineStub(), item, None)):
+                return server.timeline_item("set_audio", dict(props))
+
+        calls = {
+            "safe": safe,
+            "safe, no restore": lambda i, pr: safe(i, pr, restore=False),
+            "safe, dry run": lambda i, pr: safe(i, pr, dry_run=True),
+            "set_audio": set_audio,
+        }
+        for name, call in calls.items():
+            for props in ({"Pan": 0.5}, {"Volume": -3, "AudioSyncOffset": 5, "Pan": 0.5}):
+                with self.subTest(name, props=props):
+                    item = TimelineItemStub()
+                    item.SetProperty = mock.Mock(return_value=True)
+                    result = call(item, props)
+                    item.SetProperty.assert_not_called()
+                    self.assertEqual(result["error"]["code"], "AUDIO_PAN_UNSUPPORTED")
+                    self.assertEqual(result["known_limitation"]["keys"], ["Pan"])
+
+    def test_set_audio_still_writes_the_sync_offset(self):
+        item = TimelineItemStub()
+        item.SetProperty = mock.Mock(return_value=True)
+        with mock.patch.object(server, "_get_item", return_value=(TimelineStub(), item, None)):
+            result = server.timeline_item("set_audio", {"AudioSyncOffset": 5})
+        item.SetProperty.assert_called_once_with("AudioSyncOffset", 5)
         self.assertTrue(result["success"])
-        self.assertIn("Pan", result["known_limitation"]["keys"])
 
     def test_audio_sync_offset_write_is_not_flagged(self):
         # AudioSyncOffset genuinely works — no false alarm.

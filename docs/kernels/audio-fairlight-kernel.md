@@ -38,7 +38,7 @@ All kernel actions are exposed through `timeline`.
 | `audio_capabilities` | Return track, item, media pool, timeline AI, Fairlight, and known boundary support. |
 | `probe_audio_track` | Snapshot audio track subtype, name, lock/enable state, and track voice isolation state. |
 | `probe_audio_item` | Snapshot audio item properties, source audio mapping, voice isolation, and method availability. |
-| `safe_set_audio_properties` | Validate audio property keys, write with readback, and restore original values by default. |
+| `safe_set_audio_properties` | Validate audio property keys, write with readback, and restore original values by default. Refuses `Pan`, which is the video transform. |
 | `voice_isolation_capabilities` | Report track-level and item-level voice isolation availability and state. |
 | `audio_mapping_report` | Report timeline item source audio mappings and MediaPoolItem audio mappings. |
 | `safe_auto_sync_audio` | Validate clip selection and normalize Resolve audio-sync constants; dry-run by default. |
