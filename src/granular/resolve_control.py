@@ -3,6 +3,7 @@
 from src.granular.common import *  # noqa: F401,F403
 import os
 from src.utils import typed_api_search
+from src.utils.object_inspection import walk_getter_path
 from src.utils.preset_files import preset_export_file
 from src.utils.app_control import set_high_priority as set_resolve_high_priority
 
@@ -159,46 +160,29 @@ def object_help(object_type: str) -> str:
 @mcp.tool()
 def inspect_custom_object(object_path: str) -> Dict[str, Any]:
     """
-    Inspect a custom DaVinci Resolve API object by path.
-    
+    Inspect a DaVinci Resolve API object reached through a chain of getters.
+
+    Read-only: every step must be a documented getter with no arguments, named
+    for the class reached so far (the list is
+    src.utils.object_inspection.INSPECTABLE_GETTERS). Methods that change
+    anything (Quit, DeleteAllRenderJobs, ...), private names, plain attribute
+    reads and getters with arguments are refused, and the refusal lists the
+    getters allowed at that step.
+
     Args:
-        object_path: Path to the object using dot notation (e.g., 'resolve.GetMediaStorage()')
+        object_path: Dotted getter chain, e.g.
+            'resolve.GetProjectManager().GetCurrentProject().GetMediaPool()'.
+            The leading 'resolve' is optional.
     """
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    
+
     try:
-        # Start with resolve object
-        obj = resolve
-        
-        # Split the path and traverse down
-        parts = object_path.split('.')
-        
-        # Skip the first part if it's 'resolve'
-        start_index = 1 if parts[0].lower() == 'resolve' else 0
-        
-        for i in range(start_index, len(parts)):
-            part = parts[i]
-            
-            # Check if it's a method call
-            if part.endswith('()'):
-                method_name = part[:-2]
-                if hasattr(obj, method_name) and callable(getattr(obj, method_name)):
-                    obj = getattr(obj, method_name)()
-                else:
-                    return {"error": f"Method '{method_name}' not found or not callable"}
-            else:
-                # It's an attribute access
-                # getattr, not hasattr: on a Resolve object hasattr is a
-                # constant True, so the not-found branch could never run.
-                value = getattr(obj, part, None)
-                if value is None:
-                    return {"error": f"Attribute '{part}' not found"}
-                obj = value
-        
-        # Inspect the object we've retrieved
-        return inspect_object(obj)
+        walked = walk_getter_path(resolve, object_path)
+        if "error" in walked:
+            return walked
+        return inspect_object(walked["object"])
     except Exception as e:
         return {"error": f"Error inspecting object: {str(e)}"}
 

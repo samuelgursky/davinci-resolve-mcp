@@ -156,6 +156,179 @@ def inspect_object(obj: Any, max_depth: int = 1) -> Dict[str, Any]:
     return result
 
 
+#: The only methods a caller-written object path may call, per Resolve class.
+#: Each maps to the class it returns, or None when it returns a plain value
+#: that cannot be walked further. Every entry is a documented getter that
+#: takes no required argument (a test checks this against
+#: docs/reference/resolve_scripting_api.txt). Getters that do real work —
+#: thumbnail grabs, page switches, Fusion/UI handles — are left off.
+INSPECTABLE_GETTERS: Dict[str, Dict[str, Optional[str]]] = {
+    "Resolve": {
+        "GetProjectManager": "ProjectManager",
+        "GetMediaStorage": "MediaStorage",
+        "GetCurrentPage": None,
+        "GetProductName": None,
+        "GetVersion": None,
+        "GetVersionString": None,
+        "GetLayoutPresetList": None,
+        "GetBurnInPresetList": None,
+        "GetUserPreferencesPresetList": None,
+        "GetKeyframeMode": None,
+        "GetFairlightPresets": None,
+    },
+    "ProjectManager": {
+        "GetCurrentProject": "Project",
+        "GetProjectListInCurrentFolder": None,
+        "GetFolderListInCurrentFolder": None,
+        "GetCurrentFolder": None,
+        "GetCurrentDatabase": None,
+        "GetDatabaseList": None,
+    },
+    "Project": {
+        "GetMediaPool": "MediaPool",
+        "GetCurrentTimeline": "Timeline",
+        "GetGallery": "Gallery",
+        "GetName": None,
+        "GetUniqueId": None,
+        "GetTimelineCount": None,
+        "GetPresetList": None,
+        "GetRenderJobList": None,
+        "GetRenderPresetList": None,
+        "GetQuickExportRenderPresets": None,
+        "GetRenderFormats": None,
+        "GetCurrentRenderFormatAndCodec": None,
+        "GetCurrentRenderMode": None,
+        "GetColorGroupsList": None,
+        "IsRenderingInProgress": None,
+    },
+    "MediaStorage": {
+        "GetMountedVolumeList": None,
+    },
+    "MediaPool": {
+        "GetRootFolder": "Folder",
+        "GetCurrentFolder": "Folder",
+        "GetUniqueId": None,
+        "GetSelectedClips": None,
+    },
+    "Folder": {
+        "GetName": None,
+        "GetUniqueId": None,
+        "GetClipList": None,
+        "GetSubFolderList": None,
+        "GetIsFolderStale": None,
+    },
+    "MediaPoolItem": {
+        "GetTimeline": "Timeline",
+        "GetName": None,
+        "GetUniqueId": None,
+        "GetMediaId": None,
+        "GetMetadata": None,
+        "GetThirdPartyMetadata": None,
+        "GetClipProperty": None,
+        "GetMarkers": None,
+        "GetFlagList": None,
+        "GetClipColor": None,
+        "GetAudioMapping": None,
+        "GetMarkInOut": None,
+    },
+    "Timeline": {
+        "GetCurrentVideoItem": "TimelineItem",
+        "GetMediaPoolItem": "MediaPoolItem",
+        "GetNodeGraph": "Graph",
+        "GetName": None,
+        "GetUniqueId": None,
+        "GetStartFrame": None,
+        "GetEndFrame": None,
+        "GetStartTimecode": None,
+        "GetCurrentTimecode": None,
+        "GetSelectedClips": None,
+        "GetMarkers": None,
+        "GetMarkInOut": None,
+    },
+    "TimelineItem": {
+        "GetMediaPoolItem": "MediaPoolItem",
+        "GetColorGroup": "ColorGroup",
+        "GetName": None,
+        "GetUniqueId": None,
+        "GetSourceStartFrame": None,
+        "GetSourceEndFrame": None,
+        "GetSourceStartTime": None,
+        "GetSourceEndTime": None,
+        "GetFusionCompCount": None,
+        "GetFusionCompNameList": None,
+        "GetMarkers": None,
+        "GetFlagList": None,
+        "GetClipColor": None,
+        "GetCurrentVersion": None,
+        "GetStereoConvergenceValues": None,
+        "GetStereoLeftFloatingWindowParams": None,
+        "GetStereoRightFloatingWindowParams": None,
+        "GetSelectedTakeIndex": None,
+        "GetTakesCount": None,
+        "GetClipEnabled": None,
+        "GetLinkedItems": None,
+        "GetTrackTypeAndIndex": None,
+        "GetSourceAudioChannelMapping": None,
+        "GetIsColorOutputCacheEnabled": None,
+        "GetIsFusionOutputCacheEnabled": None,
+        "GetVoiceIsolationState": None,
+    },
+    "Gallery": {
+        "GetCurrentStillAlbum": "GalleryStillAlbum",
+        "GetGalleryStillAlbums": None,
+        "GetGalleryPowerGradeAlbums": None,
+    },
+    "GalleryStillAlbum": {
+        "GetStills": None,
+    },
+    "Graph": {
+        "GetNumNodes": None,
+    },
+    "ColorGroup": {
+        "GetPreClipNodeGraph": "Graph",
+        "GetPostClipNodeGraph": "Graph",
+        "GetName": None,
+        "GetClipsInTimeline": None,
+    },
+}
+
+
+def walk_getter_path(root: Any, object_path: str) -> Dict[str, Any]:
+    """Follow a dotted path of allowlisted getters from the Resolve root object.
+
+    ``object_path`` looks like ``resolve.GetProjectManager().GetCurrentProject()``;
+    the leading ``resolve`` is optional. Each step must be ``Name()`` with no
+    arguments and must appear in ``INSPECTABLE_GETTERS`` for the class reached so
+    far. Returns ``{"object": obj, "class": name}`` or ``{"error": ..., "allowed": [...]}``;
+    nothing is called on Resolve until the step it belongs to has been checked.
+    """
+    parts = [p.strip() for p in str(object_path or "").split(".")]
+    if parts and parts[0].lower() == "resolve":
+        parts = parts[1:]
+    obj, cls = root, "Resolve"
+    for part in parts:
+        if cls is None:
+            return {"error": f"'{part}' cannot be inspected: the previous step returns a plain value, "
+                             "not a Resolve object", "allowed": []}
+        allowed = INSPECTABLE_GETTERS[cls]
+        listing = ", ".join(f"{name}()" for name in allowed)
+        name = part[:-2] if part.endswith("()") else None
+        if not name or name not in allowed:
+            return {
+                "error": (f"'{part}' is not allowed on {cls}. Only these getters, written with (), "
+                          f"can be inspected: {listing}"),
+                "allowed": list(allowed),
+            }
+        fn = getattr(obj, name, None)
+        if not callable(fn):
+            return {"error": f"{cls}.{name} is not available in this Resolve build", "allowed": list(allowed)}
+        obj = fn()
+        if obj is None:
+            return {"error": f"{cls}.{name}() returned nothing", "allowed": list(allowed)}
+        cls = allowed[name]
+    return {"object": obj, "class": cls}
+
+
 def get_lua_table_keys(lua_table: Any) -> List[str]:
     """
     Get all keys from a Lua table object (if the object supports Lua table iteration).
