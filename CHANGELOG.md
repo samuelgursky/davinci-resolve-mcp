@@ -2,6 +2,29 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.62 — relinking a project file changes only the clips you name
+
+### Fixes
+
+- **`drp` `relink_media` and `repoint_media` work again on projects with many clips.** v5.14.53 refused most of these calls because they could also change clips you had not named. They now change only the clips whose stored path is exactly the `from` path.
+  - Add `clipId` to a mapping to pick one of several clips that use the same file.
+  - Both the plain path and the compressed media record are updated. Before, the record could keep the old path.
+  - Paths with characters such as `&` now work.
+  - The written file is read back. If anything else changed, it is deleted and the call fails.
+- **`repoint_media`** needs only `toSpec`. If you also give `fromSpec` and it does not match the stored values, the call is refused.
+- **`add_media_clip` with the Resolve 19 template** wrote media records that could not be read back. They are now readable.
+
+### Changes to know about
+
+- Paths must match exactly, including upper and lower case. A mapping that matches no clip is listed in `unmatched` with a warning.
+- A project with a media record that cannot be read is refused, as are two mappings for the same clip.
+
+### Validation
+
+- New `resolve-advanced/test/relink-only-named.test.mjs`. All but one of its first 28 tests failed on the previous version.
+- Real project files relinked in memory: only the named clip's records changed.
+- Not opened in Resolve yet. Check that media is online after importing a relinked project.
+
 ## What's New in v5.14.61 — an empty confirm token no longer skips the confirmation
 
 Security fix. Update if an AI agent uses this server on projects you care about.
