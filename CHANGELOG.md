@@ -2,6 +2,27 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v7.1.2 — Fusion keyframes and inputs work on the free edition
+
+### Fixes
+
+- **`fusion_comp` `add_keyframe`, `add_modifier` and `bulk_set_expressions` failed over the in-app bridge** with "'BridgeProxy' object is not subscriptable" (#451, reported by @bthurlow; fixed by @yashgupta-11 in #457). The bridge can now read and set an input by name.
+- **`fusion_comp` `get_inputs`, and `probe_fusion_tool` and `probe_fusion_comp` with `include_io`, failed over the in-app bridge** (#452, reported by @bthurlow; fixed by @SanderYaz in #455). The bridge did not recognize Fusion inputs and outputs, so it refused a call that works.
+- **The packed-install check failed on npm 12**, which prints `npm pack --json` in a new shape (#458, reported by @txiki739). Two other tests and the publish workflow read the same output and would have failed too. All of them now read both shapes.
+
+### Dependencies
+
+- `js-yaml` 4.3.3 (#454).
+
+### Upgrading
+
+- The script inside Resolve is a copy, so install it again with `python scripts/install_resolve_bridge.py`, then restart Workspace > Scripts > resolve_bridge. An older copy still connects, and the keyframe, modifier and expression actions then say what to do.
+
+### Validation
+
+- The bridge fixes were tested over a real local connection with stand-in Fusion objects, not yet in a live Resolve. The reporter measured the names that identify a Fusion input on 21.0.3.7. The one for an output comes from Fusion's documentation and is unchecked.
+- The packaging tests pass on npm 10.9.8 and 12.2.3, and fail on 12.2.3 without the fix.
+
 ## What's New in v7.1.1 — timelines we write no longer crash Resolve 21
 
 ### Fixes
