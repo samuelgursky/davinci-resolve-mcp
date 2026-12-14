@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from src.utils import render_start, resolve_log, resolve_prefs, resolve_runtime, scripting_ports
+from src.utils import render_start, resolve_isolated, resolve_log, resolve_prefs, resolve_runtime, scripting_ports
 from src.utils.render_progress import DEFAULT_STALL_SECONDS
 from src.utils.resolve_connection import configured_remote_host
 
@@ -242,11 +242,13 @@ def target_problem(target: Any) -> Optional[str]:
 
 def observe(target: Optional[str] = None, now: Optional[float] = None) -> Dict[str, Any]:
     """Every section, each fact with its age and source. ``target`` must have passed `target_problem`."""
+    # Only there when the connection has a process of its own.
+    connection = {"connection": resolve_isolated.status()} if resolve_isolated.enabled() else {}
     remote = configured_remote_host()
     if remote:
         reason = "Resolve runs on another computer (RESOLVE_SCRIPT_HOST); this reads only the local one."
         return {"summary": reason, "api_used": False,
-                **{section: resolve_log.unknown(reason) for section in SECTIONS}}
+                **{section: resolve_log.unknown(reason) for section in SECTIONS}, **connection}
     now = time.time() if now is None else now
     facts, pids = process()
     log = resolve_log.read(now)
@@ -262,4 +264,4 @@ def observe(target: Optional[str] = None, now: Optional[float] = None) -> Dict[s
     }
     preference = resolve_runtime.scripting_preference()["local"]
     answer["ports"]["preference_set_to_local"] = preference
-    return {"summary": _summary(answer), **answer}
+    return {"summary": _summary(answer), **answer, **connection}

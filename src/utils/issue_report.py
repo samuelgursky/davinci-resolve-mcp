@@ -324,16 +324,19 @@ def redact(text: Any, identity: Optional[Dict[str, Any]] = None) -> Tuple[str, D
 
 
 def _connection_kind(handle: Any) -> str:
+    own_process = ""
     try:
-        from . import resolve_bridge_client
+        from . import resolve_bridge_client, resolve_isolated
 
         if isinstance(handle, resolve_bridge_client.BridgeProxy):
-            return "in-app bridge"
+            if not isinstance(handle._transport, resolve_isolated.IsolatedTransport):
+                return "in-app bridge"
+            own_process = " in a process of its own"
     except Exception:
         pass
     if os.environ.get("RESOLVE_SCRIPT_HOST"):
-        return "network scripting"
-    return "local scripting"
+        return "network scripting" + own_process
+    return "local scripting" + own_process
 
 
 def _os_description() -> str:

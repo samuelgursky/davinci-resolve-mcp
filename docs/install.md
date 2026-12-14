@@ -374,6 +374,18 @@ waits longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds (default 30) for the calls
 in front of it returns `RESOLVE_BUSY` instead of running. Set it higher in the
 server's environment if you prefer long queues. The running call is never cut off.
 
+A Resolve call that never returns cannot be interrupted from inside the server.
+Set `RESOLVE_MCP_ISOLATED_CONNECTION` to `1` in the server's environment to make the
+connection from a child process instead, which the server ends and replaces when a
+call passes its limit: 30 seconds for a read, 5 minutes for a change, an hour for
+speech and image analysis, project archives and blocking renders. A change that was
+cut off reports `OUTCOME_UNKNOWN` and is never sent again by itself. It is off by
+default. Each call then takes a fraction of a millisecond longer, a call cannot send
+more than 1 MB, and a change that takes longer than its limit is reported as unknown
+although Resolve may finish it. It applies to Local and Network scripting, in the
+server, the control panel and the command line; the in-app bridge is a process of its
+own already.
+
 Run the read-only doctor against Network mode explicitly:
 
 ```bash

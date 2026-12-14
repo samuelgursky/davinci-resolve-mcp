@@ -136,7 +136,10 @@ def resolve_info(launch: bool) -> Optional[Dict[str, str]]:
     handle = server.get_resolve() if launch else server._try_connect()
     if not handle:
         return None
-    transport = "bridge" if type(handle).__module__.endswith("resolve_bridge_client") else "direct"
+    transport = "direct"
+    if type(handle).__module__.endswith("resolve_bridge_client"):
+        isolated = type(handle._transport).__module__.endswith("resolve_isolated")
+        transport = "isolated" if isolated else "bridge"
     return {"product": str(handle.GetProductName()), "version": str(handle.GetVersionString()),
             "transport": transport}
 

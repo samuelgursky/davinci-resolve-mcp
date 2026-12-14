@@ -72,6 +72,7 @@ Existing tool call sites work unchanged. Two things to know when diagnosing it:
   project first. `bridge_busy`, `bridge_stopping` and `client_gone` are the
   opposite: that call did not run. A dropped connection alone is harmless; the
   same request is sent again under the same id and runs once.
+  This holds on the direct connection too when it has a process of its own (below).
 - **`incomplete_reply`**: one answer carries at most 8192 items. A read that needs
   more is refused rather than cut short, so no edit is planned on part of a track.
 - `bridge_health()` answers while Resolve is working: `busy` and `running` name the
@@ -828,6 +829,16 @@ Rules:
   cannot see dialogs; ask the user to look at Resolve's window. `RESOLVE_BUSY` and
   `SCRIPTING_UNAVAILABLE` errors carry the same evidence in one line, as
   `state.resolve_evidence`. The log format was seen on Studio 19.1.3.7 on macOS only.
+- **A call that never returns can be ended, if the operator turned that on.** With
+  `RESOLVE_MCP_ISOLATED_CONNECTION=1` in the server's environment the Resolve connection
+  lives in a child process (off by default). A read without an answer after 30 seconds
+  fails with `bridge_timeout`, a change after 5 minutes (an hour for speech and image
+  analysis, archives and blocking renders) with `OUTCOME_UNKNOWN`. Both say what could be
+  seen from outside; `OUTCOME_UNKNOWN` also names the call in `state.stuck`. The stuck
+  process is ended and the next call starts another. Ending it does not stop what Resolve
+  itself is doing, and a Resolve that is hung stays hung: use `observe`, whose
+  `connection.last_stuck` names the call. Objects from before are refused with
+  `stale_handle`. No change is sent twice, so read the project before repeating one.
 - **`database_attached: false` means the instance is WEDGED — stop and restart it.**
   Resolve can come up with no project database attached. It accepts connections
   and answers product, version, page and current-project queries normally, so

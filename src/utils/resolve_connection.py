@@ -10,9 +10,9 @@ import os
 from .platform import get_platform, get_resolve_paths, setup_environment
 
 try:  # optional: absent in minimal installs, and never required for Studio
-    from . import resolve_bridge_client as bridge_client
+    from . import resolve_bridge_client as bridge_client, resolve_isolated
 except Exception:  # pragma: no cover - defensive
-    bridge_client = None
+    bridge_client = resolve_isolated = None
 
 logger = logging.getLogger("davinci-resolve-mcp.connection")
 
@@ -91,6 +91,14 @@ def _try_bridge_fallback():
     return proxy
 
 
+def open_native(dvr_script):
+    """Blackmagic's own connection, in this process; None when there is no Resolve to reach."""
+    host = (os.environ.get("RESOLVE_SCRIPT_HOST") or "").strip()
+    if host:
+        return dvr_script.scriptapp("Resolve", host, _network_timeout())
+    return dvr_script.scriptapp("Resolve")
+
+
 def connect_resolve(dvr_script):
     """Create a Resolve handle. Three modes, tried in order of directness.
 
@@ -103,6 +111,9 @@ def connect_resolve(dvr_script):
     2. **Network** (`RESOLVE_SCRIPT_HOST`) — Studio's remote scripting. When it
        names another machine, that is the only Resolve used.
     3. **Local** — Studio's local scripting. The default.
+
+    With `RESOLVE_MCP_ISOLATED_CONNECTION=1` the last two are made by a child process
+    (`resolve_isolated`), so that a call that never returns can be ended.
 
     If a direct transport yields nothing, the bridge is tried once more as a
     **fallback**, without the env var. That cannot mask a broken bridge the way
@@ -125,11 +136,10 @@ def connect_resolve(dvr_script):
             raise
     resolve = None
     if dvr_script is not None:
-        host = (os.environ.get("RESOLVE_SCRIPT_HOST") or "").strip()
-        if host:
-            resolve = dvr_script.scriptapp("Resolve", host, _network_timeout())
+        if resolve_isolated is not None and resolve_isolated.enabled():
+            resolve = resolve_isolated.connect()
         else:
-            resolve = dvr_script.scriptapp("Resolve")
+            resolve = open_native(dvr_script)
     if resolve is not None:
         return resolve
     if configured_remote_host():

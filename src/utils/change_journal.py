@@ -206,6 +206,7 @@ class _Change:
         self.id: Optional[str] = None
         self.path: Optional[str] = None
         self.repeats: List[Dict[str, Any]] = []
+        self.unknown_calls: Dict[str, Dict[str, Any]] = {}  # call -> what is known about it
 
     def start(self) -> None:
         if self.id is not None:
@@ -230,6 +231,8 @@ class _Change:
     def end(self, outcome: str) -> None:
         if self.path is None:
             return
+        if self.unknown_calls:
+            outcome = "unknown"
         try:
             _append(self.path, {"event": "end", "id": self.id, "at": time.time(), "outcome": outcome})
             if outcome == "done":
@@ -242,7 +245,17 @@ class _Change:
             _note_problem(exc)
 
     def warn(self, result: Any) -> Any:
-        """The answer, saying so when an earlier try at this change was cut off."""
+        """The answer, saying so when part of it, or an earlier try at it, has no known outcome."""
+        if self.unknown_calls:
+            result = self._with_warning(result, (
+                f"{', '.join(self.unknown_calls)} was sent to Resolve and never answered, so it may have been "
+                "made. Read the project before doing it again."))
+            error = result.get("error") if isinstance(result, dict) else None
+            if isinstance(error, dict):  # a plain failure would invite a second try
+                error.update(code="OUTCOME_UNKNOWN", category="timeout", retryable=False)
+                for details in self.unknown_calls.values():
+                    if details:
+                        error["state"] = {**details, **(error.get("state") or {})}
         if not self.repeats:
             return result
         last = max(self.repeats, key=lambda entry: entry["started"])
@@ -251,6 +264,10 @@ class _Change:
                 "already have been made, fully or in part. Check the result for a double edit.")
         if last["timeline_id"] is None:
             text += " Which timeline that was is not recorded."
+        return self._with_warning(result, text)
+
+    @staticmethod
+    def _with_warning(result: Any, text: str) -> Any:
         if isinstance(result, dict):
             given = result.get("warnings")
             result["warnings"] = (list(given) if isinstance(given, (list, tuple))
@@ -271,7 +288,8 @@ def run(operation: str, params: Any, call: Callable[[], Any], *, start: bool = F
 
     The entry is written when ``start_change()`` is reached inside, or at once
     with ``start``. Outcomes: ``done``; ``failed``, the answer says it did not
-    work or asks for confirmation; ``unknown``, it raised.
+    work or asks for confirmation; ``unknown``, it raised, or Resolve never answered one
+    of its calls.
     """
     change = _Change(operation, params)
     token = _current.set(change)
@@ -295,6 +313,13 @@ def note_project(project_id: Any) -> None:
     change = _current.get()
     if change is not None and project_id:
         change.project_id = str(project_id)
+
+
+def note_unknown(call: str, details: Dict[str, Any]) -> None:
+    """A call of the current change was sent and has no answer: the change ends ``unknown``."""
+    change = _current.get()
+    if change is not None:
+        change.unknown_calls.setdefault(call, details)
 
 
 def start_change(timeline_id: Optional[str] = None) -> None:

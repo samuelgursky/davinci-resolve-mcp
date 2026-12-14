@@ -4011,6 +4011,7 @@ def _call_under_gate(label: str, call, on_busy=None):
         answer = _err(
             str(exc), code="OUTCOME_UNKNOWN", category="timeout", retryable=False,
             remediation="Read the project to see whether the change is there before doing it again.",
+            state=getattr(exc, "details", None) or None,
         )
         return on_busy(answer) if on_busy else answer
 
@@ -20815,7 +20816,9 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           ago the last render started here last wrote output, and free space or a missing
           volume at target (an absolute folder; default: that render's folder). ports
           lists which of Resolve's ports other computers may reach. Read-only. The log
-          format was seen on Studio 19.1.3.7 on macOS.
+          format was seen on Studio 19.1.3.7 on macOS. With
+          RESOLVE_MCP_ISOLATED_CONNECTION=1 there is also connection: the call being
+          waited for (working_on) and the last one that was given up (last_stuck).
       get_version() -> {product, version, version_string, mcp: {version, update, update_decision}}
         — mcp.update_decision piggybacks the cached update check: if its action is
           "notify" or "prompt", mention the available MCP update to the user ONCE

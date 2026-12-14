@@ -65,7 +65,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.utils import bridge_deadlines
+from src.utils import bridge_deadlines, change_journal
 from src.utils import resolve_bridge as _bridge
 
 logger = logging.getLogger("resolve-mcp.bridge-client")
@@ -202,6 +202,9 @@ class BridgeTransport:
                     pass
         self._sock = self._reader = None
 
+    def _connect(self, seconds: float) -> socket.socket:
+        return socket.create_connection((self.host, self.port), timeout=min(seconds, CONNECT_SECONDS))
+
     def _reusable(self) -> bool:
         """Is the kept-alive connection still good? Closed ones are found here, before
         a request is sent on one and its fate is in doubt."""
@@ -225,7 +228,7 @@ class BridgeTransport:
                 # kernel completes the handshake even while a modal dialog blocks
                 # Resolve. Windows retries a refused loopback SYN for ~2 s, so a
                 # short timeout fires here before the refusal does (#278).
-                sock = socket.create_connection((self.host, self.port), timeout=min(seconds, CONNECT_SECONDS))
+                sock = self._connect(seconds)
             except OSError as exc:
                 raise self._unavailable(exc) from exc
             self._sock, self._reader = sock, sock.makefile("rb")
@@ -327,6 +330,14 @@ class BridgeTransport:
         return line
 
     def request(self, operation: str, arguments: Dict[str, Any]) -> Any:
+        try:
+            return self._request(operation, arguments)
+        except BridgeOutcomeUnknown as exc:
+            # Here and not where it is caught: many callers turn any exception into a plain failure.
+            change_journal.note_unknown(str(arguments.get("method") or operation), exc.details)
+            raise
+
+    def _request(self, operation: str, arguments: Dict[str, Any]) -> Any:
         seconds, changes = bridge_deadlines.policy(operation, arguments)
         if self.timeout is not None:
             seconds = self.timeout
