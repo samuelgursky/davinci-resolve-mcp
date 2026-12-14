@@ -176,7 +176,8 @@ class CandidateListTests(unittest.TestCase):
 
     def test_windows_looks_beyond_the_c_drive(self) -> None:
         with mock.patch.dict(os.environ, {"PROGRAMFILES": r"C:\Program Files"}, clear=True), \
-                mock.patch.object(platform_utils.os.path, "isdir", lambda p: p in ("C:\\", "F:\\")):
+                mock.patch.object(platform_utils.os.path, "isdir", lambda p: p in ("C:\\", "F:\\")), \
+                mock.patch.object(platform_utils, "_windows_drive_type", return_value=platform_utils._DRIVE_FIXED):
             candidates = platform_utils._windows_lib_candidates()
         self.assertTrue(any(c.startswith("F:") for c in candidates))
         self.assertTrue(any("Program Files" in c for c in candidates))
