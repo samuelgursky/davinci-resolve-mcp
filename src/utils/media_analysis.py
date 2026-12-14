@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from src.utils import analysis_caps as _analysis_caps
+from src.utils import human_corrections, vision_requests
 from src.utils import transcription_names as _transcription_names
 from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input, local_media_input
 from src.utils.output_paths import is_inside, same_file, write_json_atomically, write_text_atomically
@@ -310,7 +311,8 @@ def _annotate_partial_success(manifest: Dict[str, Any]) -> None:
 
     def _clip_id(row: Dict[str, Any]) -> Optional[str]:
         record = row.get("record") or {}
-        return record.get("clip_id") or row.get("clip_id")
+        return (record.get("clip_id") or row.get("clip_id") or record.get("file_path")
+                or record.get("clip_name"))  # a clip analyzed from a path has no id
 
     completed_ids = [_clip_id(row) for row in clips if row.get("success")]
     completed_ids = [cid for cid in completed_ids if cid]
@@ -1323,7 +1325,8 @@ def update_analysis_registry(project_root: str, report_paths: Optional[Iterable[
             continue
         new_entry = _registry_entry_from_report(normalized_path, report)
         preserved = preserved_flags_by_path.get(normalized_path)
-        if preserved:
+        # Only an analysis made after the relink is of the file the clip has now.
+        if preserved and str(new_entry.get("analyzed_at") or "") <= str(preserved.get("superseded_at") or ""):
             new_entry.update(preserved)
         entries_by_path[normalized_path] = new_entry
         updated_count += 1
@@ -1437,6 +1440,9 @@ def mark_registry_stale_for_clip(
         if not isinstance(entry, dict):
             continue
         if not _registry_entry_matches_record(entry, record_like):
+            continue
+        # The registry lists every project in the analysis folder; only this one's clip was relinked.
+        if _analysis_report_project_root(normalize_path(entry.get("analysis_json") or "")) != normalize_path(resolved_root):
             continue
         entry["superseded_by_relink"] = True
         entry["superseded_at"] = superseded_at
@@ -1929,7 +1935,8 @@ def detect_capabilities(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
             "ffprobe": _tool_entry("ffprobe", bool(shutil.which("ffprobe")), {"path": shutil.which("ffprobe")}),
             "ffmpeg": _tool_entry("ffmpeg", bool(shutil.which("ffmpeg")), {"path": shutil.which("ffmpeg")}),
             "whisper_cli": _tool_entry("whisper_cli", bool(whisper_cli), {"path": whisper_cli}),
-            "whisper_cpp": _tool_entry("whisper_cpp", bool(whisper_cpp), {"path": whisper_cpp}),
+            "whisper_cpp": _tool_entry("whisper_cpp", bool(whisper_cpp), {
+                "path": whisper_cpp, "note": "Found, but this server cannot transcribe with it yet."} if whisper_cpp else None),
             "mlx_whisper": _tool_entry("mlx_whisper", bool(mlx_whisper), {"python_module": "mlx_whisper"}),
             "http_transcription": http_transcription,
             "opencv": _tool_entry("opencv", bool(cv2), {"python_module": "cv2"}),
@@ -1951,7 +1958,7 @@ def detect_capabilities(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         },
         "embeddings": embedding_caps,
         "transcription": {
-            "available": bool(http_transcription["available"] or whisper_cli or whisper_cpp or mlx_whisper),
+            "available": bool(http_transcription["available"] or whisper_cli or mlx_whisper),
             "backends": [
                 provider["backend"]
                 for provider in http_transcription["providers"]
@@ -1959,7 +1966,6 @@ def detect_capabilities(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
             ] + [
                 name for name, available in (
                     ("whisper_cli", bool(whisper_cli)),
-                    ("whisper_cpp", bool(whisper_cpp)),
                     ("mlx_whisper", bool(mlx_whisper)),
                 )
                 if available
@@ -2058,9 +2064,10 @@ def _coerce_optional_float(value: Any) -> Optional[float]:
     if value in (None, ""):
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _stable_json_hash(value: Any, length: int = 12) -> str:
@@ -2104,6 +2111,8 @@ def analysis_request_signature(
     signature = {
         "analysis_version": ANALYSIS_VERSION,
         "depth": depth,
+        "source_trust": _resolve_source_trust(options),
+        "analysis_summary_style": str(options.get("analysis_summary_style") or "").strip().lower() or None,
         "analysis_keyframe_budget": int(frame_count or 0),
         "source_file": _source_file_signature(record.get("file_path")),
         "layers": {
@@ -2320,6 +2329,8 @@ def build_plan(
         "transcription": params.get("transcription") or {},
         "vision": params.get("vision") or {},
         "marker_plan": params.get("marker_plan") or params.get("markerPlan") or {},
+        "source_trust": params.get("source_trust") or params.get("sourceTrust"),
+        "analysis_summary_style": params.get("analysis_summary_style") or params.get("analysisSummaryStyle"),
     }
     gaps = _required_capability_gaps(depth, options, caps)
     frame_count = _bounded_frame_count(depth, params.get("max_analysis_frames"))
@@ -2364,10 +2375,8 @@ def build_plan(
         params.get("search_related_project_roots", params.get("searchRelatedProjectRoots")),
         default=True,
     )
-    max_related_project_roots = int(
-        _coerce_optional_float(params.get("max_related_project_roots", params.get("maxRelatedProjectRoots")))
-        or DEFAULT_MAX_RELATED_PROJECT_ROOTS
-    )
+    asked_roots = _coerce_optional_float(params.get("max_related_project_roots", params.get("maxRelatedProjectRoots")))
+    max_related_project_roots = DEFAULT_MAX_RELATED_PROJECT_ROOTS if asked_roots is None else max(0, int(asked_roots))
     related_project_roots = (
         related_analysis_project_roots(reuse_project_root, limit=max_related_project_roots)
         if search_related_project_roots
@@ -2586,11 +2595,37 @@ def _kill_process_tree(pid: int) -> None:
 _POST_KILL_DRAIN_SECONDS = 5
 
 
+def _program(name: str) -> str:
+    """The full path of a bare program name on Windows, from PATH only.
+
+    Windows looks in the current folder before PATH, so a file called
+    ffmpeg.exe beside the media would run instead of the installed one.
+    """
+    if os.name != "nt" or os.path.dirname(name):
+        return name
+    file_name = name if os.path.splitext(name)[1] else name + ".exe"
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip('"')
+        if os.path.isabs(folder) and os.path.isfile(os.path.join(folder, file_name)):
+            return os.path.join(folder, file_name)
+    return name
+
+
 def _run_command(
     args: List[str],
     timeout: int = COMMAND_TIMEOUT_SECONDS,
     env: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, str, str]:
+    """_run_command_bytes with the output as text."""
+    code, stdout, stderr = _run_command_bytes(args, timeout, env)
+    return code, stdout.decode("utf-8", errors="replace"), stderr
+
+
+def _run_command_bytes(
+    args: List[str],
+    timeout: int = COMMAND_TIMEOUT_SECONDS,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, bytes, str]:
     """Run args to completion and return (returncode, stdout, stderr).
 
     Spawned via Popen rather than subprocess.run so a timeout can kill the whole
@@ -2615,7 +2650,7 @@ def _run_command(
         popen_kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(
-            args,
+            [_program(args[0]), *args[1:]],
             # Never the server's stdin: under stdio that is the JSON-RPC stream,
             # and ffmpeg reads it as keyboard commands. The "c" in "jsonrpc"
             # opens ffmpeg's command prompt, which then blocks waiting for a
@@ -2627,7 +2662,7 @@ def _run_command(
             **popen_kwargs,
         )
     except OSError as exc:
-        return 127, "", str(exc)
+        return 127, b"", str(exc)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -2641,19 +2676,17 @@ def _run_command(
             # worse outcome than a timeout report with no stderr tail.
             stdout, stderr = b"", b""
             abandoned = True
-        stdout_s = stdout.decode("utf-8", errors="replace") if stdout else ""
         stderr_s = stderr.decode("utf-8", errors="replace") if stderr else ""
         detail = " Output abandoned: a descendant survived the kill." if abandoned else ""
-        return 124, stdout_s, f"Command timed out after {timeout}s.{detail} {stderr_s}".strip()
+        return 124, stdout or b"", f"Command timed out after {timeout}s.{detail} {stderr_s}".strip()
     except BaseException:
         # subprocess.run kills the child on any exception on the way out;
         # Popen does not. Under the server's threaded dispatch a cancellation
         # or KeyboardInterrupt here would otherwise leave an orphaned tree.
         _kill_process_tree(proc.pid)
         raise
-    stdout_s = stdout.decode("utf-8", errors="replace") if stdout else ""
     stderr_s = stderr.decode("utf-8", errors="replace") if stderr else ""
-    return proc.returncode, stdout_s, stderr_s
+    return proc.returncode, stdout or b"", stderr_s
 
 
 def _write_json(path: str, payload: Dict[str, Any]) -> None:
@@ -2906,6 +2939,9 @@ def _ffprobe_summary(raw: Dict[str, Any]) -> Dict[str, Any]:
     warnings = []
     for stream in streams:
         codec_type = stream.get("codec_type")
+        disposition = stream.get("disposition")
+        if isinstance(disposition, dict) and disposition.get("attached_pic"):
+            continue  # cover art: one still picture, not the clip's video
         if codec_type == "video":
             r_fps = _fraction_to_float(stream.get("r_frame_rate"))
             avg_fps = _fraction_to_float(stream.get("avg_frame_rate"))
@@ -3105,6 +3141,10 @@ def _parse_blackdetect(stderr: str) -> List[Dict[str, Any]]:
     return out
 
 
+#: ffmpeg prints very small values as "8.33333e-05".
+_FFMPEG_NUMBER = r"-?[0-9.]+(?:[eE][-+]?[0-9]+)?"
+
+
 def _parse_silencedetect(stderr: str) -> List[Dict[str, Any]]:
     # silencedetect reports a span that is silent from the first sample with a
     # slightly negative start (e.g. "silence_start: -0.00133333"). Missing that
@@ -3112,9 +3152,10 @@ def _parse_silencedetect(stderr: str) -> List[Dict[str, Any]]:
     # so read the sign and clamp the start to the head of the media.
     starts = [
         None if value is None else max(0.0, value)
-        for value in (_parse_float(v) for v in re.findall(r"silence_start:\s*(-?[0-9.]+)", stderr))
+        for value in (_parse_float(v) for v in re.findall(rf"silence_start:\s*({_FFMPEG_NUMBER})", stderr))
     ]
-    ends = [(_parse_float(end), _parse_float(duration)) for end, duration in re.findall(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)", stderr)]
+    ends = [(_parse_float(end), _parse_float(duration)) for end, duration in re.findall(
+        rf"silence_end:\s*({_FFMPEG_NUMBER})\s*\|\s*silence_duration:\s*({_FFMPEG_NUMBER})", stderr)]
     intervals = []
     for index, start in enumerate(starts):
         end = ends[index][0] if index < len(ends) else None
@@ -3718,14 +3759,11 @@ def _raw_frame(path: str, time_seconds: float, width: int = 96, height: int = 54
         "rawvideo",
         "-",
     ]
-    try:
-        proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=180, check=False)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
+    code, pixels, _stderr = _run_command_bytes(args, timeout=180)
     expected = width * height * 3
-    if proc.returncode != 0 or len(proc.stdout) < expected:
+    if code != 0 or len(pixels) < expected:
         return None
-    return proc.stdout[:expected]
+    return pixels[:expected]
 
 
 def _frame_metrics(raw: bytes) -> Dict[str, Any]:
@@ -3988,7 +4026,9 @@ def _report_missing_layers(report: Dict[str, Any], depth: str, options: Dict[str
     vision = options.get("vision") or {}
     if _coerce_bool(vision.get("enabled"), default=False):
         visual = report.get("visual") or {}
-        if not visual.get("success") or visual.get("status") == "skipped":
+        if (not visual.get("success") or visual.get("status") == "skipped"
+                or vision_is_pending_host_analysis(visual)
+                or report.get("vision_status") == "pending_host_analysis"):
             missing.append("vision")
     return missing
 
@@ -4057,6 +4097,15 @@ def _report_cache_state(
             issues.append("vision_provider_changed")
         if report_vision.get("prompt_hash") and request_vision.get("prompt_hash") and report_vision.get("prompt_hash") != request_vision.get("prompt_hash"):
             issues.append("vision_prompt_changed")
+        # Reports written before these were recorded are taken as they are.
+        if _source_trust_rank(request_signature.get("source_trust")) > _source_trust_rank(
+                report_signature.get("source_trust", request_signature.get("source_trust"))):
+            issues.append("source_trust_raised")
+        if request_signature.get("analysis_summary_style") != report_signature.get(
+                "analysis_summary_style", request_signature.get("analysis_summary_style")):
+            issues.append("analysis_summary_style_changed")
+        if request_signature.get("depth") == "deep" and report_signature.get("depth") not in (None, "deep"):
+            issues.append("analysis_depth_lower_than_requested")
 
     report_transcription = report_layers.get("transcription") or {}
     request_transcription = request_layers.get("transcription") or {}
@@ -4523,6 +4572,8 @@ def _transcribe_with_whisper_cli(path: str, artifacts: Dict[str, Any], transcrip
     whisper_env.pop("PYTHONHOME", None)
     whisper_env.pop("PYTHONPATH", None)
     whisper_env["PYTHONIOENCODING"] = "utf-8"
+    for earlier in Path(work_dir).glob("*.json"):
+        earlier.unlink()  # or a run that writes nothing would return the previous transcript
     code, _, stderr = _run_command(cmd, timeout=int(transcription.get("timeout", 1800)), env=whisper_env)
     if code != 0:
         return {"success": False, "backend": "whisper_cli", "error": stderr.strip() or "whisper CLI failed"}
@@ -4986,13 +5037,7 @@ def build_host_chat_paths_payload(
     project_root = normalize_path(os.path.dirname(os.path.dirname(clip_dir))) if clip_dir else None
     clip_id = record.get("clip_id") or record.get("media_id")
     file_path = record.get("file_path")
-    vision_token = short_hash(json.dumps({
-        "clip_id": clip_id,
-        "file_path": file_path,
-        "clip_dir": clip_dir,
-        "frame_paths": frame_paths,
-        "analysis_version": ANALYSIS_VERSION,
-    }, sort_keys=True), length=16)
+    vision_token: Optional[str] = vision_requests.new_token()
     if reissue_token is not None:
         vision_token = reissue_token or None
 
@@ -5082,8 +5127,14 @@ def build_host_chat_paths_payload(
         clip_id=clip_id,
         job_id=options.get("job_id") if isinstance(options, dict) else None,
     )
+    if refusal is None and options.get("_vision_tokens_offered"):
+        # Usage is only recorded when an answer comes back, so count what this run already asked for.
+        refusal = _check_caps_pre_call(
+            project_root=project_root, estimated_vision_tokens=estimated_tokens + options["_vision_tokens_offered"],
+            job_id=options.get("job_id"))
     if refusal is not None:
         return refusal
+    options["_vision_tokens_offered"] = options.get("_vision_tokens_offered", 0) + estimated_tokens
 
     payload: Dict[str, Any] = {
         "success": True,
@@ -5318,6 +5369,8 @@ def _time_seconds_from_text(value: Any) -> Optional[float]:
         hours = int(colon.group(1) or 0)
         minutes = int(colon.group(2))
         seconds = int(colon.group(3))
+        if minutes > 59 and colon.group(1) or seconds > 59:
+            return None  # "16:90" is not a time
         fraction = float((colon.group(4) or "0").replace(",", "."))
         return hours * 3600 + minutes * 60 + seconds + fraction
     seconds_match = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)\b", raw, flags=re.IGNORECASE)
@@ -5473,6 +5526,20 @@ def _visual_description_for_shot(
     if summary:
         return _trim_text(f"[shot description unavailable — falling back to clip summary] {summary}", 360)
     return _VISUAL_DESCRIPTION_UNAVAILABLE
+
+
+def _note_text(item: Any) -> str:
+    """What a moment or warning says, whether it came as text or as {time_seconds, note}."""
+    if isinstance(item, dict):
+        item = next((item[key] for key in ("text", "note", "description", "reason", "label") if item.get(key)), "")
+    return _trim_text(item)
+
+
+def _described_moment(item: Any, vision: Dict[str, Any], start: float, end: float) -> str:
+    said, seen = _note_text(item), _visual_description_for_time(vision, start, end)
+    if not said or seen == _VISUAL_DESCRIPTION_UNAVAILABLE:
+        return said or seen
+    return said if said in seen else _trim_text(f"{said} — {seen}", 360)
 
 
 def _visual_description_for_time(vision: Dict[str, Any], start: Optional[float], end: Optional[float]) -> str:
@@ -5713,8 +5780,9 @@ def _build_clip_marker_plan(
     editing_notes = vision.get("editing_notes") if isinstance(vision.get("editing_notes"), dict) else {}
     for index, item in enumerate(editing_notes.get("best_moments") or [], 1):
         start = _time_seconds_from_text(item)
-        if start is None:
-            untimed_notes.append({"type": "best_moment", "note": _trim_text(item), "reason": "missing_time"})
+        if start is None or (duration and start >= duration):
+            untimed_notes.append({"type": "best_moment", "note": _note_text(item) or _trim_text(item),
+                                  "reason": "missing_time" if start is None else "time_after_clip_end"})
             continue
         end = min(start + 1.0, duration) if duration else start + 1.0
         sound_note, transcript_text = _marker_sound_note(transcript, readthrough, start, end)
@@ -5726,8 +5794,8 @@ def _build_clip_marker_plan(
             start=start,
             end=end,
             fps=fps,
-            visual_description=_visual_description_for_time(vision, start, end),
-            sound_note=sound_note or _trim_text(item),
+            visual_description=_described_moment(item, vision, start, end),
+            sound_note=sound_note,
             transcript_text=transcript_text,
             source="visual_editing_notes",
             confidence="model_suggested",
@@ -5736,8 +5804,9 @@ def _build_clip_marker_plan(
     qc_sources = list(technical.get("summary", {}).get("warnings") or []) + list(editing_notes.get("qc_flags") or [])
     for index, item in enumerate(qc_sources, 1):
         start = _time_seconds_from_text(item)
-        if start is None:
-            untimed_notes.append({"type": "qc_warning", "note": _trim_text(item), "reason": "missing_time"})
+        if start is None or (duration and start >= duration):
+            untimed_notes.append({"type": "qc_warning", "note": _note_text(item) or _trim_text(item),
+                                  "reason": "missing_time" if start is None else "time_after_clip_end"})
             continue
         end = min(start + 1.0, duration) if duration else start + 1.0
         sound_note, transcript_text = _marker_sound_note(transcript, readthrough, start, end)
@@ -5749,7 +5818,7 @@ def _build_clip_marker_plan(
             start=start,
             end=end,
             fps=fps,
-            visual_description=_visual_description_for_time(vision, start, end),
+            visual_description=_described_moment(item, vision, start, end),
             sound_note=sound_note,
             transcript_text=transcript_text,
             source="analysis_warning",
@@ -5966,6 +6035,8 @@ async def execute_plan_async(
         "transcription": params.get("transcription") or {},
         "vision": params.get("vision") or {},
         "marker_plan": params.get("marker_plan") or params.get("markerPlan") or {},
+        "source_trust": params.get("source_trust") or params.get("sourceTrust"),
+        "analysis_summary_style": params.get("analysis_summary_style") or params.get("analysisSummaryStyle"),
         # Thread the batch-runner's job_id (if any) into per-clip options so
         # _record_caps_usage + _check_caps_pre_call can populate the JOB scope.
         "job_id": params.get("job_id"),
@@ -6046,6 +6117,12 @@ async def execute_plan_async(
                     reused_report = json.load(handle)
             except (OSError, json.JSONDecodeError):
                 reused_report = None
+            if not isinstance(reused_report, dict):
+                clip_result["error"] = (
+                    f"The saved report to reuse could not be read: {existing_report['path']}. "
+                    "Pass force_refresh=true to analyze the clip again.")
+                manifest["clips"].append(clip_result)
+                continue
             if isinstance(reused_report, dict):
                 reused_report = dict(reused_report)
                 clip_block = dict(reused_report.get("clip") or {})
@@ -6115,7 +6192,13 @@ async def execute_plan_async(
             if artifacts.get("motion_json"):
                 _write_json(artifacts["motion_json"], motion)
 
-        transcript = _transcribe(source, artifacts, options, caps)
+        if _has_audio_stream(technical):
+            try:
+                transcript = _transcribe(source, artifacts, options, caps)
+            except Exception as exc:  # noqa: BLE001 — one clip's backend must not end the run
+                transcript = {"success": False, "status": "failed", "reason": f"{type(exc).__name__}: {exc}"}
+        else:
+            transcript = {"success": False, "status": "skipped", "reason": "The media has no audio stream."}
         vision = await _maybe_run_vision_analysis(record, motion, options, artifacts, caps, vision_runner)
         vision_pending = vision_is_pending_host_analysis(vision)
         if (
@@ -6175,6 +6258,9 @@ async def execute_plan_async(
         if vision_pending:
             analysis["vision_status"] = "pending_host_analysis"
             analysis["vision_token"] = vision.get("vision_token")
+            asked = params.get("_writeback_request")
+            analysis["writeback_request"] = (
+                asked if isinstance(asked, dict) else vision_requests.writeback_request(params))
         # C1 — DB rows first (canonical), then the derived JSON export. The DB
         # lives under output_root (same root as clips/), not the caps root.
         db_ingest = _ingest_report_into_db(
@@ -6185,6 +6271,10 @@ async def execute_plan_async(
         clip_result["db_ingest"] = _db_ingest_summary(db_ingest)
         if not db_ingest.get("success"):
             clip_result["db_ingest_error"] = db_ingest.get("error")
+        if visual_analysis_completed(vision):
+            # The file shows the editor's corrections, as the export of the stored report does.
+            preserve_human_corrections(os.path.dirname(artifacts["analysis_json"]), analysis["visual"],
+                                       clip_id=record.get("clip_id"))
         _write_json(artifacts["analysis_json"], analysis)
         cleanup_frames_requested = _coerce_bool(params.get("cleanup_frames"), default=False)
         if cleanup_frames_requested and not vision_pending and artifacts.get("frames_dir"):
@@ -6216,7 +6306,8 @@ async def execute_plan_async(
         1 for row in manifest["clips"] if row.get("vision_status") == "pending_host_analysis"
     )
     manifest["vision_pending"] = bool(manifest["vision_pending_clip_count"])
-    db_failures = [row.get("clip_id") or row.get("clip_name") for row in manifest["clips"]
+    db_failures = [next((str(v) for v in ((row.get("record") or {}).get(k) for k in ("clip_id", "clip_name", "file_path"))
+                         if v), "unnamed clip") for row in manifest["clips"]
                    if (row.get("db_ingest") or {}).get("ok") is False]
     if db_failures:
         # Not a clip failure: analysis.json landed and readers serve it. Said
@@ -6386,6 +6477,12 @@ def _walk_get(container: Any, path_parts: List[str]) -> Tuple[bool, Any]:
     return True, cursor
 
 
+def _has_audio_stream(technical: Dict[str, Any]) -> bool:
+    """False only when ffprobe listed the streams and none is audio."""
+    summary = technical.get("summary") if isinstance(technical.get("summary"), dict) else {}
+    return bool(summary.get("audio")) or not summary.get("video")
+
+
 def _find_shot_entry(shot_descriptions: List[Dict[str, Any]], entity_uuid: str) -> Optional[Dict[str, Any]]:
     """Locate a shot in shot_descriptions by shot_uuid or shot_index match."""
     if not isinstance(shot_descriptions, list):
@@ -6422,6 +6519,7 @@ def preserve_human_corrections(
     normalized_visual: Dict[str, Any],
     *,
     clip_id: Optional[str] = None,
+    write: bool = True,
 ) -> Dict[str, Any]:
     """V2 contract: read corrections.json sidecar and re-apply human-edited fields.
 
@@ -6466,37 +6564,35 @@ def preserve_human_corrections(
     shot_descriptions = normalized_visual.get("shot_descriptions") if isinstance(normalized_visual.get("shot_descriptions"), list) else []
     new_changelog_entries: List[Dict[str, Any]] = []
 
-    for key, entry in list(current.items()):
+    fields = human_corrections.current_fields(data)
+    readable = {key for key, *_ in fields}
+    for key, entry in current.items():
         if not isinstance(entry, dict):
             metrics["skipped"].append({"key": key, "reason": "entry not a dict"})
-            continue
-        if entry.get("source") != "human":
-            continue
-        # Key format: "{entity_type}:{entity_uuid}:{field_path}"
-        parts = key.split(":", 2)
-        if len(parts) != 3:
+        elif entry.get("source") == "human" and key not in readable:
             metrics["skipped"].append({"key": key, "reason": "malformed key"})
-            continue
-        entity_type, entity_uuid, field_path = parts
+    for key, entity_type, entity_uuid, field_path, entry in fields:
         path_parts = [p for p in field_path.split(".") if p]
         if not path_parts:
             metrics["skipped"].append({"key": key, "reason": "empty field_path"})
             continue
         human_value = entry.get("value")
 
+        position: Optional[int] = None
         if entity_type == "clip":
             target_container = normalized_visual
         elif entity_type == "shot":
-            target_container = _find_shot_entry(shot_descriptions, entity_uuid)
-            if target_container is None:
+            position = human_corrections.find_shot(shot_descriptions, entity_uuid, entry)
+            if position is None:
                 metrics["skipped"].append({"key": key, "reason": "shot not found in vision output"})
                 continue
+            target_container = shot_descriptions[position]
         else:
             metrics["skipped"].append({"key": key, "reason": f"unknown entity_type '{entity_type}'"})
             continue
 
         found, machine_value = _walk_get(target_container, path_parts)
-        if not _walk_set(target_container, path_parts, human_value):
+        if not human_corrections.lay_over(normalized_visual, position, field_path, human_value):
             metrics["skipped"].append({"key": key, "reason": "could not write into target container"})
             continue
         metrics["preserved_count"] += 1
@@ -6521,7 +6617,7 @@ def preserve_human_corrections(
                 "timestamp": now,
             })
 
-    if new_changelog_entries:
+    if new_changelog_entries and write:
         changelog.extend(new_changelog_entries)
         metrics["changelog_added"] = len(new_changelog_entries)
         try:
@@ -6546,8 +6642,12 @@ def _normalize_host_chat_visual(payload: Any, *, fallback_record: Optional[Dict[
             return None, f"visual payload was a string but not valid JSON: {exc}"
     if not isinstance(payload, dict):
         return None, "visual payload must be a JSON object matching the vision schema"
+    empty = vision_requests.empty_answer(payload)
+    if empty:
+        return None, f"Nothing was stored: {empty}. Read the frames and commit the description they show."
 
     normalized: Dict[str, Any] = dict(payload)
+    normalized.pop(human_corrections.OVERLAY_KEY, None)  # the server's own record, never the host's
     normalized["success"] = True
     normalized["provider"] = HOST_CHAT_PATHS_PROVIDER
     normalized.pop("status", None)
@@ -6624,7 +6724,10 @@ def _find_clip_dir_for_commit(
     clip_id: Optional[str] = None,
     file_path: Optional[str] = None,
     clip_dir: Optional[str] = None,
+    vision_token: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
+    """The one clip folder a commit means, else (None, why). A relinked clip keeps
+    its id, so an id can match several folders: the token decides between them."""
     root = normalize_path(project_root)
     clips_root = os.path.join(root, "clips")
     if clip_dir:
@@ -6638,6 +6741,7 @@ def _find_clip_dir_for_commit(
         return None, f"No clips directory under analysis root: {clips_root}"
     target_clip_id = str(clip_id) if clip_id else None
     target_file = normalize_path(file_path) if file_path else None
+    matches: List[Tuple[str, Dict[str, Any], bool]] = []
     for entry in sorted(os.listdir(clips_root)):
         candidate = os.path.join(clips_root, entry)
         analysis_path = os.path.join(candidate, "analysis.json")
@@ -6648,16 +6752,32 @@ def _find_clip_dir_for_commit(
                 report = json.load(handle)
         except (OSError, json.JSONDecodeError):
             continue
-        clip_block = report.get("clip") or {}
-        if target_clip_id and str(clip_block.get("clip_id") or "") == target_clip_id:
-            return candidate, None
-        if target_file and normalize_path(clip_block.get("file_path") or "") == target_file:
-            return candidate, None
+        if not isinstance(report, dict):
+            continue
+        clip_block = report.get("clip") if isinstance(report.get("clip"), dict) else {}
+        same_file = bool(target_file and clip_block.get("file_path")
+                         and normalize_path(clip_block["file_path"]) == target_file)
+        if same_file or (target_clip_id and str(clip_block.get("clip_id") or "") == target_clip_id):
+            matches.append((candidate, report, same_file))
+    if len(matches) > 1:
+        by_token = [m for m in matches if vision_token and str(vision_token) in _known_vision_tokens(m[1])]
+        matches = by_token or [m for m in matches if m[2]] or matches
+    if len(matches) == 1:
+        return matches[0][0], None
+    if matches:
+        names = ", ".join(os.path.basename(m[0]) for m in matches)
+        return None, f"{len(matches)} analyzed clips match ({names}). Pass clip_dir to say which one."
     if target_clip_id:
         return None, f"No persisted analysis found for clip_id={target_clip_id} under {clips_root}"
     if target_file:
         return None, f"No persisted analysis found for file_path={target_file} under {clips_root}"
     return None, "commit_vision requires clip_id, file_path, or clip_dir"
+
+
+def _known_vision_tokens(report: Dict[str, Any]) -> set:
+    visual = report.get("visual") if isinstance(report.get("visual"), dict) else {}
+    receipt = report.get("vision_receipt") if isinstance(report.get("vision_receipt"), dict) else {}
+    return {str(t) for t in (visual.get("vision_token"), report.get("vision_token"), receipt.get("vision_token")) if t}
 
 
 def commit_visual_analysis(
@@ -6670,8 +6790,12 @@ def commit_visual_analysis(
     vision_token: Optional[str] = None,
     options: Optional[Dict[str, Any]] = None,
     force: bool = False,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Merge host-chat visual analysis into an already-persisted clip report.
+
+    `dry_run=True` runs every check and returns what would be stored
+    (`preview_report`); nothing is written and the token stays unused.
 
     Token rules: a report waiting for vision carries a vision_token, and the
     commit must present it (`force=True` overrides a missing token, never a
@@ -6689,7 +6813,7 @@ def commit_visual_analysis(
         return {"success": False, "error": f"Project analysis root not found: {root}"}
 
     clip_dir_path, lookup_err = _find_clip_dir_for_commit(
-        root, clip_id=clip_id, file_path=file_path, clip_dir=clip_dir,
+        root, clip_id=clip_id, file_path=file_path, clip_dir=clip_dir, vision_token=vision_token,
     )
     if lookup_err:
         return {"success": False, "error": lookup_err}
@@ -6700,6 +6824,8 @@ def commit_visual_analysis(
             report = json.load(handle)
     except (OSError, json.JSONDecodeError) as exc:
         return {"success": False, "error": f"Failed to read analysis.json: {exc}"}
+    if not isinstance(report, dict):
+        return {"success": False, "error": "Failed to read analysis.json: it is not a JSON object"}
 
     existing_vision = report.get("visual") if isinstance(report.get("visual"), dict) else {}
     stored_token = existing_vision.get("vision_token") or report.get("vision_token")
@@ -6724,7 +6850,7 @@ def commit_visual_analysis(
                      "for a new deferred payload, or commit with that payload's token.",
             "vision_receipt": receipt,
         }
-    if vision_token and (stored_token or receipt) and str(vision_token) != str(stored_token or receipt.get("vision_token")):
+    if vision_token and str(vision_token) != str(stored_token or (receipt or {}).get("vision_token")):
         return {
             "success": False,
             "code": "VISION_TOKEN_MISMATCH",
@@ -6732,13 +6858,10 @@ def commit_visual_analysis(
             "expected_vision_token": stored_token,
             "received_vision_token": vision_token,
         }
-    token_warnings: List[str] = []
-    if stored_token and not vision_token and not force:
-        # Warned for one release, then refused (VISION_TOKEN_REQUIRED) unless force=true.
-        token_warnings.append(
-            "commit_vision without vision_token is deprecated: this clip is waiting for vision under a "
-            "specific deferred payload, and the next release will refuse a commit without its token "
-            "(pass vision_token from that payload, or force=true).")
+    expected_token = stored_token or (receipt or {}).get("vision_token")
+    if expected_token and not vision_token and not force:
+        return vision_requests.token_refusal(
+            None, expected_token, again="Run analyze again for a new one, or pass force=true to commit without it.")
 
     record = report.get("clip") or {}
     normalized_visual, normalize_err = _normalize_host_chat_visual(visual, fallback_record=record)
@@ -6747,10 +6870,13 @@ def commit_visual_analysis(
 
     # V2 trust-but-fix-optionally contract: re-apply human corrections so
     # re-analysis never silently overwrites editor edits.
+    if not dry_run:
+        human_corrections.pin_shot_times(clip_dir_path, _stored_shots(root, report, clip_dir_path))
     corrections_metrics = preserve_human_corrections(
         clip_dir_path,
         normalized_visual,
         clip_id=record.get("clip_id"),
+        write=not dry_run,
     )
 
     technical = {"summary": report.get("technical") or {}}
@@ -6781,10 +6907,7 @@ def commit_visual_analysis(
     )
     marker_plan_path = os.path.join(clip_dir_path, "clip_analysis_markers.json")
     marker_plan["path"] = marker_plan_path
-    _write_json(marker_plan_path, marker_plan)
-
     visual_json_path = os.path.join(clip_dir_path, "visual.json")
-    _write_json(visual_json_path, normalized_visual)
 
     report["visual"] = normalized_visual
     report["clip_analysis_markers"] = marker_plan
@@ -6800,8 +6923,25 @@ def commit_visual_analysis(
         "visual_sha256": visual_sha256,
         "committed_at": report["vision_committed_at"],
         "forced": bool(force and stored_token and not vision_token),
-        "tokenless": bool(stored_token and not vision_token and not force),
+        "tokenless": False,
     }
+    writeback = report.pop("writeback_request", None)
+    if dry_run:
+        return {
+            "success": True,
+            "dry_run": True,
+            "note": "Nothing was stored and the vision_token is still unused. "
+                    "Call again without dry_run to commit.",
+            "analysis_json": analysis_json_path,
+            "clip_dir": clip_dir_path,
+            "record": record,
+            "marker_count": marker_plan.get("marker_count"),
+            "corrections": corrections_metrics,
+            "writeback_request": writeback,
+            "preview_report": report,
+        }
+    _write_json(marker_plan_path, marker_plan)
+    _write_json(visual_json_path, normalized_visual)
     # C1 — DB rows first (canonical), then the derived JSON export.
     db_ingest = _ingest_report_into_db(root, report, clip_dir_path)
     _write_json(analysis_json_path, report)
@@ -6816,14 +6956,14 @@ def commit_visual_analysis(
     except Exception as exc:  # noqa: BLE001 — registry refresh is best-effort
         registry_status = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
-    # Record caps usage if the host reported token counts in the visual payload.
-    # Host clients that don't report tokens fall through with zeros (recorded as
-    # frames_uploaded so the per-clip + per-day rollups still show activity).
+    # Record caps usage: what the host reported, else the estimate the budget
+    # check used, so a run without a report still counts against the budget.
     try:
         visual_dict = visual if isinstance(visual, dict) else {}
         usage_block = visual_dict.get("usage") if isinstance(visual_dict.get("usage"), dict) else {}
-        vision_tokens = int(usage_block.get("vision_tokens") or usage_block.get("total_tokens") or 0)
-        frames_uploaded = int(usage_block.get("frames_uploaded") or len(record.get("frame_paths") or []) or 0)
+        frames_uploaded = int(usage_block.get("frames_uploaded") or existing_vision.get("frame_count") or 0)
+        vision_tokens = int(usage_block.get("vision_tokens") or usage_block.get("total_tokens")
+                            or frames_uploaded * AVG_VISION_TOKENS_PER_FRAME)
         _record_caps_usage(
             project_root=root,
             clip_id=record.get("clip_id") or clip_id,
@@ -6845,13 +6985,29 @@ def commit_visual_analysis(
         "analysis_registry": registry_status,
         "corrections": corrections_metrics,
         "vision_receipt": report["vision_receipt"],
+        "writeback_request": writeback,
         "db_ingest": {**db_ingest, **_db_ingest_summary(db_ingest)},
-        **({"warnings": token_warnings + ([f"Database ingest failed: {db_ingest.get('error')}. The vision result is "
-                                            "saved in analysis.json and readers serve it; run "
-                                            "media_analysis(action='db_ingest') to repair the database."]
-                                           if not db_ingest.get("ok") else [])}
-           if (token_warnings or not db_ingest.get("ok")) else {}),
+        **({"warnings": [f"Database ingest failed: {db_ingest.get('error')}. The vision result is "
+                         "saved in analysis.json and readers serve it; run "
+                         "media_analysis(action='db_ingest') to repair the database."]}
+           if not db_ingest.get("ok") else {}),
     })
+
+
+def _stored_shots(project_root: str, report: Dict[str, Any], clip_dir_path: str) -> List[Any]:
+    """The clip's shots before a new answer replaces them: the report's, else the database's."""
+    shots = human_corrections.report_shots(report)
+    if shots:
+        return shots
+    try:
+        from src.utils import analysis_store, timeline_brain_db
+
+        conn = timeline_brain_db.connect(project_root)
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM shots WHERE clip_uuid = ? ORDER BY shot_index",
+            (analysis_store.clip_identity(report, clip_dir=clip_dir_path)[0],)).fetchall()]
+    except (sqlite3.Error, OSError):
+        return []
 
 
 def _safe_report_path(project_root: str, report_path: str) -> Tuple[Optional[str], Optional[str]]:
@@ -6877,7 +7033,10 @@ def load_report(project_root: str, report_path: Optional[str] = None, clip_dir: 
         path, err = _safe_report_path(project_root, os.path.join(project_root, "manifest.json"))
         if err:
             return {"success": False, "error": err}
-    payload = _read_json(path)
+    try:
+        payload = _read_json(path)
+    except (OSError, ValueError) as exc:
+        return {"success": False, "error": f"The report could not be read ({exc}). Analyze the clip again.", "path": path}
     return {"success": True, "path": path, "content_notice": CONTENT_NOTICE, "report": payload}
 
 
@@ -6901,8 +7060,9 @@ def _collect_reports_for_summary(root: str) -> Tuple[List[Dict[str, Any]], List[
     try:
         from src.utils import analysis_store, timeline_brain_db
 
-        conn = timeline_brain_db.connect(root)
-        db_dirs = {
+        # Connecting would create the database, and this only reads.
+        conn = timeline_brain_db.connect(root) if os.path.isfile(timeline_brain_db.db_path_for_project(root)) else None
+        db_dirs = {} if conn is None else {
             str(r["clip_dir"]): str(r["clip_uuid"])
             for r in conn.execute(
                 "SELECT clip_dir, clip_uuid FROM clips WHERE clip_dir IS NOT NULL"
@@ -6971,7 +7131,7 @@ def summarize_reports(project_root: str) -> Dict[str, Any]:
         for tag in editing_notes.get("search_tags") or []:
             tags[tag] = tags.get(tag, 0) + 1
         # F1 source-report citation entry.
-        record = report.get("record") or {}
+        record = report.get("clip") or report.get("record") or {}
         source_reports.append({
             "clip_id": record.get("clip_id") or report.get("clip_id"),
             "clip_name": record.get("clip_name") or report.get("clip_name"),
@@ -7062,8 +7222,7 @@ def _layers_present_in_report(report: Optional[Dict[str, Any]]) -> List[str]:
         present.append("transcription")
     visual = report.get("visual")
     if isinstance(visual, dict):
-        status = visual.get("status")
-        is_pending = status == "pending_host_analysis" or visual.get("vision_token") is not None
+        is_pending = vision_is_pending_host_analysis(visual)  # an answer may repeat its token
         has_content = bool(
             visual.get("clip_summary")
             or visual.get("shot_descriptions")
@@ -7534,6 +7693,11 @@ def _index_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
+def _first_given(row: Dict[str, Any], *names: str) -> Any:
+    """The first of these that has a value; 0 is one."""
+    return next((row[name] for name in names if row.get(name) is not None), None)
+
+
 def _index_as_list(value: Any) -> List[Any]:
     if value in (None, ""):
         return []
@@ -7855,6 +8019,8 @@ def _insert_analysis_report_into_index(conn: sqlite3.Connection, report_path: st
     source_signature = signature.get("source_file") if isinstance(signature.get("source_file"), dict) else {}
 
     clip_key = _index_report_key(report_path, report)
+    if conn.execute("SELECT 1 FROM clips WHERE clip_key = ?", (clip_key,)).fetchone():
+        clip_key = f"{clip_key}-{short_hash(normalize_path(report_path))}"  # another project's report of the same clip
     source_file = report.get("source_file") or clip.get("file_path")
     marker_plan_path = os.path.join(os.path.dirname(report_path), "clip_analysis_markers.json")
     if not os.path.isfile(marker_plan_path):
@@ -7871,6 +8037,7 @@ def _insert_analysis_report_into_index(conn: sqlite3.Connection, report_path: st
     # If the user has saved transcript corrections, index those instead of the
     # raw transcription. Keeps the search box in sync with edits.
     transcript_segments = transcription.get("segments") if isinstance(transcription.get("segments"), list) else []
+    corrected = False
     if report_path:
         corrections_path = os.path.join(os.path.dirname(report_path), "transcript-corrections.json")
         if os.path.isfile(corrections_path):
@@ -7879,9 +8046,11 @@ def _insert_analysis_report_into_index(conn: sqlite3.Connection, report_path: st
                     corr = json.load(handle)
                 if isinstance(corr, dict) and isinstance(corr.get("segments"), list):
                     transcript_segments = [s for s in corr["segments"] if isinstance(s, dict) and not s.get("deleted")]
+                    corrected = True
             except Exception:
                 pass
-    transcript_text = _index_text(transcription.get("text"))
+    # The full text is the machine's. A corrected transcript with no lines left has none.
+    transcript_text = "" if corrected else _index_text(transcription.get("text"))
     transcript_available = bool(transcript_text or transcript_segments)
     visual_available = bool(
         visual.get("success")
@@ -7997,8 +8166,8 @@ def _insert_analysis_report_into_index(conn: sqlite3.Connection, report_path: st
                 (
                     clip_key,
                     index,
-                    _parse_float(segment.get("start")),
-                    _parse_float(segment.get("end")),
+                    _parse_float(_first_given(segment, "start", "start_seconds")),
+                    _parse_float(_first_given(segment, "end", "end_seconds")),
                     text,
                 ),
             )
@@ -8041,11 +8210,11 @@ def _insert_analysis_report_into_index(conn: sqlite3.Connection, report_path: st
                 occurrence.get("timeline_id") or occurrence.get("timelineId"),
                 occurrence.get("timeline_name") or occurrence.get("timelineName"),
                 occurrence.get("track_type") or occurrence.get("trackType"),
-                occurrence.get("track_index") or occurrence.get("trackIndex"),
-                occurrence.get("item_index") or occurrence.get("itemIndex"),
-                occurrence.get("start_frame") or occurrence.get("startFrame"),
-                occurrence.get("end_frame") or occurrence.get("endFrame"),
-                occurrence.get("record_frame") or occurrence.get("recordFrame"),
+                _first_given(occurrence, "track_index", "trackIndex"),
+                _first_given(occurrence, "item_index", "itemIndex"),
+                _first_given(occurrence, "start_frame", "startFrame", "timeline_start_frame", "start"),
+                _first_given(occurrence, "end_frame", "endFrame", "timeline_end_frame", "end"),
+                _first_given(occurrence, "record_frame", "recordFrame"),
                 _index_json(occurrence),
             ),
         )
@@ -8201,7 +8370,7 @@ def build_analysis_index(project_root: str, *, index_path: Optional[Any] = None)
         try:
             from src.utils import timeline_brain_db as _brain_db
 
-            _db_dirs = {
+            _db_dirs = {} if not os.path.isfile(_brain_db.db_path_for_project(root)) else {
                 str(r["clip_dir"]): str(r["clip_uuid"])
                 for r in _brain_db.connect(root).execute(
                     "SELECT clip_dir, clip_uuid FROM clips WHERE clip_dir IS NOT NULL"
@@ -8312,6 +8481,16 @@ def _analysis_index_counts(conn: sqlite3.Connection) -> Dict[str, int]:
     return counts
 
 
+def _unreadable_index(db_path: str, exc: Exception) -> Dict[str, Any]:
+    return {
+        "success": False,
+        "status": "index_unreadable",
+        "error": f"The analysis index could not be read ({exc}). Rebuild it with media_analysis(action='build_index'); "
+                 "if that refuses, move the file away first.",
+        "index_path": db_path,
+    }
+
+
 def analysis_index_status(project_root: str, *, index_path: Optional[Any] = None) -> Dict[str, Any]:
     root = normalize_path(project_root)
     db_path, err = _analysis_index_path(root, index_path)
@@ -8332,6 +8511,8 @@ def analysis_index_status(project_root: str, *, index_path: Optional[Any] = None
             for row in conn.execute("SELECT key, value FROM index_metadata")
         }
         counts = _analysis_index_counts(conn)
+    except sqlite3.Error as exc:
+        return {**_unreadable_index(db_path, exc), "exists": True}
     finally:
         conn.close()
     return {
@@ -8351,7 +8532,7 @@ def analysis_index_status(project_root: str, *, index_path: Optional[Any] = None
 
 
 def _fts_query(value: Any) -> str:
-    tokens = re.findall(r"[A-Za-z0-9_]+", str(value or ""))
+    tokens = re.findall(r"\w+", str(value or ""))
     return " OR ".join(f'"{token}"' for token in tokens[:12])
 
 
@@ -8473,7 +8654,8 @@ def _query_analysis_index_fts(conn: sqlite3.Connection, query: str, limit: int, 
 
 
 def _query_analysis_index_like(conn: sqlite3.Connection, query: str, limit: int, result_types: Optional[Iterable[str]]) -> List[Dict[str, Any]]:
-    needle = f"%{str(query or '').lower()}%"
+    needle = re.sub(r"([\\%_])", r"\\\1", str(query or "").lower())
+    needle = f"%{needle}%"
     allowed = _normalize_index_result_types(result_types)
     results: List[Dict[str, Any]] = []
     if not allowed or "clip" in allowed:
@@ -8484,7 +8666,7 @@ def _query_analysis_index_like(conn: sqlite3.Connection, query: str, limit: int,
                 clip_key, clip_id, media_id, clip_name, file_path, summary, report_path,
                 NULL AS marker_type, NULL AS start_seconds, NULL AS end_seconds, 0.0 AS rank
             FROM clips
-            WHERE lower(coalesce(clip_name, '') || ' ' || coalesce(summary, '') || ' ' || coalesce(file_path, '')) LIKE ?
+            WHERE lower(coalesce(clip_name, '') || ' ' || coalesce(summary, '') || ' ' || coalesce(file_path, '')) LIKE ? ESCAPE '\\'
             LIMIT ?
             """,
             (needle, limit),
@@ -8503,7 +8685,7 @@ def _query_analysis_index_like(conn: sqlite3.Connection, query: str, limit: int,
             WHERE lower(
                 coalesce(m.name, '') || ' ' || coalesce(m.visual_description, '') || ' ' ||
                 coalesce(m.sound_note, '') || ' ' || coalesce(m.transcript_text, '')
-            ) LIKE ?
+            ) LIKE ? ESCAPE '\\'
             LIMIT ?
             """,
             (needle, limit),
@@ -8519,7 +8701,7 @@ def _query_analysis_index_like(conn: sqlite3.Connection, query: str, limit: int,
                 s.start_seconds, s.end_seconds, 0.0 AS rank
             FROM transcript_segments s
             JOIN clips c ON c.clip_key = s.clip_key
-            WHERE lower(s.text) LIKE ?
+            WHERE lower(s.text) LIKE ? ESCAPE '\\'
             LIMIT ?
             """,
             (needle, limit),
@@ -8573,6 +8755,8 @@ def query_analysis_index(
                     (max_results,),
                 )
             ]
+    except sqlite3.Error as exc:
+        return _unreadable_index(db_path, exc)
     finally:
         conn.close()
     return {

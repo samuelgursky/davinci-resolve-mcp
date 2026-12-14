@@ -34,13 +34,14 @@ class ShotUpsertKeepsRelationships(unittest.TestCase):
         return {int(r["shot_index"]): str(r["shot_uuid"]) for r in conn.execute(
             "SELECT shot_uuid, shot_index FROM shots WHERE clip_uuid = ?", (self.clip,))}
 
-    def _relate(self, a: int, b: int, kind: str = "same_setup_as") -> None:
+    def _relate(self, a: int, b: int, kind: str = "same_setup_as",
+                source: str = "human") -> None:
         with timeline_brain_db.transaction(self.root) as txn:
             txn.execute(
                 "INSERT INTO shot_relationships (source_shot_uuid, target_shot_uuid, relationship_type,"
-                " confidence, source, author, timestamp) VALUES (?, ?, ?, 'high', 'human', 'editor',"
+                " confidence, source, author, timestamp) VALUES (?, ?, ?, 'high', ?, 'editor',"
                 " '2026-12-07T00:00:00Z')",
-                (self.shots[a], self.shots[b], kind),
+                (self.shots[a], self.shots[b], kind, source),
             )
 
     def _relationship_count(self) -> int:
@@ -60,7 +61,7 @@ class ShotUpsertKeepsRelationships(unittest.TestCase):
 
     def test_removed_shot_takes_only_its_relationships(self) -> None:
         self._relate(1, 3)
-        self._relate(1, 2, "continues_from")
+        self._relate(1, 2, "continues_from", source="vision_relationship_v1")
         report = copy.deepcopy(self.report)
         report["visual"]["shot_descriptions"] = [
             s for s in report["visual"]["shot_descriptions"] if s["shot_index"] != 2
@@ -161,7 +162,7 @@ class ShotUpsertKeepsRelationships(unittest.TestCase):
         self._relate(1, 2)
         with timeline_brain_db.transaction(self.root) as txn:
             txn.execute("UPDATE shot_relationships SET superseded_at = '2026-12-07T01:00:00Z'")
-        self._relate(2, 3, "continues_from")
+        self._relate(2, 3, "continues_from", source="vision_relationship_v1")
         report = copy.deepcopy(self.report)
         report["visual"]["shot_descriptions"] = report["visual"]["shot_descriptions"][::2]
         result = self._reingest(report)

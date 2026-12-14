@@ -160,7 +160,7 @@ class BrainEdits(unittest.TestCase):
         )
         self.assertEqual(rows[0]["delta"], -20.0)
 
-    def test_rejects_invalid_direction(self) -> None:
+    def test_an_invalid_direction_does_not_lose_the_edit(self) -> None:
         result = brain_edits.log_brain_edit(
             project_root=self.project_root,
             analysis_run_id="bad",
@@ -168,7 +168,9 @@ class BrainEdits(unittest.TestCase):
             metric_direction="sideways",
             project_name="project_a",
         )
-        self.assertFalse(result["success"])
+        self.assertTrue(result["success"])
+        history = brain_edits.get_brain_edit_history(project_root=self.project_root)
+        self.assertIsNone(history[0]["metric_direction"])
 
     # ── cross-project registry ──
 

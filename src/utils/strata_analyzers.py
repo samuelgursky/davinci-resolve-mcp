@@ -765,9 +765,11 @@ def run_analyzers(
         else:
             results[name] = ANALYZERS[name]["run"](project_root, clip_ref)
     out: Dict[str, Any] = {
-        "success": all(r.get("success") for r in results.values()),
+        "success": bool(results) and all(r.get("success") for r in results.values()),
         "results": results,
     }
+    if not results:
+        out["error"] = "No analyzer can run on this machine, so nothing was measured."
     if skipped:
         out["skipped_unavailable"] = skipped
     return out

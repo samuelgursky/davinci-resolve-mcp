@@ -26,7 +26,7 @@ import sqlite3
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from src.utils import timeline_brain_db
+from src.utils import human_corrections, timeline_brain_db
 from src.utils.embeddings import pack_vector as _pack_vector
 from src.utils.embeddings import unpack_vector as _unpack_vector
 
@@ -84,10 +84,8 @@ def resolve_clip(
     conn = timeline_brain_db.connect(project_root)
     clip_uuid = analysis_store.resolve_clip_uuid_ingesting(project_root, conn, clip_ref)
     if not clip_uuid:
-        return conn, None, {
-            "success": False,
-            "error": f"Unknown clip ref: {clip_ref!r} (older analysis root? run db_ingest first)",
-        }
+        return conn, None, analysis_store.clip_not_found(
+            conn, clip_ref, f"Unknown clip ref: {clip_ref!r} (older analysis root? run db_ingest first)")
     row = conn.execute(
         "SELECT clip_uuid, clip_name, file_path, duration_seconds, fps FROM clips WHERE clip_uuid = ?",
         (clip_uuid,),
@@ -295,7 +293,7 @@ def read_events(
             " AND time_seconds >= ?"
             " AND (time_seconds >= ? OR time_seconds + COALESCE(duration_seconds, 0) > ?)"
         )
-        args.extend([start - float(max_span), start, start])
+        args.extend([start - max(0.0, float(max_span)), start, start])
     if end_seconds is not None:
         sql += " AND time_seconds < ?"
         args.append(float(end_seconds))
@@ -330,7 +328,7 @@ def read_curve(
     if source:
         sql += " AND source = ?"
         args.append(source)
-    row = conn.execute(sql + " ORDER BY created_at DESC LIMIT 1", args).fetchone()
+    row = conn.execute(sql + " ORDER BY source = 'human' DESC, created_at DESC LIMIT 1", args).fetchone()
     if row is None:
         return None
     result = {
@@ -372,8 +370,9 @@ def read_words(
     sql = "SELECT * FROM transcript_words WHERE clip_uuid = ?"
     args: List[Any] = [clip_uuid]
     if start_seconds is not None:
-        sql += " AND start_seconds >= ?"
-        args.append(float(start_seconds))
+        # A word that began before the window and is still being said belongs to it.
+        sql += " AND (start_seconds >= ? OR end_seconds > ?)"
+        args.extend([float(start_seconds)] * 2)
     if end_seconds is not None:
         sql += " AND start_seconds < ?"
         args.append(float(end_seconds))
@@ -548,8 +547,8 @@ def backfill_transcript_words(project_root: str) -> Dict[str, Any]:
         # words. Reads and writes share the cached connection but touch
         # different tables, so interleaving is safe.
         cursor = txn.execute(
-            "SELECT clip_uuid, report_json FROM analysis_reports "
-            "WHERE report_json LIKE '%\"transcription\"%'"
+            "SELECT r.clip_uuid, r.report_json, c.clip_dir FROM analysis_reports r "
+            "JOIN clips c ON c.clip_uuid = r.clip_uuid WHERE r.report_json LIKE '%\"transcription\"%'"
         )
         for row in cursor:
             try:
@@ -559,7 +558,13 @@ def backfill_transcript_words(project_root: str) -> Dict[str, Any]:
             transcription = report.get("transcription") if isinstance(report, dict) else None
             if not isinstance(transcription, dict):
                 continue
-            n = ingest_transcript_words(txn, str(row["clip_uuid"]), transcription)
+            # An editor's transcript stays; the blob holds only the machine's.
+            corrected = human_corrections.effective_transcript(
+                txn, project_root, str(row["clip_uuid"]), row["clip_dir"])
+            if corrected is not None:
+                n = human_corrections.write_transcript_rows(txn, str(row["clip_uuid"]), corrected)[1]
+            else:
+                n = ingest_transcript_words(txn, str(row["clip_uuid"]), transcription)
             if n:
                 clips_with_words += 1
                 words_written += n

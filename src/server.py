@@ -91,6 +91,7 @@ from src.utils.render_start import StartRefused as _RenderStartRefused, TargetMi
 from src.utils import clip_info_tracks as _clip_info_tracks
 from src.utils.input_limits import BoundedZipFile, LimitError, read_zip_xml, read_text as read_text_bounded
 from src.utils import archive_guard
+from src.utils import human_corrections as _human_corrections, vision_requests as _vision_requests
 from src.utils import subtitle_append_guard
 from src.utils import typed_api_search
 from src.utils import lut_files
@@ -199,6 +200,7 @@ from src.utils.media_analysis import (
     summarize_reports as summarize_media_analysis_reports,
     use_session_root as use_media_analysis_session_root,
 )
+from src.utils.media_analysis import normalize_path as _normalize_media_path
 from src.utils.sync_detection import detect_sync_events_for_records as detect_media_sync_events
 from src.utils import actor_identity, background_jobs, client_session, timeline_locks
 from src.utils.resolve_gate import long_resolve_op
@@ -15469,7 +15471,7 @@ def _media_analysis_apply_setup_defaults(action: str, p: Dict[str, Any]) -> Dict
             applied["metadata_publish_fields"] = out["fields"]
 
         policy = prefs.get("metadata_overwrite_policy")
-        if policy == "overwrite_all" and not _has_any_param(out, "overwrite"):
+        if policy == "overwrite_all" and not _has_any_param(out, "overwrite", "merge_policy", "mergePolicy"):
             out["overwrite"] = True
             applied["metadata_overwrite_policy"] = policy
         elif policy == "fill_empty" and not _has_any_param(out, "merge_policy", "mergePolicy"):
@@ -15592,6 +15594,8 @@ async def _publish_clip_metadata_from_analysis(
         analysis_params["persist"] = not dry_run
     if dry_run and "cleanup_frames" not in analysis_params:
         analysis_params["cleanup_frames"] = True
+    # A deferred clip is published by its commit_vision: keep what was asked for here.
+    analysis_params["_writeback_request"] = _vision_requests.writeback_request(p, preview=dry_run)
 
     caps = _media_analysis_capabilities_for_request(ctx)
 
@@ -15609,6 +15613,10 @@ async def _publish_clip_metadata_from_analysis(
     manifest: Dict[str, Any] = {}
     reports_by_clip_id: Dict[str, Tuple[Dict[str, Any], Optional[str]]] = {}
 
+    pre_resolved_reports = p.get("_pre_resolved_reports")  # not on disk: a commit_vision preview
+    if isinstance(pre_resolved_reports, dict):
+        pre_resolved_paths = pre_resolved_paths or {"": None}
+        reports_by_clip_id.update({str(k): (v, None) for k, v in pre_resolved_reports.items()})
     if pre_resolved_paths and isinstance(pre_resolved_paths, dict):
         for clip_id_key, report_path in pre_resolved_paths.items():
             if not clip_id_key or not report_path or not os.path.isfile(report_path):
@@ -15654,7 +15662,7 @@ async def _publish_clip_metadata_from_analysis(
             params=analysis_params,
             capabilities=caps,
         )
-        if not manifest.get("success"):
+        if not manifest.get("success") or manifest.get("status") == "confirmation_required":
             failed = {"success": False, "manifest": manifest, "plan": plan}
             for key in ("status", "error"):
                 if manifest.get(key):
@@ -15729,8 +15737,25 @@ async def _publish_clip_metadata_from_analysis(
             write_failures.append(clip_id)
             continue
 
+        analyzed_file = (report.get("clip") or {}).get("file_path")
+        if analyzed_file and record.get("file_path") and _normalize_media_path(analyzed_file) != _normalize_media_path(record["file_path"]):
+            results.append({"clip_id": clip_id, "success": False, "code": "CLIP_RELINKED",
+                            "error": "Nothing was written: the clip now points to another file than the one "
+                                     "analyzed. Analyze the clip again.",
+                            "analyzed_file": analyzed_file, "current_file": record["file_path"]})
+            write_failures.append(clip_id)
+            continue
         metadata, metadata_error = _safe_clip_call(clip, "GetMetadata", "")
-        metadata = metadata if isinstance(metadata, dict) else {}
+        if metadata_error is None and metadata in (None, "") and isinstance(
+                _safe_clip_call(clip, "GetClipProperty", "")[0], dict):
+            metadata = {}  # the clip answers, so it has no metadata yet
+        if metadata_error or not isinstance(metadata, dict):
+            # Unread is not empty: writing now could replace what a person typed.
+            results.append({"clip_id": clip_id, "success": False, "code": "METADATA_UNREADABLE",
+                            "error": "Nothing was written: Resolve did not return the clip's current metadata.",
+                            "metadata_error": metadata_error})
+            write_failures.append(clip_id)
+            continue
         third_party, third_party_error = _safe_clip_call(clip, "GetThirdPartyMetadata", "")
         third_party = third_party if isinstance(third_party, dict) else {}
 
@@ -21456,7 +21481,8 @@ def _v2_corrections_path_for_clip(project_root: str, clip_dir: Optional[str], cl
         return None
     if not os.path.isdir(clips_root):
         return None
-    for entry in os.listdir(clips_root):
+    matches = []
+    for entry in sorted(os.listdir(clips_root)):
         candidate_dir = os.path.join(clips_root, entry)
         if not os.path.isdir(candidate_dir):
             continue
@@ -21467,10 +21493,15 @@ def _v2_corrections_path_for_clip(project_root: str, clip_dir: Optional[str], cl
             with open(analysis, "r", encoding="utf-8") as handle:
                 report = json.load(handle)
             if (report.get("clip") or {}).get("clip_id") == clip_id:
-                return os.path.join(candidate_dir, "corrections.json")
-        except (OSError, json.JSONDecodeError):
+                matches.append(entry)
+        except (OSError, json.JSONDecodeError, AttributeError):
             continue
-    return None
+    if len(matches) > 1:
+        from src.utils import output_paths as _output_paths
+
+        raise _output_paths.OutputPathRefused(
+            f"clip_id {clip_id!r} names {len(matches)} analyzed clips; pass the clip_dir of one: {', '.join(matches)}")
+    return os.path.join(clips_root, matches[0], "corrections.json") if matches else None
 
 
 def _v2_read_corrections(path: str, *, strict: bool = False) -> Dict[str, Any]:
@@ -21480,6 +21511,9 @@ def _v2_read_corrections(path: str, *, strict: bool = False) -> Dict[str, Any]:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         # Ensure shape
+        if strict and not (isinstance(data, dict) and isinstance(data.get("current", {}), dict)
+                           and isinstance(data.get("changelog", []), list)):
+            raise ConfigParseError(f"{path}: not a corrections file (its parts have the wrong types)")
         if not isinstance(data, dict):
             data = {}
         data.setdefault("schema_version", "2.0")
@@ -21517,9 +21551,10 @@ def _v2_update_field(project_root: str, p: Dict[str, Any], *, entity_type: str) 
     entity_uuid = (
         p.get("entity_uuid") or p.get("entityUuid")
         or (p.get("shot_uuid") if entity_type == "shot" else None)
-        or (p.get("shot_index") if entity_type == "shot" else None)
         or clip_id  # for clip entity, the entity_uuid is the clip_id
     )
+    if entity_type == "shot" and not _has_any_param(p, "entity_uuid", "entityUuid", "shot_uuid"):
+        entity_uuid = p.get("shot_index", p.get("shotIndex"))  # 0 is a shot
     if entity_uuid is None:
         return _err(f"update_{entity_type}_field requires entity_uuid (or shot_index for shots)")
 
@@ -21546,7 +21581,7 @@ def _v2_update_field(project_root: str, p: Dict[str, Any], *, entity_type: str) 
     if clip_id and "clip_id" not in data:
         data["clip_id"] = str(clip_id)
 
-    key = f"{entity_type}:{entity_uuid}:{field_path}"
+    key, shot_time = _human_corrections.entry_key(data, os.path.dirname(path), entity_type, entity_uuid, field_path)
     previous = data["current"].get(key)
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -21558,11 +21593,13 @@ def _v2_update_field(project_root: str, p: Dict[str, Any], *, entity_type: str) 
     }
     if confidence:
         new_entry["confidence"] = str(confidence)
+    if shot_time:
+        new_entry["shot_time"] = shot_time
 
     data["current"][key] = new_entry
     data["changelog"].append({
         "entity_type": entity_type,
-        "entity_uuid": str(entity_uuid),
+        "entity_uuid": key.split(":", 2)[1],
         "field_path": field_path,
         "previous_value": (previous or {}).get("value"),
         "new_value": new_value,
@@ -21584,7 +21621,7 @@ def _v2_update_field(project_root: str, p: Dict[str, Any], *, entity_type: str) 
         from src.utils import analysis_store
         db_result = analysis_store.record_human_correction(
             project_root,
-            clip_ref=clip_id or os.path.basename(os.path.dirname(path)),
+            clip_ref=os.path.basename(os.path.dirname(path)),
             entity_type=entity_type,
             entity_uuid=entity_uuid,
             field_path=field_path,
@@ -21646,14 +21683,16 @@ def _v2_revert_field(project_root: str, p: Dict[str, Any]) -> Dict[str, Any]:
         data = _v2_read_corrections(path, strict=True)
     except ConfigParseError as exc:
         return _err(f"Refusing to revert: {exc}. The corrections file exists but is unparseable; fix or remove it to avoid wiping the human edit history.")
-    key = f"{entity_type}:{entity_uuid}:{field_path}"
+    key, shot_time = _human_corrections.entry_key(data, os.path.dirname(path), entity_type, entity_uuid, field_path)
     if key not in data.get("current", {}):
         return _err(f"No current correction for {key}; nothing to revert.")
     # Walk changelog backwards to find the value BEFORE the most-recent change for this key
+    # (an editor's: entries that only note a re-analysis do not count).
     target_changelog = [r for r in (data.get("changelog") or [])
                         if r.get("entity_type") == entity_type
-                        and str(r.get("entity_uuid")) == str(entity_uuid)
-                        and r.get("field_path") == field_path]
+                        and str(r.get("entity_uuid")) == key.split(":", 2)[1]
+                        and r.get("field_path") == field_path
+                        and r.get("change_reason") != "preserved across re-analysis"]
     if not target_changelog:
         return _err("No changelog entries found for this field; cannot revert.")
     last_change = target_changelog[-1]
@@ -21672,12 +21711,13 @@ def _v2_revert_field(project_root: str, p: Dict[str, Any]) -> Dict[str, Any]:
             "source": revert_source,
             "author": last_change.get("previous_author") or "system",
             "timestamp": now,
+            **({"shot_time": shot_time} if shot_time else {}),
         }
         action_taken = "reverted to previous value"
 
     data["changelog"].append({
         "entity_type": entity_type,
-        "entity_uuid": str(entity_uuid),
+        "entity_uuid": key.split(":", 2)[1],
         "field_path": field_path,
         "previous_value": (previous_entry or {}).get("value"),
         "new_value": revert_to,
@@ -21697,7 +21737,7 @@ def _v2_revert_field(project_root: str, p: Dict[str, Any]) -> Dict[str, Any]:
     db_result: Dict[str, Any]
     try:
         from src.utils import analysis_store
-        clip_ref = clip_id or os.path.basename(os.path.dirname(path))
+        clip_ref = os.path.basename(os.path.dirname(path))
         if action_taken == "removed (back to machine-derived)" or revert_source != "human":
             db_result = analysis_store.clear_human_field(
                 project_root,
@@ -27400,7 +27440,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
       detect_sync_events(paths?|target?, event_types?, windows?) -> {files, alignment}
       add_sync_event_markers(target?|paths?|detections?, confirm?) -> {added, skipped}
       publish_clip_metadata(target?, fields?, slate_detection?, timed_markers?|write_markers?, dry_run?, confirm?) -> {results}
-      commit_vision(clip_id|file_path|clip_dir, visual, vision_token?, force?, analysis_root?, publish_metadata?, dry_run?, confirm?) -> {analysis_json, marker_plan_json, metadata_publish, vision_receipt, db_ingest, warnings?}  (pass the payload's vision_token: a tokenless commit while vision is pending warns now and is refused next release unless force; a replay returns replayed:true)
+      commit_vision(clip_id|file_path|clip_dir, visual, vision_token?, force?, analysis_root?, publish_metadata?, dry_run?, confirm?) -> {analysis_json, marker_plan_json, metadata_publish, vision_receipt, db_ingest, warnings?}  (vision_token is the payload's and is required unless force; every analysis run issues a new one; a replay returns replayed:true. dry_run stores nothing, writes nothing to Resolve and leaves the token unused. publish_metadata, dry_run, fields, merge_policy and overwrite given to the analyze call hold here unless this call gives its own)
       review_timeline_markers(max_samples?, analysis_root?, vision?) -> {path, samples, vision_review?}
       summarize(analysis_root?) -> project summary from existing clip reports
       get_report(report_path?) -> load manifest or a report under the analysis root
@@ -28353,9 +28393,12 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
             clip_dir=clip_dir,
             vision_token=str(vision_token) if vision_token else None,
             force=_coerce_bool(p.get("force"), False),
+            dry_run=_media_analysis_bool(p.get("dry_run", p.get("dryRun")), False),
         )
         if not commit.get("success"):
             return commit
+        preview_report = commit.pop("preview_report", None)
+        p = _vision_requests.with_writeback(p, commit.pop("writeback_request", None))
         if commit.get("replayed"):
             commit["metadata_publish"] = {
                 "success": True,
@@ -28377,7 +28420,9 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
             if not _has_any_param(publish_params, "confirm", "confirmed", "apply"):
                 publish_params["confirm"] = True
             committed_report_path = commit.get("analysis_json")
-            if committed_report_path and os.path.isfile(committed_report_path):
+            if preview_report is not None:
+                publish_params["_pre_resolved_reports"] = {str(committed_clip_id): preview_report}
+            elif committed_report_path and os.path.isfile(committed_report_path):
                 publish_params["_pre_resolved_report_paths"] = {
                     str(committed_clip_id): committed_report_path,
                 }

@@ -1462,7 +1462,9 @@ with ONE vision call per cluster:
   `commit_entities(entities=[{entity_index, kind, label, description,
   confidence, merge_with?}], vision_token)` — conservative labels only
   (describe what's visible; never guess names). `merge_with` collapses
-  clusters that show the same entity. Only entities from the latest
+  clusters that show the same entity, and a later detection keeps them together. `vision_token`
+  is required and belongs to that one detection. A label a person gave is never replaced or
+  merged away; `author` is stored as a name and does not make a commit a person's. Only entities from the latest
   `detect_entities` payload can be committed; other entries come back under
   `skipped`.
 - `list_entities` returns labeled entities with per-clip/shot appearances;
@@ -1488,7 +1490,8 @@ no editorial suggestions): `same_setup_as` / `alt_take_of` (symmetric) and
   confirm|reject, relationship_type?, confidence?}], vision_token)`.
   Confirm only what the frames show; reject lookalikes. Overriding the
   suggested type is allowed. Committed rows supersede prior machine rows
-  for the same pair.
+  for the same pair; a pair a person has linked is skipped. `vision_token` is required
+  and belongs to that one detection.
 - `list_shot_relationships(clip_id?, shot_uuid?, relationship_type?)` —
   current rows with clip/shot context on both ends. The shot page's
   Relationships group fills from these rows, and `plan_swap` prefers
@@ -1565,7 +1568,9 @@ Editorial / Cuttability / description / confidence):
   `confirm_token`; re-call with the token to get the deferred payload, read
   its `frame_paths`, and commit via
   `commit_shot_vision(clip_id, shots=[{shot_index, ...groups...}],
-  vision_token)`. Deep fields land as `vision_deep_v1` provenance rows;
+  vision_token)`. `vision_token` is required, and only the shots in that payload can be
+  committed; shots left out are named in `shots_not_answered`. If the clip was analyzed
+  again and its shots changed, the commit is refused. Deep fields land as `vision_deep_v1` provenance rows;
   human corrections always survive. Shots with no sampled frames on disk get
   1–2 frames re-extracted via ffmpeg (read-only on source media).
 `vision_pending_sweep(expire?, max_age_days?, reoffer?)` lists clips stuck
@@ -1665,8 +1670,14 @@ marker inherits its description from `shot_descriptions[shot_index]`; missing
 entries fall back to an in-range `analysis_keyframe` and finally to a
 clip-summary-tagged fallback — never to a neighbour shot's description. Pass the
 payload's `vision_token`: a wrong token, or one from an older analysis of the clip,
-is refused (`VISION_TOKEN_MISMATCH`). Omitting it while the clip waits for vision
-warns now and will be refused from the next release unless `force=true`. A commit
+is refused (`VISION_TOKEN_MISMATCH`), and so is a commit without one
+(`VISION_TOKEN_REQUIRED`) unless `force=true`. Every analysis run issues a new token.
+An answer that reports a failure or describes nothing is refused and the clip keeps
+waiting. `dry_run=true` previews the merged report and the metadata it would write; it
+stores nothing and the token stays good. `publish_metadata`, `dry_run`, `fields`,
+`merge_policy` and `overwrite` given to the analyze call still hold at commit unless the
+commit gives its own. Metadata is not written to a clip that was relinked since
+(`CLIP_RELINKED`) or whose metadata cannot be read (`METADATA_UNREADABLE`). A commit
 leaves a `vision_receipt`; replaying the same token with the same visual returns
 it (`replayed: true`) without writing or publishing again, and the same token with
 a different visual is refused (`VISION_TOKEN_CONSUMED`). If the brain-DB write
@@ -2158,8 +2169,9 @@ The caps layer:
 - Trims the analysis response payload to `response_chars`, dropping the
   largest list/string fields first and marking the trim under `_trimmed`.
 - Records actual token usage from the host's `commit_vision` payload's
-  optional `usage: {vision_tokens, ...}` block. Hosts that don't report
-  tokens still get `frames_uploaded` recorded.
+  optional `usage: {vision_tokens, ...}` block. For hosts that don't report
+  tokens, the estimate for the frames sent is recorded. The clips of one run
+  count together against the job and day budgets before any answer is back.
 
 Wall-clock timeout + cumulative-budget refusal are implemented in
 `src/utils/analysis_caps.py` and ready to hook at additional call sites in

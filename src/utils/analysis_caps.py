@@ -167,9 +167,12 @@ def resolve_caps(
             patch[key] = None
             continue
         try:
-            patch[key] = int(raw)
-        except (TypeError, ValueError):
-            logger.debug("ignoring non-integer cap override %s=%r", key, raw)
+            value = int(raw)
+            if value < 0:  # a negative limit would cut from the wrong end
+                raise ValueError(raw)
+            patch[key] = value
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("ignoring cap override %s=%r: not a whole number of 0 or more", key, raw)
             continue
     return replace(base, **patch) if patch else base
 
@@ -369,8 +372,9 @@ def record_usage(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                scope, scope_key, int(vision_tokens), int(transcription_tokens),
-                int(frames_uploaded), int(wall_clock_ms), preset,
+                # A reported count can only add: a negative one would hand budget back.
+                scope, scope_key, max(0, int(vision_tokens)), max(0, int(transcription_tokens)),
+                max(0, int(frames_uploaded)), max(0, int(wall_clock_ms)), preset,
                 _iso(now), _day_bucket(now),
             ),
         )
@@ -423,9 +427,9 @@ def get_current_usage(
     scope_key: Optional[str] = None,
     day_bucket: Optional[str] = None,
 ) -> Dict[str, int]:
-    """Rollup query for the dashboard / get_usage MCP action."""
+    """Rollup query for the dashboard / get_usage MCP action. The day scope means today by default."""
     conn = timeline_brain_db.connect(project_root)
-    day = day_bucket if scope == SCOPE_DAY else None
+    day = (day_bucket or _day_bucket()) if scope == SCOPE_DAY else None
     return _sum_usage(conn, scope=scope, scope_key=scope_key, day_bucket=day)
 
 
@@ -576,6 +580,10 @@ def get_usage_rollup(
 # ── Response payload trimming ────────────────────────────────────────────────
 
 
+_KEPT_WHEN_TRIMMED = frozenset({"success", "error", "code", "status", "record", "analysis_json", "vision_receipt",
+                                "writeback_request"})
+
+
 def trim_response_payload(payload: Any, max_chars: Optional[int]) -> Any:
     """Truncate a JSON-serialisable payload so its string repr fits under max_chars.
 
@@ -624,9 +632,18 @@ def trim_response_payload(payload: Any, max_chars: Optional[int]) -> Any:
                 if len(raw) <= max_chars:
                     break
 
-    # 3) Last resort: stringify and truncate.
+    # 3) Leave out the largest fields, whole. Callers read and extend the result,
+    #    so it stays an object and keeps the fields that say what happened.
     if len(raw) > max_chars:
-        return raw[: max_chars - 64] + "…[response cap hit; raw truncated]"
+        sizes = {key: len(json.dumps(value, default=str)) for key, value in trimmed.items()}
+        for key in sorted(sizes, key=sizes.get, reverse=True):
+            if key in _KEPT_WHEN_TRIMMED or sizes[key] <= 64:
+                continue
+            trimmed[key] = f"[omitted: {sizes[key]} characters]"
+            drops.append(f"{key}[omitted]")
+            raw = json.dumps(trimmed, default=str)
+            if len(raw) <= max_chars:
+                break
 
     if drops:
         trimmed["_trimmed"] = {

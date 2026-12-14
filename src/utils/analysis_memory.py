@@ -354,6 +354,7 @@ def regenerate_bin_summary_from_manifest(
         lines.append("\n")
 
     path = bin_summary_path(project_root)
+    lines.insert(0, _bin_briefing(path))
     # Atomic write (temp + os.replace): a crash mid-write must not truncate the
     # bin summary that session_start_context reads at startup (PS4).
     try:
@@ -374,6 +375,22 @@ def regenerate_bin_summary_from_manifest(
         }
     except OSError as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+#: Between a written briefing and the generated aggregate below it.
+BRIEFING_SEPARATOR = "\n\n---\n\n"
+
+
+def _bin_briefing(path: str) -> str:
+    """The written briefing at the top of the file, to keep when the rest is generated again."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            existing = handle.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if not existing.startswith("# Bin briefing"):
+        return ""
+    return existing.split(BRIEFING_SEPARATOR + "# Bin summary —", 1)[0].rstrip() + BRIEFING_SEPARATOR
 
 
 def _extract_duration_seconds(record: Dict[str, Any]) -> float:

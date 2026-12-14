@@ -128,13 +128,15 @@ def deep_entry(shot_index: int, description: str = "") -> dict:
 
 
 class CommitShotVisionTests(DeepVisionBase):
+    def _token(self, shots=(2,)) -> str:
+        ask = {"clip_ref": self.clip_dir_name, "shot_indices": list(shots)}
+        first = deep_vision.deepen_clip(self.root, **ask)
+        return deep_vision.deepen_clip(self.root, **ask, confirm_token=first["confirm_token"])["vision_token"]
+
     def test_commit_writes_rows_blob_and_export(self) -> None:
         clip_uuid, _ = self._ingest()
         shots_payload = [deep_entry(2, "Deep: tight medium with direct address.")]
-        token = deep_vision._vision_token_for(
-            clip_uuid,
-            [analysis_store.shot_uuid_for(clip_uuid, 5.2, 13.9)],
-        )
+        token = self._token()
         result = deep_vision.commit_shot_vision(
             self.root, shots=shots_payload, vision_token=token, clip_ref=self.clip_dir_name
         )
@@ -180,9 +182,7 @@ class CommitShotVisionTests(DeepVisionBase):
             field_path="editorial.select_potential", value="low",
             author="sam", reason="editor disagrees",
         )
-        token = deep_vision._vision_token_for(
-            clip_uuid, [analysis_store.shot_uuid_for(clip_uuid, 5.2, 13.9)]
-        )
+        token = self._token()
         result = deep_vision.commit_shot_vision(
             self.root, shots=[deep_entry(2)], vision_token=token, clip_ref=self.clip_dir_name
         )
@@ -195,9 +195,7 @@ class CommitShotVisionTests(DeepVisionBase):
 
     def test_commit_records_caps_usage(self) -> None:
         clip_uuid, _ = self._ingest()
-        token = deep_vision._vision_token_for(
-            clip_uuid, [analysis_store.shot_uuid_for(clip_uuid, 5.2, 13.9)]
-        )
+        token = self._token()
         with mock.patch.object(ma, "_record_caps_usage") as record:
             deep_vision.commit_shot_vision(
                 self.root, shots=[deep_entry(2)], vision_token=token,

@@ -455,6 +455,16 @@ class ReportReuseTests(SavedAnalysisBase):
         self.assertEqual(plan["reusable_clip_count"], 1)
         self.assertNotIn("warnings", plan)
 
+    def test_saved_report_that_became_unreadable_is_named(self) -> None:
+        real = self.report_in(self.base)
+        plan = self.plan({**self.record, "analysis_report_path": real})
+        self.assertEqual(plan["reusable_clip_count"], 1)
+        with open(real, "w", encoding="utf-8") as handle:
+            handle.write("[]")
+        manifest = ma.execute_plan(plan, params={"transcription": {"enabled": False}}, capabilities=CAPS)
+        self.assertFalse(manifest["clips"][0].get("success"))
+        self.assertIn("force_refresh", manifest["clips"][0]["error"])
+
     def test_folder_the_caller_names_for_reuse_is_honoured(self) -> None:
         other = os.path.join(self.tmp, "older-analysis")
         real = self.report_in(other)

@@ -589,11 +589,10 @@ class ExitCodeTest(_Case):
 
 
 class DryRunTest(_Case):
-    def test_commit_vision_dry_run_does_not_spend_the_deferred_result(self):
-        code, payload, calls = self.run_cli(
+    def test_commit_vision_previews_itself(self):
+        code, _, calls = self.run_cli(
             "media_analysis", "commit_vision", "--clip-id", "c", "--visual", "{}", "--dry-run")
-        self.assertEqual((code, calls.made), (0, []))
-        self.assertTrue(payload["data"]["validated"])
+        self.assertEqual((code, calls.made[0][2]["dry_run"]), (0, True))
 
     def test_control_a_native_dry_run_still_reaches_the_action(self):
         _, _, calls = self.run_cli("media_pool", "organize_clips", "--clip-ids", '["a"]',

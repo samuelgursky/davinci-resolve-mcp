@@ -28,7 +28,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.utils import analysis_memory, embeddings, timeline_brain_db
+from src.utils import analysis_memory, analysis_store, embeddings, timeline_brain_db, vision_requests
 from src.utils.output_paths import write_json_atomically
 from src.utils.saved_paths import CONTENT_NOTICE, SavedFrames
 
@@ -88,10 +88,17 @@ def _state_path(project_root: str) -> str:
     return os.path.join(analysis_memory.memory_dir(project_root), "relationship_detection_state.json")
 
 
-def _write_state(project_root: str, token: str, candidates: List[Dict[str, Any]]) -> None:
+def _forget_state(project_root: str) -> None:
+    try:
+        os.remove(_state_path(project_root))
+    except FileNotFoundError:
+        pass
+
+
+def _write_state(project_root: str, token: str, candidates: List[Dict[str, Any]], nonce: str) -> None:
     analysis_memory.ensure_memory_structure(project_root)
     path = _state_path(project_root)
-    write_json_atomically(path, {"vision_token": token, "candidates": candidates, "written_at": _now()}, indent=2)
+    write_json_atomically(path, {"vision_token": token, "nonce": nonce, "candidates": candidates, "written_at": _now()}, indent=2)
 
 
 def _read_state(project_root: str) -> Optional[Dict[str, Any]]:
@@ -132,9 +139,11 @@ def _rep_frame_path(conn, shot_uuid: str, saved_frames: SavedFrames) -> Optional
     return saved_frames.path(middle["clip_dir"], middle["frame_path"])
 
 
-def _vision_token_for(rows: List[Dict[str, Any]]) -> str:
+def _vision_token_for(rows: List[Dict[str, Any]], nonce: Any) -> str:
     return _ma().short_hash(
-        "relationships:" + ",".join(f"{r['source_shot_uuid']}>{r['target_shot_uuid']}" for r in rows), 16,
+        f"relationships:{nonce}:" + ",".join(
+            f"{r['candidate_index']}:{r['source_shot_uuid']}>{r['target_shot_uuid']}:{r['suggested_type']}" for r in rows),
+        16,
     )
 
 
@@ -169,12 +178,7 @@ def detect_shot_relationships(
     confirmation payload with a representative frame PAIR per candidate."""
     ma = _ma()
     conn = timeline_brain_db.connect(project_root)
-    vec_rows = conn.execute(
-        """
-        SELECT entity_uuid, vector FROM embeddings
-        WHERE embedding_kind = 'visual' AND entity_type = 'shot'
-        """
-    ).fetchall()
+    vec_rows = embeddings.visual_vectors(conn, "shot")
     if not vec_rows:
         return {
             "success": False,
@@ -243,6 +247,7 @@ def detect_shot_relationships(
     for candidate in candidates:
         candidate.pop("_sim", None)
     if not candidates:
+        _forget_state(project_root)
         return {
             "success": True,
             "status": "no_candidates",
@@ -268,8 +273,9 @@ def detect_shot_relationships(
     state_rows: List[Dict[str, Any]] = []
     saved_frames = SavedFrames(project_root)
     for index, candidate in enumerate(candidates, 1):
-        src = shots[candidate["source_shot_uuid"]]
-        dst = shots[candidate["target_shot_uuid"]]
+        src, dst = ({**shot, **({"description": text} if (text := analysis_store.human_shot_fields(
+            conn, shot["shot_uuid"]).get("description")) is not None else {})}
+            for shot in (shots[candidate["source_shot_uuid"]], shots[candidate["target_shot_uuid"]]))
         src_frame = _rep_frame_path(conn, candidate["source_shot_uuid"], saved_frames)
         dst_frame = _rep_frame_path(conn, candidate["target_shot_uuid"], saved_frames)
         payload.append({
@@ -294,10 +300,11 @@ def detect_shot_relationships(
             "similarity": candidate["similarity"],
         })
 
-    vision_token = _vision_token_for(state_rows)
+    nonce = vision_requests.new_token()
+    vision_token = _vision_token_for(state_rows, nonce)
     # Candidates live ONLY here until committed — re-detect overwrites the
     # stash, so unconfirmed candidates never linger as ghost rows.
-    _write_state(project_root, vision_token, state_rows)
+    _write_state(project_root, vision_token, state_rows, nonce)
     frame_paths = [
         p for c in payload for p in (c["source_shot"]["frame_path"], c["target_shot"]["frame_path"]) if p
     ]
@@ -353,8 +360,9 @@ def commit_shot_relationships(
     """Write vision-confirmed relationship rows (machine source label).
 
     Supersedes any current machine row for the same (pair, type) first, so
-    re-running the pass never duplicates and never outranks human rows added
-    later (human edits ride the same supersede semantics with author='human')."""
+    re-running the pass never duplicates. `author` is kept as a name only: the
+    answer is the host's whatever it says, and a pair a person has linked keeps
+    the person's link alone."""
     if isinstance(relationships_payload, str):
         try:
             relationships_payload = json.loads(relationships_payload)
@@ -369,18 +377,13 @@ def commit_shot_relationships(
     if not state:
         return {"success": False, "error": "No relationship-detection state — run detect_shot_relationships first"}
     expected = str(state.get("vision_token") or "")
-    if vision_token and str(vision_token) != expected:
-        return {
-            "success": False,
-            "error": (
-                "vision_token mismatch; candidates changed since the payload was "
-                "issued (re-run detect_shot_relationships)."
-            ),
-            "expected_vision_token": expected,
-        }
+    refusal = vision_requests.token_refusal(
+        vision_token, expected, again="Run detect_shot_relationships again and answer its payload.")
+    if refusal is not None:
+        return refusal
     candidates = state["candidates"]
     try:
-        unchanged = _vision_token_for(candidates) == expected
+        unchanged = _vision_token_for(candidates, state.get("nonce")) == expected
         by_index = {int(c["candidate_index"]): c for c in candidates}
     except (KeyError, TypeError, ValueError):
         unchanged = False
@@ -419,6 +422,13 @@ def commit_shot_relationships(
                 continue
             source_uuid = str(candidate["source_shot_uuid"])
             target_uuid = str(candidate["target_shot_uuid"])
+            if txn.execute(
+                "SELECT 1 FROM shot_relationships WHERE source = 'human' AND superseded_at IS NULL AND "
+                "((source_shot_uuid = ? AND target_shot_uuid = ?) OR (source_shot_uuid = ? AND target_shot_uuid = ?))",
+                (source_uuid, target_uuid, target_uuid, source_uuid),
+            ).fetchone():
+                skipped.append({"entry": entry, "reason": "a person already linked these two shots; their link was kept"})
+                continue
             txn.execute(
                 """
                 UPDATE shot_relationships SET superseded_at = ?
@@ -442,7 +452,7 @@ def commit_shot_relationships(
                     target_uuid,
                     rel_type,
                     entry.get("confidence"),
-                    RELATIONSHIP_VISION_SOURCE if author == "host_chat" else "human",
+                    RELATIONSHIP_VISION_SOURCE,
                     author,
                     now,
                 ),
@@ -483,11 +493,9 @@ def list_shot_relationships(
         where.append("(r.source_shot_uuid = ? OR r.target_shot_uuid = ?)")
         args.extend([str(shot_uuid), str(shot_uuid)])
     if clip_ref:
-        from src.utils import analysis_store
-
         clip_uuid = analysis_store.resolve_clip_uuid(conn, clip_ref)
         if not clip_uuid:
-            return {"success": False, "error": f"No analyzed clip found for {clip_ref!r}"}
+            return analysis_store.clip_not_found(conn, clip_ref, f"No analyzed clip found for {clip_ref!r}")
         where.append(
             "(src.clip_uuid = ? OR dst.clip_uuid = ?)"
         )

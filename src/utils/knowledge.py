@@ -277,7 +277,7 @@ def _build_index() -> Dict[str, Dict[str, Any]]:
                 "title": _title_of(body, topic),
                 "summary": _first_paragraph(body),
                 "category": category,
-                "path": str(doc.relative_to(REPO_ROOT)),
+                "path": doc.relative_to(REPO_ROOT).as_posix(),
                 "body": body.strip(),
             }
 
@@ -538,7 +538,7 @@ def search(query: str, *, limit: int = 5) -> List[Dict[str, Any]]:
     text_query = str(query or "").strip()
     if not text_query:
         raise KnowledgeError("search requires a non-empty query")
-    words = [term for term in re.split(r"\W+", text_query.lower()) if term]
+    words = list(dict.fromkeys(term for term in re.split(r"\W+", text_query.lower()) if term))
     # A query made only of stopwords still deserves an answer, so fall back to the
     # unfiltered words rather than returning nothing.
     terms = [term for term in words if term not in _STOPWORDS] or words

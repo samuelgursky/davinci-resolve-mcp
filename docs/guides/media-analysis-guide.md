@@ -327,7 +327,7 @@ deferred-vision payload in `manifest.clips[*].visual`:
   "success": true,
   "status": "pending_host_analysis",
   "provider": "host_chat_paths",
-  "vision_token": "<16-char hash>",
+  "vision_token": "<16 characters, new for every run>",
   "frame_paths": [
     "/Users/.../analysis/.../clips/<clip-dir>/frames/sampled_0001.jpg",
     "..."
@@ -382,12 +382,14 @@ produces JSON matching the `prompt`, then calls:
 }
 ```
 
-`commit_vision` validates the token (rejects stale commits if the analysis has
-been re-run), normalizes the visual payload against the schema, rewrites
+`commit_vision` requires the token of the latest run (an answer to an earlier
+run, or one without a token, is refused unless `force=true`), refuses an answer that
+reports a failure or describes nothing, normalizes the visual payload against the schema, rewrites
 `visual.json` / `analysis.json` / `clip_analysis_markers.json`, refreshes the
 SQLite index entry, and — for Resolve-target clips — publishes metadata and
 Media Pool clip markers automatically. The response includes a
-`metadata_publish` block reporting the publish outcome.
+`metadata_publish` block reporting the publish outcome. Pass `dry_run=true` to see the
+merged report and the metadata without storing or writing anything; the token stays good.
 
 **Shot-level descriptions are required, not optional.** The host chat must
 return one `shot_descriptions` entry per `shot_index` in `shot_table`:

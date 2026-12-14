@@ -56,6 +56,10 @@ def log_media_pool_change(
     params_json = json.dumps(params, default=str) if params is not None else None
     before_json = json.dumps(before_state, default=str) if before_state is not None else None
     after_json = json.dumps(after_state, default=str) if after_state is not None else None
+    # The name is whatever the caller sent. The change has already happened, so it must be recorded.
+    name = target["target_name"]
+    if name is not None and not isinstance(name, str):
+        name = json.dumps(name, default=str)
     created_at = _now_iso()
 
     with timeline_brain_db.transaction(project_root) as txn:
@@ -68,7 +72,7 @@ def log_media_pool_change(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                analysis_run_id, action, target["target_id"], target["target_name"],
+                analysis_run_id, action, target["target_id"], name,
                 before_json, after_json, params_json,
                 initiator, created_at,
             ),

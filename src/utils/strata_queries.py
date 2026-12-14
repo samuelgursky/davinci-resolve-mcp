@@ -158,7 +158,7 @@ def take_diff(
         "alignment": {
             "ratio": round(ratio, 3),
             "aligned_word_count": len(aligned_a),
-            "note": "metrics are computed over the aligned words only",
+            "note": "metrics cover the span from the first aligned word to the last, with whatever lies between",
         },
         "take_a": {"clip_uuid": uuid_a, "text": " ".join(w["word"] for w in aligned_a), **{"metrics": metrics_a}},
         "take_b": {"clip_uuid": uuid_b, "text": " ".join(w["word"] for w in aligned_b), **{"metrics": metrics_b}},
@@ -237,8 +237,10 @@ def _clip_bundle(
         curve = loaded_curves[track]
         if curve is None:
             continue
-        lo = start if start is not None else 0.0
-        hi = end if end is not None else (lo + len(curve["values"]) / float(curve["sample_rate"]))
+        offset = float(curve.get("start_seconds") or 0.0)
+        rate = float(curve["sample_rate"])
+        lo = max(offset, start) if start is not None else offset
+        hi = end if end is not None else offset + len(curve["values"]) / rate
         window = _finite(_curve_slice(curve, lo, hi))
         entry: Dict[str, Any] = {"sample_rate": curve["sample_rate"], "source": curve["source"]}
         if window:
@@ -248,8 +250,9 @@ def _clip_bundle(
                 "mean": round(sum(window) / len(window), 4),
             }
         if include_curve_values:
-            entry["values"] = _curve_slice(curve, lo, hi)
-            entry["start_seconds"] = lo
+            # NaN marks "nothing measured here" and is not JSON.
+            entry["values"] = [v if math.isfinite(v) else None for v in _curve_slice(curve, lo, hi)]
+            entry["start_seconds"] = offset + int((lo - offset) * rate) / rate
         curves[track] = entry
     bundle["curves"] = curves
 
@@ -666,7 +669,8 @@ def _best_text_window(words: List[Dict[str, Any]], text: str) -> List[Dict[str, 
     tokens = [_norm_word(w["word"]) for w in words]
     n = len(target)
     if len(tokens) <= n:
-        return words
+        found = difflib.SequenceMatcher(a=target, b=tokens, autojunk=False).ratio() >= 0.4
+        return words if found else []
     best_start, best_score = 0, -1.0
     # Slide a window of the target length (± slack) and score similarity.
     for start in range(0, len(tokens) - 1):

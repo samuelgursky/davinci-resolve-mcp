@@ -96,6 +96,16 @@ def _now_iso() -> str:
 # ── Metric capture helpers ────────────────────────────────────────────────────
 
 
+def _frame_rate(setting: Any) -> float:
+    """Resolve answers "29.97 DF" for a drop-frame timeline. 0 when it cannot be read."""
+    if not setting:
+        return 24.0
+    try:
+        return float(str(setting).split()[0])
+    except (ValueError, IndexError):
+        return 0.0
+
+
 def capture_timeline_duration_seconds(timeline: Any) -> Optional[float]:
     """Compute duration in seconds from a Resolve Timeline handle."""
     try:
@@ -154,6 +164,7 @@ def capture_timeline_gap_stats(timeline: Any, *, track_types=("video",)) -> Dict
             out["total_gap_seconds"] = round(out["total_gap_frames"] / fps, 3)
     except Exception as exc:  # pragma: no cover
         logger.debug("capture_timeline_gap_stats failed: %s", exc)
+        return {"gap_count": None, "total_gap_frames": None, "total_gap_seconds": None}
     return out
 
 
@@ -208,8 +219,10 @@ def log_brain_edit(
     """Persist a brain-edit row + update the cross-project registry."""
     if target_metric is not None and target_metric not in METRIC_REGISTRY:
         logger.warning("Unknown metric '%s' — logging anyway", target_metric)
-    if metric_direction is not None and metric_direction not in DIRECTIONS:
-        return {"success": False, "error": f"Invalid direction: {metric_direction}"}
+    if metric_direction is not None and (not isinstance(metric_direction, str) or metric_direction not in DIRECTIONS):
+        # The edit has already happened: record it, with the word that was not understood.
+        params = {**(params or {}), "unrecognized_direction": metric_direction}
+        metric_direction = None
 
     params_json = json.dumps(params, default=str) if params is not None else None
     result_json = json.dumps(result_summary, default=str) if result_summary is not None else None

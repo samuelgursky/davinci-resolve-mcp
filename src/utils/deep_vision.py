@@ -28,7 +28,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.utils import analysis_store, timeline_brain_db
+from src.utils import analysis_store, timeline_brain_db, vision_requests
 from src.utils.local_media import MediaInputRefused, ffmpeg_input
 from src.utils.saved_paths import CONTENT_NOTICE, SavedFrames, clip_folder
 
@@ -123,13 +123,14 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _clip_context(project_root: str, clip_ref: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Resolve a clip to (context, error). Auto-ingests the JSON report when
+def _clip_context(project_root: str, clip_ref: Any) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Resolve a clip to (context, refusal). Auto-ingests the JSON report when
     the DB has no rows yet (pre-v9 analysis roots)."""
     conn = timeline_brain_db.connect(project_root)
     clip_uuid = analysis_store.resolve_clip_uuid_ingesting(project_root, conn, clip_ref)
     if not clip_uuid:
-        return None, f"No analyzed clip found for {clip_ref!r} (run db_ingest if this is an older analysis root)"
+        return None, analysis_store.clip_not_found(
+            conn, clip_ref, f"No analyzed clip found for {clip_ref!r} (run db_ingest if this is an older analysis root)")
     clip_row = conn.execute("SELECT * FROM clips WHERE clip_uuid = ?", (clip_uuid,)).fetchone()
     shots = conn.execute(
         "SELECT * FROM shots WHERE clip_uuid = ? ORDER BY shot_index", (clip_uuid,)
@@ -138,7 +139,8 @@ def _clip_context(project_root: str, clip_ref: Any) -> Tuple[Optional[Dict[str, 
         "SELECT * FROM frames WHERE clip_uuid = ? ORDER BY frame_index", (clip_uuid,)
     ).fetchall()
     if not shots:
-        return None, "Clip has no detected shots — deep shot analysis needs a standard analysis with cut detection first"
+        return None, {"success": False, "error": "Clip has no detected shots — deep shot analysis needs a "
+                                                 "standard analysis with cut detection first"}
     return {
         "clip_uuid": clip_uuid,
         "clip": dict(clip_row) if clip_row else {},
@@ -197,10 +199,6 @@ def _confirm_token_for(clip_uuid: str, shot_uuids: List[str]) -> str:
     return _ma().short_hash(f"deepen:{clip_uuid}:{','.join(sorted(shot_uuids))}", 16)
 
 
-def _vision_token_for(clip_uuid: str, shot_uuids: List[str]) -> str:
-    return _ma().short_hash(f"deep_vision:{clip_uuid}:{','.join(sorted(shot_uuids))}", 16)
-
-
 def deepen_clip(
     project_root: str,
     *,
@@ -217,7 +215,7 @@ def deepen_clip(
     ma = _ma()
     context, err = _clip_context(project_root, clip_ref)
     if err:
-        return {"success": False, "error": err}
+        return err
     clip_uuid = context["clip_uuid"]
     clip = context["clip"]
     shots, missing = _select_shots(context["shots"], shot_indices)
@@ -339,11 +337,23 @@ def deepen_clip(
             "shot_uuid": shot["shot_uuid"],
             "time_seconds_start": shot.get("time_seconds_start"),
             "time_seconds_end": shot.get("time_seconds_end"),
-            "current_description": shot.get("description"),
+            "current_description": analysis_store.human_shot_fields(
+                timeline_brain_db.connect(project_root), shot["shot_uuid"]).get("description", shot.get("description")),
             "frame_indices": indices,
         })
 
-    vision_token = _vision_token_for(clip_uuid, shot_uuids)
+    if not frame_paths:
+        return {
+            "success": False,
+            "status": "no_frames",
+            "error": "No frame of these shots could be read or extracted, so there is nothing to look at. "
+                     "Check that the clip's media file is online, or analyze the clip again.",
+            "estimate": estimate,
+        }
+    vision_token = vision_requests.issue(
+        project_root, kind=_REQUEST_KIND, clip_uuid=clip_uuid,
+        payload={"shots": vision_requests.shot_bounds(
+            [shot for shot, shown in zip(shots, shot_table) if shown["frame_indices"]])})
     commit_params: Dict[str, Any] = {
         "vision_token": vision_token,
         "shots": "<host chat: [{shot_index, ...deep_shot_schema groups...}]>",
@@ -393,6 +403,7 @@ def deepen_clip(
     }
 
 
+_REQUEST_KIND = "deep_shots"
 _DEEP_GROUP_KEYS = ("visual", "content", "production", "editorial", "cuttability")
 
 
@@ -418,39 +429,47 @@ def commit_shot_vision(
 
     context, err = _clip_context(project_root, clip_ref)
     if err:
-        return {"success": False, "error": err}
+        return err
     clip_uuid = context["clip_uuid"]
-    db_shots = {int(s["shot_index"]): s for s in context["shots"]}
-    by_uuid = {s["shot_uuid"]: s for s in context["shots"]}
+    again = "Run deepen again and answer its payload."
+    issued, committed = vision_requests.lookup(
+        timeline_brain_db.connect(project_root), kind=_REQUEST_KIND, clip_uuid=clip_uuid, token=vision_token)
+    refusal = vision_requests.token_refusal(
+        vision_token, vision_token if issued else (None if vision_token else True), again=again)
+    if refusal is not None:
+        return refusal
+    if committed:
+        return {"success": True, "replayed": True, "clip_uuid": clip_uuid, "shots_updated": 0,
+                "note": "This vision_token was already committed; nothing was written again."}
 
-    # Token check: recompute over the shots being committed.
-    target_uuids = []
+    # The answer's shot numbers are the payload's. Each must still name the same footage.
+    by_uuid = {s["shot_uuid"]: s for s in context["shots"]}
+    asked = {int(s["shot_index"]): s for s in issued["shots"]}
     normalized_entries: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []  # (db_shot, payload_entry)
     for entry in shots:
         if not isinstance(entry, dict):
             continue
-        db_shot = None
-        if entry.get("shot_uuid") and entry["shot_uuid"] in by_uuid:
-            db_shot = by_uuid[entry["shot_uuid"]]
-        else:
-            try:
-                db_shot = db_shots.get(int(entry.get("shot_index")))
-            except (TypeError, ValueError):
-                db_shot = None
-        if db_shot is None:
-            return {"success": False, "error": f"shot not found for entry: {entry.get('shot_uuid') or entry.get('shot_index')!r}"}
-        target_uuids.append(db_shot["shot_uuid"])
-        normalized_entries.append((db_shot, entry))
+        try:
+            shown = asked.get(int(entry.get("shot_index")))
+        except (TypeError, ValueError):
+            shown = None
+        if entry.get("shot_index") is None and entry.get("shot_uuid"):
+            shown = next((s for s in asked.values() if s["shot_uuid"] == entry["shot_uuid"]), None)
+        if shown is None or (entry.get("shot_uuid") and str(entry["shot_uuid"]) != shown["shot_uuid"]):
+            return {"success": False, "error": f"shot {entry.get('shot_index')!r} was not in the deepen payload "
+                                               f"this answers; nothing was stored. {again}"}
+        db_shot = by_uuid.get(shown["shot_uuid"])
+        if db_shot is None or (db_shot["time_seconds_start"], db_shot["time_seconds_end"]) != (shown["start"], shown["end"]):
+            return {"success": False, "code": "VISION_TOKEN_MISMATCH",
+                    "error": "vision_token mismatch: the clip was analyzed again and its shots are different now. "
+                             + again}
+        if db_shot["shot_uuid"] in [row["shot_uuid"] for row, _ in normalized_entries]:
+            return {"success": False, "error": f"shot {shown['shot_index']} is in the answer twice; nothing was stored."}
+        if any(entry.get(key) for key in (*_DEEP_GROUP_KEYS, "description")):
+            normalized_entries.append((db_shot, entry))
     if not normalized_entries:
-        return {"success": False, "error": "No valid shot entries in payload"}
-    expected = _vision_token_for(clip_uuid, target_uuids)
-    if vision_token and str(vision_token) != expected:
-        return {
-            "success": False,
-            "error": "vision_token mismatch; the clip was re-analyzed or the shot selection changed since the deepen payload was issued.",
-            "expected_vision_token": expected,
-            "received_vision_token": vision_token,
-        }
+        return {"success": False, "error": "No shot entry describes anything; nothing was stored."}
+    target_uuids = [row["shot_uuid"] for row, _ in normalized_entries]
 
     ma = _ma()
     conn = timeline_brain_db.connect(project_root)
@@ -508,6 +527,8 @@ def commit_shot_vision(
     if not ingest.get("success"):
         return {"success": False, "error": f"DB ingest failed: {ingest.get('error')}"}
 
+    vision_requests.mark_committed(project_root, vision_token)
+
     # Lockstep JSON export.
     export_path = None
     clip_dir = clip_folder(project_root, context["clip"].get("clip_dir"))
@@ -534,6 +555,8 @@ def commit_shot_vision(
         "success": True,
         "clip_uuid": clip_uuid,
         "shots_updated": updated,
+        **({"shots_not_answered": left} if (left := sorted(
+            index for index, shown in asked.items() if shown["shot_uuid"] not in target_uuids)) else {}),
         "subjective_fields_written": ingest.get("subjective_fields_written"),
         "subjective_fields_preserved_human": ingest.get("subjective_fields_preserved_human"),
         "source": DEEP_SOURCE,

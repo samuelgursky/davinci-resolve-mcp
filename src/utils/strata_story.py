@@ -14,6 +14,7 @@ source='human' are never touched and always win.
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -114,7 +115,7 @@ def plan_story_beats(project_root: str, clip_ref: Any) -> Dict[str, Any]:
     energy = strata.read_curve(conn, clip_uuid, "vocal_energy")
 
     digest_segments: List[Dict[str, Any]] = []
-    for seg in segments:
+    for position, seg in enumerate(segments):
         start = seg["start_seconds"]
         end = seg["end_seconds"]
         entry: Dict[str, Any] = {
@@ -125,10 +126,13 @@ def plan_story_beats(project_root: str, clip_ref: Any) -> Dict[str, Any]:
         if seg["speaker_id"]:
             entry["speaker"] = seg["speaker_id"]
         if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+            following = segments[position + 1]["start_seconds"] if position + 1 < len(segments) else None
+            # The silence after a line, up to the next one, is listed with that line.
+            until = max(end, following) if isinstance(following, (int, float)) else end
             seg_pauses = [
                 {"at": p["time_seconds"], "seconds": p["duration_seconds"]}
                 for p in pauses
-                if start <= p["time_seconds"] < end
+                if start <= p["time_seconds"] < until
             ]
             if seg_pauses:
                 entry["pauses"] = seg_pauses
@@ -194,6 +198,7 @@ def commit_story_beats(
 
     validated: List[Dict[str, Any]] = []
     problems: List[str] = []
+    duplicates = 0
     seen_spans: set = set()
     for i, beat in enumerate(beats):
         if not isinstance(beat, dict):
@@ -204,7 +209,8 @@ def commit_story_beats(
         label = str(beat.get("label") or "").strip()
         summary = str(beat.get("summary") or "").strip()
         beat_type = str(beat.get("beat_type") or "").strip()
-        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end <= start:
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                   for v in (start, end)) or not 0 <= start < end:
             problems.append(f"beats[{i}] has invalid start/end")
             continue
         if beat_type not in BEAT_TYPES:
@@ -216,6 +222,7 @@ def commit_story_beats(
         span_key = (round(float(start), 3), round(float(end), 3), label)
         if span_key in seen_spans:
             problems.append(f"beats[{i}] duplicates an earlier beat in this commit; skipped")
+            duplicates += 1
             continue
         seen_spans.add(span_key)
         links = beat.get("links") if isinstance(beat.get("links"), list) else []
@@ -234,6 +241,14 @@ def commit_story_beats(
         )
     if not validated:
         return {"success": False, "error": "no valid beats to commit", "problems": problems}
+
+    if len(problems) > duplicates and conn.execute(
+        "SELECT 1 FROM story_beats WHERE clip_uuid = ? AND source != ? AND superseded_at IS NULL LIMIT 1",
+        (clip_uuid, strata.HUMAN_SOURCE),
+    ).fetchone():
+        return {"success": False, "problems": problems,
+                "error": "Some beats are invalid, so the story beats already stored were kept. Correct them and "
+                         "commit the whole set again."}
 
     now = _now()
     source = STORY_SOURCE

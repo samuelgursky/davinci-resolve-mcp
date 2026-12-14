@@ -274,7 +274,16 @@ def extract_landmark_frames(
     cap = _cv2.VideoCapture(source)
     if not cap.isOpened():
         raise RuntimeError(f"could not open video: {video_path}")
-    native_fps = cap.get(_cv2.CAP_PROP_FPS) or 24.0
+    try:
+        return _landmarks_of(cap, rate_hz, max_seconds)
+    finally:
+        cap.release()
+
+
+def _landmarks_of(cap: Any, rate_hz: float, max_seconds: Optional[float]):
+    native_fps = float(cap.get(_cv2.CAP_PROP_FPS) or 0.0)
+    if not math.isfinite(native_fps) or native_fps <= 0:
+        native_fps = 24.0
     step = max(1, int(round(native_fps / rate_hz)))
     effective_rate = native_fps / step
     frames: List[Optional[Dict[str, Any]]] = []
@@ -302,7 +311,6 @@ def extract_landmark_frames(
                 else:
                     frames.append(None)
             index += 1
-    cap.release()
     return frames, effective_rate
 
 

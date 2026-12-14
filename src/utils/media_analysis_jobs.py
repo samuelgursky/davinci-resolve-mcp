@@ -609,6 +609,11 @@ def active_batch_jobs(project_root: str) -> List[Dict[str, Any]]:
             for row in rows if row["status"] == "running" or row["busy"] or row["job_id"] in driven]
 
 
+def _is_canceled(conn: sqlite3.Connection, job_id: str) -> bool:
+    row = conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    return bool(row) and row["status"] == "canceled"
+
+
 def cancel_batch_job(project_root: str, job_id: str) -> Dict[str, Any]:
     root = normalize_path(project_root)
     conn = _connect_jobs(root)
@@ -665,7 +670,7 @@ def _finish_job_if_complete(
     index_already_refreshed: bool = False,
 ) -> None:
     counts = _sync_job_counts(conn, job_id)
-    if counts["pending_clips"] or counts["running_clips"]:
+    if counts["pending_clips"] or counts["running_clips"] or _is_canceled(conn, job_id):
         return
     status = "completed_with_errors" if counts["failed_clips"] else "completed"
     if not _unless_canceled(conn, job_id, status, "complete", completed_at=_utc_now()):
@@ -775,6 +780,8 @@ def run_batch_job_slice(
         for row in rows:
             if deadline is not None and time.monotonic() >= deadline:
                 break
+            if _is_canceled(conn, job_id):
+                break
             clip_plan = _read_json(row["clip_plan_json"])
             mini_plan = copy.deepcopy(plan)
             mini_plan["clips"] = [clip_plan]
@@ -835,7 +842,10 @@ def run_batch_job_slice(
                     processed.append({"position": row["position"], "status": status, "report_path": clip_result.get("analysis_json")})
                     _event(conn, job_id, "info", f"Clip {row['position'] + 1} {status}", {"clip": clip_result.get("record")})
                 else:
-                    error = clip_result.get("error") or manifest.get("error") or "Clip analysis failed"
+                    error = clip_result.get("error") or manifest.get("error") or (
+                        "This analysis needs a confirmation a batch job cannot ask for: "
+                        f"{manifest.get('note') or manifest.get('message') or manifest.get('reason')}"
+                        if manifest.get("status") == "confirmation_required" else "Clip analysis failed")
                     if not isinstance(error, str):
                         error = str(error)
                     stored = conn.execute(

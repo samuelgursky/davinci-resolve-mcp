@@ -21,7 +21,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from src.utils import analysis_memory, embeddings, timeline_brain_db
+from src.utils import analysis_memory, embeddings, timeline_brain_db, vision_requests
 from src.utils.output_paths import write_json_atomically, write_text_atomically
 from src.utils.saved_paths import CONTENT_NOTICE, SavedFrames
 
@@ -136,18 +136,50 @@ def _entity_uuid_for(frame_refs: Sequence[str]) -> str:
     return _ma().short_hash("entity:" + ",".join(sorted(frame_refs)), 12)
 
 
-def _vision_token_for(entity_uuids: Sequence[str]) -> str:
-    return _ma().short_hash("entities:" + ",".join(sorted(entity_uuids)), 16)
+def _vision_token_for(entity_uuids: Sequence[str], nonce: Any) -> str:
+    # The order counts too: an answer names clusters by their position in it.
+    return _ma().short_hash(f"entities:{nonce}:" + ",".join(entity_uuids), 16)
+
+
+def _forget_detection_state(project_root: str) -> None:
+    try:
+        os.remove(_detection_state_path(project_root))
+    except FileNotFoundError:
+        pass
+
+
+def _known_entities(conn, clusters: List[List[str]]) -> List[Optional[str]]:
+    """For each cluster of frames, the labelled entity it is, or None.
+
+    An entity is its frames, and one more clip changes those. A cluster belongs
+    to a labelled entity when they share more than half of the smaller one, so a
+    label and a merge survive the next detection.
+    """
+    frames: Dict[str, set] = {}
+    human: Dict[str, bool] = {}
+    for row in conn.execute(
+        "SELECT e.entity_uuid, e.source, a.frame_ref FROM entities e JOIN entity_appearances a "
+        "ON a.entity_uuid = e.entity_uuid WHERE e.label IS NOT NULL OR e.source != 'clustering' "
+        "ORDER BY e.created_at, e.entity_uuid"
+    ):
+        frames.setdefault(str(row["entity_uuid"]), set()).add(str(row["frame_ref"]))
+        human[str(row["entity_uuid"])] = row["source"] == "human"
+    known: List[Optional[str]] = []
+    for refs in clusters:
+        shared = {uuid: len(members.intersection(refs)) for uuid, members in frames.items()}
+        close = [uuid for uuid, count in shared.items() if count * 2 > min(len(refs), len(frames[uuid]))]
+        known.append(max(close, key=lambda uuid: (human[uuid], shared[uuid]), default=None))
+    return known
 
 
 def _detection_state_path(project_root: str) -> str:
     return os.path.join(analysis_memory.memory_dir(project_root), "entity_detection_state.json")
 
 
-def _write_detection_state(project_root: str, token: str, ordering: List[str]) -> None:
+def _write_detection_state(project_root: str, token: str, ordering: List[str], nonce: str) -> None:
     analysis_memory.ensure_memory_structure(project_root)
     path = _detection_state_path(project_root)
-    write_json_atomically(path, {"vision_token": token, "ordering": ordering, "written_at": _now()}, indent=2)
+    write_json_atomically(path, {"vision_token": token, "nonce": nonce, "ordering": ordering, "written_at": _now()}, indent=2)
 
 
 def _read_detection_state(project_root: str) -> Optional[Dict[str, Any]]:
@@ -171,12 +203,7 @@ def detect_entities(
     deferred host-vision confirmation payload (one frame per cluster)."""
     ma = _ma()
     conn = timeline_brain_db.connect(project_root)
-    rows = conn.execute(
-        """
-        SELECT entity_uuid, vector FROM embeddings
-        WHERE embedding_kind = 'visual' AND entity_type = 'frame'
-        """
-    ).fetchall()
+    rows = embeddings.visual_vectors(conn, "frame")
     if not rows:
         return {
             "success": False,
@@ -191,8 +218,16 @@ def detect_entities(
     clusters = [
         members for members in _cluster_vectors(vectors, float(threshold))
         if len(members) >= int(min_cluster_size)
-    ][: int(max_clusters)]
+    ]
+    # Clusters an earlier commit joined under one label stay one entity.
+    together: Dict[Any, List[int]] = {}
+    known = _known_entities(conn, [[frame_refs[i] for i in members] for members in clusters])
+    for position, (members, entity_uuid) in enumerate(zip(clusters, known)):
+        together.setdefault(entity_uuid or position, []).extend(members)
+    ranked = sorted(together.items(), key=lambda item: -len(item[1]))[: int(max_clusters)]
+    clusters = [members for _, members in ranked]
     if not clusters:
+        _forget_detection_state(project_root)
         return {
             "success": True,
             "status": "no_clusters",
@@ -232,12 +267,12 @@ def detect_entities(
     cluster_payload: List[Dict[str, Any]] = []
     entity_uuids: List[str] = []
     with timeline_brain_db.transaction(project_root) as txn:
-        for index, members in enumerate(clusters, 1):
+        for index, (found, members) in enumerate(ranked, 1):
             refs = [frame_refs[i] for i in members]
             rep_i, sims = _representative(vectors, members)
             rep_ref = frame_refs[rep_i]
             rep = frame_info[rep_ref]
-            entity_uuid = _entity_uuid_for(refs)
+            entity_uuid = found if isinstance(found, str) else _entity_uuid_for(refs)
             entity_uuids.append(entity_uuid)
             existing = txn.execute(
                 "SELECT created_at, kind, label, description, confidence, source FROM entities WHERE entity_uuid = ?",
@@ -265,7 +300,8 @@ def detect_entities(
                     now,
                 ),
             )
-            txn.execute("DELETE FROM entity_appearances WHERE entity_uuid = ?", (entity_uuid,))
+            if not (existing and existing["source"] == "human"):
+                txn.execute("DELETE FROM entity_appearances WHERE entity_uuid = ?", (entity_uuid,))
             for i in members:
                 ref = frame_refs[i]
                 info = frame_info[ref]
@@ -313,8 +349,9 @@ def detect_entities(
             entity_uuids,
         )
 
-    vision_token = _vision_token_for(entity_uuids)
-    _write_detection_state(project_root, vision_token, entity_uuids)
+    nonce = vision_requests.new_token()
+    vision_token = _vision_token_for(entity_uuids, nonce)
+    _write_detection_state(project_root, vision_token, entity_uuids, nonce)
     ignored = saved_frames.note()
     return {
         "success": True,
@@ -380,16 +417,13 @@ def commit_entities(
     if not state:
         return {"success": False, "error": "No entity-detection state — run detect_entities first"}
     expected = str(state.get("vision_token") or "")
-    if vision_token and str(vision_token) != expected:
-        return {
-            "success": False,
-            "error": "vision_token mismatch; entity clusters changed since the payload was issued (re-run detect_entities).",
-            "expected_vision_token": expected,
-        }
+    refusal = vision_requests.token_refusal(vision_token, expected, again="Run detect_entities again and answer its payload.")
+    if refusal is not None:
+        return refusal
 
     # entity_index resolution uses the exact ordering detect_entities issued.
     ordering = [str(uuid) for uuid in state["ordering"]]
-    if _vision_token_for(ordering) != expected:
+    if _vision_token_for(ordering, state.get("nonce")) != expected:
         return {
             "success": False,
             "error": "The saved entity-detection state does not match the token it was issued with — run detect_entities again.",
@@ -402,6 +436,8 @@ def commit_entities(
     skipped: List[Dict[str, Any]] = []
     with timeline_brain_db.transaction(project_root) as txn:
         merges: List[Tuple[str, str]] = []
+        human = {str(row["entity_uuid"]) for row in
+                 txn.execute("SELECT entity_uuid FROM entities WHERE source = 'human'")}
         for entry in entities_payload:
             if not isinstance(entry, dict):
                 continue
@@ -411,6 +447,9 @@ def commit_entities(
                     "entry": entry,
                     "reason": "not an entity offered by the last detect_entities payload",
                 })
+                continue
+            if str(uuid) in human:
+                skipped.append({"entry": entry, "reason": "a person named this entity; their label was kept"})
                 continue
             merge_target = entry.get("merge_with")
             if merge_target is not None:
@@ -430,7 +469,7 @@ def commit_entities(
                     entry.get("label"),
                     entry.get("description"),
                     entry.get("confidence"),
-                    ENTITY_VISION_SOURCE if author == "host_chat" else "human",
+                    ENTITY_VISION_SOURCE,
                     now,
                     str(uuid),
                 ),
@@ -455,7 +494,7 @@ def commit_entities(
     if skipped and not updated and not merged:
         return {
             "success": False,
-            "error": "No entry names an entity offered by the last detect_entities payload; nothing was changed.",
+            "error": "Nothing was changed: " + "; ".join(sorted({row["reason"] for row in skipped})) + ".",
             "skipped": skipped,
         }
     ma = _ma()

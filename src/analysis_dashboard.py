@@ -14299,7 +14299,8 @@ def regenerate_clip_transcript(
             except OSError as exc:
                 edits["edits_error"] = f"the edits could not be set aside: {exc}"
         if edits_now is None:
-            db = _transcript_to_db(project_root, clip_id, clip_dir, payload.get("segments") or [], source="machine")
+            db = _transcript_to_db(project_root, clip_id, clip_dir, payload.get("segments") or [], source="machine",
+                                   clear="edits_set_aside" in edits)
         else:
             edits["edits_kept"] = True    # the panel shows them, so the planners keep reading them too
             db = {"success": True, "source": "human", "unchanged": True}
@@ -14445,7 +14446,7 @@ def get_analyzed_clip_transcript(project_root: str, clip_id: str) -> Dict[str, A
 
 
 def _transcript_to_db(project_root: str, clip_id: str, clip_dir: str, segments: List[Dict[str, Any]],
-                      *, source: str) -> Dict[str, Any]:
+                      *, source: str, clear: bool = False) -> Dict[str, Any]:
     """Put a transcript where the tighten planners read it (transcript_segments/words).
 
     The JSON files stay as they are; the DB rows follow them. A DB failure is
@@ -14455,7 +14456,8 @@ def _transcript_to_db(project_root: str, clip_id: str, clip_dir: str, segments: 
         from src.utils import analysis_store
 
         return analysis_store.replace_transcript(
-            project_root, [clip_id, os.path.basename(clip_dir.rstrip("/\\"))], segments, source=source)
+            project_root, [os.path.basename(clip_dir.rstrip("/\\")), clip_id], segments, source=source,
+            clear_correction=clear)
     except Exception as exc:  # noqa: BLE001
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -14503,7 +14505,7 @@ def _write_transcript_corrections(project_root: str, clip_id: str, clip_dir: str
         # Back to the machine transcript in analysis.json.
         report = _v2_load_analysis(clip_dir) or {}
         machine = (report.get("transcription") or {}).get("segments") if isinstance(report.get("transcription"), dict) else []
-        db = _transcript_to_db(project_root, clip_id, clip_dir, machine or [], source="machine")
+        db = _transcript_to_db(project_root, clip_id, clip_dir, machine or [], source="machine", clear=True)
         return {"success": True, "cleared": True, "path": path, "db": db}
     raw_segments = body.get("segments")
     if not isinstance(raw_segments, list):

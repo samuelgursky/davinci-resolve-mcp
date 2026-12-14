@@ -4,8 +4,7 @@ The token was compared only when both sides had one, so a commit without a
 token went through even while the clip waited on a specific deferred payload,
 and an older reply could overwrite a newer analysis. After a commit the token
 was dropped, so replaying the accepted reply committed again (and published
-metadata again). A commit without the token while one is pending now warns
-(refused from the next release); a wrong or already-used token is refused.
+metadata again). A missing, wrong or already-used token is refused.
 """
 
 from __future__ import annotations
@@ -62,16 +61,75 @@ class CommitVisionToken(unittest.TestCase):
         with open(self.report_path, encoding="utf-8") as handle:
             return json.load(handle)
 
-    def test_a_commit_without_the_pending_token_warns_this_release(self) -> None:
-        # One release of warning before it is refused (interview answer 4).
+    def test_a_commit_without_the_pending_token_is_refused(self) -> None:
         result = self._commit()
-        self.assertTrue(result["success"], result)
-        self.assertTrue(any("deprecated" in w for w in result.get("warnings", [])), result.get("warnings"))
-        self.assertTrue(self._stored()["vision_receipt"]["tokenless"])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["code"], "VISION_TOKEN_REQUIRED")
+        self.assertEqual(self._stored()["vision_token"], TOKEN)
 
-    def test_a_commit_with_the_token_has_no_deprecation_warning(self) -> None:
-        result = self._commit(vision_token=TOKEN)
-        self.assertFalse(any("deprecated" in w for w in result.get("warnings", [])))
+    def test_a_late_answer_without_a_token_does_not_replace_a_committed_one(self) -> None:
+        self.assertTrue(self._commit(vision_token=TOKEN)["success"])
+        late = self._commit(visual={**VISUAL, "clip_summary": "stale"})
+        self.assertEqual(late.get("code"), "VISION_TOKEN_REQUIRED")
+        self.assertEqual(self._stored()["visual"]["clip_summary"], VISUAL["clip_summary"])
+
+    def test_a_token_nothing_is_waiting_for_is_refused(self) -> None:
+        report = self._stored()
+        report.pop("vision_token")
+        report["visual"].pop("vision_token")
+        with open(self.report_path, "w", encoding="utf-8") as handle:
+            json.dump(report, handle)
+        self.assertEqual(self._commit(vision_token=TOKEN).get("code"), "VISION_TOKEN_MISMATCH")
+
+    def test_a_failed_or_empty_answer_is_refused_and_the_token_stays_good(self) -> None:
+        for visual in ({"success": False, "error": "could not open frames"}, {"status": "failed"}, {},
+                       {"clip_summary": "", "content": {"locations": []}, "confidence": {"visual": "low"}}):
+            with self.subTest(visual):
+                result = self._commit(visual=visual, vision_token=TOKEN)
+                self.assertFalse(result["success"], result)
+                self.assertEqual(self._stored()["vision_status"], "pending_host_analysis")
+        self.assertTrue(self._commit(vision_token=TOKEN)["success"])
+
+    def test_a_preview_stores_nothing_and_leaves_the_token_unused(self) -> None:
+        def files() -> dict:
+            found = {}
+            for folder, _dirs, names in os.walk(self.root):
+                for name in names:
+                    path = os.path.join(folder, name)
+                    with open(path, "rb") as handle:
+                        found[path] = handle.read()
+            return found
+        before = files()
+        preview = self._commit(vision_token=TOKEN, dry_run=True)
+        self.assertTrue(preview["success"], preview)
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["preview_report"]["visual"]["clip_summary"], VISUAL["clip_summary"])
+        after = {path: data for path, data in files().items() if "_soul" not in path}
+        self.assertEqual(after, before)
+        self.assertEqual(self._commit(vision_token="tok-wrong", dry_run=True)["code"], "VISION_TOKEN_MISMATCH")
+        committed = self._commit(vision_token=TOKEN)
+        self.assertTrue(committed["success"], committed)
+        self.assertNotIn("replayed", committed)
+
+    def test_an_id_two_clips_share_goes_by_token_or_not_at_all(self) -> None:
+        other = os.path.join(self.root, "clips", "another-clip")
+        os.makedirs(other)
+        report = self._stored()
+        report["clip"]["file_path"] = "/Volumes/Media/B001.mov"
+        report["vision_token"] = report["visual"]["vision_token"] = "tok-other-cccccccc"
+        with open(os.path.join(other, "analysis.json"), "w", encoding="utf-8") as handle:
+            json.dump(report, handle)
+        refused = self._commit(force=True)
+        self.assertFalse(refused["success"])
+        self.assertIn("another-clip, demo-clip", refused["error"])
+        self.assertTrue(self._commit(vision_token=TOKEN)["success"])
+        self.assertEqual(self._stored()["visual"]["clip_summary"], VISUAL["clip_summary"])
+
+    def test_two_runs_of_one_clip_get_different_tokens(self) -> None:
+        from src.utils.media_analysis import build_host_chat_paths_payload
+
+        tokens = {build_host_chat_paths_payload({"clip_id": "c"}, {}, {}, {})["vision_token"] for _ in range(3)}
+        self.assertEqual(len(tokens), 3)
 
     def test_force_commits_without_the_token_and_says_so(self) -> None:
         result = self._commit(force=True)

@@ -31,7 +31,7 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.utils import timeline_brain_db
+from src.utils import human_corrections, timeline_brain_db
 
 logger = logging.getLogger("resolve-mcp.analysis-store")
 
@@ -83,6 +83,9 @@ def _ma():
 #: collides with an incoming one.
 _PARKED_SHOT_INDEX_BASE = -(2 ** 40)
 
+_FREE_SHOT_INDEX = ("UPDATE shots SET shot_index = (SELECT MAX(0, MAX(shot_index)) + 1 FROM shots WHERE clip_uuid = ?) "
+                    "WHERE shot_uuid = ?")
+
 
 def _shot_index(entry: Dict[str, Any], position: int) -> int:
     """The entry's shot_index, or its 1-based position when absent or unreadable.
@@ -122,7 +125,8 @@ def _millis(value: Any) -> int:
         return -1
 
 
-def shot_uuids_for_entries(clip_uuid: str, entries: List[Any]) -> Tuple[List[Optional[str]], int]:
+def shot_uuids_for_entries(clip_uuid: str, entries: List[Any],
+                           stored: Optional[Dict[str, Any]] = None) -> Tuple[List[Optional[str]], int]:
     """One uuid per entry (None for non-dicts), plus the number of collisions.
 
     `shot_uuid_for` rounds to whole seconds, so two distinct shots inside one
@@ -131,10 +135,20 @@ def shot_uuids_for_entries(clip_uuid: str, entries: List[Any]) -> Tuple[List[Opt
     entry with different bounds that rounds to a taken uuid gets one derived
     from millisecond bounds instead. Entries with identical bounds still share
     a uuid: they are the same shot.
+
+    `stored` is the clip's existing shot rows by uuid. An entry with the exact
+    bounds of one keeps that row's uuid, whatever the order of the entries.
     """
     uuids: List[Optional[str]] = []
     taken: Dict[str, Tuple[int, int]] = {}
     collisions = 0
+    known = {(_millis(row["time_seconds_start"]), _millis(row["time_seconds_end"])): str(uuid_)
+             for uuid_, row in (stored or {}).items()}
+    for entry in entries:
+        if isinstance(entry, dict):
+            bounds = (_millis(entry.get("time_seconds_start")), _millis(entry.get("time_seconds_end")))
+            if -1 not in bounds and bounds in known:
+                taken[known[bounds]] = bounds
     for entry in entries:
         if not isinstance(entry, dict):
             uuids.append(None)
@@ -142,6 +156,10 @@ def shot_uuids_for_entries(clip_uuid: str, entries: List[Any]) -> Tuple[List[Opt
         start, end = entry.get("time_seconds_start"), entry.get("time_seconds_end")
         base = shot_uuid_for(clip_uuid, start, end)
         bounds = (_millis(start), _millis(end))
+        if bounds in known and taken.get(known[bounds]) == bounds:
+            collisions += known[bounds] != base
+            uuids.append(known[bounds])
+            continue
         owner = taken.get(base)
         if owner is None or owner == bounds:
             taken.setdefault(base, bounds)
@@ -230,33 +248,55 @@ def clip_identity(report: Dict[str, Any], *, clip_dir: Optional[str] = None) -> 
     return clip_uuid, deduped
 
 
-def resolve_clip_uuid(conn: sqlite3.Connection, ref: Any) -> Optional[str]:
-    """Resolve any clip reference (uuid, hash, clip_id, path, folder) to clip_uuid."""
+def clip_candidates(conn: sqlite3.Connection, ref: Any) -> List[str]:
+    """Every clip a reference (uuid, hash, clip_id, path, folder) may mean.
+
+    The most exact reading that matches anything decides. A clip id can belong
+    to several clips: a relinked clip keeps its id and gets a new file.
+    """
     if not ref:
-        return None
+        return []
     candidate = str(ref)
-    row = conn.execute("SELECT clip_uuid FROM clips WHERE clip_uuid = ?", (candidate,)).fetchone()
-    if row:
-        return str(row["clip_uuid"])
-    row = conn.execute("SELECT clip_uuid FROM clip_aliases WHERE alias = ?", (candidate,)).fetchone()
-    if row:
-        return str(row["clip_uuid"])
+    if conn.execute("SELECT 1 FROM clips WHERE clip_uuid = ?", (candidate,)).fetchone():
+        return [candidate]
     # Folder names carry the hash as a suffix; absolute paths reduce to basename.
     base = os.path.basename(candidate.rstrip("/\\"))
-    if base != candidate:
-        for probe in (base, _ma().clip_directory_hash(base) or ""):
-            if not probe:
-                continue
-            row = conn.execute("SELECT clip_uuid FROM clip_aliases WHERE alias = ?", (probe,)).fetchone()
-            if row:
-                return str(row["clip_uuid"])
-    else:
-        probe = _ma().clip_directory_hash(base)
-        if probe:
-            row = conn.execute("SELECT clip_uuid FROM clip_aliases WHERE alias = ?", (probe,)).fetchone()
-            if row:
-                return str(row["clip_uuid"])
-    return None
+    for probe in dict.fromkeys((candidate, base, _ma().clip_directory_hash(base) or "")):
+        rows = conn.execute(
+            "SELECT clip_uuid FROM clip_aliases WHERE alias = ? ORDER BY clip_uuid", (probe,)).fetchall() if probe else []
+        if rows:
+            return [str(row["clip_uuid"]) for row in rows]
+    return []
+
+
+def resolve_clip_uuid(conn: sqlite3.Connection, ref: Any) -> Optional[str]:
+    """Resolve any clip reference (uuid, hash, clip_id, path, folder) to clip_uuid.
+
+    None when nothing matches and when several clips do: see clip_not_found.
+    """
+    found = clip_candidates(conn, ref)
+    return found[0] if len(found) == 1 else None
+
+
+def clip_not_found(conn: sqlite3.Connection, ref: Any, otherwise: str) -> Dict[str, Any]:
+    """The refusal for a reference resolve_clip_uuid returned None for.
+
+    `otherwise` is the caller's own text for a reference that matches nothing.
+    """
+    found = clip_candidates(conn, ref)
+    if len(found) < 2:
+        return {"success": False, "error": otherwise}
+    clips = []
+    for clip_uuid in found:
+        row = conn.execute("SELECT clip_dir, clip_name, file_path FROM clips WHERE clip_uuid = ?", (clip_uuid,)).fetchone()
+        clips.append({"clip_uuid": clip_uuid, **(dict(row) if row else {})})
+    return {
+        "success": False,
+        "code": "AMBIGUOUS_CLIP",
+        "error": f"{str(ref)!r} names {len(found)} analyzed clips, so none was chosen. "
+                 "Pass the clip_uuid or clip_dir of the one you mean.",
+        "clips": clips,
+    }
 
 
 def resolve_clip_uuid_ingesting(
@@ -266,14 +306,16 @@ def resolve_clip_uuid_ingesting(
     for the ref, walk clips/*/analysis.json for a matching report and ingest
     it. Shared by deep_vision and the strata layers so a clip that resolves
     for one resolves for all."""
-    clip_uuid = resolve_clip_uuid(conn, clip_ref)
-    if clip_uuid:
-        return clip_uuid
+    found = clip_candidates(conn, clip_ref)
+    if found:
+        return found[0] if len(found) == 1 else None
     ma = _ma()
     clips_root = os.path.join(project_root, "clips")
-    candidate = str(clip_ref or "")
-    if not os.path.isdir(clips_root):
+    candidate = str(clip_ref or "").strip()
+    if not candidate or not os.path.isdir(clips_root):
         return None
+    wanted = {candidate, ma.normalize_path(candidate)}
+    matches: List[Tuple[str, Dict[str, Any]]] = []
     for entry in sorted(os.listdir(clips_root)):
         report_path = os.path.join(clips_root, entry, "analysis.json")
         if not os.path.isfile(report_path):
@@ -283,19 +325,21 @@ def resolve_clip_uuid_ingesting(
                 report = json.load(handle)
         except (OSError, json.JSONDecodeError):
             continue
-        clip_block = report.get("clip") or {}
-        if candidate not in (
+        clip_block = report.get("clip") if isinstance(report, dict) else None
+        if not isinstance(clip_block, dict):
+            clip_block = {}
+        file_path = clip_block.get("file_path")
+        if wanted & {
             entry,
             str(clip_block.get("clip_id") or ""),
             str(clip_block.get("media_id") or ""),
-            ma.normalize_path(clip_block.get("file_path") or ""),
-        ):
-            continue
-        ingest = ingest_report(project_root, report, clip_dir=os.path.join(clips_root, entry))
-        if ingest.get("success"):
-            return str(ingest["clip_uuid"])
-        return None
-    return None
+            ma.normalize_path(file_path) if file_path else "",
+        }:
+            matches.append((entry, report))
+    for entry, report in matches:
+        ingest_report(project_root, report, clip_dir=os.path.join(clips_root, entry))
+    return resolve_clip_uuid(conn, clip_ref) or (
+        resolve_clip_uuid(conn, ma.normalize_path(candidate)) if matches else None)
 
 
 # ── ingest ────────────────────────────────────────────────────────────────────
@@ -354,7 +398,9 @@ def _write_subjective(
             # Identical value → keep the existing row and its provenance. A
             # different source re-deriving the same value must not re-attribute
             # it (a deep pass would otherwise claim every unchanged field).
-            if str(existing["value_json"]) == value_json:
+            # An editor agreeing with the machine is a correction like any other.
+            confirms = source == HUMAN_SOURCE and str(existing["source"]) != HUMAN_SOURCE
+            if str(existing["value_json"]) == value_json and not confirms:
                 continue
             if (
                 str(existing["source"]) == HUMAN_SOURCE
@@ -402,6 +448,15 @@ def _write_subjective(
     return {"written": written, "skipped_human": skipped_human}
 
 
+def _fps_number(value: Any) -> Optional[float]:
+    """Resolve reports rates as numbers or text ("23.976", "29.97 DF", "30000/1001")."""
+    if isinstance(value, bool):
+        return None
+    text = str(value or "").strip().split(" ")[0]
+    number = _ma()._fraction_to_float(text)
+    return number if number and 0 < number < 100000 else None
+
+
 def ingest_report(
     project_root: str,
     report: Dict[str, Any],
@@ -413,10 +468,13 @@ def ingest_report(
     """Write one analysis report into the DB (rows + canonical blob).
 
     Idempotent: re-ingesting the same report leaves identical state. Human
-    subjective rows are never replaced by machine values.
+    subjective rows are never replaced by machine values, an editor's transcript
+    is written over the machine's, and the stored report holds machine values only.
     """
     if not isinstance(report, dict):
         return {"success": False, "error": "report must be a dict"}
+    shown = report
+    report = human_corrections.machine_only(report)
     clip_uuid, aliases = clip_identity(report, clip_dir=clip_dir)
     record = report.get("clip") if isinstance(report.get("clip"), dict) else {}
     visual = report.get("visual") if isinstance(report.get("visual"), dict) else {}
@@ -481,7 +539,7 @@ def ingest_report(
                 record.get("file_path"),
                 record.get("bin_path"),
                 _duration_seconds(report),
-                record.get("fps") if isinstance(record.get("fps"), (int, float)) else None,
+                _fps_number(record.get("fps")),
                 record.get("resolution"),
                 record.get("media_type"),
                 report.get("summary"),
@@ -522,7 +580,10 @@ def ingest_report(
             str(r["shot_uuid"]): r
             for r in conn.execute("SELECT * FROM shots WHERE clip_uuid = ?", (clip_uuid,)).fetchall()
         }
-        entry_uuids, shot_uuid_collisions = shot_uuids_for_entries(clip_uuid, shot_entries)
+        # Last chance to note which footage each saved shot correction means.
+        human_corrections.pin_shot_times(
+            human_corrections.clip_folder(project_root, clip_dir), [dict(r) for r in prior_shots.values()])
+        entry_uuids, shot_uuid_collisions = shot_uuids_for_entries(clip_uuid, shot_entries, prior_shots)
         shot_plan: List[Tuple[Dict[str, Any], str, int]] = [
             (entry, str(entry_uuids[position]), _shot_index(entry, position))
             for position, entry in enumerate(shot_entries)
@@ -534,6 +595,11 @@ def ingest_report(
         shots_untouched = not shot_plan
         incoming_uuids = {s_uuid for _, s_uuid, _ in shot_plan}
         relationships_lost = 0
+        # Shots this report no longer lists but an editor corrected or linked.
+        replaced_human = [
+            u for u in prior_shots
+            if not shots_untouched and u not in incoming_uuids and human_corrections.human_links(conn, u)
+        ]
 
         def _retire_shot(shot_uuid: str) -> None:
             nonlocal relationships_lost
@@ -546,7 +612,7 @@ def ingest_report(
 
         if not shots_untouched:
             for u in prior_shots:
-                if u not in incoming_uuids:
+                if u not in incoming_uuids and u not in replaced_human:
                     _retire_shot(u)
             # Kept shots may change shot_index. Park every remaining row far
             # below any real index (rowid keeps them distinct) so the
@@ -563,12 +629,16 @@ def ingest_report(
             end = entry.get("time_seconds_end")
             prior = prior_shots.get(s_uuid)
             # Two entries sharing a shot_index: the later one wins, as the old
-            # INSERT OR REPLACE did. Only a different shot is removed.
+            # INSERT OR REPLACE did. Only a different shot is removed, and one an
+            # editor worked on gets a free index instead.
             for row in conn.execute(
                 "SELECT shot_uuid FROM shots WHERE clip_uuid = ? AND shot_index = ? AND shot_uuid != ?",
                 (clip_uuid, shot_index, s_uuid),
             ).fetchall():
-                _retire_shot(str(row["shot_uuid"]))
+                if human_corrections.human_links(conn, str(row["shot_uuid"])):
+                    conn.execute(_FREE_SHOT_INDEX, (clip_uuid, str(row["shot_uuid"])))
+                else:
+                    _retire_shot(str(row["shot_uuid"]))
             frame_indices = entry.get("frame_indices_used") or entry.get("frame_indices") or []
             if not isinstance(frame_indices, list):
                 frame_indices = []
@@ -621,6 +691,21 @@ def ingest_report(
             subj_written += stats["written"]
             subj_skipped_human += stats["skipped_human"]
 
+        # The editor's work moves to the shot that now shows the same footage. A
+        # shot whose footage no new shot covers was left out of the answer, not
+        # replaced, so it stays.
+        shots_kept_for_human = 0
+        for u in replaced_human:
+            before = human_corrections.entry_bounds(dict(prior_shots[u]))
+            found = human_corrections.best_match(
+                before, [human_corrections.entry_bounds(entry) for entry, _, _ in shot_plan]) if before else None
+            if found is not None:
+                human_corrections.move_human_links(conn, u, shot_plan[found][1])
+                _retire_shot(u)
+                continue
+            shots_kept_for_human += 1
+            conn.execute(_FREE_SHOT_INDEX, (clip_uuid, u))
+
         if shots_untouched and prior_shots:
             conn.execute("UPDATE clips SET shot_count = ? WHERE clip_uuid = ?",
                          (len(prior_shots), clip_uuid))
@@ -638,33 +723,37 @@ def ingest_report(
         subj_written += stats["written"]
         subj_skipped_human += stats["skipped_human"]
 
-        # Transcript segments.
-        conn.execute("DELETE FROM transcript_segments WHERE clip_uuid = ?", (clip_uuid,))
-        segments = transcription.get("segments") if isinstance(transcription.get("segments"), list) else []
-        for idx, seg in enumerate(segments):
-            if not isinstance(seg, dict):
-                continue
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO transcript_segments
-                    (clip_uuid, segment_index, start_seconds, end_seconds, text, speaker_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    clip_uuid,
-                    idx,
-                    seg.get("start") if isinstance(seg.get("start"), (int, float)) else None,
-                    seg.get("end") if isinstance(seg.get("end"), (int, float)) else None,
-                    seg.get("text"),
-                    seg.get("speaker") or seg.get("speaker_id"),
-                ),
-            )
+        # Transcript: the editor's, when there is one, instead of the machine's.
+        corrected = human_corrections.effective_transcript(conn, project_root, clip_uuid, clip_dir)
+        if corrected is not None:
+            words_written = human_corrections.write_transcript_rows(conn, clip_uuid, corrected)[1]
+        else:
+            conn.execute("DELETE FROM transcript_segments WHERE clip_uuid = ?", (clip_uuid,))
+            segments = transcription.get("segments") if isinstance(transcription.get("segments"), list) else []
+            for idx, seg in enumerate(segments):
+                if not isinstance(seg, dict):
+                    continue
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO transcript_segments
+                        (clip_uuid, segment_index, start_seconds, end_seconds, text, speaker_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clip_uuid,
+                        idx,
+                        seg.get("start") if isinstance(seg.get("start"), (int, float)) else None,
+                        seg.get("end") if isinstance(seg.get("end"), (int, float)) else None,
+                        seg.get("text"),
+                        seg.get("speaker") or seg.get("speaker_id"),
+                    ),
+                )
 
-        # Word-level timestamps (v13): promote segments[*].words to rows so
-        # word-boundary queries never have to parse the report blob.
-        from src.utils import strata as _strata
+            # Word-level timestamps (v13): promote segments[*].words to rows so
+            # word-boundary queries never have to parse the report blob.
+            from src.utils import strata as _strata
 
-        words_written = _strata.ingest_transcript_words(conn, clip_uuid, transcription)
+            words_written = _strata.ingest_transcript_words(conn, clip_uuid, transcription)
 
         # Sampled frames. Shot mapping uses frame_indices_used when present,
         # with a time-containment fallback (some commit paths don't record
@@ -714,8 +803,8 @@ def ingest_report(
 
         # QC observations: machine rows rebuild; human-resolved rows persist.
         conn.execute(
-            "DELETE FROM qc_observations WHERE clip_uuid = ? AND resolved = 0 AND source = ?",
-            (clip_uuid, source),
+            "DELETE FROM qc_observations WHERE clip_uuid = ? AND resolved = 0 AND source != ?",
+            (clip_uuid, HUMAN_SOURCE),
         )
         resolved_keys = {
             (str(r["observation_type"]), str(r["message"]))
@@ -763,6 +852,14 @@ def ingest_report(
         for gap in qc.get("coverage_gaps") or []:
             _insert_qc("coverage_gap", "info", gap)
 
+        # A report written before covered values were recorded may show a human
+        # value as if it were the machine's: clear_human_field has to know.
+        mixed = human_corrections.OVERLAY_KEY not in (shown.get("visual") or {}) and any(
+            _blob_value(report, row) == (True, _loads(row["value_json"]))
+            for row in _human_rows(conn, clip_uuid))
+        conn.execute("UPDATE analysis_reports SET machine_only = ? WHERE clip_uuid = ?", (0 if mixed else 1, clip_uuid))
+
+    corrections_imported = _ingest_corrections_sidecar(project_root, clip_dir, clip_uuid)
     return {
         "success": True,
         "clip_uuid": clip_uuid,
@@ -771,6 +868,9 @@ def ingest_report(
         "shots_added": shots_added,
         "shots_retired": len(set(prior_shots) - final_uuids),
         "relationships_lost": relationships_lost,
+        "shots_kept_for_human": shots_kept_for_human,
+        "transcript_corrected": corrected is not None,
+        "corrections_imported": corrections_imported,
         "shots_untouched": shots_untouched,
         "shot_uuid_collisions": shot_uuid_collisions,
         "subjective_fields_written": subj_written,
@@ -782,54 +882,60 @@ def ingest_report(
 # ── export / readers ─────────────────────────────────────────────────────────
 
 
-def _overlay_human_fields(conn: sqlite3.Connection, clip_uuid: str, report: Dict[str, Any]) -> int:
-    """Apply current human subjective rows onto a report dict. Returns count."""
-    ma = _ma()
-    visual = report.get("visual")
-    if not isinstance(visual, dict):
-        return 0
-    shots_by_uuid: Dict[str, int] = {}
-    for row in conn.execute(
-        "SELECT shot_uuid, shot_index FROM shots WHERE clip_uuid = ?", (clip_uuid,)
-    ).fetchall():
-        shots_by_uuid[str(row["shot_uuid"])] = int(row["shot_index"])
-    shot_entries = visual.get("shot_descriptions") if isinstance(visual.get("shot_descriptions"), list) else []
-    applied = 0
+def _loads(text: Any) -> Any:
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
 
-    rows = conn.execute(
+
+def _human_rows(conn: sqlite3.Connection, clip_uuid: str) -> List[sqlite3.Row]:
+    """Current human fields of a clip and its shots, with the shot's index and bounds."""
+    return conn.execute(
         """
-        SELECT entity_type, entity_uuid, field_path, value_json
-        FROM subjective_fields
-        WHERE superseded_at IS NULL AND source = ?
-          AND (
-                (entity_type = 'clip' AND entity_uuid = ?)
-             OR (entity_type = 'shot' AND entity_uuid IN
-                    (SELECT shot_uuid FROM shots WHERE clip_uuid = ?))
-          )
+        SELECT f.entity_type, f.entity_uuid, f.field_path, f.value_json, s.shot_index
+        FROM subjective_fields f LEFT JOIN shots s ON f.entity_type = 'shot' AND s.shot_uuid = f.entity_uuid
+        WHERE f.superseded_at IS NULL AND f.source = ?
+          AND ((f.entity_type = 'clip' AND f.entity_uuid = ?) OR s.clip_uuid = ?)
         """,
         (HUMAN_SOURCE, clip_uuid, clip_uuid),
     ).fetchall()
-    for row in rows:
-        try:
-            value = json.loads(row["value_json"])
-        except (TypeError, ValueError):
-            continue
-        path_parts = [p for p in str(row["field_path"]).split(".") if p]
-        if not path_parts:
-            continue
-        if str(row["entity_type"]) == "clip":
-            target: Any = visual
-        else:
-            shot_index = shots_by_uuid.get(str(row["entity_uuid"]))
-            target = None
-            if shot_index is not None:
-                target = ma._find_shot_entry(shot_entries, str(shot_index))
-            if target is None:
-                target = ma._find_shot_entry(shot_entries, str(row["entity_uuid"]))
-            if target is None:
+
+
+def _blob_shot(report: Dict[str, Any], shot_index: Any) -> Optional[int]:
+    """The position of a stored shot in a report's shot list."""
+    for position, entry in enumerate(human_corrections.report_shots(report)):
+        if isinstance(entry, dict) and _shot_index(entry, position) == shot_index:
+            return position
+    return None
+
+
+def _blob_target(report: Dict[str, Any], row: Any) -> Optional[Dict[str, Any]]:
+    visual = report.get("visual")
+    if not isinstance(visual, dict) or str(row["entity_type"]) == "clip":
+        return visual if isinstance(visual, dict) else None
+    position = _blob_shot(report, row["shot_index"])
+    return visual["shot_descriptions"][position] if position is not None else None
+
+
+def _blob_value(report: Dict[str, Any], row: Any) -> Tuple[bool, Any]:
+    """(found, value) a report holds for one corrected field."""
+    return _ma()._walk_get(_blob_target(report, row), [p for p in str(row["field_path"]).split(".") if p])
+
+
+def _overlay_human_fields(conn: sqlite3.Connection, clip_uuid: str, report: Dict[str, Any]) -> int:
+    """Apply current human subjective rows onto a report dict. Returns count."""
+    visual = report.get("visual")
+    if not isinstance(visual, dict):
+        return 0
+    applied = 0
+    for row in _human_rows(conn, clip_uuid):
+        position = None
+        if str(row["entity_type"]) != "clip":
+            position = _blob_shot(report, row["shot_index"])
+            if position is None:
                 continue
-        if ma._walk_set(target, path_parts, value):
-            applied += 1
+        applied += human_corrections.lay_over(visual, position, str(row["field_path"]), _loads(row["value_json"]))
     return applied
 
 
@@ -990,45 +1096,32 @@ def effective_shot_fields(conn: sqlite3.Connection, shot_row: Dict[str, Any],
     return fields, human
 
 
-def _segment_time(seg: Dict[str, Any], key: str) -> Optional[float]:
-    value = seg.get(f"{key}_seconds") if seg.get(f"{key}_seconds") is not None else seg.get(key)
-    return float(value) if isinstance(value, (int, float)) else None
-
-
 def replace_transcript(project_root: str, clip_refs: List[Any], segments: List[Dict[str, Any]],
-                       *, source: str) -> Dict[str, Any]:
+                       *, source: str, clear_correction: bool = False) -> Dict[str, Any]:
     """Rewrite a clip's transcript_segments and transcript_words in one transaction.
 
     The rows the tighten planners read. Segments may be report-shaped
     (start/end) or panel-shaped (start_seconds/end_seconds); words likewise.
     Existing words are replaced, so deleting a segment removes its words too.
-    `source` is recorded in the result ("human" for an editor's corrections).
+    `source="human"` stores an editor's transcript, which every later analysis,
+    backfill and repair leaves in place. A machine transcript does not replace
+    it unless `clear_correction` says the editor asked to go back.
     """
     with timeline_brain_db.transaction(project_root) as conn:
         clip_uuid = next((u for u in (resolve_clip_uuid(conn, ref) for ref in clip_refs if ref) if u), None)
         if not clip_uuid:
-            return {"success": False, "error": f"clip not found in DB: {clip_refs!r}"}
-        conn.execute("DELETE FROM transcript_segments WHERE clip_uuid = ?", (clip_uuid,))
-        conn.execute("DELETE FROM transcript_words WHERE clip_uuid = ?", (clip_uuid,))
-        report_segments: List[Dict[str, Any]] = []
-        for idx, seg in enumerate(s for s in segments if isinstance(s, dict)):
-            start, end = _segment_time(seg, "start"), _segment_time(seg, "end")
-            conn.execute(
-                "INSERT INTO transcript_segments (clip_uuid, segment_index, start_seconds, end_seconds, text, speaker_id)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (clip_uuid, idx, start, end, seg.get("text"), seg.get("speaker") or seg.get("speaker_id")),
-            )
-            words = [
-                {"word": w.get("word", w.get("text")), "start": _segment_time(w, "start"), "end": _segment_time(w, "end"),
-                 **({"probability": w["probability"]} if "probability" in w else {})}
-                for w in (seg.get("words") or []) if isinstance(w, dict)
-            ]
-            report_segments.append({"start": start, "end": end, "text": seg.get("text"), "words": words})
-        from src.utils import strata as _strata
-
-        words_written = _strata.ingest_transcript_words(conn, clip_uuid, {"segments": report_segments})
+            return clip_not_found(conn, next((r for r in clip_refs if r), None), f"clip not found in DB: {clip_refs!r}")
+        segments = [s for s in segments if isinstance(s, dict)]
+        if source == HUMAN_SOURCE:
+            human_corrections.record_transcript(conn, clip_uuid, segments)
+        elif clear_correction:
+            human_corrections.clear_transcript(conn, clip_uuid)
+        corrected = human_corrections.current_transcript(conn, clip_uuid)
+        segments_written, words_written = human_corrections.write_transcript_rows(
+            conn, clip_uuid, segments if corrected is None else corrected)
     return {"success": True, "clip_uuid": clip_uuid, "source": source,
-            "segments_written": len(report_segments), "words_written": words_written}
+            "segments_written": segments_written, "words_written": words_written,
+            **({"correction_kept": True} if corrected is not None and source != HUMAN_SOURCE else {})}
 
 
 def store_divergence(project_root: str) -> List[Dict[str, Any]]:
@@ -1120,7 +1213,7 @@ def record_human_correction(
     with timeline_brain_db.transaction(project_root) as conn:
         clip_uuid = resolve_clip_uuid(conn, clip_ref)
         if not clip_uuid:
-            return {"success": False, "error": f"clip not found in DB: {clip_ref}"}
+            return clip_not_found(conn, clip_ref, f"clip not found in DB: {clip_ref}")
         target_uuid = clip_uuid
         if entity_type == "shot":
             candidate = str(entity_uuid)
@@ -1172,14 +1265,14 @@ def clear_human_field(
 ) -> Dict[str, Any]:
     """Revert a field to machine-derived: supersede the current human row.
 
-    The machine value lives in the report blob, so superseding the human row
-    is all the export overlay needs to fall back to it.
+    The machine's value comes back as the current row, so planners and searches
+    that read rows see it again too.
     """
     now = _now()
     with timeline_brain_db.transaction(project_root) as conn:
         clip_uuid = resolve_clip_uuid(conn, clip_ref)
         if not clip_uuid:
-            return {"success": False, "error": f"clip not found in DB: {clip_ref}"}
+            return clip_not_found(conn, clip_ref, f"clip not found in DB: {clip_ref}")
         target_uuid = clip_uuid
         if entity_type == "shot":
             candidate = str(entity_uuid)
@@ -1234,35 +1327,79 @@ def clear_human_field(
                 now,
             ),
         )
-    return {"success": True, "cleared": 1, "clip_uuid": clip_uuid, "entity_uuid": target_uuid}
+        known = _restore_machine_value(conn, clip_uuid, existing)
+    return {"success": True, "cleared": 1, "clip_uuid": clip_uuid, "entity_uuid": target_uuid,
+            **({} if known else {"note": "The machine's own value for this field is not on record; "
+                                         "analyze the clip's vision again to get one."})}
 
 
-def _ingest_corrections_sidecar(project_root: str, clip_dir_path: str, clip_uuid: str) -> int:
-    """Import human rows from a corrections.json sidecar (db_ingest path)."""
-    path = os.path.join(clip_dir_path, "corrections.json")
-    if not os.path.isfile(path):
+def _restore_machine_value(conn: sqlite3.Connection, clip_uuid: str, human: sqlite3.Row) -> bool:
+    """Make the machine's value for a cleared field current again. False when it is unknown."""
+    stored = conn.execute("SELECT report_json, machine_only FROM analysis_reports WHERE clip_uuid = ?",
+                          (clip_uuid,)).fetchone()
+    report = _loads(stored["report_json"]) if stored else None
+    if not isinstance(report, dict):
+        return False
+    shot = conn.execute("SELECT shot_index FROM shots WHERE shot_uuid = ?", (human["entity_uuid"],)).fetchone()
+    row = {"entity_type": human["entity_type"], "field_path": human["field_path"],
+           "shot_index": shot["shot_index"] if shot else None}
+    last = conn.execute(
+        "SELECT value_json, source, author, confidence FROM subjective_fields WHERE entity_type = ? "
+        "AND entity_uuid = ? AND field_path = ? AND source != ? ORDER BY id DESC LIMIT 1",
+        (human["entity_type"], human["entity_uuid"], human["field_path"], HUMAN_SOURCE)).fetchone()
+    found, value = _blob_value(report, row)
+    if found and not stored["machine_only"] and value == _loads(human["value_json"]):
+        # An older report: this is the editor's value, saved over the machine's.
+        target = _blob_target(report, row)
+        parts = [p for p in str(human["field_path"]).split(".") if p]
+        if last is not None:
+            value = _loads(last["value_json"])
+            _ma()._walk_set(target, parts, value)
+        else:
+            found = False
+            _ma()._walk_get(target, parts[:-1])[1].pop(parts[-1], None)
+        conn.execute("UPDATE analysis_reports SET report_json = ? WHERE clip_uuid = ?", (_dumps(report), clip_uuid))
+    if not found:
+        return False
+    conn.execute(
+        "INSERT INTO subjective_fields (entity_type, entity_uuid, field_path, value_json, confidence, source, "
+        "author, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (human["entity_type"], human["entity_uuid"], human["field_path"], _dumps(value),
+         last["confidence"] if last else None, last["source"] if last else MACHINE_SOURCE,
+         last["author"] if last else "system", _now()))
+    return True
+
+
+def _ingest_corrections_sidecar(project_root: str, clip_dir: Any, clip_uuid: str) -> int:
+    """Import human rows the database lacks, or holds an older copy of, from corrections.json."""
+    folder = human_corrections.clip_folder(project_root, clip_dir)
+    path = os.path.join(folder, human_corrections.FIELD_FILE) if folder else ""
+    if not path or not os.path.isfile(path):
         return 0
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, json.JSONDecodeError):
-        return 0
-    current = data.get("current") if isinstance(data.get("current"), dict) else {}
+    fields = human_corrections.current_fields(human_corrections._read_object(path))
+    conn = timeline_brain_db.connect(project_root)
+    shots = [dict(r) for r in conn.execute(
+        "SELECT * FROM shots WHERE clip_uuid = ? ORDER BY shot_index", (clip_uuid,)).fetchall()]
     imported = 0
-    for key, entry in current.items():
-        if not isinstance(entry, dict) or entry.get("source") != HUMAN_SOURCE:
+    for _key, entity_type, entity, field_path, entry in fields:
+        target = clip_uuid
+        if entity_type == "shot":
+            position = human_corrections.find_shot(shots, entity, entry)
+            if position is None:
+                continue
+            target = str(shots[position]["shot_uuid"])
+        elif entity_type != "clip":
             continue
-        parts = str(key).split(":", 2)
-        if len(parts) != 3:
-            continue
-        entity_type, entity_uuid, field_path = parts
-        if entity_type not in ("clip", "shot"):
+        held = conn.execute(
+            "SELECT timestamp FROM subjective_fields WHERE entity_type = ? AND entity_uuid = ? AND field_path = ? "
+            "AND source = ? AND superseded_at IS NULL", (entity_type, target, field_path, HUMAN_SOURCE)).fetchone()
+        if held is not None and str(entry.get("timestamp") or "") <= str(held["timestamp"]):
             continue
         result = record_human_correction(
             project_root,
             clip_ref=clip_uuid,
             entity_type=entity_type,
-            entity_uuid=clip_uuid if entity_type == "clip" else entity_uuid,
+            entity_uuid=target,
             field_path=field_path,
             value=entry.get("value"),
             author=str(entry.get("author") or "unknown"),
@@ -1274,16 +1411,29 @@ def _ingest_corrections_sidecar(project_root: str, clip_dir_path: str, clip_uuid
     return imported
 
 
+def _newer_stored_report(project_root: str, clip_dir: str, report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The stored report for this folder's clip, when it is a later revision than the file."""
+    row = timeline_brain_db.connect(project_root).execute(
+        "SELECT report_json FROM analysis_reports WHERE clip_uuid = ?",
+        (clip_identity(report, clip_dir=clip_dir)[0],)).fetchone()
+    stored = _loads(row["report_json"]) if row else None
+    in_store, in_file = report_revision(stored), report_revision(report)
+    return stored if in_store is not None and (in_file is None or in_file < in_store) else None
+
+
 def ingest_project(project_root: str) -> Dict[str, Any]:
     """Walk clips/ and ingest every analysis.json + corrections.json sidecar.
 
-    The migration entry point for projects analyzed before v9. Idempotent.
+    The migration entry point for projects analyzed before v9. Idempotent. A
+    file older than its database row does not replace it (`kept_newer`); the
+    clip's corrections are still taken in.
     """
     ma = _ma()
     root = ma.normalize_path(project_root)
     clips_root = os.path.join(root, "clips")
     ingested: List[Dict[str, Any]] = []
     errors: List[Dict[str, Any]] = []
+    kept_newer: List[str] = []
     corrections_imported = 0
     if os.path.isdir(clips_root):
         for entry in sorted(os.listdir(clips_root)):
@@ -1298,14 +1448,16 @@ def ingest_project(project_root: str) -> Dict[str, Any]:
                 errors.append({"clip_dir": entry, "error": f"{type(exc).__name__}: {exc}"})
                 continue
             try:
+                stored = _newer_stored_report(root, clip_dir_path, report) if isinstance(report, dict) else None
+                if stored is not None:
+                    kept_newer.append(entry)
+                    report = stored
                 result = ingest_report(root, report, clip_dir=clip_dir_path)
             except (sqlite3.Error, ValueError) as exc:
                 errors.append({"clip_dir": entry, "error": f"{type(exc).__name__}: {exc}"})
                 continue
             if result.get("success"):
-                corrections_imported += _ingest_corrections_sidecar(
-                    root, clip_dir_path, str(result["clip_uuid"])
-                )
+                corrections_imported += int(result.get("corrections_imported") or 0)
                 ingested.append({"clip_dir": entry, "clip_uuid": result["clip_uuid"]})
             else:
                 errors.append({"clip_dir": entry, "error": result.get("error")})
@@ -1315,6 +1467,7 @@ def ingest_project(project_root: str) -> Dict[str, Any]:
         "ingested_count": len(ingested),
         "ingested": ingested,
         "corrections_imported": corrections_imported,
+        "kept_newer": kept_newer,
         "errors": errors,
         "status": db_status(root),
     }

@@ -27,6 +27,13 @@ def fake_vector(text: str) -> list:
     return [float(lowered.count(k)) for k in _KEYWORDS] + [1.0]
 
 
+def setUpModule() -> None:
+    # The fakes below name their own model, whatever backend this machine has.
+    patcher = mock.patch.object(embeddings, "current_model", return_value=None)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 def fake_embed_texts(texts, *, backend=None):
     return {
         "success": True,

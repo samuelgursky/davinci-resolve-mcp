@@ -48,6 +48,7 @@ AUDIO_WINDOW_SECONDS = 10.0  # CLAP works on ~10s windows; longer shots are cent
 
 _PROBE_TIMEOUT_SECONDS = 2.0
 _EMBED_TIMEOUT_SECONDS = 120.0
+_TEXT_BATCH = 256
 
 # Lazy singletons for heavyweight local models.
 _ST_MODEL = None
@@ -106,8 +107,8 @@ def _ollama_state() -> Dict[str, Any]:
         "model_present": False,
         "model": OLLAMA_TEXT_MODEL,
     }
-    if not binary:
-        return state
+    if not binary and "DAVINCI_RESOLVE_MCP_OLLAMA_URL" not in os.environ:
+        return state  # a named server may run on another machine, so only the default needs a local install
     try:
         with urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=_PROBE_TIMEOUT_SECONDS) as resp:
             payload = json.load(resp)
@@ -130,14 +131,14 @@ def detect_embedding_capabilities() -> Dict[str, Any]:
     open_clip_available = importlib.util.find_spec("open_clip") is not None
 
     text_backends = []
-    if ollama["binary"] and ollama["serving"] and ollama["model_present"]:
+    if ollama["serving"] and ollama["model_present"]:
         text_backends.append("ollama")
     if st_available:
         text_backends.append("sentence_transformers")
 
     guidance: Dict[str, str] = {}
     if not text_backends:
-        if ollama["binary"] and ollama["serving"] and not ollama["model_present"]:
+        if ollama["serving"] and not ollama["model_present"]:
             guidance["text"] = f"Ask the user before running: ollama pull {OLLAMA_TEXT_MODEL}"
         elif ollama["binary"] and not ollama["serving"]:
             guidance["text"] = f"Start ollama (ollama serve), then: ollama pull {OLLAMA_TEXT_MODEL}"
@@ -208,7 +209,28 @@ def detect_embedding_capabilities() -> Dict[str, Any]:
 # ── embedding calls ──────────────────────────────────────────────────────────
 
 
+def current_model(kind: str) -> Optional[str]:
+    """The name new vectors of this kind would be stored under, or None without a backend."""
+    if kind == "visual":
+        found = all(importlib.util.find_spec(name) is not None for name in ("torch", "open_clip"))
+        return f"open_clip:{'-'.join(OPEN_CLIP_MODEL)}" if found else None
+    caps = detect_embedding_capabilities()[kind]
+    backend = next(iter(caps["backends"]), None)
+    return {
+        "ollama": f"ollama:{OLLAMA_TEXT_MODEL}",
+        "sentence_transformers": f"sentence_transformers:{SENTENCE_TRANSFORMERS_MODEL}",
+        "transformers_clap": f"transformers_clap:{CLAP_HF_MODEL}",
+        "laion_clap": "laion_clap:default",
+    }.get(str(backend))
+
+
 def _embed_texts_ollama(texts: List[str]) -> Tuple[List[List[float]], str]:
+    # One request for a whole project's transcript would run into the timeout.
+    if len(texts) > _TEXT_BATCH:
+        vectors: List[List[float]] = []
+        for at in range(0, len(texts), _TEXT_BATCH):
+            vectors.extend(_embed_texts_ollama(texts[at:at + _TEXT_BATCH])[0])
+        return vectors, f"ollama:{OLLAMA_TEXT_MODEL}"
     body = json.dumps({"model": OLLAMA_TEXT_MODEL, "input": texts}).encode("utf-8")
     request = urllib.request.Request(
         f"{OLLAMA_URL}/api/embed",
@@ -271,7 +293,7 @@ def _clip_model():
 
 
 def embed_images(paths: List[str]) -> Dict[str, Any]:
-    """Embed image files with open_clip. Skips missing files."""
+    """Embed image files with open_clip. The slot of a missing or unreadable file is None."""
     caps = detect_embedding_capabilities()
     if not caps["visual"]["available"]:
         return {
@@ -289,7 +311,13 @@ def embed_images(paths: List[str]) -> Dict[str, Any]:
                 if not path or not os.path.isfile(path):
                     vectors.append(None)
                     continue
-                image = preprocess(Image.open(path).convert("RGB")).unsqueeze(0)
+                try:
+                    with Image.open(path) as opened:
+                        picture = opened.convert("RGB")
+                except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+                    vectors.append(None)
+                    continue
+                image = preprocess(picture).unsqueeze(0)
                 features = model.encode_image(image)
                 features = features / features.norm(dim=-1, keepdim=True)
                 vectors.append([float(x) for x in features[0].tolist()])
@@ -378,7 +406,7 @@ def _extract_audio_window(file_path: str, start_seconds: float, duration_seconds
         return None
     if proc.returncode != 0 or not proc.stdout:
         return None
-    samples = np.frombuffer(proc.stdout, dtype=np.float32)
+    samples = np.frombuffer(proc.stdout[:len(proc.stdout) // 4 * 4], dtype=np.float32)
     return samples if samples.size else None
 
 
@@ -452,7 +480,9 @@ def _clap_audio_vectors(waveforms: List[Any]) -> Tuple[List[List[float]], str]:
     import numpy as np
 
     module = state
-    vectors = module.get_audio_embedding_from_data(x=np.stack(waveforms), use_tensor=False)
+    longest = max(len(samples) for samples in waveforms)
+    padded = np.stack([np.pad(samples, (0, longest - len(samples))) for samples in waveforms])
+    vectors = module.get_audio_embedding_from_data(x=padded, use_tensor=False)
     return [[float(x) for x in row] for row in vectors], "laion_clap:default"
 
 
@@ -534,6 +564,20 @@ def embed_text_for_audio_query(text: str) -> Dict[str, Any]:
 # ── content builders ─────────────────────────────────────────────────────────
 
 
+def _with_corrections(conn: sqlite3.Connection, shot: Dict[str, Any]) -> Dict[str, Any]:
+    """A shots row with what a person corrected in place of the machine's text."""
+    from src.utils import analysis_store
+
+    try:
+        groups = json.loads(shot.get("extra_json") or "{}")
+    except (TypeError, ValueError):
+        groups = {}
+    fields, human = analysis_store.effective_shot_fields(conn, shot, groups if isinstance(groups, dict) else {})
+    if not human:
+        return shot
+    return {**shot, "description": fields.pop("description"), "extra_json": json.dumps(fields)}
+
+
 def _shot_embed_text(shot: Dict[str, Any]) -> str:
     parts: List[str] = []
     if shot.get("description"):
@@ -591,12 +635,60 @@ def _clip_embed_text(clip: Dict[str, Any], conn: sqlite3.Connection) -> str:
 # ── build ────────────────────────────────────────────────────────────────────
 
 
-def _existing_rows(conn: sqlite3.Connection, kind: str) -> Dict[Tuple[str, str], str]:
+#: Which stored vectors still belong to something in the database.
+_LIVE = {
+    "clip": "SELECT clip_uuid FROM clips",
+    "shot": "SELECT shot_uuid FROM shots",
+    "frame": "SELECT clip_uuid || ':' || frame_index FROM frames",
+    "segment": "SELECT clip_uuid || ':' || segment_index FROM transcript_segments",
+}
+
+
+def _forget_orphans(project_root: str) -> int:
+    """Drop vectors of shots, frames and lines that a later analysis removed."""
+    with timeline_brain_db.transaction(project_root) as conn:
+        return sum(conn.execute(
+            f"DELETE FROM embeddings WHERE entity_type = ? AND entity_uuid NOT IN ({live})", (entity_type,)
+        ).rowcount for entity_type, live in _LIVE.items())
+
+
+def _finite(vector: Sequence[float]) -> bool:
+    return bool(vector) and all(math.isfinite(value) for value in vector)
+
+
+def visual_vectors(conn: sqlite3.Connection, entity_type: str) -> List[sqlite3.Row]:
+    """The stored visual vectors of one model, for things that still exist.
+
+    Vectors of two models cannot be compared. The model that covers most is
+    used, and of equals the one used last.
+    """
     rows = conn.execute(
-        "SELECT entity_type, entity_uuid, content_hash FROM embeddings WHERE embedding_kind = ?",
-        (kind,),
+        "SELECT entity_uuid, model_name, vector, computed_at FROM embeddings WHERE embedding_kind = 'visual' "
+        f"AND entity_type = ? AND entity_uuid IN ({_LIVE[entity_type]}) ORDER BY id", (entity_type,)
+    ).fetchall()
+    models: Dict[str, Tuple[int, str]] = {}
+    for row in rows:
+        count, latest = models.get(str(row["model_name"]), (0, ""))
+        models[str(row["model_name"])] = (count + 1, max(latest, str(row["computed_at"])))
+    chosen = max(models, key=lambda name: models[name], default=None)
+    return [row for row in rows if row["model_name"] == chosen and _finite(unpack_vector(row["vector"]))]
+
+
+def _existing_rows(conn: sqlite3.Connection, kind: str) -> Dict[Tuple[str, str], str]:
+    """Content hashes of the vectors the backend in use made. Without a backend, of any."""
+    model = current_model(kind)
+    rows = conn.execute(
+        "SELECT entity_type, entity_uuid, content_hash FROM embeddings WHERE embedding_kind = ? "
+        "AND model_name = COALESCE(?, model_name) ORDER BY computed_at",
+        (kind, model),
     ).fetchall()
     return {(str(r["entity_type"]), str(r["entity_uuid"])): str(r["content_hash"] or "") for r in rows}
+
+
+def _frame_hash(path: str) -> str:
+    # A new analysis writes its frames under the old names, so the name alone is not enough.
+    with open(path, "rb") as handle:
+        return _content_hash(f"{path}|{hashlib.sha256(handle.read()).hexdigest()}")
 
 
 def _store_vectors(
@@ -606,6 +698,7 @@ def _store_vectors(
     items: List[Tuple[str, str, str, List[float]]],
 ) -> int:
     """items: (entity_type, entity_uuid, content_hash, vector)."""
+    items = [item for item in items if _finite(item[3])]
     if not items:
         return 0
     now = _now()
@@ -631,7 +724,6 @@ def _rollup_visual_vectors(
     conn: sqlite3.Connection,
     where: str,
     args: Tuple[Any, ...],
-    existing: Dict[Tuple[str, str], str],
 ) -> Tuple[int, Optional[str]]:
     """Store per-shot and per-clip visual vectors as the mean of stored frame vectors.
 
@@ -654,6 +746,11 @@ def _rollup_visual_vectors(
         "SELECT entity_uuid, model_name, vector, content_hash FROM embeddings "
         "WHERE embedding_kind = 'visual' AND entity_type = 'frame'"
     ).fetchall()
+    existing = {
+        (str(r["model_name"]), str(r["entity_type"]), str(r["entity_uuid"])): str(r["content_hash"] or "")
+        for r in conn.execute("SELECT entity_type, entity_uuid, model_name, content_hash FROM embeddings "
+                              "WHERE embedding_kind = 'visual' AND entity_type != 'frame'")
+    }
     # (model, entity_type, uuid) -> [(frame_uuid, frame_hash, vector)]
     groups: Dict[Tuple[str, str, str], List[Tuple[str, str, List[float]]]] = {}
     for row in stored_frames:
@@ -671,9 +768,11 @@ def _rollup_visual_vectors(
         h = _content_hash(
             json.dumps(sorted([e[0], e[1]] for e in entries)) + f"|{entity_type}|{uuid}"
         )
-        if existing.get((entity_type, uuid)) == h:
+        if existing.get((model, entity_type, uuid)) == h:
             continue
-        vectors = [e[2] for e in entries]
+        vectors = [e[2] for e in entries if _finite(e[2])]
+        if not vectors:
+            continue
         dim = len(vectors[0])
         mean = [sum(v[i] for v in vectors) / len(vectors) for i in range(dim)]
         by_model.setdefault(model, []).append((entity_type, uuid, h, mean))
@@ -703,9 +802,13 @@ def build_embeddings(
     if clip_ref:
         clip_filter = analysis_store.resolve_clip_uuid(conn, clip_ref)
         if not clip_filter:
-            return {"success": False, "error": f"clip not found in DB: {clip_ref!r} (run db_ingest first)"}
+            return analysis_store.clip_not_found(
+                conn, clip_ref, f"clip not found in DB: {clip_ref!r} (run db_ingest first)")
 
     result: Dict[str, Any] = {"success": True, "project_root": project_root, "kinds": list(kinds)}
+    removed = _forget_orphans(project_root)
+    if removed:
+        result["removed_stale"] = removed
     where = " WHERE clip_uuid = ?" if clip_filter else ""
     args: Tuple[Any, ...] = (clip_filter,) if clip_filter else ()
 
@@ -724,8 +827,7 @@ def build_embeddings(
         for shot in conn.execute(
             f"SELECT * FROM shots{where} ORDER BY clip_uuid, shot_index", args
         ).fetchall():
-            shot = dict(shot)
-            text = _shot_embed_text(shot)
+            text = _shot_embed_text(_with_corrections(conn, dict(shot)))
             if text:
                 h = _content_hash(text)
                 if existing.get(("shot", shot["shot_uuid"])) != h:
@@ -771,6 +873,7 @@ def build_embeddings(
         clip_dirs = {str(r["clip_uuid"]): r["clip_dir"] for r in conn.execute("SELECT clip_uuid, clip_dir FROM clips")}
         saved_frames = SavedFrames(project_root)
         paths: List[str] = []
+        unreadable: List[str] = []
         meta_v: List[Tuple[str, str, str]] = []
         for clip_uuid, rows in by_clip.items():
             on_disk = []
@@ -783,7 +886,11 @@ def build_embeddings(
                 on_disk = [on_disk[int(i * step)] for i in range(max_frames_per_clip)]
             for r in on_disk:
                 uuid = f"{clip_uuid}:{r['frame_index']}"
-                h = _content_hash(str(r["frame_path"]))
+                try:
+                    h = _frame_hash(str(r["frame_path"]))
+                except OSError:
+                    unreadable.append(str(r["frame_path"]))
+                    continue
                 if existing.get(("frame", uuid)) == h:
                     continue
                 paths.append(str(r["frame_path"]))
@@ -802,18 +909,22 @@ def build_embeddings(
                 for m, vector in zip(meta_v, embedded["vectors"])
                 if vector is not None
             ]
+            unreadable += [path for path, vector in zip(paths, embedded["vectors"]) if vector is None]
             frames_embedded = _store_vectors(project_root, "visual", frame_model, items)
         # Shot and clip vectors are rolled up from the *stored* frame vectors
         # on every build, not only from frames embedded in this run. Frames are
         # usually embedded before commit_vision creates the shots; rolling up
         # only fresh frames left those shots without a visual vector forever,
         # since later builds skip the unchanged frames.
-        rolled_up, rollup_model = _rollup_visual_vectors(project_root, conn, where, args, existing)
+        rolled_up, rollup_model = _rollup_visual_vectors(project_root, conn, where, args)
         stored = frames_embedded + rolled_up
         if stored:
             result["visual"] = {"success": True, "embedded": stored, "model": frame_model or rollup_model}
         else:
             result["visual"] = {"success": True, "embedded": 0, "note": "all up to date"}
+        if unreadable:
+            result["visual"].pop("note", None)
+            result["visual"]["unreadable_frames"] = unreadable
         ignored = saved_frames.note()
         if ignored:
             result["visual"]["ignored_paths"] = ignored
@@ -920,7 +1031,9 @@ def _hydrate(
             """,
             (entity_uuid,),
         ).fetchone()
-        return dict(row) if row else {}
+        if not row:
+            return {}
+        return {**dict(row), "description": _with_corrections(conn, dict(row))["description"]}
     if entity_type == "segment":
         clip_uuid, _, seg_index = entity_uuid.rpartition(":")
         row = conn.execute(
@@ -1002,7 +1115,7 @@ def find_similar(
         elif clip_ref is not None and shot_index is not None:
             clip_uuid = analysis_store.resolve_clip_uuid(conn, clip_ref)
             if not clip_uuid:
-                return {"success": False, "error": f"clip not found in DB: {clip_ref!r}"}
+                return analysis_store.clip_not_found(conn, clip_ref, f"clip not found in DB: {clip_ref!r}")
             row = conn.execute(
                 "SELECT shot_uuid FROM shots WHERE clip_uuid = ? AND shot_index = ?",
                 (clip_uuid, int(shot_index)),
@@ -1013,7 +1126,7 @@ def find_similar(
         elif clip_ref is not None:
             clip_uuid = analysis_store.resolve_clip_uuid(conn, clip_ref)
             if not clip_uuid:
-                return {"success": False, "error": f"clip not found in DB: {clip_ref!r}"}
+                return analysis_store.clip_not_found(conn, clip_ref, f"clip not found in DB: {clip_ref!r}")
             entity_type, entity_uuid = "clip", clip_uuid
         else:
             return {"success": False, "error": "find_similar requires text, clip_id/clip_dir, or shot"}
@@ -1021,8 +1134,9 @@ def find_similar(
             """
             SELECT vector, model_name FROM embeddings
             WHERE entity_type = ? AND entity_uuid = ? AND embedding_kind = ?
+            ORDER BY model_name = ? DESC, computed_at DESC
             """,
-            (entity_type, entity_uuid, kind),
+            (entity_type, entity_uuid, kind, current_model(kind)),
         ).fetchone()
         if not row:
             return {
@@ -1052,18 +1166,24 @@ def find_similar(
         if exclude and key == exclude:
             continue
         score = cosine_similarity(query_vector, unpack_vector(row["vector"]))
-        scored.append((score, key[0], key[1]))
+        if math.isfinite(score):
+            scored.append((score, key[0], key[1]))
     scored.sort(key=lambda item: item[0], reverse=True)
 
     results = []
     saved_frames = SavedFrames(project_root)
-    for score, entity_type, entity_uuid in scored[: max(1, int(limit))]:
+    for score, entity_type, entity_uuid in scored:
+        if len(results) >= max(1, int(limit)):
+            break
+        found = _hydrate(conn, entity_type, entity_uuid, saved_frames)
+        if not found:
+            continue  # its shot, frame or line was replaced by a later analysis
         entry = {
             "score": round(score, 4),
             "entity_type": entity_type,
             "entity_uuid": entity_uuid,
         }
-        entry.update(_hydrate(conn, entity_type, entity_uuid, saved_frames))
+        entry.update(found)
         results.append(entry)
     ignored = saved_frames.note()
     return {
