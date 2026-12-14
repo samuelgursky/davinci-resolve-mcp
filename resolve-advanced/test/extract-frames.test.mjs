@@ -38,6 +38,15 @@ test('resolvePosition handles frame index, midpoint, and TC', () => {
   assert.equal(resolvePosition('00:00:02:00', probe), 50); // 2s @ 25fps
 });
 
+test('resolvePosition counts timecode on the nominal rate, and drop-frame by its semicolon', () => {
+  const at = (label, fps) => resolvePosition(label, { frameCount: 1, fps });
+  assert.equal(at('01:00:00:00', 24000 / 1001), 86400);
+  assert.equal(at('01:00:00:12', 30000 / 1001), 108012);
+  assert.equal(at('01:00:00;12', 30000 / 1001), 107904);
+  assert.equal(at('01:00:00:00', 24), 86400);
+  for (const label of ['00:00:00:24', '00:61:00:00', 'a:b:c:d']) assert.throws(() => at(label, 24), /cannot resolve position/);
+});
+
 // ── real media (gated) ────────────────────────────────────────────────
 // Display clip: tag the Rec.709 matrix (survives muxing; the transfer tag often doesn't).
 function makeDisplayClip(file) {

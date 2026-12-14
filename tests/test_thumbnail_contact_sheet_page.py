@@ -27,10 +27,12 @@ class _FakeResolve:
         return self.switch_ok
 
 
-def _run(resolve):
+def _run(resolve, *, moves=True):
     tl = mock.Mock()
     tl.GetName.return_value = "TL"
-    tl.GetCurrentTimecode.return_value = "01:00:00:00"
+    playhead = ["01:00:00:00"]
+    tl.GetCurrentTimecode.side_effect = lambda: playhead[0]
+    tl.SetCurrentTimecode.side_effect = lambda tc: (playhead.__setitem__(0, tc) if moves else None) or True
     # Thumbnails exist only while Resolve is on the Color page.
     tl.GetCurrentClipThumbnailImage.side_effect = lambda: (
         {"width": 2, "height": 2, "format": "RGB 8 bit", "data": "AAAA"}
@@ -60,6 +62,12 @@ class ContactSheetPageSwitchTest(unittest.TestCase):
         out = _run(resolve)
         self.assertTrue(out.get("success"), out)
         self.assertEqual(resolve.opened, [])
+
+    def test_a_playhead_that_did_not_move_is_not_sampled(self):
+        with mock.patch.object(s.time, "sleep"):
+            out = _run(_FakeResolve(page="color"), moves=False)
+        self.assertFalse(out.get("success"))
+        self.assertIn("would not move", out["samples"][0]["error"])
 
     def test_failed_switch_reports_color_page_requirement(self):
         resolve = _FakeResolve(page="edit", switch_ok=False)

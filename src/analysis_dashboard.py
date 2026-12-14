@@ -8068,7 +8068,7 @@ HTML = r"""<!doctype html>
         <div class="history-diff-section ${escapeHtml(kind)}">
           <h4>${escapeHtml(kind)} (${escapeHtml(rows.length)})</h4>
           ${rows.length
-            ? `<ul>${rows.slice(0, 30).map(r => `<li>${escapeHtml(r.media_pool_item_id)} @ ${escapeHtml(r.track_type)}:${escapeHtml(r.track_index)} [${escapeHtml(r.in_frame)}–${escapeHtml(r.out_frame)}]${r.out_frame_before == null ? '' : escapeHtml(` (was ${r.in_frame}–${r.out_frame_before})`)}</li>`).join('')}</ul>`
+            ? `<ul>${rows.slice(0, 30).map(r => `<li>${escapeHtml(r.media_pool_item_id)} @ ${escapeHtml(r.track_type)}:${escapeHtml(r.track_index)} [${escapeHtml(r.in_frame)}–${escapeHtml(r.out_frame)}]${r.out_frame_before == null ? '' : escapeHtml(` (was ${r.in_frame}–${r.out_frame_before})`)}${r.source_in_before == null ? '' : escapeHtml(` (source ${r.source_in_before} → ${r.source_in})`)}</li>`).join('')}</ul>`
             : '<div class="empty">none</div>'}
         </div>`;
       body.innerHTML = `
@@ -8077,6 +8077,8 @@ HTML = r"""<!doctype html>
         ${section('removed', data.removed || [])}
         ${section('moved', data.moved || [])}
         ${section('trimmed', data.trimmed || [])}
+        ${section('slipped', data.slipped || [])}
+        ${data.source_map === 'unknown' ? '<div class="empty">source frames not recorded in both versions, so slipped clips may be missing</div>' : ''}
       `;
     }
 

@@ -53,6 +53,12 @@ class ReportContentTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = er.render_plan_report(PLAN)
 
+    def test_a_drop_frame_timeline_is_reported_in_its_own_timecode(self) -> None:
+        plan = {"kind": "tighten", "timeline_fps": 29.97, "lift_count": 1,
+                "lifts": [{"timeline_start_frame": 107892, "timeline_end_frame": 107922}]}
+        self.assertIn("`01:00:00;00`", er.render_plan_report({**plan, "timeline_drop_frame": True}))
+        self.assertIn("`00:59:56:12`", er.render_plan_report(plan))
+
     def test_it_reports_in_timecode_not_frame_numbers(self) -> None:
         self.assertIn("00:00:10:00", self.text)   # frame 240 @ 24fps
         self.assertIn("00:01:00:00", self.text)   # frame 1440 @ 24fps

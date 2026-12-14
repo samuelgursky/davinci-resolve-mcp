@@ -31,7 +31,7 @@ from typing import Callable, Dict, Iterator, Optional, Set, Tuple
 
 logger = logging.getLogger("resolve-mcp.timeline-brain-db")
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 DB_FILENAME = "timeline_brain.sqlite"
 SOUL_DIRNAME = "_soul"
 
@@ -1142,6 +1142,17 @@ def _migrate_v17_corrections_and_requests(conn: sqlite3.Connection) -> None:
     )
     if not _column_exists(conn, "analysis_reports", "machine_only"):
         conn.execute("ALTER TABLE analysis_reports ADD COLUMN machine_only INTEGER NOT NULL DEFAULT 0")
+
+
+@register_migration(18)
+def _migrate_v18_clip_usage_source_frames(conn: sqlite3.Connection) -> None:
+    """Record which source frames a placement shows, so a slipped clip can be told from an untouched one.
+
+    Rows from before these columns keep NULL: what they showed is not known.
+    """
+    for column in ("source_in", "source_out"):
+        if not _column_exists(conn, "timeline_clip_usage", column):
+            conn.execute(f"ALTER TABLE timeline_clip_usage ADD COLUMN {column} INTEGER")
 
 
 def latest_version(conn: sqlite3.Connection, timeline_name: str) -> Optional[int]:

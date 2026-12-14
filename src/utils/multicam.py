@@ -12,6 +12,9 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.utils.bool_params import coerce_bool
+from src.utils.frame_math import (
+    exact_frame_rate, is_drop_frame, parse_frame_rate, timecode_on_clock, timecode_to_frames,
+)
 
 
 FindClip = Callable[[Any, str], Any]
@@ -52,160 +55,12 @@ def _frame_int(value: Any) -> Optional[int]:
         return None
 
 
-def parse_frame_rate(value: Any) -> Optional[float]:
-    if value is None or value == "":
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if float(value) > 0 else None
-    match = re.search(r"\d+(?:\.\d+)?", str(value))
-    if not match:
-        return None
-    fps = float(match.group(0))
-    return fps if fps > 0 else None
-
-
-def _nominal_timecode_rate(fps: float) -> int:
-    if abs(fps - 23.976) < 0.02:
-        return 24
-    if abs(fps - 29.97) < 0.02:
-        return 30
-    if abs(fps - 47.952) < 0.05:
-        return 48
-    if abs(fps - 59.94) < 0.05:
-        return 60
-    return int(round(fps))
-
-
-def exact_frame_rate(fps: float) -> float:
-    """The rate frames really run at: 23.976 is 24000/1001, not 23.976."""
-    for nominal in (24, 30, 48, 60, 120):
-        ntsc = nominal * 1000 / 1001
-        if abs(fps - ntsc) < 0.01:
-            return ntsc
-    return float(fps)
-
-
 def project_frame_rate(project: Any) -> Optional[float]:
     """The rate a timeline created in `project` will have, or None if unreadable."""
     try:
         return parse_frame_rate(project.GetSetting("timelineFrameRate"))
     except Exception:
         return None
-
-
-def timecode_to_frames(timecode: Any, fps: Any, *, drop_frame: Optional[bool] = None) -> Optional[int]:
-    """Convert HH:MM:SS:FF timecode to a frame count.
-
-    Semicolon timecode implies drop-frame. When drop_frame is not specified,
-    29.97/59.94 colon timecode is treated as non-drop-frame.
-
-    Drop-frame skips the labels ;00 and ;01 (;00 to ;03 at 59.94) at the top
-    of every minute except every tenth, so `00:01:00;00` names no frame. Such
-    a label returns None like any other invalid timecode; counted naively it
-    lands two frames before the label that precedes it.
-    """
-    rate = parse_frame_rate(fps)
-    if rate is None:
-        return None
-    text = str(timecode or "").strip()
-    match = re.match(r"^(\d{1,2}):(\d{2}):(\d{2})([:;])(\d{2})$", text)
-    if not match:
-        return None
-    hours, minutes, seconds, sep, frames = match.groups()
-    hh = int(hours)
-    mm = int(minutes)
-    ss = int(seconds)
-    ff = int(frames)
-    nominal = _nominal_timecode_rate(rate)
-    if mm > 59 or ss > 59 or ff >= nominal:
-        return None
-    total = ((hh * 3600 + mm * 60 + ss) * nominal) + ff
-    use_drop = (sep == ";") if drop_frame is None else bool(drop_frame)
-    if use_drop and nominal in (30, 60):
-        drop_frames = 2 if nominal == 30 else 4
-        if ss == 0 and ff < drop_frames and mm % 10 != 0:
-            return None
-        total_minutes = hh * 60 + mm
-        total -= drop_frames * (total_minutes - total_minutes // 10)
-    return total
-
-
-def _is_drop_frame(timecode: Any, fps: float) -> bool:
-    return ";" in str(timecode) and _nominal_timecode_rate(fps) in (30, 60)
-
-
-def _timecode_on_clock(timecode: Any, fps: float, clock_fps: float, clock_drop: bool) -> Optional[float]:
-    """Where another clock's frame count stands when it shows the same timecode.
-
-    Timecode sync means "the same label is the same moment", and clocks number
-    frames differently: an hour is 86400 frames at 24, 108000 at 29.97 and
-    107892 at 29.97 drop-frame.
-    """
-    own = timecode_to_frames(timecode, fps)
-    if own is None:
-        return None
-    nominal, clock_nominal = _nominal_timecode_rate(fps), _nominal_timecode_rate(clock_fps)
-    if nominal == clock_nominal and _is_drop_frame(timecode, fps) == clock_drop:
-        return own
-    hours, minutes, seconds, frames = (int(part) for part in re.split("[:;]", str(timecode).strip()))
-    minutes += hours * 60
-    count = frames * clock_nominal / nominal
-    skipped = 0
-    if clock_drop:
-        per_minute = 2 if clock_nominal == 30 else 4
-        if seconds == 0 and minutes % 10:
-            count = max(count, per_minute)  # the first label this clock has in that minute
-        skipped = per_minute * (minutes - minutes // 10)
-    return (minutes * 60 + seconds) * clock_nominal + count - skipped
-
-
-def frames_to_timecode(frame: Any, fps: Any, *, drop_frame: bool = False) -> Optional[str]:
-    """Convert a frame count back to HH:MM:SS:FF timecode.
-
-    The exact inverse of `timecode_to_frames`, and it lives next to it so the
-    pair cannot drift apart: a frames->timecode helper written on its own
-    reliably forgets that drop-frame dropped frame NUMBERS on the way in, and
-    then reports a timecode 3.6 seconds early per hour.
-
-    `drop_frame` renders drop-frame timecode (semicolon separator) at the two
-    nominal rates where it is defined, 30 and 60; at any other rate it is
-    ignored, exactly as `timecode_to_frames` ignores a semicolon there.
-    """
-    rate = parse_frame_rate(fps)
-    if rate is None:
-        return None
-    try:
-        frame = max(0, int(frame))
-    except (TypeError, ValueError):
-        return None
-    nominal = _nominal_timecode_rate(rate)
-    if nominal <= 0:
-        return None
-
-    if drop_frame and nominal in (30, 60):
-        # Two (30) or four (60) frame numbers are skipped at the top of every
-        # minute except every tenth, so a ten-minute block holds one full
-        # minute and nine short ones.
-        drop = 2 if nominal == 30 else 4
-        per_minute = nominal * 60 - drop
-        per_ten = per_minute * 10 + drop
-        tens, rem = divmod(frame, per_ten)
-        if rem < nominal * 60:
-            minutes = tens * 10
-            frame_in_minute = rem
-        else:
-            rem -= nominal * 60
-            extra_minutes, frame_in_minute = divmod(rem, per_minute)
-            minutes = tens * 10 + 1 + extra_minutes
-            frame_in_minute += drop
-        hours, minutes = divmod(minutes, 60)
-        seconds, frames = divmod(frame_in_minute, nominal)
-        return f"{hours:02d}:{minutes:02d}:{seconds:02d};{frames:02d}"
-
-    hours, remainder = divmod(frame, nominal * 3600)
-    minutes, remainder = divmod(remainder, nominal * 60)
-    seconds, frames = divmod(remainder, nominal)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}:{frames:02d}"
 
 
 def _get_clip_property_map(clip: Any) -> Dict[str, Any]:
@@ -377,9 +232,9 @@ def _selected_record_frame(
         # Every label is read on the first angle's clock, so equal timecodes land
         # together whatever each camera counts in.
         clock.setdefault("fps", fps)
-        clock.setdefault("drop", _is_drop_frame(tc, clock["fps"]))
-        tc_frames = _timecode_on_clock(tc, fps, clock["fps"], clock["drop"])
-        start_frames = _timecode_on_clock(timeline_start_timecode, timeline_fps, clock["fps"], clock["drop"])
+        clock.setdefault("drop", is_drop_frame(tc, clock["fps"]))
+        tc_frames = timecode_on_clock(tc, fps, clock["fps"], clock["drop"])
+        start_frames = timecode_on_clock(timeline_start_timecode, timeline_fps, clock["fps"], clock["drop"])
         if tc_frames is None or start_frames is None:
             return None, _err(f"angles[{index}] could not parse source/timeline timecode at fps={fps!r}")
         seconds += (tc_frames - start_frames) / exact_frame_rate(clock["fps"])

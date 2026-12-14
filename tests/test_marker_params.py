@@ -387,8 +387,8 @@ class TimelineMarkerParamTest(unittest.TestCase):
 
     def test_frame_id_to_timecode_drop_frame_round_trips(self):
         for frame in (0, 2, 1799, 1800, 3597, 3598, 17981, 17982, 107892, 109692):
-            tc = compound._frame_id_to_timecode(
-                frame, 29.97, separator=";", drop_frame=True
+            tc = compound._frame_math.frames_to_timecode(
+                frame, 29.97, drop_frame=True
             )
             back, err = compound._timecode_to_frame_id(tc, 29.97)
             self.assertIsNone(err, tc)
@@ -496,6 +496,6 @@ class CrossLanguageTimecodePinsTest(unittest.TestCase):
         self.assertEqual(frames, 86400)
 
     def test_multicam_util_agrees(self):
-        from src.utils.multicam import timecode_to_frames
+        from src.utils.frame_math import timecode_to_frames
         self.assertEqual(timecode_to_frames("01:00:00:00", 29.97), 108000)
         self.assertEqual(timecode_to_frames("01:00:00;00", 29.97, drop_frame=True), 107892)

@@ -37,7 +37,7 @@ from src.utils import edit_handles as _edit_handles_mod
 from src.utils import edit_ripple as _edit_ripple_mod
 from src.utils import silence_ripple as _silence_ripple_mod
 from src.utils import transcript_edit as _transcript_edit_mod
-from src.utils.multicam import parse_frame_rate as _parse_fps
+from src.utils.frame_math import parse_frame_rate as _parse_fps
 from src.utils.output_paths import write_json_atomically
 
 PLAN_DIR_NAME = "edit_plans"
@@ -1026,6 +1026,7 @@ def plan_dead_space_markers(
     pre_head_frames: float = DEFAULT_SILENCE_PRE_HEAD_FRAMES,
     post_tail_frames: float = DEFAULT_SILENCE_POST_TAIL_FRAMES,
     timeline_origin_frame: int = 0,
+    timeline_drop_frame: bool = False,
 ) -> Dict[str, Any]:
     """Find dead space and propose MARKERS for a human to review — cut nothing.
 
@@ -1176,6 +1177,7 @@ def plan_dead_space_markers(
         "kind": "dead_space_markers",
         "timeline_name": timeline_name,
         "timeline_fps": fps,
+        "timeline_drop_frame": timeline_drop_frame,
         "tightness": scaled["tightness"],
         "marker_count": len(markers),
         "total_dead_seconds": round(total_dead_frames / fps, 2),

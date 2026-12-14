@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
-from src.utils.multicam import exact_frame_rate, frames_to_timecode, timecode_to_frames
+from src.utils.frame_math import exact_frame_rate, frames_to_timecode, timecode_to_frames
 
 
 SYNC_EVENT_TYPES = ("two_pop", "slate_clap")

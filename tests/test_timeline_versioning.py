@@ -442,7 +442,7 @@ class DiffTimelinesTests(unittest.TestCase):
         self.assertEqual(
             rows[0],
             {"media_pool_item_id": "a", "track_type": "video", "track_index": 1,
-             "in_frame": 0, "out_frame": 100},
+             "in_frame": 0, "out_frame": 100, "source_in": None, "source_out": None},
         )
 
     def test_diff_timelines_added_removed_trimmed(self) -> None:

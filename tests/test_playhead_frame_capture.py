@@ -63,6 +63,7 @@ class _SettlingResolve(_FakeResolve):
 def _fake_timeline(resolve, width=4, height=2, name="TL"):
     """A timeline whose thumbnail exists only while Resolve is on the Color page."""
     tl = mock.Mock()
+    tl.GetSetting.side_effect = {"timelineFrameRate": "24"}.get
     tl.GetName.return_value = name
     tl.GetUniqueId.return_value = f"id-{name}"
     tl.current_tc = "01:00:00:00"

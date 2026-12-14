@@ -15,7 +15,7 @@ import hashlib
 import json
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from src.utils.multicam import parse_frame_rate
+from src.utils.frame_math import parse_frame_rate, timeline_drop_frame
 from src.utils.resolve_probe import has_method
 
 KINDS = ("video", "audio", "subtitle")
@@ -177,6 +177,7 @@ def binding(tl: Any, reading: Mapping[str, Any]) -> Dict[str, Any]:
     rows = state_rows(reading)
     uid = _call(tl, "GetUniqueId")
     return {"timeline_uid": str(uid) if uid else None,
+            "timeline_drop_frame": bool(timeline_drop_frame(tl)),
             "timeline_state_hash": state_hash(rows),
             "timeline_state": rows}
 

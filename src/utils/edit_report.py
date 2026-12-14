@@ -33,6 +33,8 @@ from __future__ import annotations
 
 from typing import Any, List, Mapping, Optional, Sequence
 
+from src.utils.frame_math import frames_to_timecode
+
 
 def _plural(count: int, singular: str, plural: Optional[str] = None) -> str:
     """"1 item" / "2 items". A report that cannot count reads as careless."""
@@ -72,17 +74,9 @@ def _fmt_seconds(value: Any) -> str:
     return f"{minutes}m {rest / 10:04.1f}s"
 
 
-def _fmt_tc(frame: Any, fps: float) -> str:
+def _fmt_tc(frame: Any, fps: float, drop_frame: bool = False) -> str:
     """Frames → HH:MM:SS:FF. Editors navigate by timecode, not frame counts."""
-    try:
-        f = int(frame)
-    except (TypeError, ValueError):
-        return "??:??:??:??"
-    rate = int(round(fps)) if fps and fps > 0 else 24
-    hours, rem = divmod(f, rate * 3600)
-    minutes, rem = divmod(rem, rate * 60)
-    seconds, frames = divmod(rem, rate)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}:{frames:02d}"
+    return frames_to_timecode(frame, fps or 24.0, drop_frame=drop_frame) or "??:??:??:??"
 
 
 def _section(title: str, lines: Sequence[str]) -> List[str]:
@@ -165,7 +159,7 @@ def _cut_rows(plan: Mapping[str, Any], fps: float, limit: int) -> List[str]:
             or "high"
         )
         rows.append(
-            f"| `{_fmt_tc(start, fps)}` | {_fmt_seconds(length)} | {band} | "
+            f"| `{_fmt_tc(start, fps, bool(plan.get('timeline_drop_frame')))}` | {_fmt_seconds(length)} | {band} | "
             f"{str(reason).replace('|', '/').strip()} |"
         )
     if len(ordered) > limit:

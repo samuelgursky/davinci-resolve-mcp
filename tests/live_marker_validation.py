@@ -196,7 +196,7 @@ def main() -> int:
         start_abs_frame, tc_err = server._timecode_to_frame_id(current["start_timecode"], fps)
         if tc_err:
             raise AssertionError(f"Could not parse start timecode: {tc_err!r}")
-        marker_timecode = server._frame_id_to_timecode(start_abs_frame + 2 * nominal_fps, fps)
+        marker_timecode = server._frame_math.frames_to_timecode(start_abs_frame + 2 * nominal_fps, fps)
 
         add_timecode = _require_success(
             "timeline_markers.add timecode",

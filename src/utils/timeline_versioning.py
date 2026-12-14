@@ -38,6 +38,7 @@ from collections import Counter
 from src.utils.resolve_probe import has_method
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.utils.frame_math import parse_frame_rate
 from src.utils import actor_identity, timeline_brain_db, timeline_identity
 from src.utils.timeline_archive_check import drt_problem, live_item_counts
 from .output_paths import OutputPathRefused, export_through, write_atomically
@@ -104,12 +105,6 @@ def _list_all_timelines(project: Any) -> List[Any]:
         if tl is not None:
             out.append(tl)
     return out
-
-
-def _frame_rate(value: Any) -> Optional[float]:
-    """The number in a timelineFrameRate setting, which may read '29.97 DF'."""
-    m = re.match(r"\s*(\d+(?:\.\d+)?)", str(value or ""))
-    return (float(m.group(1)) or None) if m else None
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -202,7 +197,7 @@ def archive_current_timeline(
     timeline_fps: Optional[float] = None
     timeline_start_frame: Optional[int] = None
     try:
-        timeline_fps = _frame_rate(tl.GetSetting("timelineFrameRate"))
+        timeline_fps = parse_frame_rate(tl.GetSetting("timelineFrameRate"))
     except Exception:
         pass
     try:
@@ -328,6 +323,20 @@ def _resolve_media_pool_item_id(item: Any) -> Optional[str]:
     return timeline_identity.timeline_id(item)
 
 
+def _source_frame(item: Any, method: str) -> Optional[int]:
+    """One of Resolve's own source-frame readers, or None where it does not answer.
+
+    GetLeftOffset is no stand-in: it counts a sound item in timeline frames, and
+    two snapshots read differently would look like a slip.
+    """
+    if not has_method(item, method):
+        return None
+    try:
+        return int(getattr(item, method)())
+    except Exception:
+        return None
+
+
 def capture_timeline_clip_usage(timeline: Any) -> List[Dict[str, Any]]:
     """Walk every track/item on a LIVE timeline into structural-usage rows
     (no DB writes). Shared by the version snapshot writer and the cross-name
@@ -360,6 +369,8 @@ def capture_timeline_clip_usage(timeline: Any) -> List[Dict[str, Any]]:
                     "track_index": ti,
                     "in_frame": in_frame,
                     "out_frame": out_frame,
+                    "source_in": _source_frame(item, "GetSourceStartFrame"),
+                    "source_out": _source_frame(item, "GetSourceEndFrame"),
                 })
     return rows
 
@@ -379,11 +390,12 @@ def _snapshot_timeline_clip_usage(
     between two versions are a SQL JOIN on media_pool_item_id.
     """
     observed_at = _now_iso()
-    rows: List[Tuple[str, str, int, str, int, int, int, Optional[str], str]] = [
+    rows = [
         (
             usage["media_pool_item_id"], timeline_name, timeline_version,
             usage["track_type"], usage["track_index"],
-            usage["in_frame"], usage["out_frame"], analysis_run_id, observed_at,
+            usage["in_frame"], usage["out_frame"], usage["source_in"], usage["source_out"],
+            analysis_run_id, observed_at,
         )
         for usage in capture_timeline_clip_usage(timeline)
     ]
@@ -396,9 +408,9 @@ def _snapshot_timeline_clip_usage(
             """
             INSERT INTO timeline_clip_usage(
                 media_pool_item_id, timeline_name, timeline_version,
-                track_type, track_index, in_frame, out_frame,
+                track_type, track_index, in_frame, out_frame, source_in, source_out,
                 analysis_run_id_at_placement, observed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
@@ -414,9 +426,8 @@ def diff_versions(
 ) -> Dict[str, Any]:
     """Compare two structural snapshots — which clips were added, removed, moved?
 
-    Returns {added: [...], removed: [...], moved: [...]} where each entry is
-    (media_pool_item_id, track_type, track_index, in_frame, out_frame), or
-    {success: False, error} when one of the versions does not exist.
+    Returns what `compare_usage_snapshots` does, or {success: False, error}
+    when one of the versions does not exist.
     """
     conn = timeline_brain_db.connect(project_root)
     source_ids = {row["version"]: row["timeline_id"] for row in conn.execute(
@@ -430,7 +441,7 @@ def diff_versions(
     def _snapshot(version: int) -> List[Dict[str, Any]]:
         rows = conn.execute(
             """
-            SELECT media_pool_item_id, track_type, track_index, in_frame, out_frame
+            SELECT media_pool_item_id, track_type, track_index, in_frame, out_frame, source_in, source_out
             FROM timeline_clip_usage
             WHERE timeline_name = ? AND timeline_version = ?
             ORDER BY track_type, track_index, in_frame
@@ -455,12 +466,15 @@ def diff_versions(
 def compare_usage_snapshots(
     before: List[Dict[str, Any]], after: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """added/removed/moved/trimmed between two structural-usage snapshots.
+    """added/removed/moved/trimmed/slipped between two structural-usage snapshots.
 
     Position key: (media id, track type, track index, in_frame). Same key in
     both snapshots = same placement; a differing out_frame on that same key is
     a *trim*. A placement that went away and a new one of the same media and
     track type are a *move*, paired one to one; any further use is only *added*.
+    The same placement and length showing another part of the file is a *slip*.
+    `source_map` is "unknown" when a row holds no source frames, as snapshots
+    from before they were recorded do: a slip among those goes unseen.
     """
     def _key(row: Dict[str, Any]) -> Tuple[str, str, int, int]:
         return (row["media_pool_item_id"], row["track_type"], row["track_index"], row["in_frame"])
@@ -481,6 +495,16 @@ def compare_usage_snapshots(
             row["out_frame_before"] = before_by_key[key]["out_frame"]
             trimmed.append(row)
 
+    slipped: List[Dict[str, Any]] = []
+    for row in after:
+        old = before_by_key.get(_key(row))
+        if old is None or old["out_frame"] != row["out_frame"]:
+            continue
+        sources = old.get("source_in"), row.get("source_in")
+        if None not in sources and sources[0] != sources[1]:
+            slipped.append({**row, "source_in_before": sources[0], "source_out_before": old.get("source_out")})
+    known = all(row.get("source_in") is not None for row in (*before, *after))
+
     # Moved: one placement gone and one new for the same media, so it shows up
     # in both `added` and `removed` above.
     gone = Counter((r["media_pool_item_id"], r["track_type"]) for r in removed)
@@ -496,11 +520,14 @@ def compare_usage_snapshots(
         "removed": removed,
         "moved": moved,
         "trimmed": trimmed,
+        "slipped": slipped,
+        "source_map": "known" if known else "unknown",
         "summary": {
             "added": len(added),
             "removed": len(removed),
             "moved": len(moved),
             "trimmed": len(trimmed),
+            "slipped": len(slipped),
             "before_clip_count": len(before),
             "after_clip_count": len(after),
         },

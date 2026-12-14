@@ -402,6 +402,43 @@ class DiffTest(Case):
         diff = tv.compare_usage_snapshots([self.row("a", 0)], [self.row("a", 50), self.row("a", 90)])
         self.assertEqual((diff["summary"]["added"], diff["summary"]["moved"]), (2, 1))
 
+    def slip(self, before, after, **changes):
+        """One placement whose first source frame was `before` and is `after`; None is a row without it."""
+        return tv.compare_usage_snapshots([{**self.row("a", 0), "source_in": before, "source_out": None}],
+                                          [{**self.row("a", 0), "source_in": after, "source_out": None, **changes}])
+
+    def test_a_clip_showing_another_part_of_its_file_is_slipped(self):
+        diff = self.slip(100, 112)
+        self.assertEqual((diff["summary"]["slipped"], diff["source_map"]), (1, "known"))
+        self.assertEqual((diff["slipped"][0]["source_in"], diff["slipped"][0]["source_in_before"]), (112, 100))
+        self.assertEqual((diff["added"], diff["removed"], diff["trimmed"]), ([], [], []))
+
+    def test_control_an_untouched_clip_is_not_slipped(self):
+        diff = self.slip(100, 100)
+        self.assertEqual((diff["slipped"], diff["summary"]["slipped"], diff["source_map"]), ([], 0, "known"))
+
+    def test_a_clip_with_another_length_is_trimmed_not_slipped(self):
+        diff = self.slip(100, 112, out_frame=20)
+        self.assertEqual((diff["summary"]["trimmed"], diff["summary"]["slipped"]), (1, 0))
+
+    def test_a_snapshot_without_source_frames_says_it_cannot_tell(self):
+        for before, after in ((None, 100), (100, None), (None, None)):
+            diff = self.slip(before, after)
+            self.assertEqual((diff["slipped"], diff["source_map"]), ([], "unknown"))
+        self.assertEqual(tv.compare_usage_snapshots([self.row("a", 0)], [self.row("a", 0)])["source_map"], "unknown")
+
+    def test_a_slip_between_two_archives_is_reported(self):
+        clip = self.project.current.clips[0]
+        clip.source = 100
+        clip.GetSourceStartFrame = lambda: clip.source
+        clip.GetSourceEndFrame = lambda: clip.source + 10
+        self.archive()
+        clip.source = 130
+        self.archive()
+        diff = tv.diff_versions(project_root=self.root, timeline_name="Edit", from_version=1, to_version=2)
+        self.assertEqual([(row["source_in_before"], row["source_in"], row["source_out"]) for row in diff["slipped"]],
+                         [(100, 130, 140)])
+
     def test_a_version_that_does_not_exist_is_an_error(self):
         self.archive()
         self.archive()

@@ -10,7 +10,7 @@ like any other impossible timecode.
 
 import unittest
 
-from src.utils.multicam import frames_to_timecode, timecode_to_frames
+from src.utils.frame_math import frames_to_timecode, timecode_to_frames
 
 
 class SkippedDropFrameLabels(unittest.TestCase):

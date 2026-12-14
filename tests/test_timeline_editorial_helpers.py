@@ -3,9 +3,9 @@ import unittest
 from src.server import (
     _contact_sheet_png_bytes,
     _contact_sheet_sample_label,
-    _frame_id_to_timecode,
     _story_spine_from_snapshot,
 )
+from src.utils.frame_math import frames_to_timecode
 
 
 class TimelineEditorialHelperTests(unittest.TestCase):
@@ -27,8 +27,8 @@ class TimelineEditorialHelperTests(unittest.TestCase):
         self.assertIn("PREMISE", _contact_sheet_sample_label(samples[0], 1).upper())
 
     def test_frame_id_to_timecode_uses_nominal_frame_rate(self):
-        self.assertEqual(_frame_id_to_timecode(108000, 29.97), "01:00:00:00")
-        self.assertEqual(_frame_id_to_timecode(108015, 29.97), "01:00:00:15")
+        self.assertEqual(frames_to_timecode(108000, 29.97), "01:00:00:00")
+        self.assertEqual(frames_to_timecode(108015, 29.97), "01:00:00:15")
 
     def test_story_spine_sorts_markers_and_summarizes_tracks(self):
         snapshot = {

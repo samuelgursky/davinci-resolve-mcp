@@ -232,7 +232,9 @@ from src.utils.timeline_title_text import (
     plain_to_minimal_styled_xml as _plain_to_minimal_styled_xml,
     timeline_item_get_property_map as _timeline_item_get_property_map,
 )
-from src.utils.multicam import build_multicam_setup_plan, parse_frame_rate, project_frame_rate
+from src.utils import frame_math as _frame_math
+from src.utils.frame_math import parse_frame_rate
+from src.utils.multicam import build_multicam_setup_plan, project_frame_rate
 from src.utils.timeline_xml import analyze_timeline_xml, sanitize_timeline_xml
 from src.utils.fusion_group_settings import (
     FUSION_COMMIT_CHECKLIST,
@@ -3295,21 +3297,19 @@ def _timeline_fps(tl):
         setting = tl.GetSetting("timelineFrameRate")
     except Exception as exc:
         return None, _err(f"Failed to read timelineFrameRate: {exc}")
-    match = re.search(r"\d+(?:\.\d+)?", str(setting or ""))
-    if not match:
+    fps = parse_frame_rate(setting)
+    if fps is None:
         return None, _err("Could not determine timeline frame rate")
-    return float(match.group(0)), None
+    return fps, None
 
 
-#: Frame numbers skipped per minute, by nominal rate (29.97, 59.94, 119.88).
-_DROP_FRAMES_PER_MINUTE = {30: 2, 60: 4, 120: 8}
-
-
-def _timecode_to_frame_id(timecode, fps):
+def _timecode_to_frame_id(timecode, fps, drop_frame=None):
+    """Frames for a timecode. `drop_frame` is what the timeline counts; None reads it from a ';'."""
     if not isinstance(timecode, str):
         return None, _err("timecode must be a string like '01:00:00:00'")
     tc = timecode.strip()
-    drop_frame = ";" in tc
+    if drop_frame is None:
+        drop_frame = ";" in tc
     parts = tc.replace(";", ":").replace(".", ":").split(":")
     if len(parts) != 4:
         return None, _err("timecode must use HH:MM:SS:FF format")
@@ -3326,12 +3326,12 @@ def _timecode_to_frame_id(timecode, fps):
     if frames < 0 or frames >= nominal_fps:
         return None, _err(f"timecode frame component must be between 0 and {nominal_fps - 1}")
 
-    total_frames = ((hours * 3600 + minutes * 60 + seconds) * nominal_fps) + frames
-    # Only the 30-based rates can drop; elsewhere a semicolon drops nothing.
-    drop_frames = _DROP_FRAMES_PER_MINUTE.get(nominal_fps, 0)
-    if drop_frame and drop_frames:
-        total_minutes = hours * 60 + minutes
-        total_frames -= drop_frames * (total_minutes - total_minutes // 10)
+    total_frames = _frame_math.label_to_frames(hours, minutes, seconds, frames, nominal_fps, drop_frame)
+    if total_frames is None:
+        first = _frame_math.DROP_FRAMES_PER_MINUTE[nominal_fps]
+        return None, _err(
+            f"{tc} does not exist in drop-frame timecode: this minute starts at "
+            f"{hours:02d}:{minutes:02d}:00;{first:02d}")
     return total_frames, None
 
 
@@ -3341,7 +3341,8 @@ def _timeline_timecode_to_frame_id(tl, timecode):
     fps, err = _timeline_fps(tl)
     if err:
         return None, err
-    return _timecode_to_frame_id(timecode, fps)
+    # The timeline decides, not the separator: a person types ':' on a drop-frame timeline too.
+    return _timecode_to_frame_id(timecode, fps, _frame_math.timeline_drop_frame(tl, fps))
 
 
 def _marker_rebase_to_timeline_start(tl, frame):
@@ -3374,14 +3375,20 @@ def _marker_display_frame(tl, frame):
 
     Inverse of _marker_rebase_to_timeline_start: stored timeline marker keys
     are relative to the timeline start, while SetCurrentTimecode is absolute.
-    Frames at or past the start frame are assumed to be legacy absolute keys
-    and pass through unchanged so they still sample the intended frame.
+    A key past the timeline's length is a legacy absolute one and passes through
+    unchanged. The length decides, not the start frame: a timeline longer than
+    its start offset holds relative markers past that number. Where the length
+    cannot be read, a key at or past the start frame counts as absolute.
     """
     frame = int(frame)
     start = _timeline_start_frame(tl)
-    if start and frame < start:
-        return frame + start
-    return frame
+    if not start:
+        return frame
+    try:
+        length = _frame_int(tl.GetEndFrame()) - start
+    except Exception:
+        length = 0
+    return frame + start if frame < (length if length > 0 else start) else frame
 
 
 def _timeline_marker_out_of_range(tl, frame) -> Optional[Dict[str, Any]]:
@@ -3462,55 +3469,18 @@ def _playhead_absolute_timecode(tl, timecode):
     fps, fps_err = _timeline_fps(tl)
     if fps_err:
         return timecode
-    drop_frame = ";" in timecode
-    try:
-        start_tc = tl.GetStartTimecode()
-    except Exception:
-        start_tc = None
-    if isinstance(start_tc, str) and start_tc:
-        drop_frame = ";" in start_tc
-    separator = ";" if drop_frame else ":"
-    return _frame_id_to_timecode(
-        frame + start, fps, separator=separator, drop_frame=drop_frame
-    )
-
-
-def _frame_id_to_timecode(
-    frame: int, fps: float, separator: str = ":", drop_frame: bool = False
-) -> str:
-    nominal_fps = max(1, int(round(float(fps))))
-    frame = max(0, int(frame))
-    drop = _DROP_FRAMES_PER_MINUTE.get(nominal_fps, 0)
-    if drop_frame and drop:
-        # Inverse of the drop-frame arithmetic in _timecode_to_frame_id: 2 (30
-        # fps) or 4 (60 fps) frame numbers are skipped each minute except every
-        # tenth minute.
-        if drop > 0:
-            per_minute = nominal_fps * 60 - drop
-            per_ten = per_minute * 10 + drop
-            tens, rem = divmod(frame, per_ten)
-            if rem < nominal_fps * 60:
-                minutes = tens * 10
-                frame_in_minute = rem
-            else:
-                rem -= nominal_fps * 60
-                extra_minutes, frame_in_minute = divmod(rem, per_minute)
-                minutes = tens * 10 + 1 + extra_minutes
-                frame_in_minute += drop
-            hours, minutes = divmod(minutes, 60)
-            seconds, frames = divmod(frame_in_minute, nominal_fps)
-            return f"{hours:02d}:{minutes:02d}:{seconds:02d}{separator}{frames:02d}"
-    total_seconds, frames = divmod(frame, nominal_fps)
-    hours, rem = divmod(total_seconds, 3600)
-    minutes, seconds = divmod(rem, 60)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}{separator}{frames:02d}"
+    drop_frame = _frame_math.timeline_drop_frame(tl, fps)
+    if drop_frame is None:
+        drop_frame = ";" in timecode
+    return _frame_math.frames_to_timecode(frame + start, fps, drop_frame=drop_frame)
 
 
 def _timeline_frame_id_to_timecode(tl, frame: int) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     fps, err = _timeline_fps(tl)
     if err:
         return None, err
-    return _frame_id_to_timecode(int(frame), fps), None
+    drop_frame = bool(_frame_math.timeline_drop_frame(tl, fps))
+    return _frame_math.frames_to_timecode(int(frame), fps, drop_frame=drop_frame), None
 
 
 def _current_timeline_frame_id(tl):
@@ -3523,6 +3493,9 @@ def _current_timeline_frame_id(tl):
         return None, _err(f"Failed to read current timeline timecode: {exc}")
     if not timecode:
         return None, _err("Current timeline timecode is unavailable")
+    if ";" in str(timecode):  # Resolve's own label: only a drop-frame timeline shows one
+        fps, err = _timeline_fps(tl)
+        return (None, err) if err else _timecode_to_frame_id(timecode, fps, True)
     return _timeline_timecode_to_frame_id(tl, timecode)
 
 
@@ -4692,6 +4665,8 @@ def _normalize_record_frame(
         # Complete, and the output is a near-empty stub (issue #164; see the
         # api_truth recordFrame timeline-absolute origin entry). The Resolve UI
         # cannot place content there, so there is no legitimate case — refuse.
+        if rf < 0:
+            return None, _err(f"clip_infos[{index}] recordFrame {rf} is before the start of the timeline.")
         if start not in (None, 0) and rf < start:
             return None, _err(
                 f"clip_infos[{index}] recordFrame {rf} is before the timeline start "
@@ -5060,11 +5035,17 @@ def _media_item_source_fps(media_pool_item, clip_properties=None):
             value = None
         if isinstance(value, dict):  # GetClipProperty("") returns the whole map
             value = value.get("FPS")
-    try:
-        fps = float(value)
-    except (TypeError, ValueError):
-        return None
-    return fps if fps > 0 else None
+    return parse_frame_rate(value)
+
+
+def _source_rates(tl, media_pool_item):
+    """(media rate, timeline rate), or (None, None) when either cannot be read.
+
+    An item's place in its file counts in the first and its place on the timeline
+    in the second, so moving a number from one to the other needs both.
+    """
+    media_fps, timeline_fps = _media_item_source_fps(media_pool_item), _timeline_fps(tl)[0]
+    return (media_fps, timeline_fps) if media_fps and timeline_fps else (None, None)
 
 
 def _source_frames_to_seconds(frames, fps):
@@ -5382,12 +5363,16 @@ def _append_clip_info_from_timeline_item(
     media_type: int = 1,
     source_start: Optional[int] = None,
     source_end: Optional[int] = None,
+    timeline_fps: Optional[float] = None,
 ):
     """Build one MediaPool.AppendToTimeline clipInfo dict from a timeline item.
 
     Same pool media and source trim as the item; record at GetStart()+record_frame_offset
     on target_track_index. GetDuration() is preferred because Resolve's timeline
     end position can be inclusive for clips created via positioned append.
+    startFrame/endFrame count in the media's rate and the duration in the
+    timeline's: pass timeline_fps, or a clip at another rate comes back longer
+    or shorter than the item it copies.
     """
     try:
         mpi = item.GetMediaPoolItem()
@@ -5417,10 +5402,21 @@ def _append_clip_info_from_timeline_item(
         duration_tl = t_end_excl - t_start
     if duration_tl <= 0:
         return None, _err("invalid timeline duration")
-    src_start = _timeline_item_source_start(item) if source_start is None else _frame_int(source_start)
+    media_fps = _media_item_source_fps(mpi) if timeline_fps else None
+    if source_start is None:
+        src_start, origin = _timeline_item_source_start_with_origin(item)
+        if origin == "GetLeftOffset" and int(media_type) == 2 and media_fps and src_start is not None:
+            src_start = _frame_math.source_offset(src_start, media_fps, timeline_fps)
+    else:
+        src_start = _frame_int(source_start)
     if src_start is None:
         return None, _err("could not read source trim (LeftOffset / GetSourceStartFrame)")
-    src_end_excl = _frame_int(source_end) if source_end is not None else src_start + duration_tl
+    if source_end is not None:
+        src_end_excl = _frame_int(source_end)
+    elif media_fps:
+        src_end_excl = src_start + _frame_math.source_length(duration_tl, media_fps, timeline_fps)
+    else:
+        src_end_excl = src_start + duration_tl
     if src_end_excl is None or src_end_excl <= src_start:
         return None, _err("invalid source range")
     record = int(record_frame) if record_frame is not None else t_start + int(record_frame_offset)
@@ -6436,9 +6432,14 @@ def _append_and_recover_timeline_item(
         media_type=media_type,
         source_start=source_start,
         source_end=source_end,
+        timeline_fps=_timeline_fps(tl)[0],
     )
     if ierr:
         return None, None, ierr
+    duration = int(info["endFrame"]) - int(info["startFrame"])
+    media_fps, timeline_fps = _source_rates(tl, info["mediaPoolItem"])
+    if media_fps:
+        duration = _frame_math.timeline_length(duration, media_fps, timeline_fps)
     try:
         present_before = tl.GetItemListInTrack(track_type, dest_track) or []
     except Exception:
@@ -6461,7 +6462,7 @@ def _append_and_recover_timeline_item(
             track_type=track_type,
             target_track_index=dest_track,
             record_frame=int(info["recordFrame"]),
-            duration=int(info["endFrame"]) - int(info["startFrame"]),
+            duration=duration,
             source_media_pool_item=info["mediaPoolItem"],
             source_timeline_item_id=source_timeline_item_id,
             present_before=present_before,
@@ -6483,8 +6484,8 @@ def _append_and_recover_timeline_item(
         "track_type": track_type,
         "track_index": dest_track,
         "start": int(info["recordFrame"]),
-        "end": int(info["recordFrame"]) + int(info["endFrame"]) - int(info["startFrame"]),
-        "duration": int(info["endFrame"]) - int(info["startFrame"]),
+        "end": int(info["recordFrame"]) + duration,
+        "duration": duration,
         "source_start": int(info["startFrame"]),
         "source_end": int(info["endFrame"]),
         "media_pool_item_id": _safe_media_pool_item_id(info["mediaPoolItem"]),
@@ -7318,6 +7319,13 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
         duration = int(info["endFrame"]) - int(info["startFrame"])
         if duration <= 0:
             return _err(f"clip_infos[{idx}] has non-positive duration (end_frame is end-exclusive)")
+        media_fps, timeline_fps = _source_rates(tl, info["mediaPoolItem"])
+        if media_fps:
+            # start_frame/end_frame count source frames; the gap to open counts timeline frames.
+            duration = _frame_math.timeline_length(duration, media_fps, timeline_fps)
+            if duration <= 0:
+                return _err(f"clip_infos[{idx}] is shorter than one frame of the timeline "
+                            f"({media_fps:g} fps source in {timeline_fps:g} fps)")
         cursor_by_track[key] = record + duration
         built_inserts.append(info)
         insert_summaries.append({
@@ -7386,6 +7394,7 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
             row["track_index"],
             record_frame=row["start"] + shift,
             media_type=media_type,
+            timeline_fps=_timeline_fps(tl)[0],
         )
         if ierr:
             blockers.append({**_ripple_public_row(row), "reason": ierr.get("error", str(ierr))})
@@ -7680,7 +7689,12 @@ def _range_frames_from_params(tl, p: Dict[str, Any]):
             mark_type = "video" if "video" in mark else "audio" if "audio" in mark else None
         if not mark_type:
             return None, None, _err("No timeline mark in/out is set")
-        return _frame_int(mark[mark_type].get("in")), _frame_int(mark[mark_type].get("out")), None
+        start, end = (_frame_int((mark[mark_type] or {}).get(key)) for key in ("in", "out"))
+        if start is None or end is None:
+            return None, None, _err("The timeline needs both a mark in and a mark out")
+        if end <= start:
+            return None, None, _err(f"The timeline mark out ({end}) must be after the mark in ({start})")
+        return *_mark_range_absolute(tl, start, end), None
     start = p.get("start_frame", p.get("startFrame"))
     end = p.get("end_frame", p.get("endFrame"))
     if start is None or end is None:
@@ -7692,6 +7706,26 @@ def _range_frames_from_params(tl, p: Dict[str, Any]):
     if end <= start:
         return None, None, _err("end_frame must be greater than start_frame")
     return start, end, None
+
+
+def _mark_range_absolute(tl, start: int, end: int) -> Tuple[int, int]:
+    """Timeline marks as absolute record frames.
+
+    GetMarkInOut counts from the timeline start; items count from frame zero.
+    SetMarkInOut stores any number it is given, so a script may have left
+    absolute marks: those are taken as they are when they fit the timeline and
+    counting them from the start would pass its end.
+    """
+    first = _timeline_start_frame(tl)
+    if not first:
+        return start, end
+    try:
+        last = _frame_int(tl.GetEndFrame())
+    except Exception:
+        last = None
+    if last is not None and first <= start < last < first + start:
+        return start, end
+    return first + start, first + end
 
 
 def _range_track_types(p: Dict[str, Any]):
@@ -7844,13 +7878,20 @@ def _timeline_copy_range_impl(proj, tl, p: Dict[str, Any], *, overwrite: bool = 
         if track_err:
             results.append({"clip_id": _safe_timeline_item_id(item), "success": False, "error": track_err.get("error", str(track_err))})
             continue
-        item_source_start = _timeline_item_source_start(item)
+        item_source_start, origin = _timeline_item_source_start_with_origin(item)
         item_start = _frame_int(item.GetStart())
         if item_source_start is None or item_start is None:
             results.append({"clip_id": _safe_timeline_item_id(item), "success": False, "error": "could not resolve source trim"})
             continue
-        source_start = item_source_start + (overlap_start - item_start)
-        source_end = source_start + (overlap_end - overlap_start)
+        offset, length = overlap_start - item_start, overlap_end - overlap_start
+        media_fps, timeline_fps = _source_rates(tl, _timeline_item_media_pool_item(item))
+        if media_fps:
+            if origin == "GetLeftOffset" and track_type == "audio":  # already in timeline frames
+                offset, item_source_start = offset + item_source_start, 0
+            offset = _frame_math.source_offset(offset, media_fps, timeline_fps)
+            length = _frame_math.source_length(length, media_fps, timeline_fps)
+        source_start = item_source_start + offset
+        source_end = source_start + length
         record_frame = dest_start + (overlap_start - start)
         result, _, append_err = _append_and_recover_timeline_item(
             mp,
@@ -9541,7 +9582,8 @@ def _timeline_thumbnail_contact_sheet(proj, tl, p: Dict[str, Any]) -> Dict[str, 
                     # frame the playhead was ALREADY on -- a sheet of the wrong
                     # frames, labelled with the frames that were asked for.
                     seeked.append(timecode)
-                    if not tl.SetCurrentTimecode(timecode):
+                    _, seek_err = _seek_and_confirm(tl, timecode)
+                    if seek_err:
                         sample["error"] = (
                             f"Playhead would not move to {timecode}; no thumbnail was "
                             "sampled here rather than sampling the wrong frame"
@@ -14232,16 +14274,8 @@ def _media_analysis_report_fps(record: Dict[str, Any], report: Dict[str, Any]) -
     if video and isinstance(video[0], dict):
         candidates.extend([video[0].get("frame_rate"), video[0].get("avg_frame_rate"), video[0].get("r_frame_rate")])
     for candidate in candidates:
-        if isinstance(candidate, str) and "/" in candidate:
-            num, _, den = candidate.partition("/")
-            try:
-                den_float = float(den)
-                if den_float:
-                    return float(num) / den_float
-            except ValueError:
-                continue
-        value = _media_analysis_float(candidate)
-        if value and value > 0:
+        value = parse_frame_rate(candidate)
+        if value:
             return value
     return None
 
@@ -14265,18 +14299,13 @@ def _media_analysis_time_to_frame(value: Any, fps: Optional[float]) -> Optional[
     if not text:
         return None
 
-    tc_match = re.search(r"(?<!\d)(\d{1,2}:\d{2}(?::\d{2})?(?::\d{1,2})?)(?!\d)", text)
-    if tc_match and fps:
-        parts = [int(part) for part in tc_match.group(1).split(":")]
-        if len(parts) == 4:
-            hours, minutes, seconds, frames = parts
-            return int(round(((hours * 3600) + (minutes * 60) + seconds) * fps)) + frames
-        if len(parts) == 3:
-            hours, minutes, seconds = parts
-            return int(round(((hours * 3600) + (minutes * 60) + seconds) * fps))
-        if len(parts) == 2:
-            minutes, seconds = parts
-            return int(round(((minutes * 60) + seconds) * fps))
+    label = re.search(r"(?<!\d)\d{1,2}:\d{2}:\d{2}[:;]\d{2,3}(?!\d)", text)
+    if label and fps:
+        return _frame_math.timecode_to_frames(label.group(0), fps)
+    clock = re.search(r"(?<!\d)(?:(\d{1,2}):)?(\d{1,2}):(\d{2}(?:\.\d+)?)(?!\d)", text)
+    if clock and fps:
+        hours, minutes, seconds = clock.groups()
+        return int(round((int(hours or 0) * 3600 + int(minutes) * 60 + float(seconds)) * fps))
 
     seconds_match = re.search(r"(?<!\w)(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b", text, flags=re.IGNORECASE)
     if seconds_match and fps:
@@ -16697,26 +16726,6 @@ def _safe_unlink(mp, root, p: Dict[str, Any]):
         before, clips)
 
 
-def _parse_rate(value):
-    if value in (None, "", "0/0", "N/A"):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip()
-    if not text:
-        return None
-    if "/" in text:
-        left, right = text.split("/", 1)
-        try:
-            numerator = float(left.strip())
-            denominator = float(right.strip())
-            return numerator / denominator if denominator else None
-        except (TypeError, ValueError):
-            return None
-    match = re.search(r"\d+(?:\.\d+)?", text.replace(",", "."))
-    return float(match.group(0)) if match else None
-
-
 def _parse_int_text(value):
     if value in (None, "", "N/A"):
         return None
@@ -16772,7 +16781,7 @@ def _clip_media_signature(clip):
         "id": _safe_media_pool_item_id(clip),
         "file_path": properties.get("File Path") or properties.get("FilePath"),
         "resolution": {"width": resolution[0], "height": resolution[1]} if resolution else None,
-        "fps": _parse_rate(
+        "fps": parse_frame_rate(
             properties.get("FPS")
             or properties.get("Frame Rate")
             or properties.get("Video Frame Rate")
@@ -16896,7 +16905,7 @@ def _proxy_media_signature(probe: Dict[str, Any]):
         "codec_long_name": video.get("codec_long_name"),
         "profile": video.get("profile"),
         "resolution": {"width": width, "height": height} if width and height else None,
-        "fps": _parse_rate(video.get("avg_frame_rate") or video.get("r_frame_rate")),
+        "fps": parse_frame_rate(video.get("avg_frame_rate")) or parse_frame_rate(video.get("r_frame_rate")),
         "frames": _parse_int_text(video.get("nb_frames") or (video.get("tags") or {}).get("NUMBER_OF_FRAMES")),
         "sample_rate": _parse_int_text(audio.get("sample_rate")),
         "channels": _parse_int_text(audio.get("channels")),
@@ -18102,16 +18111,11 @@ def _playhead_seek(tl, p: Dict[str, Any]) -> Tuple[Optional[str], Optional[Dict[
     except Exception:
         original = None
     target = _playhead_absolute_timecode(tl, timecode)
-    try:
-        moved = bool(tl.SetCurrentTimecode(target))
-    except Exception as exc:
-        return None, _err(f"Failed to move the playhead: {exc}", code="SEEK_FAILED", category="api_error")
-    if not moved:
-        return None, _err(
-            f"Resolve refused the timecode {target!r}",
-            code="SEEK_FAILED", category="invalid_input",
-            remediation="Pass a timecode inside the timeline, as absolute ('01:00:15:12') or elapsed ('00:00:15:12') time.",
-        )
+    _, seek_err = _seek_and_confirm(tl, target)
+    if seek_err:
+        if seek_err["error"]["code"] == "SEEK_UNCONFIRMED":
+            _put_playhead_back(tl, original, what="a seek that did not land", moved_to=[target])
+        return None, seek_err
     return original, None
 
 
@@ -18987,6 +18991,16 @@ def _same_timecode_label(a, b) -> bool:
     return pa is not None and pa == parts(b)
 
 
+def _same_playhead(tl, a, b) -> bool:
+    """True when two timecodes are known to be the same frame of this timeline.
+
+    Two that cannot be turned into frames are the same only by their labels:
+    with an unreadable frame rate every timecode has no frame.
+    """
+    frame = _timeline_frame_of(tl, a)
+    return (frame is not None and frame == _timeline_frame_of(tl, b)) or _same_timecode_label(a, b)
+
+
 def _seek_and_confirm(tl, target: str, *, attempts: int = 8, delay: float = 0.1):
     """SetCurrentTimecode(target) and read the playhead back until it lands.
 
@@ -18996,7 +19010,6 @@ def _seek_and_confirm(tl, target: str, *, attempts: int = 8, delay: float = 0.1)
     compared by FRAME, and by label with separators and padding ignored, so a
     drop-frame ';' or an unpadded hour cannot fail a seek that landed.
     """
-    want = _timeline_frame_of(tl, target)
     try:
         moved = bool(tl.SetCurrentTimecode(target))
     except Exception as exc:
@@ -19014,7 +19027,7 @@ def _seek_and_confirm(tl, target: str, *, attempts: int = 8, delay: float = 0.1)
             landed = tl.GetCurrentTimecode()
         except Exception:
             landed = None
-        if want is None or _timeline_frame_of(tl, landed) == want or _same_timecode_label(target, landed):
+        if _same_playhead(tl, target, landed):
             return landed, None
         if attempt < attempts - 1:
             time.sleep(delay)
@@ -19093,7 +19106,7 @@ def _playhead_frame_export(proj, tl, p: Dict[str, Any], teardown: Optional[List[
     base = _resolve_safe_dir(os.path.join(tempfile.gettempdir(), "resolve-frame-captures"))
     folder = os.path.join(base, f"{STILL_STAGING_PREFIX}{_uuid.uuid4().hex}")
     moved = False
-    if target is not None and _timeline_frame_of(tl, target) != _timeline_frame_of(tl, original_tc):
+    if target is not None and not _same_playhead(tl, target, original_tc):
         landed, seek_err = _seek_and_confirm(tl, target)
         if seek_err:
             if not _restore_playhead(tl, original_tc, what="a refused export-still seek"):
@@ -19152,8 +19165,7 @@ def _playhead_frame_export(proj, tl, p: Dict[str, Any], teardown: Optional[List[
             after_tc = tl.GetCurrentTimecode()
         except Exception:
             after_tc = None
-        if isinstance(after_tc, str) and after_tc and \
-                _timeline_frame_of(tl, after_tc) != _timeline_frame_of(tl, at_tc):
+        if isinstance(after_tc, str) and after_tc and not _same_playhead(tl, after_tc, at_tc):
             detail = _playback_guard.refusal_detail(
                 "a frame-accurate capture", {"timecodes": [at_tc, after_tc]})
             return _err(
@@ -19443,8 +19455,7 @@ def _restore_playhead(tl, timecode, *, what: str, moved_to=()) -> bool:
         except Exception:
             now = None
         if isinstance(now, str) and now and not any(
-                _same_timecode_label(now, tc) or _timeline_frame_of(tl, now) == _timeline_frame_of(tl, tc)
-                for tc in (timecode, *moved_to)):
+                _same_playhead(tl, now, tc) for tc in (timecode, *moved_to)):
             logger.info("left the playhead at %s after %s: it was moved meanwhile", now, what)
             return False
     try:
@@ -23534,7 +23545,8 @@ class _SpecLiveExecutor:
             tl = mp.CreateEmptyTimeline(name)
             if tl is None:
                 return False
-        if fps is not None:
+        # Writing the rate a timeline already has is refused once it holds clips.
+        if fps is not None and _timeline_fps(tl)[0] != parse_frame_rate(fps):
             # A refused rate is the silent wrong-fps timeline: everything built
             # on it is laid at a rate nobody asked for and the durations read
             # back wrong. Resolve only accepts this on an EMPTY project, so the
@@ -23702,7 +23714,7 @@ def _project_lint_live(r, pm) -> Dict[str, Any]:
             continue
         fps = None
         try:
-            fps = float(tl.GetSetting("timelineFrameRate"))
+            fps = parse_frame_rate(tl.GetSetting("timelineFrameRate"))
         except Exception:
             pass
         item_count = 0
@@ -23833,7 +23845,7 @@ def _project_state_snapshot(r, proj, p: Dict[str, Any]) -> Dict[str, Any]:
                 if "timeline" in include:
                     snapshot.pop("markers", None)
                     try:
-                        snapshot["fps"] = float(tl.GetSetting("timelineFrameRate"))
+                        snapshot["fps"] = parse_frame_rate(tl.GetSetting("timelineFrameRate"))
                     except Exception:
                         snapshot["fps"] = None
                     remaining = item_limit
@@ -25072,8 +25084,7 @@ def _delivery_timeline_fps(proj) -> Optional[float]:
         timeline = proj.GetCurrentTimeline()
         if not timeline:
             return None
-        value = timeline.GetSetting("timelineFrameRate")
-        return float(value) if value else None
+        return parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
     except Exception:
         return None
 
@@ -25537,10 +25548,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         # frame, Complete at 100%, a 1-frame black stub). Cross-check the
         # job's timeline items, which DO read back their real positions, and
         # let the caller override expected duration outright.
-        try:
-            fps = float(str(job.get("FrameRate")))
-        except (TypeError, ValueError):
-            fps = None
+        fps = parse_frame_rate(job.get("FrameRate"))
         try:
             mark_frames = int(job.get("MarkOut")) - int(job.get("MarkIn")) + 1
         except (TypeError, ValueError):
@@ -25616,7 +25624,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 result["timeline_item_extent_frames"] = (
                     None if extent_lo is None else extent_hi - extent_lo
                 )
-                timeline_fps = float(str(tl_for_job.GetSetting("timelineFrameRate")))
+                timeline_fps = parse_frame_rate(tl_for_job.GetSetting("timelineFrameRate"))
             except Exception:
                 pass
         else:
@@ -26857,6 +26865,40 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
     return _err(f"not a shared clip action: {action}")
 
 
+def _set_viewer_marks(clip, in_seconds: Optional[float], out_seconds: Optional[float],
+                      mark_type: str) -> Dict[str, Any]:
+    """Mark a clip from seconds. Without an out it runs to the mark already there, else to the last frame."""
+    def prop(key):
+        try:
+            return clip.GetClipProperty(key)
+        except Exception:
+            return None
+
+    fps = parse_frame_rate(prop("FPS")) or parse_frame_rate(prop("Frame Rate"))
+    if not fps:
+        return {"applied": False, "error": "The clip's frame rate cannot be read, so seconds cannot be turned into frames"}
+    in_frame = int(round((in_seconds or 0) * fps))
+    if out_seconds is not None:
+        out_frame = max(int(round(out_seconds * fps)), in_frame + 1)
+    else:
+        try:
+            out_frame = _frame_int(((clip.GetMarkInOut() or {}).get("video") or {}).get("out"))
+        except Exception:
+            out_frame = None
+        if out_frame is None or out_frame <= in_frame:
+            frames = _frame_int(prop("Frames"))
+            out_frame = frames - 1 if frames else None
+        if out_frame is None or out_frame <= in_frame:
+            return {"applied": False, "in_frame": in_frame, "fps_used": fps,
+                    "error": "The clip has no frame after mark_in_seconds to mark out at"}
+    try:
+        applied = bool(clip.SetMarkInOut(in_frame, out_frame, mark_type))
+    except Exception as exc:
+        return {"applied": False, "error": str(exc)}
+    return {"applied": applied, "in_frame": in_frame, "out_frame": out_frame, "fps_used": fps,
+            "mark_in_seconds": in_seconds, "mark_out_seconds": out_seconds}
+
+
 @mcp.tool()
 @_guard_missing_params
 @_destructive_op("media_pool_item")
@@ -26931,7 +26973,9 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         — Switches to Media page (default) and selects the clip in the bin.
           Resolve auto-loads the selected clip into the source viewer on Media page.
           Optional: pre-set Mark In/Out on the clip so a shot's time range is
-          highlighted when it loads.
+          highlighted when it loads. mark_in_seconds alone marks to the clip's existing
+          out mark, else to its last frame; mark_set.applied is false when the clip's
+          frame rate cannot be read.
           NOTE: Source-viewer auto-load is undocumented in the Scripting API;
           verified empirically on Resolve Studio 20.3.2.9. If BMD changes the
           behavior the clip will still be selected — editor double-clicks to load.
@@ -26950,6 +26994,14 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         page = (p.get("page") or "media").strip().lower()
         if page not in ("media", "cut", "edit"):
             return _err(f"Unsupported page for open_in_viewer: {page!r}. Use 'media' (recommended), 'cut', or 'edit'.")
+        mark_seconds = []
+        for key, alias in (("mark_in_seconds", "markInSeconds"), ("mark_out_seconds", "markOutSeconds")):
+            value = p.get(key) if p.get(key) is not None else p.get(alias)
+            seconds = _media_analysis_float(value)
+            if value is not None and (seconds is None or not 0 <= seconds < float("inf")):
+                return _err(f"{key} must be a number of seconds, 0 or more; got {value!r}", category="invalid_input")
+            mark_seconds.append(seconds)
+        mark_in_s, mark_out_s = mark_seconds
         resolve_obj = get_resolve()
         if resolve_obj is None:
             return _err("Not connected to DaVinci Resolve. Is Resolve running?")
@@ -26967,41 +27019,8 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             except Exception as exc:
                 mark_set = {"cleared": False, "error": str(exc)}
         else:
-            mark_in_s = p.get("mark_in_seconds") if p.get("mark_in_seconds") is not None else p.get("markInSeconds")
-            mark_out_s = p.get("mark_out_seconds") if p.get("mark_out_seconds") is not None else p.get("markOutSeconds")
             if mark_in_s is not None or mark_out_s is not None:
-                # Resolve fps from clip properties; fall back to 24 if not readable.
-                try:
-                    fps_str = clip.GetClipProperty("FPS") or clip.GetClipProperty("Frame Rate") or "24"
-                    fps = float(str(fps_str).split()[0])
-                    if fps <= 0:
-                        fps = 24.0
-                except Exception:
-                    fps = 24.0
-                in_frame = int(round(float(mark_in_s) * fps)) if mark_in_s is not None else 0
-                out_frame = int(round(float(mark_out_s) * fps)) if mark_out_s is not None else None
-                if out_frame is None:
-                    # No out → caller wants only an "in" mark; use clip end.
-                    try:
-                        existing = clip.GetMarkInOut() or {}
-                        video = existing.get("video") or {}
-                        out_frame = int(video.get("out") or (in_frame + 1))
-                    except Exception:
-                        out_frame = in_frame + 1
-                if out_frame <= in_frame:
-                    out_frame = in_frame + 1
-                try:
-                    mark_ok = bool(clip.SetMarkInOut(in_frame, out_frame, p.get("mark_type") or "all"))
-                    mark_set = {
-                        "applied": mark_ok,
-                        "in_frame": in_frame,
-                        "out_frame": out_frame,
-                        "fps_used": fps,
-                        "mark_in_seconds": mark_in_s,
-                        "mark_out_seconds": mark_out_s,
-                    }
-                except Exception as exc:
-                    mark_set = {"applied": False, "error": str(exc)}
+                mark_set = _set_viewer_marks(clip, mark_in_s, mark_out_s, p.get("mark_type") or "all")
 
         # Navigate the bin to the clip's folder so the clip is visible to select.
         # Not fatal on its own (SetSelectedClip may still work), but a discarded
@@ -28871,10 +28890,12 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
         Version chain for `timeline_name`, oldest first. Includes any retention-
         collapsed versions (drt_export_path populated). Versions are numbered by
         timeline name; timeline_id says which timeline each was taken from.
-      diff_versions(timeline_name, from_version, to_version) -> {added, removed, moved, trimmed, summary, warning?}
+      diff_versions(timeline_name, from_version, to_version) -> {added, removed, moved, trimmed, slipped, source_map, summary, warning?}
         Structural diff between two archived versions. Fails when either version
-        does not exist.
-      diff_timelines(from_timeline, to_timeline) -> {added, removed, moved, trimmed, summary}
+        does not exist. slipped lists clips in the same place that show another part
+        of their file; source_map "unknown" means a version holds no source frames,
+        so slips between the two cannot be seen.
+      diff_timelines(from_timeline, to_timeline) -> {added, removed, moved, trimmed, slipped, source_map, summary}
         Structural diff between two LIVE timelines by name (read-only; no
         archived versions needed). Built for edit-engine variants — tighten/
         selects produce new-name timelines with no shared version chain.
@@ -29309,7 +29330,7 @@ def _edit_engine_capture(tl) -> Dict[str, Any]:
 def _compact_structural_diff(diff: Any, *, sample_n: int = 3) -> Any:
     """Trim a compare_usage_snapshots result for the default execute response.
 
-    The full added/removed/moved/trimmed rows (one per timeline item, each with
+    The full added/removed/moved/trimmed/slipped rows (one per timeline item, each with
     media_pool_item_id + track + in/out frames) dominate large tighten
     responses — 226 KB for a 130-segment tighten (issue #84). The counts already
     live in `summary`; keep those plus a small head/tail sample per change kind.
@@ -29324,7 +29345,7 @@ def _compact_structural_diff(diff: Any, *, sample_n: int = 3) -> Any:
         return diff
     sample: Dict[str, Any] = {}
     omitted = 0
-    for kind in ("added", "removed", "moved", "trimmed"):
+    for kind in ("added", "removed", "moved", "trimmed", "slipped"):
         rows = diff.get(kind)
         if not isinstance(rows, list) or not rows:
             continue
@@ -29336,6 +29357,7 @@ def _compact_structural_diff(diff: Any, *, sample_n: int = 3) -> Any:
         omitted += len(rows) - sample_n
     return {
         "summary": diff.get("summary"),
+        "source_map": diff.get("source_map"),
         "sample": sample,
         "truncated": True,
         "omitted_rows": omitted,
@@ -30073,6 +30095,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             timeline_origin_frame=_frame_int(tl.GetStartFrame()) or 0,
             timeline_name=tl.GetName(),
             timeline_fps=_edit_engine_timeline_fps(tl),
+            timeline_drop_frame=bool(_frame_math.timeline_drop_frame(tl)),
             # Same calibrate-by-default contract as plan_silence_ripple: what you
             # review here must be what that would remove.
             threshold_db=(
@@ -30540,7 +30563,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         items right by the inserted duration. DRY-RUN by default (returns the full plan);
         executing is DESTRUCTIVE — confirm-token gated, timeline version archived first.
         clip_infos rows: {clip_id|media_pool_item_id, start_frame, end_frame (SOURCE,
-        end-exclusive), track_index?, media_type?} placed back-to-back at the insert point.
+        end-exclusive), track_index?, media_type?} placed back-to-back at the insert point;
+        a source at another frame rate opens the gap it fills in TIMELINE frames.
         record_frame is relative to timeline start by default (record_frame_mode
         absolute|auto accepted); a record_frame at or past the timeline start with no mode
         is refused as AMBIGUOUS_RECORD_FRAME, because probes report absolute frames.
@@ -30553,6 +30577,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         link state on shifted items are NOT preserved (the pre-mutation archive keeps them).
         # example: action_help(name='<action_name>')
       copy_range/duplicate_range(start_frame, end_frame, record_frame, ...) -> {results, count}
+        Range actions count absolute record frames; with use_mark_in_out=True the timeline's
+        marks are used, and both must be set.
       overwrite_range(start_frame, end_frame, record_frame, all_tracks?, allow_partial_item_delete?, ...) -> {results, count, deleted_destination_items}
         Clears only the destination tracks the copies land on (all_tracks=True: every
         track of the copied types). A destination item only partly inside the range, or
@@ -30578,7 +30604,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         # example: action_help(name='<action_name>')
       thumbnail_contact_sheet(frames?|max_samples?, analysis_root?) -> {path, samples}
         (max_samples: at most 200)
-        frames are relative to the timeline start (frame 0 = first frame), like marker frameIds.
+        frames are relative to the timeline start (frame 0 = first frame), like marker frameIds;
+        one past the timeline's length is taken as an absolute record frame.
         NOT WYSIWYG: thumbnails are decoded from source media and exclude Fusion
         composition output (grade reflection is unreliable). Never present a
         contact sheet as proof of a Fusion/grade change — use gallery_stills
@@ -31384,6 +31411,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
             clips = tl.GetItemListInTrack("video", track_index) or []
             for clip in clips:
                 name = clip.GetName() or ""
+                mpi = None
                 try:
                     mpi = clip.GetMediaPoolItem()
                     if mpi:
@@ -31398,17 +31426,21 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                 try:
                     t_start = _ifr(clip.GetStart())
                     t_end_excl = _ifr(clip.GetEnd())
-                    lo = _ifr(clip.GetLeftOffset())
-                    if lo is None and _has_method(clip, "GetSourceStartFrame"):
-                        lo = _ifr(clip.GetSourceStartFrame())
                 except Exception:
                     continue
+                lo, origin = _timeline_item_source_start_with_origin(clip)
                 if t_start is None or t_end_excl is None or lo is None:
                     continue
                 duration_tl = t_end_excl - t_start
                 if duration_tl < 0:
                     continue
-                source_boundary = lo + duration_tl
+                media_fps, timeline_fps = _source_rates(tl, mpi)
+                source_count = duration_tl
+                if media_fps:
+                    source_count = _frame_math.source_length(duration_tl, media_fps, timeline_fps)
+                source_boundary = _timeline_item_source_end_exclusive(
+                    clip, lo, source_count,
+                    media_fps if origin == "GetSourceStartFrame" else None, origin)
                 timeline_end_inc = t_end_excl - 1
                 clip_rows.append({
                     "clip": clip,
@@ -31418,6 +31450,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                     "timeline_end_inclusive": timeline_end_inc,
                     "source_boundary": source_boundary,
                     "offset": lo,
+                    "rates": (media_fps, timeline_fps),
                 })
         frame_ranges: Dict[str, List[List[int]]] = {}
         occurrences = []
@@ -31447,6 +31480,9 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                         gap = os_ - t_end_inc - 1
                         if 0 < gap <= gap_max:
                             max_handle = max(max_handle, gap)
+                if row["rates"][0]:
+                    # The gap was counted on the timeline, the handle is in source frames.
+                    max_handle = _frame_math.source_offset(max_handle, *row["rates"])
             final_s = max(0, int(source_start) - int(max_handle))
             final_e = int(source_end) - 1 + int(max_handle)
             frame_ranges.setdefault(name, []).append([final_s, final_e])
@@ -31757,7 +31793,7 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
         # Same capture as timeline_frame(action="capture"), kept here for the
         # callers that already use it; that tool is the documented surface and
         # takes timecode/frame/max_width on top of this.
-        return _playhead_frame_preview(tl, p)
+        return _playback_refusal(p, "a thumbnail capture", tl=tl) or _playhead_frame_preview(tl, p)
     elif action == "annotation_capabilities":
         return _annotation_capabilities()
     elif action == "probe_annotations":

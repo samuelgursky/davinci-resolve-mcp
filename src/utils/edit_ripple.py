@@ -15,41 +15,14 @@ tracks and external sound survive. What the scripting API cannot place again
 
 from __future__ import annotations
 
-from fractions import Fraction
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from src.utils.multicam import exact_frame_rate
+from src.utils.frame_math import rate_fraction as rate, source_length, timeline_length
 
 Span = Tuple[int, int]
 
 #: A trimmed lift shorter than this is not worth a join.
 MIN_TRIMMED_LIFT_SECONDS = 0.2
-
-
-def rate(fps: Any) -> Fraction:
-    return Fraction(exact_frame_rate(float(fps))).limit_denominator(1001)
-
-
-def timeline_length(source_frames: int, source_fps: Any, timeline_fps: Any) -> int:
-    """Timeline frames a source range fills. Resolve rounds down."""
-    return int(source_frames * rate(timeline_fps) / rate(source_fps))
-
-
-def source_length(timeline_frames: int, source_fps: Any, timeline_fps: Any) -> int:
-    """Source frames that fill a slot without running past it.
-
-    Exact when the source has at least as many frames per second as the
-    timeline. A slower source can land short of the slot, never over it: an
-    item one frame too long makes Resolve drop the next one silently.
-    """
-    step = rate(source_fps) / rate(timeline_fps)
-    count = -int(-((timeline_frames + 1) * step) // 1) - 1  # ceil - 1
-    exact = timeline_frames * step
-    if exact.denominator == 1:
-        return int(exact)
-    # The smallest count that fills the slot, when one does not overshoot.
-    least = int(exact) + 1
-    return least if least <= count else count
 
 
 def merge(spans: Iterable[Span]) -> List[Span]:

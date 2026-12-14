@@ -19,6 +19,7 @@
  */
 
 const zlib = require('zlib');
+const { timecodeToFrames, framesToTimecode } = require('./seq-container-builder');
 
 /**
  * DaVinci Resolve marker color codes
@@ -446,19 +447,12 @@ function createFieldsBlob(compressedData) {
 
 /**
  * Convert timecode string to frame number
- * @param {string} timecode - Timecode in HH:MM:SS:FF format
+ * @param {string} timecode - HH:MM:SS:FF, or HH:MM:SS;FF for drop-frame
  * @param {number} frameRate - Frame rate (default 23.976)
  * @returns {number} Frame number
  */
 function timecodeToFrame(timecode, frameRate = 23.976) {
-  const parts = timecode.split(':').map(Number);
-  if (parts.length !== 4) {
-    throw new Error('Invalid timecode format. Use HH:MM:SS:FF');
-  }
-
-  const [hours, minutes, seconds, frames] = parts;
-  const totalSeconds = hours * 3600 + minutes * 60 + seconds;
-  return Math.round(totalSeconds * frameRate) + frames;
+  return timecodeToFrames(timecode, frameRate);
 }
 
 /**
@@ -468,15 +462,7 @@ function timecodeToFrame(timecode, frameRate = 23.976) {
  * @returns {string} Timecode in HH:MM:SS:FF format
  */
 function frameToTimecode(frame, frameRate = 23.976) {
-  const totalSeconds = frame / frameRate;
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = Math.floor(totalSeconds % 60);
-  const frames = Math.round((totalSeconds % 1) * frameRate);
-
-  return [hours, minutes, seconds, frames]
-    .map((v) => v.toString().padStart(2, '0'))
-    .join(':');
+  return framesToTimecode(Math.round(frame), frameRate);
 }
 
 /**

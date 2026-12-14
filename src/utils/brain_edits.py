@@ -26,7 +26,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from src.utils import actor_identity, timeline_brain_db
-from src.utils.multicam import parse_frame_rate
+from src.utils.frame_math import parse_frame_rate
 from src.utils.output_paths import write_json_atomically
 
 logger = logging.getLogger("resolve-mcp.brain-edits")
@@ -94,16 +94,6 @@ def _now_iso() -> str:
 
 
 # ── Metric capture helpers ────────────────────────────────────────────────────
-
-
-def _frame_rate(setting: Any) -> float:
-    """Resolve answers "29.97 DF" for a drop-frame timeline. 0 when it cannot be read."""
-    if not setting:
-        return 24.0
-    try:
-        return float(str(setting).split()[0])
-    except (ValueError, IndexError):
-        return 0.0
 
 
 def capture_timeline_duration_seconds(timeline: Any) -> Optional[float]:

@@ -1,16 +1,16 @@
 """Drop-frame timecode only exists at 29.97 and 59.94.
 
-`_timecode_to_frame_id` and `_frame_id_to_timecode` derived a drop count from
+`_timecode_to_frame_id` and its inverse derived a drop count from
 any rate (`round(fps * 0.0667)`), so a semicolon timecode on a 24, 25 or 50 fps
 timeline lost 2-3 frames every minute: `01:00:00;00` at 24 fps came back as
-frame 86292 instead of 86400. `utils.multicam.timecode_to_frames` already drops
+frame 86292 instead of 86400. `timecode_to_frames` already drops
 frames only at 30 and 60 nominal; the marker helpers now agree with it.
 """
 
 import unittest
 
-from src.server import _frame_id_to_timecode, _timecode_to_frame_id
-from src.utils.multicam import timecode_to_frames
+from src.server import _timecode_to_frame_id
+from src.utils.frame_math import frames_to_timecode, timecode_to_frames
 
 
 class DropFrameRatesTest(unittest.TestCase):
@@ -26,22 +26,22 @@ class DropFrameRatesTest(unittest.TestCase):
         for fps, frame in ((24, 86400), (25, 90000), (50, 180000)):
             with self.subTest(fps=fps):
                 self.assertEqual(
-                    _frame_id_to_timecode(frame, fps, separator=";", drop_frame=True),
-                    "01:00:00;00",
+                    frames_to_timecode(frame, fps, drop_frame=True),
+                    "01:00:00:00",
                 )
 
     def test_ntsc_rates_still_drop(self):
         self.assertEqual(_timecode_to_frame_id("01:00:00;00", 29.97), (107892, None))
         self.assertEqual(_timecode_to_frame_id("01:00:00;00", 59.94), (215784, None))
         self.assertEqual(
-            _frame_id_to_timecode(107892, 29.97, separator=";", drop_frame=True),
+            frames_to_timecode(107892, 29.97, drop_frame=True),
             "01:00:00;00",
         )
 
     def test_119_88_keeps_its_count(self):
         self.assertEqual(_timecode_to_frame_id("01:00:00;00", 119.88), (431568, None))
         self.assertEqual(
-            _frame_id_to_timecode(431568, 119.88, separator=";", drop_frame=True),
+            frames_to_timecode(431568, 119.88, drop_frame=True),
             "01:00:00;00",
         )
 

@@ -26,6 +26,7 @@ import copy
 import os
 import threading
 from collections import Counter
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -549,10 +550,13 @@ class FakeTimeline(Ranged):
 
     def place(self, row) -> List[FakeItem]:
         """What AppendToTimeline does with one row: endFrame is exclusive, recordFrame absolute. A record
-        range that is taken places nothing and still answers with an item, one without an id."""
+        range that is taken places nothing and still answers with an item, one without an id.
+        Start and end are source frames: a clip with its own "FPS" fills a rounded-down count of these."""
         clip, index = row["mediaPoolItem"], int(row.get("trackIndex", 1))
         left = int(row.get("startFrame", 0))
         duration = int(row.get("endFrame", clip.frames)) - left
+        if clip.properties.get("FPS"):
+            duration = int(duration * self._rate / Fraction(str(clip.properties["FPS"])))
         kinds = {1: ["video"], 2: ["audio"]}.get(row.get("mediaType"), ["video", "audio"] if clip.audio else ["video"])
         placed = []
         for kind in kinds:
@@ -580,12 +584,27 @@ class FakeTimeline(Ranged):
         return True
 
     @property
+    def _rate(self) -> Fraction:
+        return Fraction(str(self.settings["timelineFrameRate"]).removesuffix(" DF"))
+
+    @property
     def fps(self) -> int:
-        return round(float(self.settings["timelineFrameRate"]))
+        return round(self._rate)
+
+    @property
+    def _dropped(self) -> int:
+        """Labels skipped a minute: only a rate set as "29.97 DF" or "59.94 DF" skips any."""
+        return self.fps // 15 if str(self.settings["timelineFrameRate"]).endswith(" DF") else 0
 
     def _timecode(self, frame) -> str:
+        drop, separator = self._dropped, ":"
+        if drop:
+            separator = ";"
+            short, full = self.fps * 60 - drop, self.fps * 60
+            tens, rest = divmod(frame, full + 9 * short)
+            frame += drop * (9 * tens + (1 + (rest - full) // short if rest >= full else 0))
         seconds, frames = divmod(frame, self.fps)
-        return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}:{frames:02d}"
+        return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}{separator}{frames:02d}"
 
     def GetStartFrame(self):
         return self.start
@@ -604,7 +623,8 @@ class FakeTimeline(Ranged):
             hours, minutes, seconds, frames = (int(part) for part in timecode.replace(";", ":").split(":"))
         except ValueError:
             return False
-        self.playhead = ((hours * 60 + minutes) * 60 + seconds) * self.fps + frames
+        minutes += hours * 60
+        self.playhead = (minutes * 60 + seconds) * self.fps + frames - self._dropped * (minutes - minutes // 10)
         return True
 
     def GetCurrentVideoItem(self):

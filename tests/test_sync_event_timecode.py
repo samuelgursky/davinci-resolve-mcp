@@ -60,7 +60,7 @@ class DropFrameSyncEventTimecode(unittest.TestCase):
         self.assertEqual(_timecode_for_event(0.0, 23.976, "01:00:00;00"), "01:00:00:00")
 
     def test_inverse_agrees_with_the_forward_conversion(self):
-        from src.utils.multicam import frames_to_timecode, timecode_to_frames
+        from src.utils.frame_math import frames_to_timecode, timecode_to_frames
 
         for head in ("01:00:00;00", "01:05:29;17", "00:10:00;00"):
             with self.subTest(head=head):
@@ -68,7 +68,7 @@ class DropFrameSyncEventTimecode(unittest.TestCase):
                 self.assertEqual(frames_to_timecode(frame, NTSC, drop_frame=True), head)
 
     def test_frames_to_timecode_refuses_what_it_cannot_read(self):
-        from src.utils.multicam import frames_to_timecode
+        from src.utils.frame_math import frames_to_timecode
 
         self.assertIsNone(frames_to_timecode(0, "not a rate"))
         self.assertIsNone(frames_to_timecode("not a frame", NTSC))

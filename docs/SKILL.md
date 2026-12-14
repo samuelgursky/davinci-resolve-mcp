@@ -2089,8 +2089,12 @@ Key actions:
   was retention-collapsed to disk). Versions are numbered by timeline name; when
   two timelines share a name, `timeline_id` says which one a version was taken from.
 - `diff_versions(timeline_name, from_version, to_version)` — structural diff
-  between two snapshots: `{added, removed, moved, trimmed, summary}`. `trimmed`
-  lists clips kept in place but re-trimmed (carries `out_frame_before`); `summary`
+  between two snapshots: `{added, removed, moved, trimmed, slipped, source_map, summary}`.
+  `trimmed` lists clips kept in place but re-trimmed (carries `out_frame_before`);
+  `slipped` lists clips of the same place and length that show another part of
+  their file (carries `source_in_before`). `source_map: "unknown"` means one of the
+  two holds no source frames, as versions archived before v18 of the database do,
+  so a slip cannot be ruled out; say so. `summary`
   has per-bucket counts plus `before_clip_count`/`after_clip_count`. Clips are
   keyed by media_pool_item_id and timeline position. `moved` pairs a placement
   that went away with a new one of the same clip; a further use of a clip is only
@@ -2280,9 +2284,11 @@ Key actions:
   (titles/generators/Fusion comps), subtitle shifts, locked tracks, and insert
   points past the last item. Probes report ABSOLUTE frames: pass a probe-read
   frame with `record_frame_mode="absolute"`. With no mode, a `record_frame` at
-  or past the timeline start is refused as `AMBIGUOUS_RECORD_FRAME`.
+  or past the timeline start is refused as `AMBIGUOUS_RECORD_FRAME`. A source at
+  another frame rate opens the gap it fills in timeline frames.
 - `copy_range` / `duplicate_range` — copy exact video/audio source segments
-  from `start_frame`/`end_frame` or mark in/out to `record_frame`
+  from `start_frame`/`end_frame` (absolute record frames) or, with
+  `use_mark_in_out=True`, the timeline's marks to `record_frame`. Both marks must be set
 - `overwrite_range` — delete whole destination overlaps on the destination
   tracks only (`all_tracks=True` clears every track of the copied types), then
   copy the exact range segment. A destination item only partly inside the range
@@ -2318,7 +2324,8 @@ Key actions:
   NOT WYSIWYG for Fusion: thumbnails do not reflect Fusion composition output
   (a warp demo read as identical before/after from a contact sheet,
   2026-08-19). Prove Fusion/grade claims with `gallery_stills grab_and_export`
-  or an extracted RENDERED frame, never a thumbnail
+  or an extracted RENDERED frame, never a thumbnail. `frames` count from the
+  timeline start; one past the timeline's length is taken as an absolute record frame
 - `edit_kernel_capabilities` — report supported, partially supported, and
   unsupported timeline edit kernel behavior
 - `probe_edit_kernel_item(clip_ids? selected? timeline_item?)` — read-only
@@ -2339,7 +2346,8 @@ Key actions:
 - `get_voice_isolation_state(track_index)` / `set_voice_isolation_state`
 - `extract_source_frame_ranges(handles?, gap_max?, skip_extensions?)` — return
   inclusive source frame ranges for current-timeline video clips, with fixed
-  handles or gap-only auto handles when `handles=0`
+  handles or gap-only auto handles when `handles=0`. Ranges and handles count in
+  each clip's own frame rate
 
 Timeline Conform / Interchange kernel actions (v2.13.0+) add live-tested
 structure, interchange, comparison, missing-media, and relink-planning helpers:
@@ -2437,6 +2445,8 @@ timeline, timeline item, and media pool item scopes: `annotation_capabilities`,
 `docs/kernels/review-annotation-kernel.md` for the live-tested scope and boundary map.
 
 For `add`, omit `frame`/`timecode` to create the marker at the current playhead.
+The timeline decides whether a timecode is drop-frame, not the `:` or `;` typed; a
+label that drop-frame timecode skips (`00:01:00;00` at 29.97) is an error.
 The compound tool accepts `frame`, `frame_id`, and `frameId` aliases.
 
 Note: `get_thumbnail` returns raw pixel data from `GetCurrentClipThumbnailImage()`.
