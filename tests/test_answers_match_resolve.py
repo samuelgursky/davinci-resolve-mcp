@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from src import server
-from src.utils import media_analysis
+from src.utils import media_analysis, timeline_brain_db
 from tests.fake_resolve import FakeResolve
 from tests.test_fusion_add_keyframe_stray_key import _Input, _Spline, _Tool, _keyframe
 from tests.test_bulk_match_to_hero import _ProjectStub, _TimelineItemStub, _TimelineStub
@@ -472,6 +472,7 @@ class CorrectionsTest(unittest.TestCase):
         import tempfile
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
+        self.addCleanup(timeline_brain_db.close_all)  # Windows does not delete an open database
         self.root = folder.name
         self.clip_dir = os.path.join(self.root, "clips", "one")
         os.makedirs(self.clip_dir)
