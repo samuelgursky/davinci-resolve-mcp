@@ -9,7 +9,7 @@
  * timeline via Sm2TiTrack.Sequence → Sm2Sequence.Sm2Timeline_id → Sm2Timeline.Name. Body is a BLOB.
  */
 
-import { loadSqlite, resolveDbPath, requireClosed, selectTimeline, updateOne, withProjectDbWrite } from './db-patch.mjs';
+import { loadSqlite, resolveResponsiveDbPath, requireClosed, selectTimeline, updateOne, withProjectDbWrite } from './db-patch.mjs';
 import { patchGradeBody, readNodeMeta } from './grade-body-patch.mjs';
 
 const FIND_GRADES_SQL = `
@@ -58,7 +58,7 @@ export async function setNodeLabelColorInProject(opts) {
   const { nodeIndex = 0, label, color } = opts;
   requireClosed(opts);
   if (label === undefined && color === undefined) throw new Error('nothing to do: provide label and/or color');
-  const dbPath = resolveDbPath(opts);
+  const dbPath = await resolveResponsiveDbPath(opts);
   const guard = { table: 'ListMgt::LmVersion', column: 'Body', label: 'node-meta' };
   return withProjectDbWrite(dbPath, opts, guard, async (db) => {
     const target = selectGrade(db, opts);

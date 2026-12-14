@@ -19,6 +19,7 @@
 import fs from 'node:fs';
 import boundedRead from '../vendor/bounded-read.js';
 import xmlBuilder from '../vendor/drp-format/xml-builder.js';
+import { describeRetime } from './retime-window.mjs';
 
 const scalar = (xml, tag) => {
   const m = xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`));
@@ -48,12 +49,13 @@ function decodeIn(v) {
   return /^-?\d+(\.\d+)?$/.test(head) ? Number(head) : null;
 }
 
-/** Active grade of one clip element: {gradeVersion, gradeBody} or nulls.
- * pActive names the active version. Another version's grade is never reported in its place:
- * a clean active version means the clip shows no grade. */
+/** Grade one clip element shows: {gradeVersion, gradeBody, gradeActive} or nulls.
+ * pActive names the active version. Another version's grade is never reported in its place: the
+ * clip shows no grade, and gradeActive false says another version holds one. gradeActive null:
+ * the file does not say which version is in use, and the first corrected one is given. */
 function activeGrade(clipXml) {
   const vt = clipXml.match(/<pLmVerTable>([\s\S]*?)<\/pLmVerTable>/);
-  if (!vt) return { gradeVersion: null, gradeBody: null };
+  if (!vt) return { gradeVersion: null, gradeBody: null, gradeActive: null };
   const active = scalar(vt[1], 'pActive');
   const versions = [...vt[1].matchAll(/<ListMgt::LmVersion DbId="([^"]+)">([\s\S]*?)<\/ListMgt::LmVersion>/g)].map((m) => {
     const body = m[2];
@@ -65,8 +67,10 @@ function activeGrade(clipXml) {
       bodyHex: bodyHex ? bodyHex.replace(/[^0-9a-fA-F]/g, '').toLowerCase() : '',
     };
   });
-  const pick = active ? versions.find((v) => v.id === active) : versions.length === 1 ? versions[0] : null;
-  return pick && pick.corrected && pick.bodyHex ? { gradeVersion: pick.name, gradeBody: pick.bodyHex } : { gradeVersion: null, gradeBody: null };
+  const pick = versions.find((v) => v.id === active && v.corrected && v.bodyHex) || versions.find((v) => v.corrected && v.bodyHex);
+  if (!pick) return { gradeVersion: null, gradeBody: null, gradeActive: null };
+  const gradeActive = active ? pick.id === active : versions.length === 1 || null;
+  return gradeActive === false ? { gradeVersion: null, gradeBody: null, gradeActive } : { gradeVersion: pick.name, gradeBody: pick.bodyHex, gradeActive };
 }
 
 /** Clips of the tracks that belong to `sequenceId` inside one SeqContainer XML.
@@ -96,7 +100,8 @@ export function parseSeqContainerClips(containerXml, sequenceId, { includeGrade 
         trackId: t[1],
         gradeVersion: includeGrade ? g.gradeVersion : null,
         hasGrade: !!g.gradeBody,
-        ...(includeGrade ? { gradeBody: g.gradeBody } : {}),
+        retime: describeRetime(scalar(x, 'MediaTimemapBA')), // with a retime, sourceIn counts record frames
+        ...(includeGrade ? { gradeBody: g.gradeBody, gradeActive: g.gradeActive } : {}),
       });
     }
   }

@@ -555,6 +555,12 @@ class _SlipTimeline:
         self.lock_calls = []
         self.deleted_tracks = []
 
+    def GetUniqueId(self):
+        return "slip-tl"
+
+    def GetName(self):
+        return "Slip"
+
     def GetSetting(self, key):
         return "24" if key == "timelineFrameRate" else None
 

@@ -21,17 +21,7 @@ import { z } from 'zod';
 import { subtitleDbAction, subtitleSchemas, tracks as subtitleTracks } from '../subtitle-db.mjs';
 import { retimeDbAction, retimeSchemas } from '../retime-db.mjs';
 import { createRequire } from 'node:module';
-import { resolveDbPath as _resolveDbPathRaw, responsiveRoots, openGuarded, updateOne, withProjectDbWrite, requireClosed } from '../db-patch.mjs';
-
-// projectName discovery walks library roots that macOS can render UNRESPONSIVE
-// (measured: a hung Lite sandbox container froze every lookup). Probe the
-// roots with a deadline first and search only the ones that answer; the
-// not-found error then names any skipped root.
-async function resolveDbPath(p) {
-  if (p.projectDb || !p.projectName) return _resolveDbPathRaw(p);
-  const { roots, skipped } = await responsiveRoots();
-  return _resolveDbPathRaw({ ...p, roots, skippedRoots: skipped });
-}
+import { resolveResponsiveDbPath as resolveDbPath, openGuarded, updateOne, withProjectDbWrite, requireClosed } from '../db-patch.mjs';
 
 const require = createRequire(import.meta.url);
 

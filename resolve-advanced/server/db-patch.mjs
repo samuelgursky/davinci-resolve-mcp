@@ -233,6 +233,16 @@ export function resolveDbPath({ projectDb, projectName, roots, skippedRoots = []
   return hits[0];
 }
 
+/**
+ * `resolveDbPath` for a tool: a lookup by name searches only the library folders that answer
+ * in time. The search itself is synchronous, so one hung folder would freeze the whole server.
+ */
+export async function resolveResponsiveDbPath(p) {
+  if (p.projectDb || !p.projectName) return resolveDbPath(p);
+  const { roots, skipped } = await responsiveRoots();
+  return resolveDbPath({ ...p, roots, skippedRoots: skipped });
+}
+
 /** Open a Project.db, refusing if a required (table, column) guard is absent (version safety). */
 export function openGuarded(dbPath, { writable = false, table, column } = {}) {
   const Database = loadSqlite();

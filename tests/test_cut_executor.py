@@ -13,7 +13,9 @@ from src.server import _apply_cuts_skip_reason
 
 def _proj_with_tl():
     proj = mock.Mock()
-    proj.GetCurrentTimeline.return_value = mock.Mock()
+    tl = mock.Mock()
+    tl.GetUniqueId.return_value = "tl-1"
+    proj.GetCurrentTimeline.return_value = tl
     return proj
 
 

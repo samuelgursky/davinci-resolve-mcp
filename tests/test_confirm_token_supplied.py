@@ -153,7 +153,7 @@ CASES = {
         lambda tmp: mock.patch.object(s, "_resolve_trace_plan", return_value=[{
             "status": "apply", "reason": None, "ambiguous": False, "live": {"id": "item-1"},
             "target": {"name": "item", "start": 0}, "source": "src", "method": "exact",
-            "confidence": 1.0, "drx": os.path.join(tmp, "g.drx")}]),
+            "confidence": 1.0, "drx_path": os.path.join(tmp, "g.drx")}]),
     ]),
     ("timeline_item_color", "bulk_match_to_hero"): ({"method": "copy_grade", "min_source_trust": None}, [
         lambda tmp: mock.patch.object(s, "_grade_evidence_base", return_value={

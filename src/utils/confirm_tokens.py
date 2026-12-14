@@ -38,7 +38,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Optional
 
-from src.utils import client_session
+from src.utils import client_session, confirm_targets
 
 #: Long enough for a human to read a preview and decide, short enough that a token
 #: left lying around in a transcript is not a standing authorisation.
@@ -84,6 +84,8 @@ def usable_token(params: Any) -> Optional[str]:
 
 
 def _state_fingerprint(state: Any) -> str:
+    if confirm_targets.is_frozen(state):
+        state = confirm_targets.comparable(state)
     try:
         blob = json.dumps(state, sort_keys=True, default=str)
     except Exception:
@@ -248,8 +250,29 @@ class ConfirmTokenStore:
 
         `bound_state` binds it to what the preview showed (for a delete, the list
         of items it would remove). `consume` must be handed the same state,
-        recomputed then, or it refuses.
+        recomputed then, or it refuses. Actions on Resolve objects or files build it
+        with `confirm_targets.frozen`; the refusal then says what changed, and a
+        target without a readable id gets no token at all.
         """
+        unknown = confirm_targets.unknown_targets(bound_state)
+        if isinstance(bound_state, dict) and bound_state.get("timeline_item_id", "") is None:
+            unknown.append({"kind": "timeline_item", "id": None, "name": bound_state.get("name")})  # sidecar_target
+        # A reference without an id is an object that is open and cannot be identified.
+        # No reference at all (None) is a surface that binds none, and stays allowed.
+        for kind, ref in (("project", target_project), ("timeline", target_timeline)):
+            if isinstance(ref, dict) and _normalized_timeline_ref(ref) is None:
+                unknown.append({"kind": kind, "id": None, "name": ref.get("name")})
+        if unknown:
+            kinds = ", ".join(sorted({str(row["kind"]).replace("_", " ") for row in unknown}))
+            return self._err(
+                f"{action} would act on something that cannot be identified ({kinds}): its unique id "
+                "cannot be read, so a confirmation could not be tied to it; nothing was changed",
+                code="TARGET_ID_UNREADABLE",
+                category="destructive_blocked",
+                retryable=True,
+                remediation="Check that Resolve is responding and the project is open, then re-call.",
+                state={"unreadable_targets": unknown[:10]},
+            )
         token = uuid.uuid4().hex
         expires_at = time.time() + self.ttl_seconds
         bound_timeline = _normalized_timeline_ref(target_timeline)
@@ -262,6 +285,8 @@ class ConfirmTokenStore:
         }
         if bound_state is not None:
             rec["state_fingerprint"] = _state_fingerprint(bound_state)
+            if confirm_targets.is_frozen(bound_state):
+                rec["frozen_targets"] = bound_state
         if bound_timeline is not None:
             rec["target_timeline"] = bound_timeline
         if bound_project is not None:
@@ -286,6 +311,8 @@ class ConfirmTokenStore:
             "status": "confirmation_required",
             "confirm_token": token,
             "preview": preview,
+            **({"bound_targets": confirm_targets.shown(bound_state)}
+               if confirm_targets.is_frozen(bound_state) else {}),
             "expires_at_epoch": expires_at,
             "ttl_seconds": self.ttl_seconds,
         })
@@ -392,8 +419,10 @@ class ConfirmTokenStore:
             )
         expected_state = rec.get("state_fingerprint")
         if expected_state is not None and expected_state != _state_fingerprint(bound_state):
+            changes = confirm_targets.describe_change(rec.get("frozen_targets"), bound_state)
             return self._err(
-                "what this would change is no longer what the preview listed; nothing was changed",
+                "what this would change is no longer what the preview listed"
+                + (f" ({'; '.join(changes[:5])})" if changes else "") + "; nothing was changed",
                 code="CONFIRM_TOKEN_STATE_CHANGED",
                 category="destructive_blocked",
                 retryable=False,
@@ -401,7 +430,7 @@ class ConfirmTokenStore:
                     f"Re-call {action} without confirm_token to see a fresh preview "
                     "of what it would change now."
                 ),
-                state={"stage": "confirm_token validation"},
+                state={"stage": "confirm_token validation", **({"changes": changes[:50]} if changes else {})},
             )
         return self._binding_refusal(action, rec, target_timeline, target_project)
 

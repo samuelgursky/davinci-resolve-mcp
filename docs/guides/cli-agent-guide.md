@@ -106,7 +106,7 @@ davinci-resolve-cli media_pool delete_timelines --timeline-ids '["<id>"]'
 davinci-resolve-cli media_pool delete_timelines --timeline-ids '["<id>"]' --confirm-token <token>
 ```
 
-The token works once, for 5 minutes, and only for that action with those parameters in the same project and timeline. Between the two commands its record is kept in `~/.davinci-resolve-mcp`, readable only by you. In a batch file, each step that needs confirming carries its own `confirm_token` in its `params`. There is no option that confirms everything, and safe mode refuses a risky action whether or not it carries a token.
+The token works once, for 5 minutes, and only for that action with those parameters in the same project and timeline, on the same clips and files the preview listed: if one was moved, replaced or edited in between, the command is refused and says what changed. Between the two commands its record is kept in `~/.davinci-resolve-mcp`, readable only by you. In a batch file, each step that needs confirming carries its own `confirm_token` in its `params`. There is no option that confirms everything, and safe mode refuses a risky action whether or not it carries a token.
 
 ---
 

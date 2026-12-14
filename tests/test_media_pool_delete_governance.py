@@ -53,6 +53,7 @@ class DeleteClipsIssueTokenTest(unittest.TestCase):
     def test_delete_clips_issues_token_without_confirm(self):
         fake_clip = mock.Mock()
         fake_clip.GetName.return_value = "shot01.mov"
+        fake_clip.GetUniqueId.return_value = "c1"
         fake_mp = mock.Mock()
         fake_root = mock.Mock()
         fake_proj = mock.Mock()

@@ -106,14 +106,19 @@ renames, reorders, retimes and stringouts. The MCP path is two calls:
    loading the project) and pass `sourceDrp` / `targetDrp` instead. It matches on media
    identity (pool id / file path / reel / file name + source-range overlap — a
    stringout's graded sections resolve by overlap) and only falls back to names.
-   Read `summary.byMethod`, `ambiguous`, and each match's `confidence`; it writes a
-   lossless `.drx` per graded match and returns `planPath`.
+   Read `summary.byMethod`, `summary.byStatus` and each match's `confidence`; it writes
+   a lossless `.drx` per unique graded match and returns `planPath`. `ambiguous`,
+   `partial-overlap`, `inactive-source-grade` and `active-version-unknown` matches get
+   no `.drx`: list them for a person to decide.
 2. **Live server** — open the target project and timeline, then
    `timeline_item_color apply_trace_plan` with `plan_path` and `dry_run: true` to
    get the resolution table (every entry is `apply` or `skip` + reason). Re-call
    without `dry_run` for a confirm_token, then with it to apply. `version_name`
    adds a local version per clip first so the previous grade survives; the
-   timeline is archived to the Archive bin before anything is replaced.
+   timeline is archived to the Archive bin before anything is replaced. If a clip
+   moves or the plan changes between the two calls, the token is refused and
+   `state.changes` says what differs. `stopped_after_wrong_graph` means a grade landed
+   outside its clip's graph and the rest was not attempted.
 
 Say plainly what did not resolve: `live_item_not_found`, `ambiguous_live_item`
 and `below_min_confidence` entries are reported, never guessed. For a single look,

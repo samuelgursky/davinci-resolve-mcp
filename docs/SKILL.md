@@ -325,6 +325,16 @@ Omit `confirm_token` to get the preview. Passing the key at all means "confirm":
 an empty string, null, false, 0 or any value that is not the issued token is
 refused with `CONFIRM_TOKEN_INVALID` and nothing is changed.
 
+The token covers what the preview resolved to, listed under `bound_targets`: each
+timeline item, clip or bin by its unique id (with an item's track, start and
+duration, a clip's file path and a bin's contents) and each file by its contents.
+The confirming call looks everything up again; if a position, the Media Pool
+selection or a path now means something else, it is refused with
+`CONFIRM_TOKEN_STATE_CHANGED`, `state.changes` says what differs and nothing is
+changed. Moving the playhead or renaming a clip does not matter. When the id of a
+target, the timeline or the project cannot be read there is no token to give:
+`TARGET_ID_UNREADABLE`.
+
 A confirm token is bound to the project that was open when it was issued. Spent
 after a project switch, or while the open project cannot be read, it is refused
 with `PROJECT_CHANGED`; a timeline-bound token is likewise refused with
@@ -2444,7 +2454,8 @@ Key actions: `add_comp`, `get_comp_count`, `get_comp_names`, `export_comp(path, 
 for most operations.
 
 Key actions:
-- `set_cdl(cdl)` — cdl: `{NodeIndex, Slope, Offset, Power, Saturation}`
+- `set_cdl(cdl)` — cdl: `{NodeIndex, Slope, Offset, Power, Saturation}`; a
+  malformed value is refused with the `validation` errors and not sent
   - Slope/Offset/Power can be arrays `[R, G, B]` or strings like `"1.0 1.0 1.0"`
 - `add_version(name, type?)`, `load_version(name, type?)`, `get_version_names(type?)`
   - type: `0` = local, `1` = remote
@@ -2480,7 +2491,11 @@ The grade writers are rated and archive the timeline before they run (once per
 analysis run) with a `brain_edits` row: `bulk_match_to_hero`, `safe_copy_grade`,
 `safe_apply_drx` and `timeline.apply_look_to_items` are HIGH, so safe mode blocks
 them; `safe_set_cdl` and `grade_version_restore` are MEDIUM. `propose_grade` only
-plans unless `execute=true`. LUT exports (`export_lut`, `safe_export_lut`) write a
+plans unless `execute=true`. `apply_trace_plan` skips an entry that is a tie in
+the plan (`ambiguous_match`), whose live clip has another duration
+(`live_duration_differs`) or that shares its live clip with another entry
+(`duplicate_live_target`), checks which graph each grade landed in, and stops the
+batch when one lands outside the clip's own graph. LUT exports (`export_lut`, `safe_export_lut`) write a
 file and archive nothing. Fusion graph writes (`fusion_comp` `add_tool`,
 `set_input`, `bulk_set_inputs`, `set_text_plus` and the rest) archive the same way.
 

@@ -35,57 +35,15 @@ const require = createRequire(import.meta.url);
 import { optionalDepMessage } from './capabilities.mjs';
 import { binaryFromEnv } from './spawn-guard.mjs';
 import { hostBasename } from './host-path.mjs';
-import { openGuarded, requireClosed, selectTimeline, updateOne, withProjectDbWrite } from './db-patch.mjs';
+import { openGuarded, requireClosed, resolveResponsiveDbPath, selectTimeline, updateOne, withProjectDbWrite } from './db-patch.mjs';
 import { pgConfig } from './pg-config.mjs';
-
-const DISK_DB_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Disk Database/Resolve Projects');
-// Modern Studio installs keep the local library under "Resolve Project
-// Library" instead (issue #169) — same shape, different root name.
-const PROJECT_LIBRARY_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Project Library/Resolve Projects');
 
 // Refuse unless Sm2Timeline.OfflineClip exists (version safety).
 const OFFLINE_REF_GUARD = { table: 'Sm2Timeline', column: 'OfflineClip' };
 
-/** Recursively locate <projectName>/Project.db under the Resolve Disk Database. */
-export function findProjectDb(projectName, root = DISK_DB_ROOT) {
-  const hits = [];
-  const walk = (dir, depth) => {
-    if (depth > 8) return;
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      const full = path.join(dir, e.name);
-      if (e.isDirectory()) {
-        if (e.name === projectName && fs.existsSync(path.join(full, 'Project.db'))) {
-          hits.push(path.join(full, 'Project.db'));
-        }
-        walk(full, depth + 1);
-      }
-    }
-  };
-  if (fs.existsSync(root)) walk(root, 0);
-  return hits;
-}
-
-function resolveDbPath({ projectDb, projectName }) {
-  if (projectDb) return projectDb;
-  if (!projectName) throw new Error('provide projectDb (path) or projectName');
-  const hits = [...new Set([
-    ...findProjectDb(projectName, DISK_DB_ROOT),
-    ...findProjectDb(projectName, PROJECT_LIBRARY_ROOT),
-  ])];
-  if (!hits.length) throw new Error(`no Project.db found for project "${projectName}" under ${DISK_DB_ROOT} or ${PROJECT_LIBRARY_ROOT}`);
-  if (hits.length > 1) throw new Error(`multiple Project.db match "${projectName}": ${hits.join(', ')} — pass projectDb explicitly`);
-  return hits[0];
-}
-
 /** List timelines + their current offline-ref state (read-only) — SQLite disk DB. */
-function listInProjectSqlite(opts = {}) {
-  const dbPath = resolveDbPath(opts);
+async function listInProjectSqlite(opts = {}) {
+  const dbPath = await resolveResponsiveDbPath(opts);
   const db = openGuarded(dbPath, OFFLINE_REF_GUARD);
   try {
     const rows = db.prepare('SELECT Sm2Timeline_id AS id, Name, OfflineClip, OfflineFrameOffset FROM Sm2Timeline ORDER BY Name').all();
@@ -111,7 +69,7 @@ function resolveRefId(db, { referenceDbId, referenceName }) {
 /** Link an offline reference clip to a timeline — SQLite disk DB (project CLOSED, Resolve quit). */
 async function linkInProjectSqlite(opts = {}) {
   requireClosed(opts);
-  const dbPath = resolveDbPath(opts);
+  const dbPath = await resolveResponsiveDbPath(opts);
   return withProjectDbWrite(dbPath, opts, { ...OFFLINE_REF_GUARD, label: 'offline-ref-link' }, (db) => {
     const tl = selectTimeline(db, opts);
     const refId = resolveRefId(db, opts);
@@ -132,7 +90,7 @@ async function linkInProjectSqlite(opts = {}) {
 /** Remove the offline-reference link from a timeline — SQLite disk DB (project CLOSED, Resolve quit). */
 async function unlinkInProjectSqlite(opts = {}) {
   requireClosed(opts);
-  const dbPath = resolveDbPath(opts);
+  const dbPath = await resolveResponsiveDbPath(opts);
   return withProjectDbWrite(dbPath, opts, { ...OFFLINE_REF_GUARD, label: 'offline-ref-unlink' }, (db) => {
     const tl = selectTimeline(db, opts);
     updateOne(db, 'UPDATE Sm2Timeline SET OfflineClip = NULL WHERE Sm2Timeline_id = ?', tl.id);

@@ -152,7 +152,7 @@ class TracePlanTest(unittest.TestCase):
     def _apply(self, clips, timeline_graph=None):
         rows = [{"status": "apply", "reason": None, "ambiguous": False, "source": "S", "method": "m",
                  "confidence": 1.0, "drx_path": "/x.drx",
-                 "target": {"name": clip.uid, "start": 100, "duration": 10}, "_item": clip} for clip in clips]
+                 "target": {"name": clip.uid, "start": 100, "duration": 10}, "live": {"id": clip.uid}, "_item": clip} for clip in clips]
         tl = mock.Mock()
         tl.GetName.return_value = "T"
         tl.GetNodeGraph.return_value = timeline_graph or Graph()
@@ -172,7 +172,7 @@ class TracePlanTest(unittest.TestCase):
         out = self._apply(clips)
         self.assertFalse(out["success"])
         self.assertEqual(out["applied"]["count"], 0)
-        self.assertEqual([row["reason"] for row in out["failed"]], ["wrong_graph", "not_attempted"])
+        self.assertEqual([row["reason"] for row in out["failed"]], ["applied_to_other_graph", "not_attempted"])
         self.assertEqual(out["failed"][0]["changed_graphs"], ["color_group_pre"])
         self.assertEqual(clips[1].graph.applied, 0)
 
@@ -180,7 +180,7 @@ class TracePlanTest(unittest.TestCase):
         whole = Graph()
         out = self._apply([GradedClip("one", Graph(lands_on=whole))], timeline_graph=whole)
         self.assertFalse(out["success"])
-        self.assertIn("timeline", out["warning"])
+        self.assertEqual(out["failed"][0]["changed_graphs"], ["timeline"])
 
     def test_control_each_clip_takes_its_own_grade(self):
         clips = [GradedClip("one", Graph()), GradedClip("two", Graph(), color_group(Graph()))]

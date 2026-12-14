@@ -149,7 +149,9 @@ files and the project DB.
 - **`color_trace`** — cross-project clip matching on media identity (pool id /
   file path / reel / file name + source-range overlap; names last), from a
   `Project.db` or an exported `.drp` (the Postgres/network-library route) → a trace
-  plan with a lossless `.drx` per graded match and a `plan.json`. The live half
+  plan with a lossless `.drx` per unique graded match and a `plan.json`. A tie, an
+  overlap under half of the shorter clip, or a grade on a version the source clip is
+  not using is listed and gets no `.drx`. The live half
   is `timeline_item_color.apply_trace_plan` (dry-run resolution table → one
   confirm_token → ApplyGradeFromDRX per resolved clip, timeline archived first).
   Pairs with the color kernel's `drx grade_transfer` for single looks.

@@ -64,6 +64,7 @@ def _fake_timeline(resolve, width=4, height=2, name="TL"):
     """A timeline whose thumbnail exists only while Resolve is on the Color page."""
     tl = mock.Mock()
     tl.GetName.return_value = name
+    tl.GetUniqueId.return_value = f"id-{name}"
     tl.current_tc = "01:00:00:00"
     tl.GetCurrentTimecode.side_effect = lambda: tl.current_tc
 
@@ -208,7 +209,7 @@ class CapturePreviewTest(unittest.TestCase):
 
 
 class CaptureFullTest(unittest.TestCase):
-    def _capture(self, params, ffmpeg=None, export_ok=True):
+    def _capture(self, params, ffmpeg=None, export_ok=True, neighbour=None):
         resolve = _FakeResolve(page="color")
         tl = _fake_timeline(resolve)
         still = object()
@@ -227,6 +228,10 @@ class CaptureFullTest(unittest.TestCase):
             with open(path, "wb") as handle:
                 handle.write(b"\x89PNG\r\n\x1a\nfake")
             written["path"] = path
+            if neighbour:
+                written["neighbour"] = os.path.join(folder, neighbour)
+                with open(written["neighbour"], "wb") as handle:
+                    handle.write(b"someone else's frame")
             return True
 
         album.ExportStills.side_effect = _export
@@ -241,6 +246,13 @@ class CaptureFullTest(unittest.TestCase):
         out, _, _, _ = self._capture({})
         self.assertIsInstance(out, Image)
         self.assertTrue(out.data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_a_file_another_capture_writes_meanwhile_is_neither_returned_nor_removed(self):
+        import os
+        out, _, _, written = self._capture({}, neighbour="playhead-0-other.png")
+        self.addCleanup(os.remove, written["neighbour"])
+        self.assertTrue(out.data.startswith(b"\x89PNG"), out.data)
+        self.assertTrue(os.path.exists(written["neighbour"]))
 
     def test_grabbed_still_is_removed_from_the_gallery(self):
         # A capture is a read; it must not leave stills in the user's gallery.

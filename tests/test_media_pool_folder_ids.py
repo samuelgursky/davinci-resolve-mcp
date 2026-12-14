@@ -35,6 +35,9 @@ class FakeFolder:
     def GetSubFolderList(self):
         return list(self._subs)
 
+    def GetClipList(self):
+        return []
+
 
 class FakeMP:
     """Records what was actually handed to Resolve, so a partial batch shows up."""

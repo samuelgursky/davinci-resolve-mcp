@@ -125,6 +125,8 @@ from src.utils.bool_params import (
     coerce_bool as _coerce_bool,
     explicit_bool_param as _explicit_bool_param,
 )
+from src.utils import confirm_targets as _confirm_targets
+from src.utils import trace_plan as _trace_plan
 from src.utils.confirm_tokens import (
     ConfirmTokenStore as _ConfirmTokenStore,
     gate_required_from as _gate_required_from,
@@ -2060,7 +2062,8 @@ def _moved_away(current, expected) -> bool:
 
 def _same_timeline(a, b) -> bool:
     try:
-        return a is not None and b is not None and str(a.GetUniqueId()) == str(b.GetUniqueId())
+        a_id, b_id = _confirm_targets.object_id(a), _confirm_targets.object_id(b)
+        return a_id is not None and a_id == b_id
     except Exception:
         return False
 
@@ -2128,7 +2131,7 @@ def _guarded_append(mp, tl, infos, *, proj=None, stage: str = "AppendToTimeline"
 
 def _timeline_ref(tl) -> Optional[Dict[str, Any]]:
     try:
-        return {"name": str(tl.GetName()), "id": str(tl.GetUniqueId())}
+        return _confirm_targets.ref(tl)
     except Exception as exc:  # a stale handle must not fail the call it describes
         logger.debug("Could not describe timeline: %s", exc)
         return None
@@ -2212,6 +2215,13 @@ class _CallScope:
                         state={"ids": [tl.GetUniqueId() for tl in named]},
                     )
                 target = named[0]
+        if _confirm_targets.object_id(target) is None:
+            return _err(
+                f"Timeline {target.GetName()!r} has no unique id that can be read, so the call "
+                "cannot be pinned to it",
+                code="TIMELINE_PIN_FAILED", category="resolve_api_failed", retryable=True,
+                remediation="Check that Resolve is responding, then re-call.",
+            )
         current = proj.GetCurrentTimeline()
         if current is not None and current.GetUniqueId() == target.GetUniqueId():
             self.pin = (proj, None, target)
@@ -2613,18 +2623,21 @@ def _confirm_target_timeline(action: str, timeline=None) -> Optional[Dict[str, A
         if action not in _TIMELINE_SCOPED_CONFIRM_ACTIONS and tool not in _TIMELINE_SCOPED_TOOLS:
             return None
         timeline = _pinned_timeline.get() or _acted_timeline.get() or _current_timeline_of()
-    return _timeline_ref(timeline) if timeline is not None else None
+    return (_timeline_ref(timeline) or {"name": None, "id": None}) if timeline is not None else None
 
 
 def _confirm_target_project() -> Optional[Dict[str, Any]]:
-    """The open project as {name, id}, to bind every confirm token to; None if unknown."""
+    """The open project as {name, id}, to bind every confirm token to; None if unknown.
+
+    An id of None means a project is open and does not say which: no token is issued for it.
+    """
     try:
         r = resolve if resolve is not None else None
         pm = r.GetProjectManager() if r is not None else None
         proj = pm.GetCurrentProject() if pm is not None else None
         if proj is None:
             return None
-        return {"name": str(proj.GetName()), "id": str(proj.GetUniqueId())}
+        return _confirm_targets.ref(proj) or {"name": None, "id": None}
     except Exception as exc:  # a stale handle must not fail the call it guards
         logger.debug("Could not describe the current project: %s", exc)
         return None
@@ -2663,6 +2676,17 @@ def _consume_confirm_token(
         target_project=_confirm_target_project(),
         bound_state=bound_state,
     )
+
+
+def _frozen_targets(targets=(), *, files=(), **facts) -> Optional[Dict[str, Any]]:
+    """What a confirm token is bound to: pass the result as `bound_state` to both calls.
+
+    Build it from the objects the action is about to change, after resolving them.
+    None while confirmation is switched off, so nothing is read for nothing.
+    """
+    if not _confirm_token_required():
+        return None
+    return _confirm_targets.frozen(targets, files=files, **facts)
 
 
 def _confirm_token_redeemable(params: Optional[Dict[str, Any]]) -> bool:
@@ -5681,10 +5705,12 @@ def _get_selected_timeline_items(tl):
     warnings = []
     # GetSelectedClips is the documented name since Resolve 21.0.4; the other two
     # are legacy speculative probes kept for older/renamed builds.
+    has_selection_api = False
     for method_name in ("GetSelectedClips", "GetSelectedTimelineItems", "GetSelectedItems"):
         method = getattr(tl, method_name, None)
         if not callable(method):
             continue
+        has_selection_api = True
         try:
             items = _coerce_item_list(method())
         except Exception as exc:
@@ -5692,6 +5718,9 @@ def _get_selected_timeline_items(tl):
             continue
         if items:
             return items, warnings
+    if has_selection_api:
+        # An empty selection means no clips, not "the clip under the playhead".
+        return [], warnings + ["No timeline clips are selected"]
 
     current_video = getattr(tl, "GetCurrentVideoItem", None)
     if callable(current_video):
@@ -6953,14 +6982,17 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
     refused = _playback_refusal(p, "replace_source_range", tl=tl)
     if refused:
         return refused
+    bound = _frozen_targets((_confirm_targets.timeline_item(i) for i in (item,)),
+                            source_before=plan["source_before"], source_after=plan["source_after"])
     if not _token_supplied(p) and _confirm_token_required():
         return _issue_confirm_token(
-            action="timeline.replace_source_range", params=p, timeline=tl,
+            action="timeline.replace_source_range", params=p, timeline=tl, bound_state=bound,
             preview={"operation": "timeline.replace_source_range",
                      "warning": "Deletes the item and re-appends it with the new source range; "
                                 "grade and sizing are carried, retime and Inspector keyframes are not.",
                      **plan})
-    blocked = _consume_confirm_token(action="timeline.replace_source_range", params=p, timeline=tl)
+    blocked = _consume_confirm_token(
+        action="timeline.replace_source_range", params=p, timeline=tl, bound_state=bound)
     if blocked:
         return blocked
 
@@ -7357,11 +7389,17 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
             },
         }
 
+    bound = _frozen_targets(
+        ({"role": "shifted", "kind": "timeline_item", "id": row["clip_id"], "name": row.get("name"),
+          "track": f"{row['track_type']}:{row['track_index']}", "start": row["start"],
+          "duration": row["end"] - row["start"]} for row in tail_rows),
+        inserts=insert_summaries, shift_frames=shift)
     if not _token_supplied(p) and _confirm_token_required():
         return _issue_confirm_token(
             action="timeline.ripple_insert",
             params=p,
             timeline=tl,
+            bound_state=bound,
             preview={
                 "operation": "timeline.ripple_insert",
                 "warning": "Deletes and re-appends every later item shifted right; grades/keyframes/"
@@ -7372,7 +7410,8 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
                 "tail_items_shifted": len(tail_rows),
             },
         )
-    blocked = _consume_confirm_token(action="timeline.ripple_insert", params=p, timeline=tl)
+    blocked = _consume_confirm_token(
+        action="timeline.ripple_insert", params=p, timeline=tl, bound_state=bound)
     if blocked:
         return blocked
 
@@ -12510,17 +12549,25 @@ def _media_analysis_sequence_track_types(raw: Any) -> List[str]:
     return out or ["video", "audio"]
 
 
+def _timeline_index_param(*sources: Dict[str, Any]) -> Any:
+    """The first timeline_index given. 0 is a value (and a wrong one), not "no index"."""
+    return next((source[key] for source in sources for key in ("timeline_index", "timelineIndex")
+                 if source.get(key) not in (None, "")), None)
+
+
 def _media_analysis_timeline_records(project, target: Dict[str, Any], p: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[str], Optional[Dict[str, Any]]]:
     warnings: List[str] = []
     if project is None:
         return [], {}, warnings, _err("Resolve project is required for sequence/timeline targets")
 
-    timeline_index = target.get("timeline_index") or target.get("timelineIndex") or p.get("timeline_index") or p.get("timelineIndex")
-    if timeline_index not in (None, ""):
+    timeline_index = _timeline_index_param(target, p)
+    if timeline_index is not None:
         try:
             tl = project.GetTimelineByIndex(int(timeline_index))
         except Exception as exc:
             return [], {}, warnings, _err(f"GetTimelineByIndex failed: {exc}")
+        if not tl:
+            return [], {}, warnings, _err(f"No timeline at timeline_index {timeline_index} (the first is 1)")
     else:
         try:
             tl = project.GetCurrentTimeline()
@@ -12662,20 +12709,21 @@ def _media_analysis_target_dict(raw_target: Any, p: Optional[Dict[str, Any]] = N
         if not value:
             return {}
         lower = value.lower()
+        recursive = _coerce_bool(p.get("recursive"), True)
         if lower in {"project", "all", "all_media", "all media"}:
-            return {"type": "project", "recursive": True}
+            return {"type": "project", "recursive": recursive}
         if lower in {"timeline", "sequence", "current_timeline", "current timeline", "current_sequence", "current sequence"}:
             return {"type": "sequence"}
         if lower in {"selected", "selected_clip", "selected clip", "current", "current clip"}:
             return {"type": "clip", "selected": True}
         if lower.startswith("bin:"):
             path = value.split(":", 1)[1].strip() or "Master"
-            return {"type": "bin", "path": path, "recursive": True}
+            return {"type": "bin", "path": path, "recursive": recursive}
         if lower in {"bin", "folder"}:
             return {
                 "type": "bin",
                 "path": p.get("bin_path") or p.get("path") or "Master",
-                "recursive": True,
+                "recursive": recursive,
             }
         if lower in {"clip", "clips", "file"}:
             return {"type": lower}
@@ -15047,6 +15095,7 @@ def _compact_clip_row_for_response(clip: Any) -> Any:
         "reuse_reason": clip.get("reuse_reason"),
         "cache_status": clip.get("cache_status"),
         "cache_warnings": clip.get("cache_warnings"),
+        **({"db_ingest_error": clip["db_ingest_error"]} if "db_ingest_error" in clip else {}),
         "record": {
             k: record.get(k)
             for k in ("clip_id", "clip_name", "file_path", "duration_seconds",
@@ -15109,6 +15158,7 @@ def _compact_manifest_for_response(manifest: Any, *, verbose: bool = False) -> A
             "depth", "session_only", "session_token",
             "pending_action", "index", "analysis_registry", "reuse_summary", "memory_layer_warnings",
             "artifacts_cleaned_up", "artifact_cleanup_root",
+            "db_ingest_failed_clips", "status", "reason", "estimate", "note",
         )
         if k in manifest
     }
@@ -18631,7 +18681,8 @@ def _playhead_frame_full(proj, tl, p: Dict[str, Any]):
 
     folder = _resolve_safe_dir(os.path.join(tempfile.gettempdir(), "resolve-playhead-frames"))
     os.makedirs(folder, exist_ok=True)
-    prefix = f"playhead-{int(time.time() * 1000)}"
+    # Other captures share this folder; the name says which file is this one's.
+    prefix = f"playhead-{int(time.time() * 1000)}-{_uuid.uuid4().hex[:8]}"
 
     with _color_page_for_thumbnails(get_resolve()) as on_color:
         original_tc, seek_err = _playhead_seek(tl, p)
@@ -18651,7 +18702,6 @@ def _playhead_frame_full(proj, tl, p: Dict[str, Any]):
                     code="GRAB_STILL_FAILED", category="precondition",
                     remediation="Ensure the Color page is open with a video item under the playhead.",
                 )
-            before = set(os.listdir(folder))
             exported = False
             for attempt_fmt in (fmt, "tif", "png"):
                 if album.ExportStills([still], folder, prefix, attempt_fmt):
@@ -18666,7 +18716,7 @@ def _playhead_frame_full(proj, tl, p: Dict[str, Any]):
                     remediation="Open the Gallery panel on the Color page (Workspace > Gallery) and retry.",
                 )
             time.sleep(0.3)
-            new_files = [f for f in sorted(set(os.listdir(folder)) - before) if not f.endswith(".drx")]
+            new_files = [f for f in sorted(os.listdir(folder)) if f.startswith(prefix) and not f.endswith(".drx")]
             if not new_files:
                 return _err(
                     "ExportStills reported success but wrote no image file",
@@ -24084,10 +24134,14 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
         gate = _ai_governance_gate("generate_speech", p)
         if gate:
             return gate
+        bound = _frozen_targets(
+            _confirm_targets.timeline(tl) for tl in (_current_timeline_of(proj),)
+            if tl is not None and settings.get("AddToTimeline"))
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="project_settings.generate_speech",
                 params=p,
+                bound_state=bound,
                 preview={
                     "operation": "project_settings.generate_speech",
                     "warning": "Generates a NEW AI text-to-speech audio item"
@@ -24099,7 +24153,8 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
                     "governance": _ai_governance_check("generate_speech"),
                 },
             )
-        blocked = _consume_confirm_token(action="project_settings.generate_speech", params=p)
+        blocked = _consume_confirm_token(
+            action="project_settings.generate_speech", params=p, bound_state=bound)
         if blocked:
             return blocked
         with _ai_ledger_timed("generate_speech") as _rec:
@@ -25795,15 +25850,16 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         folders, folders_err = _folders_from_ids(root, p["folder_ids"], verb="deleted")
         if folders_err:
             return folders_err
+        bound = _frozen_targets(_confirm_targets.folder(x) for x in folders)
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
-                action="media_pool.delete_folders", params=p,
+                action="media_pool.delete_folders", params=p, bound_state=bound,
                 preview={"operation": "media_pool.delete_folders",
                          "warning": "Permanently deletes folders AND every clip they contain.",
                          "folders_lost": len(folders),
                          "names": [_clip_name(f) for f in folders][:25]},
             )
-        blocked = _consume_confirm_token(action="media_pool.delete_folders", params=p)
+        blocked = _consume_confirm_token(action="media_pool.delete_folders", params=p, bound_state=bound)
         if blocked:
             return blocked
         return {"success": bool(mp.DeleteFolders(folders))}
@@ -25959,15 +26015,16 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
                 timelines.append(tl)
         if not timelines:
             return _err("No timelines found")
+        bound = _frozen_targets(_confirm_targets.timeline(x) for x in timelines)
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
-                action="media_pool.delete_timelines", params=p,
+                action="media_pool.delete_timelines", params=p, bound_state=bound,
                 preview={"operation": "media_pool.delete_timelines",
                          "warning": "Permanently deletes timelines.",
                          "timelines_lost": len(timelines),
                          "names": [t.GetName() for t in timelines][:25]},
             )
-        blocked = _consume_confirm_token(action="media_pool.delete_timelines", params=p)
+        blocked = _consume_confirm_token(action="media_pool.delete_timelines", params=p, bound_state=bound)
         if blocked:
             return blocked
         # Read-back: DeleteTimelines' bool is unreliable; verify by the project's
@@ -26093,15 +26150,16 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="deleted")
         if clips_err:
             return clips_err
+        bound = _frozen_targets(_confirm_targets.clip(x) for x in clips)
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
-                action="media_pool.delete_clips", params=p,
+                action="media_pool.delete_clips", params=p, bound_state=bound,
                 preview={"operation": "media_pool.delete_clips",
                          "warning": "Permanently deletes Media Pool clips.",
                          "clips_lost": len(clips),
                          "names": [_clip_name(c) for c in clips][:25]},
             )
-        blocked = _consume_confirm_token(action="media_pool.delete_clips", params=p)
+        blocked = _consume_confirm_token(action="media_pool.delete_clips", params=p, bound_state=bound)
         if blocked:
             return blocked
         return {"success": bool(mp.DeleteClips(clips))}
@@ -26356,10 +26414,12 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         gate = _ai_governance_gate("remove_motion_blur", p)
         if gate:
             return gate
+        bound = _frozen_targets(_confirm_targets.folder(x, recursive=False) for x in (f,))
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="folder.remove_motion_blur",
                 params=p,
+                bound_state=bound,
                 preview={
                     "operation": "folder.remove_motion_blur",
                     "warning": "Renders NEW deblurred media files for clips in the folder; source media is not modified.",
@@ -26368,7 +26428,7 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                     "governance": _ai_governance_check("remove_motion_blur"),
                 },
             )
-        blocked = _consume_confirm_token(action="folder.remove_motion_blur", params=p)
+        blocked = _consume_confirm_token(action="folder.remove_motion_blur", params=p, bound_state=bound)
         if blocked:
             return blocked
         with _ai_ledger_timed("remove_motion_blur") as _rec:
@@ -26445,8 +26505,10 @@ def _media_identity_gate(
 
     The preview names every clip and the path it points at now, so the caller
     approves a specific change. Returns a response to send back (the token, or a
-    refusal), or None to proceed.
+    refusal), or None to proceed. The token covers exactly these clips and the files
+    they point at now: the selection or a path may change before it is spent.
     """
+    bound = _frozen_targets(_confirm_targets.clip(c) for c in clips)
     if not _token_supplied(p) and _confirm_token_required():
         preview: Dict[str, Any] = {
             "operation": action_key,
@@ -26456,8 +26518,9 @@ def _media_identity_gate(
         }
         if new_path is not None:
             preview["new_path"] = new_path
-        return _issue_confirm_token(action=action_key, params=p, preview=preview, timeline=None)
-    return _consume_confirm_token(action=action_key, params=p, timeline=None)
+        return _issue_confirm_token(action=action_key, params=p, preview=preview, timeline=None,
+                                    bound_state=bound)
+    return _consume_confirm_token(action=action_key, params=p, timeline=None, bound_state=bound)
 
 
 def _with_media_identity(result: Any, before: List[Dict[str, Any]], clips: List[Any]) -> Any:
@@ -26768,11 +26831,12 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             before_tc = _start_tc_guard.current_start_tc(clip)
             if _start_tc_guard.needs_confirmation(clip, p["value"]):
                 action_key = "media_pool_item.set_clip_property"
+                bound = _frozen_targets(_confirm_targets.clip(x) for x in (clip,))
                 if not _token_supplied(p) and _confirm_token_required():
                     return _issue_confirm_token(
-                        action=action_key, params=p, timeline=None,
+                        action=action_key, params=p, timeline=None, bound_state=bound,
                         preview=_start_tc_guard.build_preview(action_key, proj, clip, p["value"]))
-                blocked = _consume_confirm_token(action=action_key, params=p, timeline=None)
+                blocked = _consume_confirm_token(action=action_key, params=p, timeline=None, bound_state=bound)
                 if blocked:
                     return blocked
         ok = bool(clip.SetClipProperty(p["key"], p["value"]))
@@ -26917,10 +26981,12 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         gate = _ai_governance_gate("remove_motion_blur", p)
         if gate:
             return gate
+        bound = _frozen_targets(_confirm_targets.clip(x) for x in (clip,))
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="media_pool_item.remove_motion_blur",
                 params=p,
+                bound_state=bound,
                 preview={
                     "operation": "media_pool_item.remove_motion_blur",
                     "warning": "Renders a NEW deblurred media file; the source clip is not modified.",
@@ -26929,7 +26995,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
                     "governance": _ai_governance_check("remove_motion_blur"),
                 },
             )
-        blocked = _consume_confirm_token(action="media_pool_item.remove_motion_blur", params=p)
+        blocked = _consume_confirm_token(action="media_pool_item.remove_motion_blur", params=p, bound_state=bound)
         if blocked:
             return blocked
         with _ai_ledger_timed("remove_motion_blur", clip_id=p.get("clip_id")) as _rec:
@@ -28234,7 +28300,7 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
         elif action in {"analyze_timeline", "analyze_sequence"}:
             target.update({
                 "type": "sequence",
-                "timeline_index": p.get("timeline_index") or p.get("timelineIndex") or target.get("timeline_index") or target.get("timelineIndex"),
+                "timeline_index": _timeline_index_param(p, target),
                 "track_types": p.get("track_types") or p.get("trackTypes") or target.get("track_types") or target.get("trackTypes"),
             })
         p["target"] = target
@@ -30840,23 +30906,27 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         return {"success": bool(tl.AddTrack(p["track_type"]))}
     elif action == "delete_track":
         # B2 — catastrophic: deletes track + every item on it.
+        try:
+            items_on_track = tl.GetItemListInTrack(p["track_type"], p["index"]) or []
+            item_count = len(items_on_track)
+        except Exception:
+            items_on_track, item_count = [None], None  # unreadable is not empty: no token
+        bound = _frozen_targets((_confirm_targets.timeline_item(i) for i in items_on_track),
+                                items_on_track=item_count)
         if not _token_supplied(p) and _confirm_token_required():
-            try:
-                items_on_track = tl.GetItemListInTrack(p["track_type"], p["index"]) or []
-                item_count = len(items_on_track)
-            except Exception:
-                item_count = None
             return _issue_confirm_token(
                 action="timeline.delete_track",
                 params=p,
                 timeline=tl,
+                bound_state=bound,
                 preview={"operation": "timeline.delete_track",
                          "warning": "Deletes a track AND every clip on it.",
                          "track_type": p.get("track_type"),
                          "track_index": p.get("index"),
                          "items_lost": item_count},
             )
-        blocked = _consume_confirm_token(action="timeline.delete_track", params=p, timeline=tl)
+        blocked = _consume_confirm_token(
+            action="timeline.delete_track", params=p, timeline=tl, bound_state=bound)
         if blocked:
             return blocked
         return {"success": bool(tl.DeleteTrack(p["track_type"], p["index"]))}
@@ -30895,18 +30965,21 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         # B2 — ripple=True is catastrophic; require confirmation.
         ripple = _coerce_bool(p.get("ripple"))
         if ripple:
+            bound = _frozen_targets(_confirm_targets.timeline_item(i) for i in found)
             if not _token_supplied(p) and _confirm_token_required():
                 return _issue_confirm_token(
                     action="timeline.delete_clips_ripple",
                     params=p,
                     timeline=tl,
+                    bound_state=bound,
                     preview={"operation": "timeline.delete_clips",
                              "ripple": True,
                              "warning": "ripple=True closes the gap left by deleted items; cannot be selectively undone.",
                              "clip_count": len(found),
                              "clip_ids_found": [it.GetUniqueId() for it in found]},
                 )
-            blocked = _consume_confirm_token(action="timeline.delete_clips_ripple", params=p, timeline=tl)
+            blocked = _consume_confirm_token(
+                action="timeline.delete_clips_ripple", params=p, timeline=tl, bound_state=bound)
             if blocked:
                 return blocked
         return {"success": _timeline_delete_clips_verified(tl, found, ripple, resolve=get_resolve())}
@@ -32726,15 +32799,15 @@ def _drx_candidate_graphs(source, *, item=None, tl=None, group=None, layer_index
             except Exception:
                 group = None
     if group is not None:
-        out["color_group_pre"] = group.GetPreClipNodeGraph
-        out["color_group_post"] = group.GetPostClipNodeGraph
+        out["color_group_pre"] = lambda: group.GetPreClipNodeGraph()
+        out["color_group_post"] = lambda: group.GetPostClipNodeGraph()
     if tl is None:
         try:
             _, tl, _tl_err = _get_tl()
         except Exception:
             tl = None
     if tl is not None:
-        out["timeline"] = tl.GetNodeGraph
+        out["timeline"] = lambda: tl.GetNodeGraph()
     if source not in out:
         out[source] = None
     return out
@@ -32999,6 +33072,22 @@ def _timeline_items_for_grade_copy(tl, target_ids):
     return targets, sorted(missing)
 
 
+def _grade_copy_binding(source, targets) -> Optional[Dict[str, Any]]:
+    """Bind a grade copy to its source item, the version it carries and every target."""
+    return _frozen_targets(
+        [_confirm_targets.timeline_item(source, role="grade source"),
+         *(_confirm_targets.timeline_item(t) for t in targets)],
+        source_version=_trace_active_version_name(source)) if _confirm_token_required() else None
+
+
+def _drx_binding(source, path, *, item=None) -> Optional[Dict[str, Any]]:
+    """Bind a whole-grade replacement to the clip, its active version and the .drx contents."""
+    return _frozen_targets(
+        (_confirm_targets.timeline_item(i) for i in (item,) if i is not None and source == "item"),
+        files=[path] if path else (),
+        active_version=_trace_active_version_name(item) if item is not None and source == "item" else None)
+
+
 def _safe_copy_grade(item, p: Dict[str, Any]):
     target_ids = p.get("target_ids") or []
     if not isinstance(target_ids, list) or not target_ids:
@@ -33015,6 +33104,7 @@ def _safe_copy_grade(item, p: Dict[str, Any]):
         return {"success": False, "targets": target_summaries, "missing": missing}
     # F6 / B2 — Whole-grade copy is a destructive replacement on every target.
     # Gameplan §3 B2 lists safe_copy_grade among ops that must require confirmation.
+    bound = _grade_copy_binding(item, targets)
     if not _token_supplied(p):
         if _confirm_token_required():
             preview = {
@@ -33023,8 +33113,8 @@ def _safe_copy_grade(item, p: Dict[str, Any]):
                 "target_count": len(target_summaries),
                 "target_ids": [t.get("timeline_item_id") for t in target_summaries],
             }
-            return _issue_confirm_token(action="safe_copy_grade", params=p, preview=preview)
-    blocked = _consume_confirm_token(action="safe_copy_grade", params=p)
+            return _issue_confirm_token(action="safe_copy_grade", params=p, preview=preview, bound_state=bound)
+    blocked = _consume_confirm_token(action="safe_copy_grade", params=p, bound_state=bound)
     if blocked:
         return blocked
     return {"success": bool(item.CopyGrades(targets)), "targets": target_summaries, "missing": missing}
@@ -33076,6 +33166,7 @@ def _safe_apply_drx(proj, item, p: Dict[str, Any]):
     if _coerce_bool(p.get("dry_run")):
         return _ok(path=path, source=source, grade_mode=p.get("grade_mode", p.get("mode", 0)), would_apply=True)
     # B2 — Whole-grade replacement is catastrophic; require confirmation.
+    bound = _drx_binding(source, path, item=item)
     if not _token_supplied(p):
         if _confirm_token_required():
             preview = {
@@ -33085,8 +33176,8 @@ def _safe_apply_drx(proj, item, p: Dict[str, Any]):
                 "source": source,
                 "grade_mode": p.get("grade_mode", p.get("mode", 0)),
             }
-            return _issue_confirm_token(action="safe_apply_drx", params=p, preview=preview)
-    blocked = _consume_confirm_token(action="safe_apply_drx", params=p)
+            return _issue_confirm_token(action="safe_apply_drx", params=p, preview=preview, bound_state=bound)
+    blocked = _consume_confirm_token(action="safe_apply_drx", params=p, bound_state=bound)
     if blocked:
         return blocked
     group = None
@@ -33112,6 +33203,7 @@ def _safe_apply_drx(proj, item, p: Dict[str, Any]):
 _TRACE_SKIP_REASONS = (
     "unmatched", "no-source-grade", "below-threshold", "below_min_confidence",
     "drx_missing", "drx_path_not_temp", "live_item_not_found", "ambiguous_live_item",
+    "ambiguous_match", "target_duration_unknown", "live_duration_differs", "duplicate_live_target",
 )
 
 
@@ -33169,8 +33261,7 @@ def _live_video_items(tl) -> List[Dict[str, Any]]:
 
 def _resolve_trace_plan(tl, plan: Dict[str, Any], p: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Map each plan match onto a live clip. status: apply | skip (+reason)."""
-    min_conf = float(p.get("min_confidence", 0.8))
-    tol = int(p.get("start_tolerance", 0))
+    min_conf, tol, _problem = _trace_plan.limits(p)
     require_temp = _coerce_bool(p.get("require_temp_path"), True)
     live = _live_video_items(tl)
     rows: List[Dict[str, Any]] = []
@@ -33185,19 +33276,21 @@ def _resolve_trace_plan(tl, plan: Dict[str, Any], p: Dict[str, Any]) -> List[Dic
             "source": src.get("name"),
             "method": m.get("method"),
             "confidence": m.get("confidence"),
-            "ambiguous": bool(m.get("ambiguous")),
+            "ambiguous": _coerce_bool(m.get("ambiguous"), False),
             "drx_path": drx,
             "status": "skip",
             "reason": None,
             "live": None,
         }
-        conf = row["confidence"] if isinstance(row["confidence"], (int, float)) else 0.0
+        conf = _trace_plan.finite(row["confidence"])
         if not src:
             row["reason"] = "unmatched"
         elif ga.get("status") != "ready":
             row["reason"] = ga.get("status") or "no-source-grade"
-        elif conf < min_conf:
+        elif conf is None or conf < min_conf:
             row["reason"] = "below_min_confidence"
+        elif row["ambiguous"]:
+            row["reason"] = "ambiguous_match"
         elif not drx or not os.path.isfile(drx):
             row["reason"] = "drx_missing"
         elif require_temp and not _grade_temp_path_ok(drx):
@@ -33209,24 +33302,24 @@ def _resolve_trace_plan(tl, plan: Dict[str, Any], p: Dict[str, Any]) -> List[Dic
                 x for x in live
                 if x["name"] == name and isinstance(start, (int, float)) and abs(x["start"] - int(start)) <= tol
             ]
-            if len(cands) > 1:
-                same_dur = [x for x in cands if x["duration"] == tgt.get("duration")]
-                if len(same_dur) == 1:
-                    cands = same_dur
+            duration = _trace_plan.finite(tgt.get("duration"))
+            same_dur = [x for x in cands if x["duration"] == duration]
             if not cands:
                 row["reason"] = "live_item_not_found"
-            elif len(cands) > 1:
+            elif not same_dur:
+                # Same name and place, another length: the clip was trimmed or replaced since.
+                row["reason"] = "target_duration_unknown" if duration is None else "live_duration_differs"
+                row["live_candidates"] = _trace_plan.candidate_rows(cands)
+            elif len(same_dur) > 1:
                 row["reason"] = "ambiguous_live_item"
-                row["live_candidates"] = [
-                    {"track_index": x["track_index"], "item_index": x["item_index"], "id": x["id"], "duration": x["duration"]}
-                    for x in cands
-                ]
+                row["live_candidates"] = _trace_plan.candidate_rows(same_dur)
             else:
-                hit = cands[0]
+                hit = same_dur[0]
                 row["status"] = "apply"
                 row["live"] = {k: hit[k] for k in ("track_index", "item_index", "id", "start", "duration")}
                 row["_item"] = hit["item"]
         rows.append(row)
+    _trace_plan.drop_shared_targets(rows)
     return rows
 
 
@@ -33317,6 +33410,9 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
             return _err(f"{problem}.", code="REPORT_PATH_NOT_ALLOWED", category="invalid_input",
                         remediation="Pass a .json path under the system temp directory, or omit "
                                     "report_path to write next to a temp-dir plan.")
+    problem = _trace_plan.limits(p)[2]
+    if problem:
+        return _err(problem, code="INVALID_TRACE_LIMIT", category="invalid_input")
     plan, err = _load_trace_plan(p)
     if err:
         return err
@@ -33344,7 +33440,7 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
         "skipped": len(rows) - len(to_apply),
         "skipped_by_reason": skipped_by_reason,
         "ambiguous_in_plan": sum(1 for r in rows if r["ambiguous"]),
-        "min_confidence": float(p.get("min_confidence", 0.8)),
+        "min_confidence": _trace_plan.limits(p)[0],
     }
     public = [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
     grade_mode = p.get("grade_mode", 0)
@@ -33369,6 +33465,8 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
         return _ok(timeline=live_name, applied=[], failed=[], summary=summary, report_path=report_path,
                    attention=_trace_compact(attention, max_rows), resolution=_trace_compact(public, max_rows),
                    note="nothing to apply — every plan entry was skipped (see skipped_by_reason)")
+    bound = _frozen_targets(_trace_plan.bound_rows(to_apply), files=[r["drx_path"] for r in to_apply],
+                            grade_for_clip={r["live"]["id"]: r["drx_path"] for r in to_apply})
     if not _token_supplied(p) and _confirm_token_required():
         preview = {
             "operation": "apply_trace_plan",
@@ -33385,8 +33483,8 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
             "grade_mode": grade_mode,
             "version_name": version_name,
         }
-        return _issue_confirm_token(action="apply_trace_plan", params=p, preview=preview)
-    blocked = _consume_confirm_token(action="apply_trace_plan", params=p)
+        return _issue_confirm_token(action="apply_trace_plan", params=p, preview=preview, bound_state=bound)
+    blocked = _consume_confirm_token(action="apply_trace_plan", params=p, bound_state=bound)
     if blocked:
         return blocked
 
@@ -33419,24 +33517,15 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
 
     applied: List[Dict[str, Any]] = []
     failed: List[Dict[str, Any]] = []
-
-    def timeline_graph():
-        try:
-            return _graph_fingerprint(tl.GetNodeGraph())
-        except Exception:
-            return None
-
-    # ApplyGradeFromDRX returns True even when the grade lands in the clip's color group or on
-    # the timeline (api_truth). A clip in a group is checked one by one, the timeline once.
-    timeline_before, wrong_graph = timeline_graph(), False
+    stopped = False
     try:
         for r in to_apply:
             item = r["_item"]
             rec = {k: v for k, v in r.items() if not k.startswith("_")}
             ok = False
-            if wrong_graph:
+            if stopped:
                 failed.append({**rec, "status": "failed", "reason": "not_attempted",
-                               "error": "stopped after a grade landed in another graph"})
+                               "error": "not attempted: an earlier grade landed in another graph"})
                 continue
             try:
                 if version_name:
@@ -33476,22 +33565,23 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
                 if not _has_method(graph, "ApplyGradeFromDRX"):
                     rec["error"] = "item graph does not expose ApplyGradeFromDRX"
                 else:
-                    group = item.GetColorGroup() if _has_method(item, "GetColorGroup") else None
-                    if group:
-                        landed = _apply_drx_with_readback(
-                            graph, "item", r["drx_path"], grade_mode,
-                            _drx_candidate_graphs("item", item=item, tl=tl, group=group))
-                        ok = landed["success"]
-                        wrong_graph = landed["verification"]["contradiction"]
-                    else:
-                        ok = bool(graph.ApplyGradeFromDRX(r["drx_path"], grade_mode))
-                    if wrong_graph:
-                        rec.update(reason="wrong_graph", changed_graphs=landed["changed_graphs"],
-                                   error=landed["error"]["message"])
+                    landed = _apply_drx_with_readback(
+                        graph, "item", r["drx_path"], grade_mode,
+                        _drx_candidate_graphs("item", item=item, tl=tl))
+                    ok = landed["success"]
+                    rec["changed_graphs"] = landed["changed_graphs"]
+                    rec["verified"] = landed["verification"]["verified"]
+                    if landed["verification"]["contradiction"]:
+                        # Every later clip would overwrite that other graph again.
+                        stopped = True
+                        rec["reason"] = "applied_to_other_graph"
+                        rec["error"] = landed["error"]["message"]
+                        rec["remediation"] = landed["error"].get("remediation")
                     elif not ok:
                         rec["error"] = "ApplyGradeFromDRX returned False"
             except Exception as exc:
                 rec["error"] = str(exc)
+                ok = False
             rec["status"] = "applied" if ok else "failed"
             (applied if ok else failed).append(rec)
     finally:
@@ -33500,22 +33590,18 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
                 page["restored"] = bool(resolve.OpenPage(page["before"]))
             except Exception as exc:
                 page["restore_error"] = str(exc)
-    timeline_after = timeline_graph()
-    timeline_changed = None not in (timeline_before, timeline_after) and timeline_before != timeline_after
     summary.update({"applied": len(applied), "failed": len(failed)})
     skipped = [r for r in public if r["status"] != "apply"]
     report_path = _trace_report(p, plan, "apply", {"summary": summary, "applied": applied, "failed": failed, "skipped": skipped})
     return {
-        "success": not failed and not timeline_changed,
-        **({"warning": "The timeline's own grade changed during this run, so at least one clip's grade landed "
-                       "on the whole timeline. Set the Node Editor to Clip and restore the timeline grade."}
-           if timeline_changed else {}),
+        "success": not failed,
         "timeline": live_name,
         "plan_source": plan.get("source"),
         "report_path": report_path,
         "page": page,
         "applied": _trace_compact(applied, max_rows),
         "failed": failed,  # never truncated: every failure is actionable
+        "stopped_after_wrong_graph": stopped,
         "skipped": _trace_compact(skipped, max_rows),
         "attention": _trace_compact(attention, max_rows),
         "summary": summary,
@@ -33646,7 +33732,7 @@ _ACTION_HELP: Dict[str, Dict[str, Dict[str, Any]]] = {
         "apply_trace_plan": {
             "summary": "Apply a color_trace plan (advanced server) to the CURRENT timeline: one ApplyGradeFromDRX per resolved clip. REPLACES those graphs; gated by confirm_token; timeline archived first.",
             "params": "plan_path: str (planPath from color_trace plan with emitDir) | plan: dict, dry_run?, min_confidence? (default 0.8), start_tolerance? (frames, default 0), grade_mode? (0=no keyframes, 1=source TC aligned, 2=start aligned), version_name? (AddVersion per clip before applying), require_temp_path? (default True), allow_timeline_mismatch?, max_rows? (default 40; verbose=True returns every row), report_path? (default <plan dir>/dry-run-report.json | apply-report.json), confirm_token?",
-            "returns": "{success, timeline, report_path, summary: {plan_matches, would_apply, applied, failed, skipped_by_reason, ambiguous_in_plan}, attention: {count, truncated, rows}, applied: {count, truncated, rows}, failed: [...] (never truncated), skipped: {count, truncated, rows}}; dry_run → {resolution: {count, truncated, rows: [{target, source, method, confidence, status, reason, live}]}}",
+            "returns": "{success, timeline, report_path, stopped_after_wrong_graph (a grade landed outside its clip's graph; the rest was not attempted), summary: {plan_matches, would_apply, applied, failed, skipped_by_reason, ambiguous_in_plan}, attention: {count, truncated, rows}, applied: {count, truncated, rows}, failed: [...] (never truncated), skipped: {count, truncated, rows}}; dry_run → {resolution: {count, truncated, rows: [{target, source, method, confidence, status, reason, live}]}}",
             "example": (
                 '# 1. advanced server (no Resolve needed):\n'
                 '#    color_trace(action="plan", {sourceProjectName: "SHOW_v07", sourceTimeline: "REEL_01 v07",\n'
@@ -33972,10 +34058,12 @@ def _bulk_match_to_hero(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         return payload
 
     # Execute path: confirm-token gated.
+    bound = _grade_copy_binding(hero, targets)
     if not _token_supplied(p) and _confirm_token_required():
         issued = _issue_confirm_token(
             action="timeline_item_color.bulk_match_to_hero",
             params=p,
+            bound_state=bound,
             preview={
                 "operation": "bulk_match_to_hero",
                 "method": method,
@@ -33987,7 +34075,8 @@ def _bulk_match_to_hero(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         )
         issued.update(payload)  # surface proposals in the issued response too
         return issued
-    blocked_token = _consume_confirm_token(action="timeline_item_color.bulk_match_to_hero", params=p)
+    blocked_token = _consume_confirm_token(
+        action="timeline_item_color.bulk_match_to_hero", params=p, bound_state=bound)
     if blocked_token:
         return blocked_token
 
@@ -34098,11 +34187,23 @@ def _propose_grade(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         payload["validation"]["notes"].append("review_only: no mutation; frame references recorded.")
         return payload
 
+    target_item = None
+    if operation_class == "direct":
+        _, tl, err = _get_tl()
+        if err:
+            return err
+        target_item = _find_timeline_item_by_id(tl, p["target_id"])
+        if target_item is None:
+            return _err(f"target_id not found in current timeline: {p['target_id']}",
+                        code="TARGET_NOT_FOUND", category="invalid_input")
+
     # Execute path for mutating classes — gate behind confirm_token like other destructive ops.
+    bound = _drx_binding("item", None, item=target_item)
     if not _token_supplied(p) and _confirm_token_required():
         issued = _issue_confirm_token(
             action="timeline_item_color.propose_grade",
             params=p,
+            bound_state=bound,
             preview={
                 "operation": "propose_grade.execute",
                 "plan_id": plan_id,
@@ -34113,7 +34214,7 @@ def _propose_grade(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         )
         issued.update(payload)
         return issued
-    blocked = _consume_confirm_token(action="timeline_item_color.propose_grade", params=p)
+    blocked = _consume_confirm_token(action="timeline_item_color.propose_grade", params=p, bound_state=bound)
     if blocked:
         return blocked
 
@@ -34126,14 +34227,6 @@ def _propose_grade(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         return payload
 
     if operation_class == "direct":
-        # Resolve the target item via timeline lookup, then call safe_set_cdl.
-        _, tl, err = _get_tl()
-        if err:
-            return err
-        target_item = _find_timeline_item_by_id(tl, p["target_id"])
-        if target_item is None:
-            return _err(f"target_id not found in current timeline: {p['target_id']}",
-                        code="TARGET_NOT_FOUND", category="invalid_input")
         cdl_payload = (p.get("cdl_delta_or_artifact") or {}).get("cdl")
         result = _safe_set_cdl(target_item, {"cdl": cdl_payload})
         payload["executed"] = True
@@ -34591,6 +34684,8 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
         validation, err = _validate_cdl_payload(p.get("cdl"))
         if err:
             return err
+        if not validation["valid"]:
+            return {"success": False, "validation": validation}
         return {"success": bool(item.SetCDL(_normalize_cdl(validation["cdl"])))}
     elif action == "copy_grades":
         # Find target items by IDs
@@ -34608,6 +34703,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
                 remediation="Pass at least one target_ids value that exists on the current timeline.",
                 state={"target_ids": list(target_ids or []), "missing": missing},
             )
+        bound = _grade_copy_binding(item, targets)
         if not _token_supplied(p) and _confirm_token_required():
             preview = {
                 "operation": "timeline_item_color.copy_grades",
@@ -34616,8 +34712,9 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
                 "target_ids": [target.GetUniqueId() for target in targets],
                 "missing": missing,
             }
-            return _issue_confirm_token(action="timeline_item_color.copy_grades", params=p, preview=preview)
-        blocked = _consume_confirm_token(action="timeline_item_color.copy_grades", params=p)
+            return _issue_confirm_token(
+                action="timeline_item_color.copy_grades", params=p, preview=preview, bound_state=bound)
+        blocked = _consume_confirm_token(action="timeline_item_color.copy_grades", params=p, bound_state=bound)
         if blocked:
             return blocked
         return {"success": bool(item.CopyGrades(targets))}
@@ -35206,15 +35303,17 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
         refused = _refuse_empty_track_grade(p["path"], source)
         if refused:
             return refused
+        bound = _drx_binding(source, p["path"], item=item)
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="graph.apply_grade_from_drx",
                 params=p,
+                bound_state=bound,
                 preview={"operation": "graph.apply_grade_from_drx",
                          "warning": "REPLACES the entire node graph. There is no append mode.",
                          "path": p.get("path"), "grade_mode": p.get("grade_mode", p.get("mode", 0))},
             )
-        blocked = _consume_confirm_token(action="graph.apply_grade_from_drx", params=p)
+        blocked = _consume_confirm_token(action="graph.apply_grade_from_drx", params=p, bound_state=bound)
         if blocked:
             return blocked
         candidates = _drx_candidate_graphs(source, item=item, group=group,
@@ -35223,14 +35322,16 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     elif action == "apply_arri_cdl_lut":
         return {"success": bool(g.ApplyArriCdlLut())}
     elif action == "reset_all_grades":
+        bound = _drx_binding(source, None, item=item)
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="graph.reset_all_grades",
                 params=p,
+                bound_state=bound,
                 preview={"operation": "graph.reset_all_grades",
                          "warning": "Wipes the entire grade on the source. Cannot be selectively undone."},
             )
-        blocked = _consume_confirm_token(action="graph.reset_all_grades", params=p)
+        blocked = _consume_confirm_token(action="graph.reset_all_grades", params=p, bound_state=bound)
         if blocked:
             return blocked
         return {"success": bool(g.ResetAllGrades())}
@@ -37324,9 +37425,10 @@ def _plugin_install_gate(action: str, p: Dict[str, Any], *, path: str, source: A
     """
     if _PLUGIN_INSTALL_CONFIRMED.get():
         return None
+    bound = _frozen_targets(files=[path], replaces_existing_file=os.path.exists(path))
     if not _token_supplied(p) and _confirm_token_required():
         text = source if isinstance(source, str) else ""
-        return _issue_confirm_token(action=action, params=p, preview={
+        return _issue_confirm_token(action=action, params=p, bound_state=bound, preview={
             "operation": action,
             "warning": "Installs code that DaVinci Resolve or Fusion loads and runs.",
             "path": path,
@@ -37334,7 +37436,7 @@ def _plugin_install_gate(action: str, p: Dict[str, Any], *, path: str, source: A
             "source_bytes": len(text.encode("utf-8")),
             "source_sha256": _hashlib.sha256(text.encode("utf-8")).hexdigest(),
         })
-    return _consume_confirm_token(action=action, params=p)
+    return _consume_confirm_token(action=action, params=p, bound_state=bound)
 
 
 def _risky_override(p: Dict[str, Any]) -> Dict[str, Any]:

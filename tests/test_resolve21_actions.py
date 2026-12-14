@@ -90,6 +90,12 @@ class Folder21:
     def GetName(self):
         return self._name
 
+    def GetUniqueId(self):
+        return f"folder-{self._name}"
+
+    def GetClipList(self):
+        return []
+
     def TranscribeAudio(self, *args):
         self.calls.append(("TranscribeAudio", args))
         return True

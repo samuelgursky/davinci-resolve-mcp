@@ -112,11 +112,11 @@ test('the database reader agrees: a clean active version is no grade', async (t)
     CREATE TABLE Sm2Sequence (Sm2Sequence_id TEXT, Sm2Timeline_id TEXT);
     CREATE TABLE Sm2TiTrack (Sm2TiTrack_id TEXT, Type INTEGER, Sequence TEXT);
     CREATE TABLE Sm2MpMedia (Sm2MpMedia_id TEXT, UniqueMediaPoolItemId TEXT);
-    CREATE TABLE Sm2TiItem (Sm2TiItem_id TEXT, Name TEXT, Start INTEGER, Duration INTEGER, MediaReelNumber TEXT, MediaStartTime TEXT, "In" TEXT, MediaFilePath TEXT, MediaRef TEXT, Sm2TiTrack_id TEXT, pLmVerTable TEXT);
+    CREATE TABLE Sm2TiItem (Sm2TiItem_id TEXT, Name TEXT, Start INTEGER, Duration INTEGER, MediaReelNumber TEXT, MediaStartTime TEXT, "In" TEXT, MediaFilePath TEXT, MediaRef TEXT, Sm2TiTrack_id TEXT, pLmVerTable TEXT, MediaTimemapBA BLOB);
     CREATE TABLE "ListMgt::LmVersionTable" ("ListMgt::LmVersionTable_id" TEXT, pActive TEXT);
     CREATE TABLE "ListMgt::LmVersion" ("ListMgt::LmVersion_id" TEXT, "ListMgt::LmVersionTable_id" TEXT, Name TEXT, HasCorrection TEXT, Body BLOB);
     INSERT INTO Sm2Timeline VALUES ('tl', 'Cut'); INSERT INTO Sm2Sequence VALUES ('sq', 'tl'); INSERT INTO Sm2TiTrack VALUES ('v1', 0, 'sq');
-    INSERT INTO Sm2TiItem VALUES ('clean', 'A', 0, 10, '', '0', '0', '/a.mov', '', 'v1', 'vt1'), ('graded', 'B', 10, 10, '', '0', '0', '/b.mov', '', 'v1', 'vt2');
+    INSERT INTO Sm2TiItem VALUES ('clean', 'A', 0, 10, '', '0', '0', '/a.mov', '', 'v1', 'vt1', NULL), ('graded', 'B', 10, 10, '', '0', '0', '/b.mov', '', 'v1', 'vt2', NULL);
     INSERT INTO "ListMgt::LmVersionTable" VALUES ('vt1', 'v2'), ('vt2', 'v3');
     INSERT INTO "ListMgt::LmVersion" VALUES ('v1', 'vt1', 'Version 1', '1', X'AA'), ('v2', 'vt1', 'Version 2', '0', X'BB'), ('v3', 'vt2', 'Version 1', '1', X'CC');`);
   db.close();

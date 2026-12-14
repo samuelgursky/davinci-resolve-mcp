@@ -139,7 +139,12 @@ Each dispatches on an `action`. Highlights:
   Either side is a `Project.db` (`…ProjectDb` / `…ProjectName`) **or an exported `.drp`**
   (`sourceDrp` / `targetDrp`) — the `.drp` route is how a Postgres / network / cloud library
   is read, since `ProjectManager.ExportProject` works on any project by name without loading
-  it. Emits one lossless `.drx` per graded match plus a `plan.json`; the live server's
+  it. Emits one lossless `.drx` per unique graded match plus a `plan.json`. Matches that are
+  not safe to hand over get no `.drx` and say why in `gradeApply.status`: `ambiguous` (clips
+  with different grades fit), `partial-overlap` (less than half of the shorter clip in common),
+  `inactive-source-grade` / `active-version-unknown` (the grade is not on the version in use,
+  or the project does not say). Retimed clips are compared in source frames at a constant
+  speed, and otherwise only with a clip that has the same speed map. The live server's
   `timeline_item_color.apply_trace_plan` applies it (dry-run resolution table, one
   confirm_token for the batch, timeline archived first, full per-clip report to a file).
   Live-validated 2026-09-08: 878-clip conform, 254 grades carried, 0 failures.

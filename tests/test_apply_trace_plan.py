@@ -102,18 +102,12 @@ class ApplyTracePlanTest(unittest.TestCase):
         self.b = _ItemStub("b", "SHOT_B", 86448, 24)
         self.b2 = _ItemStub("b2", "SHOT_B", 86448, 60)  # stacked on V2, different duration
         self.tl = _TimelineStub("REEL_01 v08", {1: [self.a, self.b], 2: [self.b2]})
-        self._orig_get_tl = compound._get_tl
+        for name in ("_get_tl", "_confirm_token_required", "get_resolve"):
+            self.addCleanup(setattr, compound, name, getattr(compound, name))  # setUp may run twice in a test
         compound._get_tl = lambda: (object(), self.tl, None)
-        self._orig_required = compound._confirm_token_required
         compound._confirm_token_required = lambda: True
         self.resolve = _ResolveStub(page="edit")
-        self._orig_get_resolve = compound.get_resolve
         compound.get_resolve = lambda: self.resolve
-
-    def tearDown(self):
-        compound._get_tl = self._orig_get_tl
-        compound._confirm_token_required = self._orig_required
-        compound.get_resolve = self._orig_get_resolve
 
     def _plan(self, matches, timeline="REEL_01 v08"):
         plan = {"kind": "color_trace.plan", "target": {"timeline": timeline}, "source": {"timeline": "REEL_01 v07"},
@@ -329,6 +323,111 @@ class ApplyTracePlanTest(unittest.TestCase):
         out = compound.timeline_item_color("apply_trace_plan", {"plan_path": path, "dry_run": True})
         self.assertTrue(out.get("success"), out)
         self.assertEqual(out["resolution"]["rows"][0]["reason"], "live_item_not_found")
+
+    # ── which clip a plan entry may land on ────────────────────────────────
+    def _reasons(self, matches, **params):
+        out = compound._apply_trace_plan({"plan_path": self._plan(matches), "dry_run": True, **params})
+        return [r["reason"] for r in out["resolution"]["rows"]]
+
+    def test_a_single_candidate_with_another_duration_is_skipped(self):
+        self.assertEqual(self._reasons([_match(0, "SHOT_A", 86400, 30, self.drx_a)]), ["live_duration_differs"])
+        self.assertEqual(self._reasons([_match(0, "SHOT_A", 86400, None, self.drx_a)]), ["target_duration_unknown"])
+        self.assertEqual(self._reasons([_match(0, "SHOT_A", 86400, 48.0, self.drx_a)]), [None])  # control
+
+    def test_a_tie_in_the_plan_is_never_applied(self):
+        self.assertEqual(self._reasons([_match(0, "SHOT_A", 86400, 48, self.drx_a, ambiguous=True)]),
+                         ["ambiguous_match"])
+
+    def test_two_entries_for_one_live_clip_are_both_skipped(self):
+        self.assertEqual(self._reasons([
+            _match(0, "SHOT_A", 86400, 48, self.drx_a),
+            _match(1, "SHOT_A", 86400, 48, self.drx_b),
+            _match(2, "SHOT_B", 86448, 24, self.drx_b),
+        ]), ["duplicate_live_target", "duplicate_live_target", None])
+
+    def test_a_confidence_that_is_not_a_number_does_not_pass_the_gate(self):
+        nan = float("nan")
+        for bad in (nan, "0.99", True, None):
+            with self.subTest(confidence=bad):
+                self.assertEqual(self._reasons([_match(0, "SHOT_A", 86400, 48, self.drx_a, confidence=bad)]),
+                                 ["below_min_confidence"])
+        for bad in (nan, "nan", "high", -1, 2):
+            with self.subTest(min_confidence=bad):
+                out = compound._apply_trace_plan({
+                    "plan_path": self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a, confidence=0.1)]),
+                    "dry_run": True, "min_confidence": bad})
+                self.assertEqual(out["error"]["code"], "INVALID_TRACE_LIMIT")
+
+    # ── the confirmed plan is the one that runs ────────────────────────────
+    def _confirm_after(self, change):
+        path = self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a), _match(1, "SHOT_B", 86448, 24, self.drx_b)])
+        token = compound._apply_trace_plan({"plan_path": path})["confirm_token"]
+        change()
+        return compound._apply_trace_plan({"plan_path": path, "confirm_token": token})
+
+    def test_a_change_after_the_preview_refuses_the_batch(self):
+        def rewrite_drx():
+            with open(self.drx_a, "w", encoding="utf-8") as fh:
+                fh.write("<Gallery::GyStill>other</Gallery::GyStill>")
+
+        def swap_grades():
+            self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_b), _match(1, "SHOT_B", 86448, 24, self.drx_a)])
+
+        def drop_an_entry():
+            self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a)])
+
+        def move_the_clip():
+            self.a._start += 10
+
+        def replace_the_clip():
+            self.a._uid = "someone-else"
+
+        for change in (rewrite_drx, swap_grades, drop_an_entry, move_the_clip, replace_the_clip):
+            with self.subTest(change=change.__name__):
+                self.setUp()
+                out = self._confirm_after(change)
+                self.assertEqual(out["error"]["code"], "CONFIRM_TOKEN_STATE_CHANGED", out)
+                self.assertTrue(out["error"]["state"]["changes"])
+                self.assertEqual(self.a.graph.calls + self.b.graph.calls, [])
+
+    def test_a_move_elsewhere_or_a_renamed_neighbour_still_runs(self):
+        def unrelated():
+            self.b2._name, self.b2._start = "RENAMED", 90000
+
+        out = self._confirm_after(unrelated)
+        self.assertTrue(out["success"], out)
+        self.assertEqual(out["summary"]["applied"], 2)
+
+    # ── a grade that lands in another graph ────────────────────────────────
+    def test_a_grade_that_lands_in_the_group_graph_stops_the_batch(self):
+        from tests.test_drx_apply_readback import _Graph, _Group
+
+        clip_graph, pre = _Graph([("", "")]), _Graph([("Show LUT", "show.cube")])
+        clip_graph.on_apply = lambda: setattr(pre, "nodes", [("", "")])
+        self.a.graph = clip_graph
+        self.a.GetColorGroup = lambda: _Group("G", pre, _Graph([]))
+        compound._confirm_token_required = lambda: False
+        path = self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a), _match(1, "SHOT_B", 86448, 24, self.drx_b)])
+        out = compound._apply_trace_plan({"plan_path": path})
+        self.assertFalse(out["success"])
+        self.assertEqual([r["reason"] for r in out["failed"]], ["applied_to_other_graph", "not_attempted"])
+        self.assertEqual(out["failed"][0]["changed_graphs"], ["color_group_pre"])
+        self.assertEqual(self.b.graph.calls, [], "the rest of the batch must not run")
+        self.assertTrue(out["stopped_after_wrong_graph"])
+        self.assertEqual(out["page"]["restored"], True)
+
+    def test_a_grade_that_lands_in_the_clip_graph_is_reported_verified(self):
+        from tests.test_drx_apply_readback import _Graph, _Group
+
+        clip_graph = _Graph([("", "")])
+        clip_graph.on_apply = lambda: setattr(clip_graph, "nodes", [("a", ""), ("b", "")])
+        self.a.graph = clip_graph
+        self.a.GetColorGroup = lambda: _Group("G", _Graph([]), _Graph([]))
+        compound._confirm_token_required = lambda: False
+        out = compound._apply_trace_plan({"plan_path": self._plan([_match(0, "SHOT_A", 86400, 48, self.drx_a)])})
+        self.assertTrue(out["success"], out)
+        self.assertTrue(out["applied"]["rows"][0]["verified"])
+        self.assertEqual(out["applied"]["rows"][0]["changed_graphs"], ["item"])
 
     # GHSA-c3m4-m58c-4pc7: report_path was opened for writing with no check,
     # on a dry run and before any confirm token.
