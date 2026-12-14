@@ -51,14 +51,18 @@ function setClipDuration(clipXml, v) {
   }
   return clipXml.replace(DURATION_RE, (m, frames, frac) => `<Duration>${v}${frac ? '|0000000000000000' : ''}</Duration>`);
 }
-// The source IN-point lives in <In> as `<framePos>|<LE-double of framePos*0.001>`, where framePos
+// The source IN-point lives in <In> as `<framePos>|<LE-double sub-frame fraction>`, where framePos
 // is in TIMELINE frames (verified live: Resolve appended a clip with source-in 600 media-frames @29.97
 // and wrote In framePos 480 = the same point in 24fps timeline frames; MediaStartTime stayed 0). So
 // in-point edits go through <In>, not MediaStartTime (which is not the source in-point).
+// The double is the fraction of a frame past framePos, in [0, 1), the same form as the fractional
+// audio Duration (#441); that live sample's 0.48 is 480.48 frames, not 480*0.001. Resolve 21 asserts
+// the fraction is below 1 and aborts the import otherwise (#450).
 function encodeSourceIn(frame) {
+  const whole = Math.floor(frame);
   const buf = Buffer.alloc(8);
-  buf.writeDoubleLE(frame * 0.001, 0);
-  return `${frame}|${buf.toString('hex')}`;
+  buf.writeDoubleLE(frame - whole, 0);
+  return `${whole}|${buf.toString('hex')}`;
 }
 function clipIn(clipXml) {
   const m = clipXml.match(/<In>(\d+)\|/);

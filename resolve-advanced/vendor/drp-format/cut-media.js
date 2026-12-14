@@ -7,7 +7,7 @@
  * In — on both the video and audio tracks, so a real editorial cut of one
  * source becomes an importable timeline. Source-IN semantics per splice-clips:
  * <In> framePos is in TIMELINE frames (verified live), encoded as
- * `frames|LE-double(frames*0.001)`.
+ * `frames|LE-double(sub-frame fraction in [0, 1))` (#450).
  *
  * Single-source by design (the template media pool holds one media entry);
  * multi-source needs media-pool entry synthesis and is refused honestly.
