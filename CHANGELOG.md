@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v7.1.1 — timelines we write no longer crash Resolve 21
+
+### Fixes
+
+- **Importing a `.drt` from `drt.assemble_from_interchange` could crash Resolve 21** when a clip's source in-point was 1,000 frames or more (#450, reported and diagnosed by @bthurlow; fixed by @yashgupta-11 in #456). The in-point was written with a wrong part-frame value. Below 1,000 frames it imported, but the in-point was slightly late. Splitting or trimming clips in a `.drt` or `.drp` wrote the same value and is fixed too.
+
+### Validation
+
+- New tests fail without the fix. The corrected value matches 2,996 in-points read from project and timeline files on a working system, and the reporter imported a timeline with it on Resolve 21.0.3.7. This release was not imported into a live Resolve here.
+
+### Upgrading
+
+- Assemble again any `.drt` made by an earlier version. Files already written keep the wrong value.
+
 ## What's New in v7.1.0 — your open project is saved before anything replaces it
 
 ### Fixes
