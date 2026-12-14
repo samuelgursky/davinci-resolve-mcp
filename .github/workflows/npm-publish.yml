@@ -102,7 +102,8 @@ jobs:
           mkdir "${RUNNER_TEMP}/package"
           npm pack --json --ignore-scripts --pack-destination "${RUNNER_TEMP}/package" > "${RUNNER_TEMP}/pack.json"
           node -e '
-            const [packed] = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            // npm 11 prints a list, npm 12 an object keyed by package name.
+            const [packed] = Object.values(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")));
             for (const file of packed.files) console.error(file.path);
             console.log(`name=${packed.name}\nversion=${packed.version}\ntarball=${packed.filename}\nshasum=${packed.shasum}`);
           ' "${RUNNER_TEMP}/pack.json" >> "$GITHUB_OUTPUT"

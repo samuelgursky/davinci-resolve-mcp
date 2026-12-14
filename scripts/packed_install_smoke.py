@@ -41,7 +41,7 @@ from pathlib import Path
 # A tar archive is a binary container; the alias keeps the UTF-8 discipline lint,
 # which reads any `.open(` without an encoding as a text-file call, from flagging it.
 from tarfile import open as open_tarball
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NODE_MIN = (20, 9)
@@ -108,6 +108,13 @@ def find_node() -> Optional[str]:
     return best[1] if best else None
 
 
+def packed_entry(output: str) -> Dict[str, Any]:
+    """The package in `npm pack --json` output: npm 11 and older print a list,
+    npm 12 an object keyed by package name (issue #458)."""
+    packed = json.loads(output)
+    return packed[0] if isinstance(packed, list) else next(iter(packed.values()))
+
+
 def pack(destination: Path) -> Path:
     npm = shutil.which("npm")
     if npm is None:
@@ -117,7 +124,7 @@ def pack(destination: Path) -> Path:
         cwd=str(REPO_ROOT), timeout=600)
     if proc.returncode != 0:
         raise SystemExit(f"packed-install smoke: npm pack failed:\n{proc.stderr[-2000:]}")
-    return destination / json.loads(proc.stdout)[0]["filename"]
+    return destination / packed_entry(proc.stdout)["filename"]
 
 
 def unpack(tarball: Path, destination: Path) -> Path:

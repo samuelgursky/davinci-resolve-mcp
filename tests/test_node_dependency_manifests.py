@@ -16,10 +16,16 @@ so every machine resolved the ranges for itself.
 import json
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.packed_install_smoke import packed_entry  # noqa: E402
+
 BLOCKS = ("dependencies", "optionalDependencies")
 
 
@@ -60,7 +66,7 @@ class NodeDependencyManifestTest(unittest.TestCase):
             cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace",
             stdin=subprocess.DEVNULL, timeout=300, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
-        packed = {entry["path"] for entry in json.loads(proc.stdout)[0]["files"]}
+        packed = {entry["path"] for entry in packed_entry(proc.stdout)["files"]}
         self.assertIn("resolve-advanced/package-lock.json", packed)
         self.assertIn("resolve-advanced/package.json", packed)
 

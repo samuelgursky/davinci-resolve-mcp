@@ -22,6 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts.packed_install_smoke import packed_entry  # noqa: E402
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BOOTSTRAP = PROJECT_ROOT / "bin" / "davinci-resolve-mcp.mjs"
 NODE_MIN = (20, 9)
@@ -771,7 +773,7 @@ class PackedFileListTest(unittest.TestCase):
         # skipping here would turn it quiet instead of red.
         if proc.returncode != 0:
             raise AssertionError(f"npm pack --dry-run failed: {proc.stderr[-600:]}")
-        cls.packed = {entry["path"] for entry in json.loads(proc.stdout)[0]["files"]}
+        cls.packed = {entry["path"] for entry in packed_entry(proc.stdout)["files"]}
 
     def test_every_indexed_skill_is_packed(self):
         sys.path.insert(0, str(PROJECT_ROOT))

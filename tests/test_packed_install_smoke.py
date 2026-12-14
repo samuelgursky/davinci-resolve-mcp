@@ -6,6 +6,7 @@ the passing run this removes one thing from an unpacked package at a time and
 asserts the script notices.
 """
 
+import json
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,32 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from scripts import packed_install_smoke as smoke  # noqa: E402
 
 NODE = smoke.find_node()
+
+
+class NpmPackOutputTest(unittest.TestCase):
+    """npm 11 prints a list of packages, npm 12 an object keyed by name (#458)."""
+
+    ENTRY = {"name": "pkg", "version": "1.2.3", "filename": "pkg-1.2.3.tgz", "shasum": "ab",
+             "files": [{"path": "package.json"}]}
+
+    def outputs(self):
+        return json.dumps([self.ENTRY]), json.dumps({"pkg": self.ENTRY})
+
+    def test_both_shapes_give_the_package(self):
+        for output in self.outputs():
+            self.assertEqual(smoke.packed_entry(output), self.ENTRY)
+
+    @unittest.skipIf(NODE is None, "needs Node")
+    def test_the_publish_workflow_reads_both_shapes(self):
+        workflow = (PROJECT_ROOT / ".github/workflows/npm-publish.yml").read_text(encoding="utf-8")
+        snippet = workflow.split("node -e '", 1)[1].split("' \"", 1)[0]
+        for output in self.outputs():
+            with tempfile.TemporaryDirectory() as tmp:
+                pack_json = Path(tmp) / "pack.json"
+                pack_json.write_text(output, encoding="utf-8")
+                proc = subprocess.run([NODE, "-e", snippet, str(pack_json)], capture_output=True,
+                                      text=True, timeout=60, check=False)
+            self.assertEqual(proc.stdout, "name=pkg\nversion=1.2.3\ntarball=pkg-1.2.3.tgz\nshasum=ab\n", proc.stderr)
 
 
 @unittest.skipIf(NODE is None or shutil.which("npm") is None, "needs npm and Node >= 20.9")
