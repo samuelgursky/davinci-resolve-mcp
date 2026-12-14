@@ -87,7 +87,7 @@ from src.utils import render_progress as _render_progress
 from src.utils.render_target import missing_target_dir_error as _missing_target_dir_error
 from src.utils.render_target import quick_export_upload_preview as _quick_export_upload_preview
 from src.utils import quick_export as _quick_export, render_check as _render_check, render_settings as _render_settings
-from src.utils.render_start import StartRefused as _RenderStartRefused, start_render as _start_render
+from src.utils.render_start import StartRefused as _RenderStartRefused, TargetMissing as _RenderTargetMissing, start_render as _start_render
 from src.utils import clip_info_tracks as _clip_info_tracks
 from src.utils.input_limits import BoundedZipFile, LimitError, read_zip_xml, read_text as read_text_bounded
 from src.utils import archive_guard
@@ -25529,6 +25529,8 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         try:
             return {"success": _start_render(proj, p.get("job_ids"), _coerce_bool(p.get("all"), False),
                                              _coerce_bool(p.get("interactive"), False))}
+        except _RenderTargetMissing as exc:
+            return _err(str(exc), code="RENDER_TARGET_MISSING", category="precondition")
         except _RenderStartRefused as exc:
             return _err(str(exc), code="RENDER_JOBS_NOT_NAMED", category="invalid_input",
                         reason="Without job ids Resolve renders every job in the queue.",

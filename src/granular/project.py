@@ -10,7 +10,7 @@ from src.utils.cloud_operations import load_cloud_project as open_cloud_project
 from src.utils.output_paths import OutputPathRefused
 from src.utils.quick_export import run_quick_export
 from src.utils.render_settings import coerce_bools
-from src.utils.render_start import StartRefused, start_render
+from src.utils.render_start import StartRefused, TargetMissing, start_render
 from src.utils.render_target import (
     confine_render_output,
     missing_target_dir,
@@ -1153,6 +1153,8 @@ def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mod
         return {"error": "No project currently open"}
     try:
         return {"success": start_render(project, job_ids, coerce_bool(all), coerce_bool(is_interactive_mode))}
+    except TargetMissing as exc:
+        return {"error": str(exc)}
     except StartRefused as exc:
         return {"success": False, "error": str(exc), "queued_jobs": exc.jobs}
 

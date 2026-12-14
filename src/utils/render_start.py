@@ -32,6 +32,10 @@ _LISTED_JOBS = 50
 _memory: Dict[str, Dict[str, Any]] = {}
 
 
+class TargetMissing(ValueError):
+    """Nothing was started: a render target's volume is not there."""
+
+
 class StartRefused(ValueError):
     """Nothing was started. `jobs` is the queue, for the caller to pick from."""
 
@@ -61,6 +65,22 @@ def _refusal(project: Any, reason: str) -> StartRefused:
         f"the whole queue ({len(jobs)} job(s)).", listed)
 
 
+def _missing_volumes(jobs: List[Dict[str, Any]]) -> List[str]:
+    """Volumes the jobs render to that are certainly not there. One that does not answer is not listed."""
+    from src.utils import resolve_observer  # it imports this module
+    from src.utils.resolve_connection import configured_remote_host
+
+    if configured_remote_host():
+        return []  # the folders are on the other computer
+    gone = set()
+    for folder in {job.get("TargetDir") for job in jobs}:
+        if isinstance(folder, str) and folder:
+            _, facts = resolve_observer._ask_disk(folder, lambda folder=folder: resolve_observer._volume(folder))
+            if facts and facts[1] is False:
+                gone.add(facts[0])
+    return sorted(gone)
+
+
 def start_render(project: Any, job_ids: Any = None, render_all: bool = False,
                  interactive: bool = False) -> bool:
     """StartRendering for the named jobs, or for all of them when asked; StartRefused otherwise."""
@@ -76,6 +96,10 @@ def start_render(project: Any, job_ids: Any = None, render_all: bool = False,
     jobs = _queue(project)
     if not render_all:
         jobs = [job for job in jobs if job.get("JobId") in job_ids]
+    gone = _missing_volumes(jobs)
+    if gone:
+        raise TargetMissing(f"Nothing was started: the render target's volume is not there ({', '.join(gone)}). "
+                            "Connect it, or add the job again with another target folder.")
     before = _snapshot(jobs)
     if render_all:
         started = bool(project.StartRendering(interactive))

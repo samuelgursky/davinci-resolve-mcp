@@ -119,6 +119,26 @@ class StartNeedsANamedJob(unittest.TestCase):
         self.assertEqual(offenders, [], "use src/utils/render_start.start_render")
 
 
+class StartNeedsItsDrive(unittest.TestCase):
+    def _start(self, volume):
+        project = Project()
+        with mock.patch("src.utils.resolve_observer._volume", return_value=volume):
+            return compound(project, "start", {"job_ids": ["a"]}), project
+
+    def test_a_missing_volume_is_named_and_nothing_starts(self):
+        out, project = self._start(("/Volumes/GONE", False))
+        self.assertEqual(out["error"]["code"], "RENDER_TARGET_MISSING", out)
+        self.assertIn("/Volumes/GONE", out["error"]["message"])
+        self.assertEqual(project.started, [])
+
+    def test_control_a_present_or_unknown_volume_starts(self):
+        for volume in (("/Volumes/HERE", True), (None, None)):
+            with self.subTest(volume=volume):
+                out, project = self._start(volume)
+                self.assertTrue(out.get("success"), out)
+                self.assertEqual(len(project.started), 1)
+
+
 class RestoreOnlyWhatWasRead(unittest.TestCase):
     def test_an_unreadable_state_is_refused_before_anything_changes(self):
         for answer in (None, lambda: None, lambda: {}, lambda: {"error": "no"}):
