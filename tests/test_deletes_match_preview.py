@@ -309,6 +309,7 @@ class ExecuteSwapDoesNotDeleteAWholeNeighbour(unittest.TestCase):
             "alternates": [{"resolve_clip_id": "c1", "source_frame_range": [0, 100]}],
         }
         proj = mock.MagicMock()
+        proj.GetCurrentTimeline.return_value = tl
         with mock.patch.object(s, "_destructive_versioning_provider",
                                return_value=(mock.Mock(), proj, "/nonexistent-root", "P")), \
              mock.patch.object(s._edit_engine_mod, "load_plan", return_value=plan), \
@@ -318,8 +319,10 @@ class ExecuteSwapDoesNotDeleteAWholeNeighbour(unittest.TestCase):
              mock.patch.object(s, "_edit_engine_track_counts", return_value={}), \
              mock.patch.object(s, "get_resolve", return_value=None), \
              mock.patch.object(s, "_confirm_token_required", return_value=False):
-            out = s.edit_engine("execute_swap", {"plan_id": "p1", "alternate_index": 0})
+            out = s.edit_engine("execute_swap", {
+                "plan_id": "p1", "alternate_index": 0, "inherit_properties": False, "allow_stale": True})
         self.assertEqual(tl.deleted, [])
+        self.assertEqual(out["error"]["code"], "PLAN_STALE", out)
         self.assertFalse(out.get("success"))
 
 

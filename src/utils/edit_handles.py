@@ -119,6 +119,7 @@ def check_seconds_ranges(
     source_duration_seconds: Optional[float],
     fps: float = 24.0,
     picture_handle_frames: int = DEFAULT_PICTURE_HANDLE_FRAMES,
+    audio_handle_frames: int = DEFAULT_AUDIO_HANDLE_FRAMES,
 ) -> Dict[str, Any]:
     """Handle check for seconds-based keep ranges (the word-level cut path).
 
@@ -128,8 +129,22 @@ def check_seconds_ranges(
     with nothing behind it, exactly like a silence-driven one does, and the fact
     that it was decided from a transcript rather than a waveform does not give
     sound anything to crossfade with.
+
+    The top-level result is the picture floor. `audio` is the same check at the
+    much larger floor sound needs: a range can be clean for one and not the other.
     """
-    floor_seconds = picture_handle_frames / fps if fps else 0.0
+    keep_ranges = list(keep_ranges)
+    picture = _check_seconds(keep_ranges, source_duration_seconds, picture_handle_frames, fps)
+    return {**picture, "audio": _check_seconds(keep_ranges, source_duration_seconds, audio_handle_frames, fps)}
+
+
+def _check_seconds(
+    keep_ranges: List[Mapping[str, Any]],
+    source_duration_seconds: Optional[float],
+    handle_frames: int,
+    fps: float,
+) -> Dict[str, Any]:
+    floor_seconds = handle_frames / fps if fps else 0.0
     if source_duration_seconds is None:
         return {
             "clean": False,

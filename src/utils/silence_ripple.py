@@ -100,6 +100,11 @@ DIGITAL_SILENCE_HEADROOM_DB = 24.0
 GATE_MIN_DB = -60.0
 GATE_MAX_DB = -24.0
 
+_TOO_QUIET = (
+    "the loudest window ({loud:.1f} dB) is below the lowest credible gate "
+    f"({GATE_MIN_DB:.0f} dB), so any gate would read the whole slice as silence"
+)
+
 #: How aggressively to tighten. The default is deliberately the *loosest* one.
 #:
 #: Editorial practice is that a first assembly contains everything and tightens
@@ -165,6 +170,7 @@ def apply_tightness(
 #: ffmpeg spells the trough "RMS through"; accept a corrected spelling too so a
 #: future ffmpeg fixing the typo does not silently drop us to the fallback.
 _ASTATS_RMS_TROUGH_RE = re.compile(r"RMS (?:through|trough) dB:\s*(-?[0-9.]+|-?inf)", re.IGNORECASE)
+_ASTATS_CHANNEL_RE = re.compile(r"\] Channel:\s*\d+")
 _ASTATS_RMS_PEAK_RE = re.compile(r"RMS peak dB:\s*(-?[0-9.]+|-?inf)", re.IGNORECASE)
 
 
@@ -240,6 +246,7 @@ def build_audio_filter_args(
     audio_filter: str,
     *,
     audio_streams: int,
+    resample: bool = False,
 ) -> List[str]:
     """ffmpeg argv applying one audio filter over a source slice.
 
@@ -262,6 +269,10 @@ def build_audio_filter_args(
     ]
     if audio_streams > 1:
         inputs = "".join(f"[0:a:{i}]" for i in range(audio_streams))
+        if resample:
+            # amerge refuses streams at different sample rates.
+            chains = "".join(f"[0:a:{i}]aresample=48000[r{i}];" for i in range(audio_streams))
+            inputs = chains + "".join(f"[r{i}]" for i in range(audio_streams))
         args += ["-filter_complex", f"{inputs}amerge=inputs={audio_streams},{audio_filter}"]
     else:
         args += ["-af", audio_filter]
@@ -277,6 +288,7 @@ def build_silencedetect_args(
     threshold_db: float,
     min_duration_sec: float,
     audio_streams: int,
+    resample: bool = False,
 ) -> List[str]:
     """ffmpeg argv for silence detection over a source slice."""
     threshold = ffmpeg_filter.number(threshold_db, field="threshold_db", lo=-200.0, hi=0.0)
@@ -287,6 +299,7 @@ def build_silencedetect_args(
         duration,
         ffmpeg_filter.filter("silencedetect", noise=ffmpeg_filter.Text(f"{threshold}dB"), d=min_duration),
         audio_streams=audio_streams,
+        resample=resample,
     )
 
 
@@ -295,10 +308,15 @@ def _parse_astats_levels(stderr: str) -> Tuple[Optional[float], Optional[float]]
 
     -inf is a real measurement, not a parse failure: it means true digital
     silence is present. Collapsing it to None would discard that.
+
+    Read per channel where astats prints channels: its Overall trough is the
+    lowest of any channel, so one muted channel makes the whole file look
+    digitally silent. Channels with no signal at all are left out, and the
+    noisiest remaining floor is the one every channel has to be under.
     """
 
-    def grab(pattern: "re.Pattern[str]") -> Optional[float]:
-        matches = pattern.findall(stderr)
+    def grab(pattern: "re.Pattern[str]", text: str = stderr) -> Optional[float]:
+        matches = pattern.findall(text)
         if not matches:
             return None
         raw = matches[-1].strip().lower()  # the Overall block prints last
@@ -309,6 +327,12 @@ def _parse_astats_levels(stderr: str) -> Tuple[Optional[float], Optional[float]]
         except ValueError:
             return None
 
+    blocks = _ASTATS_CHANNEL_RE.split(stderr.split("] Overall")[0])[1:]
+    channels = [(grab(_ASTATS_RMS_TROUGH_RE, b), grab(_ASTATS_RMS_PEAK_RE, b)) for b in blocks]
+    live = [(quiet, loud) for quiet, loud in channels
+            if quiet is not None and loud is not None and loud != float("-inf")]
+    if live:
+        return max(quiet for quiet, _ in live), max(loud for _, loud in live)
     return grab(_ASTATS_RMS_TROUGH_RE), grab(_ASTATS_RMS_PEAK_RE)
 
 
@@ -333,6 +357,8 @@ def _gate_from_levels(quiet_rms_db: Optional[float], loud_rms_db: Optional[float
     if quiet_rms_db == float("-inf"):
         # True digital silence: any gate between -inf and the programme works.
         gate = min(max(loud_rms_db - DIGITAL_SILENCE_HEADROOM_DB, GATE_MIN_DB), GATE_MAX_DB)
+        if gate >= loud_rms_db:
+            return fallback(_TOO_QUIET.format(loud=loud_rms_db))
         return NoiseCalibration(
             gate_db=gate,
             basis="digital_silence",
@@ -361,6 +387,8 @@ def _gate_from_levels(quiet_rms_db: Optional[float], loud_rms_db: Optional[float
 
     gate = quiet_rms_db + GATE_BIAS * separation
     gate = min(max(gate, GATE_MIN_DB), GATE_MAX_DB)
+    if gate >= loud_rms_db:
+        return fallback(_TOO_QUIET.format(loud=loud_rms_db))
     return NoiseCalibration(
         gate_db=gate,
         basis="measured_dynamics",
@@ -411,9 +439,9 @@ def calibrate_silence_gate(
         )
     code, _, stderr = _run_command(args)
     if code != 0 and streams > 1:
-        # Same amerge fallback as detection: mismatched sample rates are refused.
+        # Same fallback as detection, so the gate is measured on the same signal.
         args = build_audio_filter_args(
-            media_path, start_sec, end_sec - start_sec, "astats", audio_streams=1
+            media_path, start_sec, end_sec - start_sec, "astats", audio_streams=streams, resample=True
         )
         code, _, stderr = _run_command(args)
     if code != 0:
@@ -454,12 +482,12 @@ def detect_silence_in_range(
     )
     code, _, stderr = _run_command(args)
     if code != 0 and streams > 1:
-        # amerge can refuse mismatched sample rates — fall back to the
-        # default single-stream selection rather than dropping evidence.
+        # amerge can refuse mismatched sample rates. Never fall back to one
+        # stream: a silent scratch channel would read as silence end to end.
         args = build_silencedetect_args(
             media_path, start_sec, duration,
             threshold_db=threshold_db, min_duration_sec=min_duration_sec,
-            audio_streams=1,
+            audio_streams=streams, resample=True,
         )
         code, _, stderr = _run_command(args)
     if code != 0:
@@ -487,11 +515,16 @@ def apply_silence_handles(
     range_start: float,
     range_end: float,
 ) -> List[Tuple[float, float]]:
-    """Expand/shrink silence regions per Resolve pre-head / post-tail handles."""
+    """Expand/shrink silence regions per Resolve pre-head / post-tail handles.
+
+    A handle protects the word next to the silence. Silence that runs to the
+    edge of the range has no word on that side, and a handle kept there would
+    only leave a stub a few frames long.
+    """
     strip: List[Tuple[float, float]] = []
     for s, e in silences:
-        s = max(range_start, s + pre_head_sec)
-        e = min(range_end, e - post_tail_sec)
+        s = range_start if s <= range_start + 0.001 else s + pre_head_sec
+        e = range_end if e >= range_end - 0.001 else e - post_tail_sec
         if e > s + 0.001:
             strip.append((s, e))
     return strip

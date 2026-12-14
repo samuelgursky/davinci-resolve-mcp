@@ -226,7 +226,7 @@ from src.utils.timeline_title_text import (
     plain_to_minimal_styled_xml as _plain_to_minimal_styled_xml,
     timeline_item_get_property_map as _timeline_item_get_property_map,
 )
-from src.utils.multicam import build_multicam_setup_plan, project_frame_rate
+from src.utils.multicam import build_multicam_setup_plan, parse_frame_rate, project_frame_rate
 from src.utils.timeline_xml import analyze_timeline_xml, sanitize_timeline_xml
 from src.utils.fusion_group_settings import (
     FUSION_COMMIT_CHECKLIST,
@@ -238,7 +238,11 @@ from src.utils.fusion_group_settings import (
 from src.utils import analysis_runs as _analysis_runs
 from src.utils import brain_edits as _brain_edits
 from src.utils import edit_engine as _edit_engine_mod
+from src.utils import edit_executor as _edit_executor_mod
+from src.utils import edit_inventory as _edit_inventory_mod
 from src.utils import edit_report as _edit_report_mod
+from src.utils import edit_ripple as _edit_ripple_mod
+from src.utils import edit_swap as _edit_swap_mod
 from src.utils import conform_lint as _conform_lint_mod
 from src.utils import first_impression as _first_impression_mod
 from src.utils import project_journal as _journal_mod
@@ -389,6 +393,9 @@ def _annotations_for_tool_name(tool_name: str) -> mcp_types.ToolAnnotations:
         "fuse_plugin",
         "dctl",
         "script_plugin",
+        "lut",
+        "media_pool_item_markers",
+        "media_analysis",
     )
     destructive_tools = (
         "resolve_control",
@@ -410,9 +417,8 @@ def _annotations_for_tool_name(tool_name: str) -> mcp_types.ToolAnnotations:
         "graph",
         "color_group",
         "fusion_comp",
+        "edit_engine",
     )
-    if name == "media_analysis":
-        return EXTERNAL_WRITE_TOOL
     if name in external_tools:
         return EXTERNAL_DESTRUCTIVE_TOOL
     if name in destructive_tools:
@@ -2178,8 +2184,15 @@ class _CallScope:
         self._pinned_token = None
         if (self.params and _pin_aware(tool_name, action)):
             self.error = self._pin()
-            if self.pin:
-                self._pinned_token = _pinned_timeline.set(self.pin[2])
+        elif (self.params and (tool_name, action) == ("edit_engine", "execute_swap")
+                and not _action_will_gate_pending_confirm(tool_name, action, self.params)):
+            # The plan names the timeline. Pinning it here puts the lock check
+            # and the archive on that timeline, not on whichever one is open.
+            proj, target, self.error = _edit_swap_mod.call_target(sys.modules[__name__], self.params)
+            if target is not None:
+                self.error = self._pin_to(proj, target)
+        if self.pin:
+            self._pinned_token = _pinned_timeline.set(self.pin[2])
 
     def _pin(self):
         p = self.params
@@ -2227,6 +2240,9 @@ class _CallScope:
                         state={"ids": [tl.GetUniqueId() for tl in named]},
                     )
                 target = named[0]
+        return self._pin_to(proj, target)
+
+    def _pin_to(self, proj, target):
         if _confirm_targets.object_id(target) is None:
             return _err(
                 f"Timeline {target.GetName()!r} has no unique id that can be read, so the call "
@@ -2324,7 +2340,8 @@ class _CallScope:
         """Name the timeline acted on in the envelope (#320)."""
         if (not self.outer or not isinstance(enveloped, dict)
                 or (self.tool_name not in _TIMELINE_SCOPED_TOOLS
-                    and (self.tool_name, self.action) not in _TIMELINE_PIN_EXTRA)):
+                    and (self.tool_name, self.action) not in _TIMELINE_PIN_EXTRA
+                    and not self.pin)):
             return enveloped
         acted = self.pin[2] if self.pin else _acted_timeline.get()
         ref = _timeline_ref(acted) if acted is not None else None
@@ -5983,6 +6000,7 @@ def _copy_takes(source_item, duplicate_item):
     if count <= 0:
         return {"success": True, "copied": 0}
     copied = 0
+    copied_from = []
     failed = []
     for index in range(1, count + 1):
         try:
@@ -6004,15 +6022,26 @@ def _copy_takes(source_item, duplicate_item):
             continue
         if added:
             copied += 1
+            copied_from.append(index)
         else:
             failed.append({"index": index, "error": "AddTake returned false"})
+    # The first AddTake also starts a take selector, which may already hold the
+    # item's own clip as take 1. Counting what is there finds the right number.
+    result = {"success": not failed, "copied": copied, "failed": failed}
     try:
         selected = int(source_item.GetSelectedTakeIndex() or 0)
+        extra = int(duplicate_item.GetTakesCount() or 0) - copied
+        if extra > 0:
+            result["takes_already_there"] = extra
         if selected > 0:
-            duplicate_item.SelectTakeByIndex(selected)
-    except Exception:
-        pass
-    return {"success": not failed, "copied": copied, "failed": failed}
+            if selected not in copied_from or extra < 0:
+                raise ValueError("the selected take is not on the new item")
+            if not duplicate_item.SelectTakeByIndex(copied_from.index(selected) + 1 + extra):
+                raise ValueError("SelectTakeByIndex returned false")
+    except Exception as exc:
+        result["success"] = False
+        result["selection_error"] = str(exc)
+    return result
 
 
 def _copy_keyframes(source_item, duplicate_item, properties: Optional[List[str]] = None):
@@ -8554,13 +8583,16 @@ def _timeline_conform_snapshot(tl, p: Optional[Dict[str, Any]] = None):
     item_count = 0
     for track_type in track_types:
         try:
-            track_count = int(tl.GetTrackCount(track_type) or 0)
+            # None and False are failed reads, not a timeline with no tracks.
+            track_count = tl.GetTrackCount(track_type)
+            track_count = None if isinstance(track_count, bool) else int(track_count)
         except Exception:
-            track_count = 0
+            track_count = None
         track_rows = []
-        for track_index in range(1, track_count + 1):
+        for track_index in range(1, (track_count or 0) + 1):
             items = []
-            for item_index, item in enumerate(tl.GetItemListInTrack(track_type, track_index) or []):
+            track_items = tl.GetItemListInTrack(track_type, track_index)
+            for item_index, item in enumerate(track_items or []):
                 summary = _timeline_item_conform_summary(item, track_type, track_index, item_index)
                 if not include_clip_properties:
                     summary.pop("clip_properties", None)
@@ -8568,7 +8600,7 @@ def _timeline_conform_snapshot(tl, p: Optional[Dict[str, Any]] = None):
             item_count += len(items)
             track_rows.append({
                 "track_index": track_index,
-                "item_count": len(items),
+                "item_count": None if track_items is None or track_items is False else len(items),
                 "items": items,
             })
         tracks[track_type] = {"track_count": track_count, "tracks": track_rows}
@@ -9087,6 +9119,7 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
         return _err("Failed to get MediaPool")
     root = mp.GetRootFolder()
     start_frame = _frame_int(p.get("record_frame_start", p.get("recordFrameStart")))
+    start_given = start_frame is not None
     if start_frame is None:
         try:
             start_frame = int(source_tl.GetStartFrame())
@@ -9097,7 +9130,6 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
     # even when source and timeline frame rates differ.
     pack = _coerce_bool(p.get("pack"), False)
     built = []
-    cursor_by_track: Dict[Tuple[int, int], int] = {}
     max_tracks = {"video": 1, "audio": 1}
     for index, row in enumerate(ranges):
         if not isinstance(row, dict):
@@ -9126,21 +9158,15 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
         end = _frame_int(row.get("end_frame", row.get("endFrame")))
         if start is None or end is None or end <= start:
             return _err(f"ranges[{index}] requires valid start_frame/end_frame")
-        record_frame = _frame_int(row.get("record_frame", row.get("recordFrame")))
-        key = (int(media_type), track_index)
-        if pack:
-            record_frame = None  # Resolve packs at the end of the track
-        else:
-            if record_frame is None:
-                record_frame = cursor_by_track.get(key, start_frame)
-            cursor_by_track[key] = record_frame + (end - start)
         built.append({
             "clip_id": row.get("clip_id") or row.get("media_pool_item_id"),
             "start_frame": start,
             "end_frame": end,
-            "record_frame": record_frame,
+            "record_frame": None if pack else 0,  # placed below; with pack, Resolve places it
             "track_index": track_index,
             "media_type": int(media_type),
+            "_record": _frame_int(row.get("record_frame", row.get("recordFrame"))),
+            "_offset": _frame_int(row.get("record_offset")),
             "_source_row": row,
             "_index": index,
         })
@@ -9152,6 +9178,15 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
         if clip_err:
             return clip_err
         append_infos.append(clip_info)
+    media_rates: Dict[str, Optional[float]] = {}
+    for row, clip_info in zip(built, append_infos):
+        if row["clip_id"] not in media_rates:
+            media_rates[row["clip_id"]] = _media_item_source_fps(clip_info["mediaPoolItem"])
+        row["_source_fps"] = media_rates[row["clip_id"]]
+    variant_fps = project_frame_rate(proj) or _timeline_fps(source_tl)[0]
+    if not pack:
+        _edit_ripple_mod.place(built, start=start_frame, timeline_fps=variant_fps,
+                               offset_fps=p.get("record_offset_fps"))
     if _coerce_bool(p.get("dry_run"), False):
         return {
             "success": True,
@@ -9190,6 +9225,26 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
                 remediation="Check the timecode is valid for the timeline's frame rate, "
                             "or omit start_timecode to build at the default start.",
             )
+    variant_fps = _timeline_fps(new_tl)[0] or variant_fps
+    if not pack:
+        # The new timeline starts where the project's default or start_timecode
+        # put it, not where the source timeline starts. A clip placed before
+        # that frame reads back correctly and never renders.
+        new_start = _frame_int(new_tl.GetStartFrame())
+        if not start_given and new_start is not None:
+            start_frame = new_start
+        _edit_ripple_mod.place(built, start=start_frame, timeline_fps=variant_fps,
+                               offset_fps=p.get("record_offset_fps"))
+        early = [row["_index"] for row in built if new_start is not None and row["record_frame"] < new_start]
+        if early:
+            return _err(
+                f"ranges{early[:10]} would land before frame {new_start}, where '{name}' starts, and never "
+                "render; the timeline was created empty and no clips were placed",
+                code="RECORD_FRAME_BEFORE_START", category="invalid_input",
+                remediation=f"Delete '{name}', then omit record_frame_start and record_frame, or pass absolute "
+                            "frames at or after the start (start_timecode moves the start).")
+        for row, clip_info in zip(built, append_infos):
+            clip_info["recordFrame"] = row["record_frame"]
     # A clip aimed at a track that does not exist lands on track 1 and reports success.
     track_err = _clip_info_tracks.ensure_tracks(new_tl, max_tracks)
     if track_err:
@@ -9209,7 +9264,11 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
         item_out["range"] = requested  # the requested range (still carries media_type/track_index)
         placed = _variant_item_placement(item)  # the frame positions Resolve placed it at
         item_out["placed"] = placed
-        requested_duration = requested["end_frame"] - requested["start_frame"]
+        requested_duration = (
+            _edit_ripple_mod.timeline_length(
+                requested["end_frame"] - requested["start_frame"], built[index]["_source_fps"], variant_fps)
+            if built[index]["_source_fps"] and variant_fps
+            else requested["end_frame"] - requested["start_frame"])
         if placed["duration"] is not None and placed["duration"] != requested_duration:
             item_out["duration_delta"] = placed["duration"] - requested_duration
             placement_mismatches += 1
@@ -9247,6 +9306,7 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
         "items": items_out,
         "placed_item_counts": _snapshot_track_item_counts(snapshot),
         "placement_mismatches": placement_mismatches,
+        "missing_ranges": None if pack else _edit_ripple_mod.missing_ranges(built, snapshot),
         "audio": _variant_audio_summary(built),
         "markers": marker_results,
         "look": look_result,
@@ -28824,15 +28884,18 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
             return _err("timeline_name required")
         timeline_name = str(p["timeline_name"])
         keep_n = _safe_int(p.get("keep_n"), 10, minimum=1, maximum=1000)
-        if not _token_supplied(p) and _confirm_token_required():
+        bound = None
+        if _confirm_token_required():
             plan = _timeline_versioning.plan_prune(
                 project_root=project_root, timeline_name=timeline_name, keep_n=keep_n,
             )
+            bound = _frozen_targets(versions=plan["to_prune"])
+        if bound is not None and not _token_supplied(p):
             if not plan["to_prune"]:
                 return {"success": True, "pruned": 0, "kept": plan["kept"],
                         "note": "nothing to prune"}
             return _issue_confirm_token(
-                action="timeline_versioning.prune", params=p,
+                action="timeline_versioning.prune", params=p, bound_state=bound,
                 preview={"operation": "timeline_versioning.prune",
                          "warning": ("Deletes these archive copies from the Archive bin. "
                                      "Each is exported to a .drt that is checked first, and "
@@ -28842,7 +28905,7 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
                          "versions_to_prune": plan["to_prune"][:50]},
                 timeline=None,
             )
-        blocked = _consume_confirm_token(action="timeline_versioning.prune", params=p)
+        blocked = _consume_confirm_token(action="timeline_versioning.prune", params=p, bound_state=bound)
         if blocked:
             return blocked
         return _timeline_versioning.prune_archived_versions(
@@ -28870,10 +28933,15 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
 
 
 def _edit_engine_collect_items(
-    tl, *, track_index: Optional[int] = None, for_lint: bool = False
+    tl, *, track_index: Optional[int] = None, for_lint: bool = False, speeds: bool = False
 ) -> List[Dict[str, Any]]:
-    """Serialize video timeline items with the source mapping the planner needs."""
+    """Serialize video timeline items with the source mapping the planner needs.
+
+    `speeds` also reads whether each item is retimed, for the planners that turn
+    a place on the timeline into a moment in the source file.
+    """
     rows: List[Dict[str, Any]] = []
+    timeline_fps = _edit_engine_timeline_fps(tl) if speeds else None
     track_count = int(tl.GetTrackCount("video") or 0)
     indices = [int(track_index)] if track_index else range(1, track_count + 1)
     for index in indices:
@@ -28926,6 +28994,10 @@ def _edit_engine_collect_items(
             if for_lint:
                 # Only a layer with something under it can hide anything.
                 row.update(_conform_lint_mod.read_item_state(item, covers=index > indices[0]))
+            if speeds and row["timeline_start_frame"] is not None and row["timeline_end_frame"] is not None:
+                row["speed"] = _edit_inventory_mod.item_speed(
+                    item, row["timeline_end_frame"] - row["timeline_start_frame"],
+                    timeline_fps, row.get("clip_fps"))
             rows.append(row)
     return rows
 
@@ -28957,26 +29029,18 @@ def _edit_engine_add_conform_fields(item, row: Dict[str, Any]) -> None:
             if value in (None, ""):
                 continue
             if key == "clip_fps":
-                try:
-                    row[key] = float(value)
-                except (TypeError, ValueError):
-                    continue
+                rate = parse_frame_rate(value)
+                if rate is not None:
+                    row[key] = rate
             else:
                 row[key] = value
+    # Fusion comps are the only effects this API lists. A clip without one
+    # leaves `effects` out, which the lint reports as not captured.
     try:
-        fusion_names = [c.GetName() for c in (item.GetFusionCompNameList() or [])] \
+        effects = [str(name) for name in (item.GetFusionCompNameList() or []) if name] \
             if _has_method(item, "GetFusionCompNameList") else []
     except Exception:
-        fusion_names = []
-    effects: List[str] = [n for n in fusion_names if n]
-    for getter in ("GetVersionNameList",):
-        if not _has_method(item, getter):
-            continue
-        try:
-            extra = getattr(item, getter)(0) or []
-            effects.extend(str(e) for e in extra if e)
-        except Exception:
-            pass
+        effects = []
     if effects:
         row["effects"] = effects
 
@@ -29056,12 +29120,69 @@ def _edit_engine_marker_beats(tl, fps: float) -> List[float]:
     return sorted(beats)
 
 
+class _TimelineRateUnreadable(_TimelineChanged):
+    """Ends the call with a structured error: every frame count would be a guess."""
+
+
 def _edit_engine_timeline_fps(tl) -> float:
-    try:
-        fps = float(tl.GetSetting("timelineFrameRate") or 0)
-        return fps if fps > 0 else 24.0
-    except Exception:
-        return 24.0
+    fps, err = _timeline_fps(tl)
+    if err or not fps:
+        raise _TimelineRateUnreadable(_err(
+            "The timeline's frame rate could not be read, so its frames cannot be turned into time.",
+            code="TIMELINE_FPS_UNREADABLE", category="resolve_api_failed",
+            remediation="Check the timeline is open and readable, then retry."))
+    return fps
+
+
+def _edit_engine_root(p: Dict[str, Any]) -> Optional[str]:
+    """The caller's analysis_root when it exists. It wins over the project's own:
+    the evidence DB the caller analyzed into may differ from the derived root."""
+    root = p.get("analysis_root") or p.get("analysisRoot")
+    return str(root) if root and os.path.isdir(str(root)) else None
+
+
+def _edit_engine_number(p: Dict[str, Any], key: str, camel: str, default: float) -> float:
+    """A numeric param where an explicit 0 means 0."""
+    value = p.get(key) if p.get(key) is not None else p.get(camel)
+    return float(default if value is None else value)
+
+
+def _edit_engine_inventory(tl) -> Dict[str, Any]:
+    """Every item on `tl`, refusing a timeline that could not be read in full."""
+    reading = _edit_inventory_mod.read_inventory(tl, _edit_engine_timeline_fps(tl))
+    if reading["unreadable"]:
+        raise _TimelineRateUnreadable(_err(
+            f"Could not read {', '.join(reading['unreadable'])}, so no plan was made.",
+            code="TIMELINE_UNREADABLE", category="resolve_api_failed",
+            remediation="Retry once Resolve is idle. A plan made without those items would lose them."))
+    return reading
+
+
+def _edit_engine_video_rows(reading: Dict[str, Any], p: Dict[str, Any]) -> List[Dict[str, Any]]:
+    track = p.get("track_index") or p.get("trackIndex")
+    return [row for row in reading["rows"]
+            if row["kind"] == "video" and (not track or row["track_index"] == int(track))]
+
+
+def _edit_engine_ripple_inputs(tl, p: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """What plan_tighten and plan_silence_ripple both need. `track_index` limits
+    what is analysed; every other track is still carried or protected."""
+    tracks = {}
+    for key, camel in (("leave_out_tracks", "leaveOutTracks"), ("cut_through_tracks", "cutThroughTracks")):
+        tracks[key], bad = _edit_ripple_mod.parse_tracks(p.get(key) or p.get(camel), key)
+        if bad:
+            return {}, _err(bad, code="INVALID_TRACKS", category="invalid_input")
+    reading = _edit_engine_inventory(tl)
+    return {
+        "items": _edit_engine_video_rows(reading, p),
+        "inventory": reading["rows"],
+        "timeline_name": tl.GetName(),
+        "timeline_fps": _edit_engine_timeline_fps(tl),
+        "timeline_start_frame": _frame_int(tl.GetStartFrame()),
+        "allow_omissions": _coerce_bool(p.get("allow_omissions", p.get("allowOmissions")), False),
+        "binding": _edit_inventory_mod.binding(tl, reading),
+        **tracks,
+    }, None
 
 
 def _edit_engine_capture(tl) -> Dict[str, Any]:
@@ -29145,67 +29266,21 @@ def _edit_engine_find_slot_item(tl, track_index: int, slot_start: int, slot_end:
     return None
 
 
-def _edit_engine_swap_lifts(tl, item_block: Dict[str, Any]) -> Dict[str, Any]:
-    """The lifts execute_swap will run and the items they remove, read-only.
+def _edit_engine_linked_ids(item) -> Optional[set]:
+    """Ids Resolve says are linked to `item`; None when it did not say.
 
-    The video lift takes only items wholly inside the slot. The linked-audio
-    lift deletes whole items, since linked audio may run past the slot (a
-    split edit); those rows carry whole_item_beyond_range for the preview.
-    None when the plan's slot frames cannot be read.
+    An empty answer is an answer: the item is linked to nothing.
     """
-    try:
-        slot_start = int(item_block.get("timeline_start_frame"))
-        slot_end = int(item_block.get("timeline_end_frame"))
-        target_track = int(item_block.get("track_index") or 1)
-    except (TypeError, ValueError):
+    get_linked = getattr(item, "GetLinkedItems", None)
+    if not callable(get_linked):
         return None
-    # Capture the target's linked audio BEFORE the lift so the audio lift
-    # is scoped to exactly those tracks (the replacement appends linked
-    # video+audio, so both sides of the swap stay symmetric).
-    target_item = _edit_engine_find_slot_item(tl, target_track, slot_start, slot_end)
-    linked_audio_indices, audio_note = _edit_engine_linked_audio_tracks(
-        tl, target_item, slot_start, slot_end,
-    )
-    video_params = {
-        "start_frame": slot_start,
-        "end_frame": slot_end,
-        "track_types": ["video"],
-        "track_indices": [target_track],
-        "allow_partial_item_delete": False,
-        "ripple": False,
-    }
-    audio_params = None
-    if linked_audio_indices:
-        audio_params = {
-            "start_frame": slot_start,
-            "end_frame": slot_end,
-            "track_types": ["audio"],
-            "track_indices": linked_audio_indices,
-            "allow_partial_item_delete": True,
-            "ripple": False,
-        }
-    would_remove: List[Dict[str, Any]] = []
-    refused: List[Dict[str, Any]] = []
-    ids: Dict[str, List[Any]] = {"video": [], "audio": []}
-    for kind, params in (("video", video_params), ("audio", audio_params)):
-        if not params:
-            continue
-        lift_plan, _lift_err = _timeline_lift_range_plan(tl, params)
-        if lift_plan is None:
-            continue
-        rows = [row for row, _ in lift_plan["remove"]]
-        would_remove.extend(rows)
-        refused.extend(lift_plan["refused"])
-        ids[kind] = [row["timeline_item_id"] for row in rows]
-    return {
-        "video_params": video_params,
-        "audio_params": audio_params,
-        "audio_note": audio_note,
-        "would_remove": would_remove,
-        "refused": refused,
-        "video_ids": ids["video"],
-        "audio_ids": ids["audio"],
-    }
+    try:
+        linked = get_linked()
+    except Exception:
+        return None
+    if not isinstance(linked, (list, tuple)):
+        return None
+    return {uid for uid in (_safe_timeline_item_id(other) for other in linked) if uid}
 
 
 def _edit_engine_linked_audio_tracks(
@@ -29213,22 +29288,13 @@ def _edit_engine_linked_audio_tracks(
 ) -> Tuple[List[int], str]:
     """Audio track indices carrying the target item's linked audio.
 
-    Prefers GetLinkedItems; falls back to matching slot-overlapping audio
-    items that share the target's media-pool source. ([], note) when there is
+    Resolve's own links decide whenever it reports them. Only when it does not
+    are slot-overlapping audio items matched by the target's media-pool source. ([], note) when there is
     no linked audio (audio-only handling stays untouched) or no target item.
     """
     if target_item is None:
         return [], "target video item not found on its track; audio left untouched"
-    linked_ids: set = set()
-    get_linked = getattr(target_item, "GetLinkedItems", None)
-    if callable(get_linked):
-        try:
-            for linked_item in (get_linked() or []):
-                uid = getattr(linked_item, "GetUniqueId", None)
-                if callable(uid):
-                    linked_ids.add(str(uid()))
-        except Exception:
-            linked_ids = set()
+    linked_ids = _edit_engine_linked_ids(target_item)
     target_media_id = None
     try:
         mpi = target_item.GetMediaPoolItem()
@@ -29236,7 +29302,7 @@ def _edit_engine_linked_audio_tracks(
             target_media_id = str(mpi.GetUniqueId())
     except Exception:
         target_media_id = None
-    if not linked_ids and not target_media_id:
+    if linked_ids is None and not target_media_id:
         return [], "GetLinkedItems unavailable and no media id to match; audio left untouched"
 
     indices: List[int] = []
@@ -29258,14 +29324,9 @@ def _edit_engine_linked_audio_tracks(
             if c_start is None or c_end is None or c_start >= slot_end or c_end <= slot_start:
                 continue
             is_linked = False
-            if linked_ids:
-                uid = getattr(cand, "GetUniqueId", None)
-                if callable(uid):
-                    try:
-                        is_linked = str(uid()) in linked_ids
-                    except Exception:
-                        is_linked = False
-            if not is_linked and target_media_id:
+            if linked_ids is not None:
+                is_linked = _safe_timeline_item_id(cand) in linked_ids
+            elif target_media_id:
                 try:
                     c_mpi = cand.GetMediaPoolItem()
                     is_linked = c_mpi is not None and str(c_mpi.GetUniqueId()) == target_media_id
@@ -29290,8 +29351,13 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     confirm_token and return before/after metrics as readback.
     execute_selects, execute_tighten and execute_silence_ripple build a NEW
     timeline and leave the current one unchanged, so no version of the current
-    timeline is archived. execute_swap edits the current timeline in place and
-    archives a version of it first.
+    timeline is archived. execute_swap edits the plan's timeline in place,
+    archives a version of that timeline first, and makes your current timeline
+    current again afterwards.
+    A tighten, silence-ripple or swap plan runs only on the timeline it was made
+    on, as it was then: after any change the execute call answers PLAN_STALE and
+    changes nothing, so plan again. Plans saved by older versions need
+    allow_stale=true.
 
     Actions:
     - plan_selects(min_select_potential?, max_duration_seconds?, timeline_name?,
@@ -29299,11 +29365,15 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       select potential (clip-level fallback), story-spine order. Additive.
     - execute_selects(plan_id, confirm_token?) — creates a NEW selects timeline
       from the plan's clip in/out ranges. Nothing existing is touched.
-    - plan_tighten(timeline_name?, target_ratio?, min_pause_seconds?,
-      handle_seconds?, include_audio?) — dead-air lifts from transcript-gap
-      evidence for the current (or named) timeline. Kept ranges mirror onto the
-      items' linked audio tracks by default so the variant is audible; pass
-      include_audio=false for a video-only (silent) assembly.
+    - plan_tighten(timeline_name?, track_index?, target_ratio?, min_pause_seconds?,
+      handle_seconds?, include_audio?, leave_out_tracks?, cut_through_tracks?,
+      allow_omissions?) — dead-air lifts from transcript-gap evidence for the
+      current (or named) timeline. Every other item on every track is carried
+      whole, sound from its own file; a cut that would shorten one is trimmed or
+      dropped and listed in blocked_lifts. cut_through_tracks=["A2"] lets cuts go
+      through a track; leave_out_tracks=["S1"] leaves one out. Items that cannot
+      be carried (subtitles, titles, retimed clips) refuse the plan until their
+      track is left out or allow_omissions=true.
     - execute_tighten(plan_id, confirm_token?, include_details?) — assembles a
       tightened VARIANT timeline from the plan's keep ranges (video + mirrored
       audio), never mutating the original. Readback includes an audio_accounting
@@ -29311,18 +29381,23 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       per-item diff is persisted in the plan record (get_plan → execution_summary)
       and returned inline only when include_details=true.
     - plan_silence_ripple(timeline_name?, track_index?, threshold_db?,
-      min_strip_frames?, pre_head_frames?, post_tail_frames?, include_audio?)
+      tightness?, min_strip_frames?, pre_head_frames?, post_tail_frames?,
+      include_audio?, leave_out_tracks?, cut_through_tracks?, allow_omissions?)
       — waveform silence strips via ffmpeg silencedetect (Resolve's Ripple Delete
-      Silence parity). Items without readable file paths ride along whole
-      (reported in skipped).
+      Silence parity), with the same settings as plan_dead_space_markers (default
+      tightness "generous"). Items without readable file paths ride along whole
+      (reported in skipped); other tracks as in plan_tighten.
     - execute_silence_ripple(plan_id, confirm_token?, include_details?) —
       same variant assembly as execute_tighten; original timeline untouched.
     - plan_swap(track_index?, timeline_start_frame | item_name, kind?, limit?)
       — alternates for one timeline item via the similarity index.
-    - execute_swap(plan_id, alternate_index, confirm_token?) — replaces the
-      item in place (lift + positioned append, same slot) on the plan's
-      timeline. The timeline current at confirm time is archived first, so make
-      the plan's timeline current before confirming.
+    - execute_swap(plan_id, alternate_index, inherit_properties, keep_audio?,
+      confirm_token?) — replaces the item in the same slot on the plan's
+      timeline. inherit_properties has no default: ask the user whether the new
+      shot takes the old one's grade, sizing, flags and markers (true) or not
+      (false). The alternate is placed on a temporary track before the original
+      is deleted. Linked sound is swapped only when it comes from the same file
+      and stays inside the slot; keep_audio=true swaps the picture only.
     - plan_dead_space_markers(timeline_name?, track_index?, threshold_db?,
       tightness?, min_strip_frames?, pre_head_frames?, post_tail_frames?) —
       finds dead space and proposes MARKERS for a human to review. Cuts nothing.
@@ -29378,11 +29453,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     p = _params(params)
 
     def _project_context(*, need_resolve: bool) -> Tuple[Optional[Any], Optional[Any], Optional[str], Optional[Dict[str, Any]]]:
-        # An explicit analysis_root always wins — the evidence DB the caller
-        # analyzed into may differ from the provider's derived root (e.g. a
-        # headless analysis keyed by project name only).
-        analysis_root = p.get("analysis_root") or p.get("analysisRoot")
-        explicit_root = str(analysis_root) if analysis_root and os.path.isdir(str(analysis_root)) else None
+        explicit_root = _edit_engine_root(p)
         vctx = _destructive_versioning_provider()
         if vctx is not None:
             r, proj, project_root, _name = vctx
@@ -29408,6 +29479,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err("plan not found")
         if plan.get("_corrupt"):
             return _err("plan file failed its fingerprint check — re-plan")
+        if isinstance(plan.get("timeline_state"), list):
+            # One row per timeline item, kept for the staleness check.
+            plan = {**plan, "timeline_state": f"{len(plan['timeline_state'])} items"}
         return {"success": True, "plan": plan}
 
     if action == "plan_report":
@@ -29443,7 +29517,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             timeline_name=p.get("timeline_name") or p.get("timelineName"),
             max_duration_seconds=p.get("max_duration_seconds") or p.get("maxDurationSeconds"),
             min_select_potential=str(p.get("min_select_potential") or p.get("minSelectPotential") or "medium"),
-            handle_seconds=float(p.get("handle_seconds") or p.get("handleSeconds") or _edit_engine_mod.DEFAULT_HANDLE_SECONDS),
+            handle_seconds=_edit_engine_number(p, "handle_seconds", "handleSeconds", _edit_engine_mod.DEFAULT_HANDLE_SECONDS),
             max_shots=int(p.get("max_shots") or p.get("maxShots") or 60),
         )
 
@@ -29454,15 +29528,15 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
         if not tl:
             return _err("Timeline not found")
-        items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"))
+        inputs, err = _edit_engine_ripple_inputs(tl, p)
+        if err:
+            return err
         return _edit_engine_mod.plan_tighten(
             project_root,
-            items=items,
-            timeline_name=tl.GetName(),
-            timeline_fps=_edit_engine_timeline_fps(tl),
+            **inputs,
             target_ratio=p.get("target_ratio") or p.get("targetRatio"),
-            min_pause_seconds=float(p.get("min_pause_seconds") or p.get("minPauseSeconds") or _edit_engine_mod.DEFAULT_MIN_PAUSE_SECONDS),
-            handle_seconds=float(p.get("handle_seconds") or p.get("handleSeconds") or _edit_engine_mod.DEFAULT_HANDLE_SECONDS),
+            min_pause_seconds=_edit_engine_number(p, "min_pause_seconds", "minPauseSeconds", _edit_engine_mod.DEFAULT_MIN_PAUSE_SECONDS),
+            handle_seconds=_edit_engine_number(p, "handle_seconds", "handleSeconds", _edit_engine_mod.DEFAULT_HANDLE_SECONDS),
             include_audio=str(_coerce_bool(p.get("include_audio", p.get("includeAudio")), True)).strip().lower() not in {"false", "0", "no", "none", "off"},
         )
 
@@ -29554,12 +29628,13 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
         if not tl:
             return _err("Timeline not found")
-        items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"))
+        inputs, err = _edit_engine_ripple_inputs(tl, p)
+        if err:
+            return err
         return _edit_engine_mod.plan_silence_ripple(
             project_root,
-            items=items,
-            timeline_name=tl.GetName(),
-            timeline_fps=_edit_engine_timeline_fps(tl),
+            **inputs,
+            tightness=p.get("tightness"),
             # Omitted => None => the gate is calibrated per item from that
             # slice's own dynamics. Passing the old fixed default here would
             # make auto-calibration unreachable through the MCP surface.
@@ -29775,7 +29850,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             project_root,
             reference_media=str(ref),
             reference_at_seconds=float(_at) if _at is not None else 0.0,
-            items=_edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex")),
+            items=_edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"), speeds=True),
             timeline_fps=_edit_engine_timeline_fps(tl),
             max_items=int(_max) if _max is not None else 200,
         )
@@ -29864,7 +29939,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
         if not tl:
             return _err("Timeline not found")
-        items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"))
+        items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"), speeds=True)
         _max = p.get("max_items") if p.get("max_items") is not None else p.get("maxItems")
         return _edit_engine_mod.plan_prebalance(
             project_root,
@@ -29881,10 +29956,10 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
         if not tl:
             return _err("Timeline not found")
-        items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"))
         return _edit_engine_mod.plan_dead_space_markers(
             project_root,
-            items=items,
+            items=_edit_engine_video_rows(_edit_engine_inventory(tl), p),
+            timeline_origin_frame=_frame_int(tl.GetStartFrame()) or 0,
             timeline_name=tl.GetName(),
             timeline_fps=_edit_engine_timeline_fps(tl),
             # Same calibrate-by-default contract as plan_silence_ripple: what you
@@ -29907,17 +29982,26 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
         if not tl:
             return _err("Timeline not found")
-        items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"))
-        target = None
+        state = _edit_inventory_mod.read_state(tl)
+        if state["unreadable"]:
+            return _err(f"Could not read {', '.join(state['unreadable'])}, so no plan was made.",
+                        code="TIMELINE_UNREADABLE", category="resolve_api_failed")
+        items = _edit_engine_collect_items(
+            tl, track_index=p.get("track_index") or p.get("trackIndex"), speeds=True)
         wanted_start = p.get("timeline_start_frame") if p.get("timeline_start_frame") is not None else p.get("timelineStartFrame")
         wanted_name = p.get("item_name") or p.get("itemName")
-        for row in items:
-            if wanted_start is not None and int(row["timeline_start_frame"]) == int(wanted_start):
-                target = row
-                break
-            if wanted_name and row.get("item_name") == wanted_name:
-                target = row
-                break
+        # Every selector the caller gave has to fit, and fit one item.
+        matches = [] if wanted_start is None and not wanted_name else [
+            row for row in items
+            if (wanted_start is None or row["timeline_start_frame"] == int(wanted_start))
+            and (not wanted_name or row.get("item_name") == wanted_name)]
+        if len(matches) > 1:
+            return _err(
+                f"{len(matches)} items match. Pass timeline_start_frame and track_index to name one.",
+                code="TARGET_AMBIGUOUS", category="invalid_input",
+                state={"matches": [{"track_index": r["track_index"], "item_name": r.get("item_name"),
+                                    "timeline_start_frame": r["timeline_start_frame"]} for r in matches[:20]]})
+        target = matches[0] if matches else None
         if target is None:
             return _err(
                 "Target item not found — pass timeline_start_frame or item_name "
@@ -29930,6 +30014,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             timeline_fps=_edit_engine_timeline_fps(tl),
             kind=str(p.get("kind") or "visual"),
             limit=int(p.get("limit") or 5),
+            binding=_edit_inventory_mod.binding(tl, state),
         )
 
     if action == "execute_selects":
@@ -29973,6 +30058,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         built = []
         build_errors = []
         record_cursor = 0
+        selects_fps, _fps_err = _timeline_fps(tl)
         for i, ci in enumerate(plan.get("clip_infos") or []):
             append_ci = dict(ci)
             # Sequential assembly: each select lands after the previous one.
@@ -29985,9 +30071,12 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                 continue
             built.append(row)
             # AppendToTimeline endFrame is exclusive: the item occupies
-            # (end - start) frames. Advancing by +1 more leaves a 1-frame gap
+            # (end - start) SOURCE frames. Advancing by +1 more leaves a 1-frame gap
             # (black flash) between consecutive selects. See api_truth endFrame entry.
-            record_cursor += int(append_ci.get("end_frame", 0)) - int(append_ci.get("start_frame", 0))
+            source_frames = int(append_ci.get("end_frame", 0)) - int(append_ci.get("start_frame", 0))
+            source_fps = _media_item_source_fps(row["mediaPoolItem"])
+            record_cursor += (_edit_ripple_mod.timeline_length(source_frames, source_fps, selects_fps)
+                              if source_fps and selects_fps else source_frames)
         appended = _guarded_append(mp, tl, built) if built else None
         readback = _edit_engine_capture(tl)
         # A diff against a source timeline is meaningless for a fresh assembly;
@@ -30033,256 +30122,12 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             "plan_id": plan.get("plan_id"),
         }
 
-    if action == "execute_tighten":
+    if action in ("execute_tighten", "execute_silence_ripple"):
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        plan = _edit_engine_mod.load_plan(project_root, str(p.get("plan_id") or p.get("planId") or ""))
-        if not plan or plan.get("_corrupt"):
-            return _err("plan not found (or failed its fingerprint check) — re-plan")
-        if plan.get("kind") != "tighten":
-            return _err(f"plan {plan.get('plan_id')} is a {plan.get('kind')} plan")
-        lifts = plan.get("lifts") or []
-        keep_ranges = plan.get("keep_ranges") or []
-        if not keep_ranges:
-            return _err("plan has no keep_ranges — re-plan with this version")
-        audio_keep_ranges = sum(1 for r in keep_ranges if str(r.get("track_type", "video")).lower() == "audio")
-        video_keep_ranges = len(keep_ranges) - audio_keep_ranges
-        if not _token_supplied(p) and _confirm_token_required():
-            return _issue_confirm_token(
-                action="edit_engine.execute_tighten", params=p,
-                preview={
-                    "operation": "edit_engine.execute_tighten",
-                    "warning": (
-                        "Assembles a tightened VARIANT timeline from the plan's keep "
-                        "ranges; the original timeline is not modified."
-                    ),
-                    "timeline_name": plan.get("timeline_name"),
-                    "lift_count": len(lifts),
-                    "keep_range_count": len(keep_ranges),
-                    "video_keep_range_count": video_keep_ranges,
-                    "audio_keep_range_count": audio_keep_ranges,
-                    "audio_note": (
-                        f"Variant carries audio ({audio_keep_ranges} audio ranges mirror the video cuts)."
-                        if audio_keep_ranges
-                        else "WARNING: variant is VIDEO-ONLY (silent) — plan has no audio ranges."
-                    ),
-                    "estimated_removed_seconds": sum(l.get("duration_seconds") or 0 for l in lifts),
-                },
-            )
-        blocked = _consume_confirm_token(action="edit_engine.execute_tighten", params=p)
-        if blocked:
-            return blocked
-        source_tl, _src_index = _find_timeline_by_name(proj, plan.get("timeline_name"))
-        if not source_tl:
-            return _err(f"Timeline '{plan.get('timeline_name')}' not found")
-        before = _edit_engine_capture(source_tl)
-        variant_name = f"{plan.get('timeline_name')} — tightened {time.strftime('%H%M%S')}"
-        variant = _timeline_create_variant_from_ranges(proj, source_tl, {
-            "ranges": keep_ranges,
-            "name": variant_name,
-        })
-        if not variant.get("success"):
-            return {"success": False, "error": f"variant assembly failed: {variant.get('error')}", "variant": variant}
-        new_tl, _new_index = _find_timeline_by_name(proj, variant.get("name") or variant_name)
-        after = _edit_engine_capture(new_tl) if new_tl else {}
-        # Cross-name structural diff (source vs variant): trustworthy readback
-        # without archived version rows — variants are new-name timelines.
-        structural_diff = None
-        if new_tl is not None:
-            try:
-                structural_diff = _timeline_versioning.compare_usage_snapshots(
-                    _timeline_versioning.capture_timeline_clip_usage(source_tl),
-                    _timeline_versioning.capture_timeline_clip_usage(new_tl),
-                )
-            except Exception as diff_exc:
-                structural_diff = {"error": f"{type(diff_exc).__name__}: {diff_exc}"}
-        run_id = _analysis_runs.current_run_id(project_root)
-        try:
-            _brain_edits.log_brain_edit(
-                project_root=project_root,
-                analysis_run_id=run_id or "edit-engine",
-                edit_type="edit_engine.tighten_result",
-                tool_name="edit_engine",
-                action_name="execute_tighten",
-                timeline_before=plan.get("timeline_name"),
-                timeline_after=variant.get("name") or variant_name,
-                target_metric=_brain_edits.METRIC_DURATION_SECONDS,
-                metric_direction="decrease",
-                before_value=before.get("duration_seconds"),
-                after_value=after.get("duration_seconds"),
-                rationale=plan.get("summary"),
-                params={"plan_id": plan.get("plan_id")},
-                result_summary={"keep_ranges": len(keep_ranges), "lifts": len(lifts)},
-            )
-        except Exception:
-            pass
-        # The full per-item structural diff is persisted in the plan record so it
-        # stays retrievable (edit_engine get_plan) without bloating every
-        # response — see issue #84. The MCP response carries a compact form by
-        # default and the full diff only when include_details=true.
-        include_details = _media_analysis_bool(
-            p.get("include_details", p.get("includeDetails")), False
-        )
-        _edit_engine_mod.mark_plan_executed(project_root, plan["plan_id"], {
-            "variant_timeline": variant.get("name") or variant_name,
-            "keep_ranges": len(keep_ranges),
-            "lifts": len(lifts),
-            "before": before,
-            "after": after,
-            "structural_diff": structural_diff,
-        })
-        return {
-            "success": True,
-            "original_timeline": plan.get("timeline_name"),
-            "variant_timeline": variant.get("name") or variant_name,
-            "lifts_applied": len(lifts),
-            "keep_ranges": len(keep_ranges),
-            "lift_rationales": [
-                {"lift": [l["timeline_start_frame"], l["timeline_end_frame"]], "rationale": l.get("rationale")}
-                for l in lifts
-            ],
-            "readback": {
-                "before": before,
-                "after": after,
-                "removed_seconds": (
-                    round(before["duration_seconds"] - after["duration_seconds"], 2)
-                    if before.get("duration_seconds") is not None and after.get("duration_seconds") is not None
-                    else None
-                ),
-                "structural_diff": (
-                    structural_diff if include_details
-                    else _compact_structural_diff(structural_diff)
-                ),
-                # variant_* count PLACED items, re-read from the variant;
-                # variant["audio"] counts requested ranges.
-                "audio_accounting": _variant_audio_accounting(
-                    variant, planned_video=video_keep_ranges, planned_audio=audio_keep_ranges,
-                ),
-            },
-            "plan_id": plan.get("plan_id"),
-        }
-
-    if action == "execute_silence_ripple":
-        _r, proj, project_root, err = _project_context(need_resolve=True)
-        if err:
-            return err
-        plan = _edit_engine_mod.load_plan(project_root, str(p.get("plan_id") or p.get("planId") or ""))
-        if not plan or plan.get("_corrupt"):
-            return _err("plan not found (or failed its fingerprint check) — re-plan")
-        if plan.get("kind") != "silence_ripple":
-            return _err(f"plan {plan.get('plan_id')} is a {plan.get('kind')} plan")
-        lifts = plan.get("lifts") or []
-        keep_ranges = plan.get("keep_ranges") or []
-        if not keep_ranges:
-            return _err("plan has no keep_ranges — re-plan with this version")
-        audio_keep_ranges = sum(1 for r in keep_ranges if str(r.get("track_type", "video")).lower() == "audio")
-        video_keep_ranges = len(keep_ranges) - audio_keep_ranges
-        settings = plan.get("settings") or {}
-        if not _token_supplied(p) and _confirm_token_required():
-            return _issue_confirm_token(
-                action="edit_engine.execute_silence_ripple", params=p,
-                preview={
-                    "operation": "edit_engine.execute_silence_ripple",
-                    "warning": (
-                        "Assembles a silence-ripple VARIANT timeline from waveform "
-                        "keep ranges; the original timeline is not modified."
-                    ),
-                    "timeline_name": plan.get("timeline_name"),
-                    "lift_count": len(lifts),
-                    "keep_range_count": len(keep_ranges),
-                    "video_keep_range_count": video_keep_ranges,
-                    "audio_keep_range_count": audio_keep_ranges,
-                    "settings": settings,
-                    "estimated_removed_seconds": sum(l.get("duration_seconds") or 0 for l in lifts),
-                },
-            )
-        blocked = _consume_confirm_token(action="edit_engine.execute_silence_ripple", params=p)
-        if blocked:
-            return blocked
-        source_tl, _src_index = _find_timeline_by_name(proj, plan.get("timeline_name"))
-        if not source_tl:
-            return _err(f"Timeline '{plan.get('timeline_name')}' not found")
-        before = _edit_engine_capture(source_tl)
-        variant_name = f"{plan.get('timeline_name')} — silence ripple {time.strftime('%H%M%S')}"
-        variant = _timeline_create_variant_from_ranges(proj, source_tl, {
-            "ranges": keep_ranges,
-            "name": variant_name,
-        })
-        if not variant.get("success"):
-            return {"success": False, "error": f"variant assembly failed: {variant.get('error')}", "variant": variant}
-        new_tl, _new_index = _find_timeline_by_name(proj, variant.get("name") or variant_name)
-        after = _edit_engine_capture(new_tl) if new_tl else {}
-        structural_diff = None
-        if new_tl is not None:
-            try:
-                structural_diff = _timeline_versioning.compare_usage_snapshots(
-                    _timeline_versioning.capture_timeline_clip_usage(source_tl),
-                    _timeline_versioning.capture_timeline_clip_usage(new_tl),
-                )
-            except Exception as diff_exc:
-                structural_diff = {"error": f"{type(diff_exc).__name__}: {diff_exc}"}
-        run_id = _analysis_runs.current_run_id(project_root)
-        try:
-            _brain_edits.log_brain_edit(
-                project_root=project_root,
-                analysis_run_id=run_id or "edit-engine",
-                edit_type="edit_engine.silence_ripple_result",
-                tool_name="edit_engine",
-                action_name="execute_silence_ripple",
-                timeline_before=plan.get("timeline_name"),
-                timeline_after=variant.get("name") or variant_name,
-                target_metric=_brain_edits.METRIC_DURATION_SECONDS,
-                metric_direction="decrease",
-                before_value=before.get("duration_seconds"),
-                after_value=after.get("duration_seconds"),
-                rationale=plan.get("summary"),
-                params={"plan_id": plan.get("plan_id"), "settings": settings},
-                result_summary={"keep_ranges": len(keep_ranges), "lifts": len(lifts)},
-            )
-        except Exception:
-            pass
-        include_details = _media_analysis_bool(
-            p.get("include_details", p.get("includeDetails")), False
-        )
-        _edit_engine_mod.mark_plan_executed(project_root, plan["plan_id"], {
-            "variant_timeline": variant.get("name") or variant_name,
-            "keep_ranges": len(keep_ranges),
-            "lifts": len(lifts),
-            "before": before,
-            "after": after,
-            "structural_diff": structural_diff,
-            "settings": settings,
-        })
-        return {
-            "success": True,
-            "original_timeline": plan.get("timeline_name"),
-            "variant_timeline": variant.get("name") or variant_name,
-            "lifts_applied": len(lifts),
-            "keep_ranges": len(keep_ranges),
-            "settings": settings,
-            "lift_rationales": [
-                {"lift": [l["timeline_start_frame"], l["timeline_end_frame"]], "rationale": l.get("rationale")}
-                for l in lifts
-            ],
-            "readback": {
-                "before": before,
-                "after": after,
-                "removed_seconds": (
-                    round(before["duration_seconds"] - after["duration_seconds"], 2)
-                    if before.get("duration_seconds") is not None and after.get("duration_seconds") is not None
-                    else None
-                ),
-                "structural_diff": (
-                    structural_diff if include_details
-                    else _compact_structural_diff(structural_diff)
-                ),
-                "audio_accounting": _variant_audio_accounting(
-                    variant, planned_video=video_keep_ranges, planned_audio=audio_keep_ranges,
-                ),
-            },
-            "plan_id": plan.get("plan_id"),
-        }
+        return _edit_executor_mod.run_variant(
+            sys.modules[__name__], proj, project_root, p, action[len("execute_"):])
 
     if action == "execute_swap":
         _r, proj, project_root, err = _project_context(need_resolve=True)
@@ -30302,92 +30147,61 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err(f"alternate_index out of range (0-{len(alternates) - 1})")
         alternate = alternates[alt_index]
         item_block = plan.get("item") or {}
-        # Read-only: the timeline is looked up before the token is spent so the
-        # token can be checked against the exact items the preview listed.
-        tl, _tl_index = _find_timeline_by_name(proj, plan.get("timeline_name"))
-        swap_lifts = _edit_engine_swap_lifts(tl, item_block) if tl else None
-        removal_state = (
-            {"would_remove": swap_lifts["would_remove"], "refused": swap_lifts["refused"]}
-            if swap_lifts else {"timeline_found": bool(tl), "slot_readable": False}
-        )
+        host = sys.modules[__name__]
+        tl, err = _edit_executor_mod.plan_timeline(host, proj, plan, p)
+        if err:
+            return err
+        # Read-only, and before the token is spent, so the token can be checked
+        # against the exact items the preview listed.
+        try:
+            ready = _edit_swap_mod.preflight(
+                host, proj, tl, plan, alternate,
+                keep_audio=_coerce_bool(p.get("keep_audio", p.get("keepAudio")), False))
+        except _edit_swap_mod.SwapRefused as exc:
+            return exc.error
+        removal_state = {"would_remove": ready["would_remove"]}
+        preview = {
+            "operation": "edit_engine.execute_swap",
+            "warning": (
+                "Replaces one timeline item in place. The plan's timeline is archived first, and the "
+                "timeline that is current now is current again afterwards. Transitions, Fusion comps, "
+                "keyframes and speed changes on the outgoing item are not carried over."
+            ),
+            "timeline_name": tl.GetName(),
+            "slot": [ready["start"], ready["end"]],
+            "replacement": {
+                "clip_name": alternate.get("clip_name"),
+                "shot_index": alternate.get("shot_index"),
+                "score": alternate.get("score"),
+            },
+            "sound": "swapped with the picture" if ready["audio"] else "left as it is",
+            **({"audio_note": ready["audio_note"]} if ready["audio_note"] else {}),
+            **removal_state,
+        }
+        inherit = _edit_swap_mod.choice(p)
+        if inherit is None:
+            return _edit_swap_mod.choice_needed(host, preview)
+        inherit = _coerce_bool(inherit, False)
+        preview["inherit_properties"] = inherit
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
-                action="edit_engine.execute_swap", params=p,
-                preview={
-                    "operation": "edit_engine.execute_swap",
-                    "warning": (
-                        "Replaces one timeline item in place (lift + positioned append). "
-                        "The timeline that is current when you confirm is archived first, then "
-                        "the plan's timeline is made current and edited: make the plan's "
-                        "timeline current before confirming, or the archive will not cover it. "
-                        "Linked audio that runs past the slot is removed whole (see would_remove)."
-                    ),
-                    "timeline_name": plan.get("timeline_name"),
-                    "slot": [item_block.get("timeline_start_frame"), item_block.get("timeline_end_frame")],
-                    "replacement": {
-                        "clip_name": alternate.get("clip_name"),
-                        "shot_index": alternate.get("shot_index"),
-                        "score": alternate.get("score"),
-                    },
-                    **removal_state,
-                },
-                bound_state=removal_state,
-            )
-        if not tl:
-            return _err(f"Timeline '{plan.get('timeline_name')}' not found")
+                action="edit_engine.execute_swap", params=p, preview=preview,
+                timeline=tl, bound_state=removal_state)
         blocked = _consume_confirm_token(
-            action="edit_engine.execute_swap", params=p, bound_state=removal_state)
+            action="edit_engine.execute_swap", params=p, timeline=tl, bound_state=removal_state)
         if blocked:
             return blocked
-        if swap_lifts is None:
-            return _err("The swap plan's item has no readable slot frames — re-plan")
-        # The lift is handle-based and hits the right timeline; the append that
-        # puts the replacement back is current-timeline-based. A failed switch
-        # here punches a hole in the target and drops the alternate on whatever
-        # the editor had open, under a reported success.
+        # Appends land on the current timeline whatever handle is in scope.
         switch_err = _set_current_timeline_checked(
             proj, tl, what="swapping the item")
         if switch_err:
             return switch_err
         before = _edit_engine_capture(tl)
         before["track_counts"] = _edit_engine_track_counts(tl)
-        audio_note = swap_lifts["audio_note"]
-        # The video lift must find exactly the slot's item: a slot that now sits
-        # inside a longer item is refused, never widened to the whole item.
-        lift = _timeline_lift_range_impl(
-            tl, swap_lifts["video_params"], resolve=_r, expected_ids=swap_lifts["video_ids"])
-        if not lift.get("success"):
-            return {"success": False, "error": f"lift failed: {lift.get('error')}", "lift": lift}
-        audio_lift = None
-        if swap_lifts["audio_params"]:
-            audio_lift = _timeline_lift_range_impl(
-                tl, swap_lifts["audio_params"], resolve=_r, expected_ids=swap_lifts["audio_ids"])
-            if not audio_lift.get("success"):
-                return {
-                    "success": False,
-                    "error": f"linked-audio lift failed: {audio_lift.get('error')}",
-                    "lift": lift,
-                    "audio_lift": audio_lift,
-                }
-        mp = proj.GetMediaPool()
-        root_folder = mp.GetRootFolder()
-        timeline_start = _timeline_start_frame(tl)
-        frame_range = alternate.get("source_frame_range") or [0, 0]
-        ci = {
-            "clip_id": alternate.get("resolve_clip_id"),
-            "start_frame": int(frame_range[0]),
-            "end_frame": int(frame_range[1]),
-            # Item starts come from item.GetStart() — absolute timeline frames.
-            "record_frame": int(item_block.get("timeline_start_frame")),
-            "record_frame_mode": "absolute",
-            "track_index": int(item_block.get("track_index") or 1),
-        }
-        row, row_err = _build_append_clip_info_dict(root_folder, ci, 0, timeline_start, timeline=tl)
-        if row_err:
-            return {"success": False, "error": f"swap append failed: {row_err.get('error')}", "lifted": lift}
-        # No mediaType on the clip info: the replacement appends video+audio
-        # linked, mirroring the video + linked-audio lift above.
-        appended = _guarded_append(mp, tl, [row])
+        swapped = _edit_swap_mod.perform(
+            host, proj, tl, ready, project_root=project_root, resolve=_r, inherit=inherit)
+        if not swapped.get("success"):
+            return swapped
         after = _edit_engine_capture(tl)
         after["track_counts"] = _edit_engine_track_counts(tl)
         run_id = _analysis_runs.current_run_id(project_root)
@@ -30409,8 +30223,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                     f"{alternate.get('clip_name')} shot {alternate.get('shot_index')}: "
                     f"{alternate.get('rationale')}"
                 ),
-                params={"plan_id": plan.get("plan_id"), "alternate_index": alt_index},
-                result_summary={"appended": bool(appended)},
+                params={"plan_id": plan.get("plan_id"), "alternate_index": alt_index,
+                        "inherit_properties": inherit},
+                result_summary={"appended": True},
             )
         except Exception:
             pass
@@ -30421,16 +30236,22 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             "after": after,
         })
         readback: Dict[str, Any] = {"before": before, "after": after}
+        audio_note = ready["audio_note"]
         readback["audio_accounting"] = {
-            "linked_audio_tracks_lifted": (swap_lifts["audio_params"] or {}).get("track_indices", []),
-            "audio_items_lifted": (audio_lift or {}).get("deleted", 0),
-            "video_items_lifted": lift.get("deleted", 0),
+            "linked_audio_tracks_lifted": sorted({i for i, _ in ready["audio"]}),
+            "audio_items_lifted": len(ready["audio"]),
+            "video_items_lifted": 1,
+            "audio_placed": swapped["audio_placed"],
             **({"note": audio_note} if audio_note else {}),
         }
         return {
-            "success": bool(appended),
+            "success": True,
             "timeline_name": tl.GetName(),
-            "replaced_slot": [item_block.get("timeline_start_frame"), item_block.get("timeline_end_frame")],
+            "replaced_slot": [ready["start"], ready["end"]],
+            "inherit_properties": inherit,
+            "new_items": swapped["new_items"],
+            "warnings": swapped["warnings"],
+            "steps": swapped["steps"],
             "replacement": {
                 "clip_name": alternate.get("clip_name"),
                 "shot_index": alternate.get("shot_index"),
@@ -30869,12 +30690,13 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
             return _err(str(exc))
 
     if action in ("film_preflight", "film_snapshot"):
-        from src.utils.film_preflight import preflight
+        from src.utils.film_preflight import add_visibility, preflight
         tl = proj.GetCurrentTimeline()
         if not tl:
             return _err("No current timeline")
         try:
             snapshot = _timeline_conform_snapshot(tl)
+            add_visibility(tl, snapshot)
             sheet = _export_film_cue_sheet(tl)
             report = preflight(sheet, snapshot,
                              _detect_missing_media_from_snapshot(snapshot),

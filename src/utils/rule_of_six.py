@@ -20,10 +20,12 @@ So this computes the bottom four and **abstains loudly** on the top two.
 Emotion and story appear in every single audit, carrying their weights, marked
 `NOT_ASSESSED`, and cannot be suppressed.
 
-## Three states that must never collapse
+## States that must never collapse
 
 - `NOT_ASSESSED` — permanent. Emotion and story. No future release changes this.
 - `NOT_IMPLEMENTED` — a criterion this build does not compute yet.
+- `INSUFFICIENT_DATA` — computed by this build, but this timeline gave it too
+  little to read. Not a pass, and not counted in the coverage.
 - `PASS` / `FLAG` — actually evaluated.
 
 Collapsing the first two would let the tool grow *quieter* as it grew more
@@ -54,7 +56,7 @@ quarter. Per-criterion or nothing.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 #: The Rule of Six weights, verbatim. The ordering key for every
 #: finding in this program.
@@ -88,6 +90,7 @@ STATE_PASS = "PASS"
 STATE_FLAG = "FLAG"
 STATE_NOT_ASSESSED = "NOT_ASSESSED"
 STATE_NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
+STATE_INSUFFICIENT_DATA = "INSUFFICIENT_DATA"
 
 
 def _criterion_row(name: str, state: str, *, detail: str) -> Dict[str, Any]:
@@ -140,6 +143,14 @@ def coverage(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _position_key(at: Any) -> Tuple[int, float, str]:
+    """Frame numbers in number order, then anything else in text order."""
+    try:
+        return (0, float(at), "")
+    except (TypeError, ValueError):
+        return (1, 0.0, str(at or ""))
+
+
 def sort_findings(findings: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Order by scope then by criterion weight, never by count.
 
@@ -152,7 +163,7 @@ def sort_findings(findings: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]
         key=lambda f: (
             SCOPE_RANK.get(str(f.get("scope") or "moment"), 9),
             -CRITERION_WEIGHTS.get(str(f.get("criterion") or ""), 0.0),
-            str(f.get("at") or ""),
+            *_position_key(f.get("at")),
         ),
     )
 
@@ -188,6 +199,8 @@ def audit(
                 f"criterion {name!r} returned state {state!r}; a computed criterion "
                 f"must be {STATE_PASS} or {STATE_FLAG}"
             )
+        if result.get("insufficient_data"):
+            state = STATE_INSUFFICIENT_DATA
         rows.append(_criterion_row(name, state, detail=str(result.get("detail") or "")))
 
     all_rows = abstention_rows() + rows

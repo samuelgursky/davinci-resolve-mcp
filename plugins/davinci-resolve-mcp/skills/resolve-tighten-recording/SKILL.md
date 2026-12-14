@@ -48,7 +48,10 @@ Two things always go back to the editor with the variant:
 3. **Plan** — `edit_engine plan_tighten {timeline_name}`. Dry run; nothing
    moves. `min_pause_seconds` raises the bar when the default cuts too
    fine-grained. The plan persists on disk — planning and executing in
-   different sessions is fine.
+   different sessions is fine, as long as the timeline is not edited between
+   them: the execute call then answers `PLAN_STALE` and you plan again.
+   Read `blocked_lifts`: cuts that were trimmed or dropped because an
+   unanalysed item (music, a cutaway, a second layer) runs over them.
 4. **Review with the editor**: lift count, estimated removed seconds, and the
    largest lifts (sorted by duration). This is the approval gate the whole
    tool sequence exists for — do not skip it because the numbers look
@@ -68,10 +71,9 @@ Two things always go back to the editor with the variant:
      reads the **current timeline only** — `set_current` to the variant first;
      it takes no `timeline_name` argument.
    - Total duration ≈ original − estimated_removed_seconds.
-7. **Clean up** — restore `set_caps_preset {preset: "standard"}`,
-   `project_manager save`, and list timelines: `execute_tighten` archives the
-   source timeline once (`_versioning.archived: true`, by design), so a
-   `*_archived_vNN` appears. Surface it; deleting is the editor's call.
+7. **Clean up** — restore `set_caps_preset {preset: "standard"}` and
+   `project_manager save`. `execute_tighten` builds a new timeline and leaves
+   the source as it was, so no archived version is made.
 
 ## Coordinate rules — the trap that assembles the wrong content
 
@@ -82,7 +84,7 @@ systems**, and both look like plausible frame pairs:
 |---|---|---|
 | plan `keep_ranges` `start_frame`/`end_frame` | **Source** frames, `end_frame` exclusive (duration = end − start) | frame-exact against `clip_where` readback |
 | `structural_diff.added` `in_frame`/`out_frame` | **Record** (timeline) frames of the variant | matches variant item record spans, not source spans |
-| variant record positions | cumulative sum of keep-range durations | `record[i] = Σ(end−start)(j<i)`, frame-exact |
+| plan `keep_ranges` `record_offset` / `record_length` | **Record** (timeline) frames, counted from the variant's start | each track keeps its own gaps, so positions are not a running sum |
 
 Feeding `structural_diff.added` numbers anywhere a source range is expected
 places every clip at the wrong moment of the right file — cut lengths stay
@@ -93,23 +95,22 @@ position + duration + source span, then batch the rest.
 ## Multi-layer recordings
 
 A camera track stacked over a screen-capture track (V1 + V2, same session) is
-common for tutorials. `execute_tighten` assembles only the **analyzed**
-source; the other layer is dropped from the variant, silently. To rebuild it:
+common for tutorials. The other layer is never cut without your say, so
+`plan_tighten` refuses with `blocked_lifts` naming it. When the layers are in
+sync, pass `cut_through_tracks` with that layer's picture and sound tracks
+(`["V2", "A2"]`) and it is cut at the same points. Its source positions are
+taken from the timeline, so check the sync there first:
 
 1. Establish the constant offset between the two layers — and verify it by
    **audio cross-correlation** between the two source files (extract matching
    windows with ffmpeg, correlate; residual under 50ms passes). Eyeballing
    waveforms does not survive a 20-minute assembly.
-2. Take the plan's `keep_ranges` (source frames), add the offset, and append
-   with `media_pool append_to_timeline` clip_infos:
-   `{clip_id, start_frame, end_frame, record_frame, record_frame_mode:
-   "absolute", track_index: 2, media_type: 1}` (`media_type: 1` = video only;
-   keep the analyzed layer's audio).
+2. If the layers are out of sync on the timeline, fix that there, then plan.
 3. Verify counts and first/middle/last placements before trusting it.
 
 Multicam compound clips do not reach the transcription engine at all — a
-tighten on multicam material silently skips it. Keep plain stacked tracks and
-use the recipe above instead.
+tighten on multicam material reports them in `skipped` and leaves them whole.
+Keep plain stacked tracks and use the recipe above instead.
 
 ## What silence-driven tightening cannot hear
 

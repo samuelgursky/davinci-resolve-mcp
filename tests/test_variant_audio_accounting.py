@@ -23,7 +23,7 @@ import tempfile
 import unittest
 
 from src import server as s
-from src.utils import edit_engine, timeline_brain_db
+from src.utils import edit_engine, edit_inventory, timeline_brain_db
 
 
 # ── stubs ────────────────────────────────────────────────────────────────────
@@ -273,6 +273,7 @@ class SilenceRippleAccountingTests(unittest.TestCase):
             "keep_ranges": silence_ripple_keep_ranges(),
             "include_audio": True,
             "settings": {"include_audio": True},
+            **edit_inventory.binding(self.source, edit_inventory.read_state(self.source)),
         })
 
     def _execute(self, plan_id: str) -> dict:

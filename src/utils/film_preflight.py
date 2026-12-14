@@ -7,6 +7,10 @@ import wave
 from .film_stem_return import audit_package, digest, file_hash, integer
 
 
+class _Reported(Exception):
+    """This check already has its result."""
+
+
 def _bound_file(path, expected):
     if not isinstance(path,str) or not Path(path).is_absolute(): raise ValueError('Evidence path must be absolute')
     if not isinstance(expected,str) or len(expected)!=64 or file_hash(path)!=expected:
@@ -55,6 +59,26 @@ def _calibration(evidence,configuration):
     return {'profile_sha256':evidence['profile_sha256'],'offset_samples':offset,
             'configuration_matches':True,'files_match':True,'dsp_remeasured_here':False,
             'absolute_picture_alignment_verified':False}
+
+
+def add_visibility(timeline, snapshot):
+    """Record on a structural snapshot which video tracks and clips are switched on.
+
+    A read that did not answer True or False is left out rather than guessed.
+    """
+    for track in snapshot.get('tracks',{}).get('video',{}).get('tracks',[]):
+        index=track.get('track_index')
+        try: enabled=timeline.GetIsTrackEnabled('video',index)
+        except Exception: enabled=None
+        if type(enabled) is bool: track['enabled']=enabled
+        try: live=timeline.GetItemListInTrack('video',index)
+        except Exception: live=None
+        rows=track.get('items',[])
+        if not isinstance(live,(list,tuple)) or len(live)!=len(rows): continue
+        for row,item in zip(rows,live):
+            try: enabled=item.GetClipEnabled()
+            except Exception: enabled=None
+            if type(enabled) is bool: row['enabled']=enabled
 
 
 def preflight(cue_sheet, snapshot, missing_media, *, delivery_dir=None,
@@ -137,23 +161,28 @@ def preflight(cue_sheet, snapshot, missing_media, *, delivery_dir=None,
     else:
         try: add('capture_alignment','warn','Receipt/config/file integrity checked. Use Ableton validate_capture_calibration for fresh DSP; actual settings and absolute picture origin remain caller-verified.',**_calibration(calibration_evidence,capture_profile))
         except (ValueError,OSError,KeyError,TypeError) as exc: add('capture_alignment','fail',str(exc))
+    targets=(target_lufs,true_peak_max)
     if loudness_path is None: add('loudness','unknown','No final mix or stem selected for measurement')
+    elif any(v is not None and (isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v)) for v in targets):
+        add('loudness','fail','Loudness targets must be finite numbers')
     else:
         try:
             from .mix_plan import measure
             path=str(Path(loudness_path).resolve(strict=True)); sha=file_hash(path)
-            measured=measure(path); _bound_file(path,sha)
+            measured=measure(path)
+            if file_hash(path)!=sha:
+                add('loudness','fail','The file changed while it was being measured')
+                raise _Reported
             values=[measured.get('integrated_lufs'),measured.get('true_peak_dbtp')]
             if any(not isinstance(v,(int,float)) or not math.isfinite(v) for v in values):
                 raise ValueError('No finite loudness/true-peak reading')
             if target_lufs is None or true_peak_max is None:
                 status='unknown'; detail='Measured; explicit delivery targets required for pass/fail'
             else:
-                if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in (target_lufs,true_peak_max)):
-                    raise ValueError('Loudness targets must be finite numbers')
                 status='pass' if abs(values[0]-target_lufs)<=.5 and values[1]<=true_peak_max else 'fail'
                 detail='Whole-file integrated LUFS ±0.5 and true peak; not dialogue-gated measurement'
             add('loudness',status,detail,measurement=measured,sha256=sha)
+        except _Reported: pass
         except Exception as exc: add('loudness','unknown','Measurement unavailable: '+str(exc))
     states={c['status'] for c in checks}
     status='failed' if 'fail' in states else 'incomplete' if 'unknown' in states else 'warnings' if 'warn' in states else 'passed'

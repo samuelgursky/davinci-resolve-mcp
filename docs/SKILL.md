@@ -1716,13 +1716,17 @@ Every loop is plan → confirm → execute. plan_* actions are dry-run by
 construction: they query the DB-canonical analysis store and return a
 per-decision rationale plus a stored `plan_id` (plans persist under
 `memory/edit_plans/` with a content fingerprint, which proves the plan file
-was not altered; it does not detect a project changed since planning).
+was not altered). A tighten, silence-ripple or swap plan also records the
+timeline it was made on: its id and every item's track, record frames, media
+and source in/out. If any of that changed, the execute call answers
+`PLAN_STALE`, lists what changed, and changes nothing: plan again. A rename is
+not a change. A plan saved before plans recorded this answers `PLAN_UNBOUND`
+unless you pass `allow_stale=true`.
 execute_* actions require a `confirm_token` and return before/after duration
 and clip-count readback plus `brain_edits` rationale rows. execute_selects,
 execute_tighten and execute_silence_ripple build a NEW timeline and archive
-nothing; execute_swap edits the plan's timeline in place and archives the
-timeline that is current at confirm time, so make the plan's timeline current
-first.
+nothing; execute_swap edits the plan's timeline in place, archives that
+timeline whichever one is open, and makes yours current again afterwards.
 
 - `plan_selects(min_select_potential?, max_duration_seconds?, max_shots?,
   timeline_name?, analysis_root?)` — ranks shots by deep-tier
@@ -1732,22 +1736,37 @@ first.
   the rationale says `(human correction)` and the shot lists `human_corrected`.
   `execute_selects(plan_id)` creates a NEW selects timeline from the plan's
   per-shot source ranges — additive; nothing existing is touched.
-- `plan_tighten(timeline_name?, target_ratio?, min_pause_seconds?,
-  handle_seconds?, include_audio?)` — dead-air lifts from transcript-gap
+- `plan_tighten(timeline_name?, track_index?, target_ratio?, min_pause_seconds?,
+  handle_seconds?, include_audio?, leave_out_tracks?, cut_through_tracks?,
+  allow_omissions?)` — dead-air lifts from transcript-gap
   evidence for each timeline item (items without transcripts are reported in
   `skipped`, never silently trimmed). `execute_tighten(plan_id)` assembles a
   tightened VARIANT timeline from the plan's keep ranges — true partial
-  trims; the original timeline is never mutated. v2.52.0+: kept ranges mirror
-  onto each item's linked audio track(s) so the variant is audible (a
-  speech-driven cut was previously silent — #67); pass
-  `include_audio=false` for a video-only assembly, and the
-  `execute_tighten` readback carries an `audio_accounting` block.
-- `plan_silence_ripple(timeline_name?, track_index?, threshold_db?,
-  min_strip_frames?, pre_head_frames?, post_tail_frames?, include_audio?)` —
+  trims; the original timeline is never mutated. Every item on every track is
+  carried, sound from its own file (external sound is never replaced by the
+  camera's), and nothing that was not analysed is shortened: a cut that runs
+  under a cutaway, music or another unanalysed item is trimmed or dropped and
+  listed in `blocked_lifts` with what held it. `cut_through_tracks=["A2"]` cuts
+  that track at the same points (a second camera or recorder in sync);
+  `leave_out_tracks=["S1"]` leaves a track out of the variant. Subtitles,
+  titles, generators and retimed clips cannot be carried, so the plan is
+  refused and lists them until their track is left out or you pass
+  `allow_omissions=true`. Linked sound from another file must be analysed too,
+  or nothing is cut under it. Pass `include_audio=false` for a video-only
+  assembly. The readback carries an `audio_accounting` block, and every planned
+  range is looked for on the new timeline: any that is absent fails the call
+  with `missing_ranges`.
+- `plan_silence_ripple(timeline_name?, track_index?, threshold_db?, tightness?,
+  min_strip_frames?, pre_head_frames?, post_tail_frames?, include_audio?,
+  leave_out_tracks?, cut_through_tracks?, allow_omissions?)` —
   waveform silence strips via ffmpeg `silencedetect`, mirroring Resolve's
-  *Clip → Audio Operations → Ripple Delete Silence* (defaults: −30 dB,
-  10-frame minimum strip, 2 pre-head, 4 post-tail frames — guard bands that
-  keep the cut off the outgoing word's decay and the incoming word's attack).
+  *Clip → Audio Operations → Ripple Delete Silence* (base settings: a threshold
+  measured per item unless you pass one, 10-frame minimum strip, 2 pre-head,
+  4 post-tail frames — guard bands that keep the cut off the outgoing word's
+  decay and the incoming word's attack). `tightness` scales them exactly as in
+  `plan_dead_space_markers` (default `generous`), so what was marked is what is
+  removed; `balanced` uses them as given. Other tracks are treated as in
+  `plan_tighten`.
   Items without
   readable file paths ride along whole (reported in `skipped`), so the
   variant never silently loses content. `execute_silence_ripple(plan_id)`
@@ -1763,7 +1782,9 @@ first.
   detection and mark the wrong spots. Red = confident; **Yellow = the gate only
   just cleared its separation floor, so speech and room are close together and
   the call deserves a second look.** Nothing is written: pair the returned
-  marker specs with `timeline_markers`. Items in `skipped` were *not* analyzed
+  marker specs with `timeline_markers`, using each marker's `frame` (counted
+  from the timeline start, as Resolve wants; `timeline_start_frame` is the
+  absolute record frame). Items in `skipped` were *not* analyzed
   and are explicitly **not** certified clean.
   `tightness` (`generous` default | `balanced` | `tight`) scales the guard bands
   and the minimum gap length — see below.
@@ -1945,14 +1966,26 @@ first.
   passing one**.
 - `plan_swap(timeline_start_frame | item_name, kind="visual"|"text",
   limit?)` — alternates for one timeline item via the similarity index,
-  filtered to shots long enough to fill the slot exactly.
-  `execute_swap(plan_id, alternate_index)` replaces the item in place
-  (lift + positioned append at the same record frame) on the
-  version-archived timeline. v2.48.0+: the lift is scoped to the target's
-  video track plus its linked audio tracks (GetLinkedItems with a
-  media-id fallback), and `readback` carries per-track-type
-  `track_counts` plus an `audio_accounting` block so swap symmetry is
-  verifiable. `execute_tighten` readback gains `structural_diff` (source
+  filtered to shots long enough to fill the slot exactly. Give
+  `timeline_start_frame` and `item_name` together and both must match; a name
+  that fits several items answers `TARGET_AMBIGUOUS`.
+  `execute_swap(plan_id, alternate_index, inherit_properties, keep_audio?)`
+  replaces the item in the same slot. **`inherit_properties` has no default:
+  ask the user.** `true` copies the outgoing item's grade, transform, crop,
+  composite, scaling, zoom, stabilisation, clip colour, flags, markers and
+  enabled state; `false` takes the shot as it is in the Media Pool.
+  Transitions, Fusion comps and keyframes are never carried. Everything that
+  can fail is tried before anything is deleted: the slot must still hold the
+  planned clip, the alternate must be in the Media Pool, the tracks unlocked,
+  and the alternate is placed on a temporary track first. The preview's
+  `would_remove` names every item that goes. Linked sound (only what Resolve
+  reports as linked) is swapped when it comes from the same file and lies
+  inside the slot; sound from another file is left alone; sound that runs past
+  the slot answers `LINKED_AUDIO_PAST_SLOT`, and `keep_audio=true` then swaps
+  just the picture. If the slot cannot be filled after the delete, the original
+  shot is put back and `recovery` names the archived version. `readback`
+  carries `track_counts` and an `audio_accounting` block. `execute_tighten`
+  readback gains `structural_diff` (source
   vs variant, via the same engine as `diff_timelines`) — compact by
   default (counts + a small sample; full per-item diff persisted in the
   plan record via `get_plan`, or inline with `include_details=true`);

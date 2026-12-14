@@ -34,7 +34,7 @@ the order it was handed.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 #: A B-roll shot shorter than this reads as a flash rather than a cutaway.
 MIN_BROLL_SECONDS = 0.8
@@ -46,6 +46,18 @@ BEAT_INSET_SECONDS = 0.15
 #: Below this the caller's own matcher was not confident, and placing it anyway
 #: would launder a weak match into a decision.
 MIN_RELEVANCE = 0.35
+
+
+def _longest_unprotected(start: float, end: float, protected: Sequence[Tuple[float, float]]) -> Tuple[float, float]:
+    """The longest part of a beat that no protected beat overlaps."""
+    best, cursor = (start, start), start
+    for p_start, p_end in sorted(protected):
+        if p_end <= start or p_start >= end or p_end <= p_start:
+            continue
+        if p_start - cursor > best[1] - best[0]:
+            best = (cursor, p_start)
+        cursor = max(cursor, p_end)
+    return (cursor, end) if end - cursor > best[1] - best[0] else best
 
 
 def placeable_beats(
@@ -62,9 +74,13 @@ def placeable_beats(
     """
     windows: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
+    protected = [(float(b.get("start_seconds", 0)), float(b.get("end_seconds", 0)))
+                 for b in beats if b.get("protected")]
     for index, beat in enumerate(beats):
-        start = float(beat.get("start_seconds", 0)) + inset
-        end = float(beat.get("end_seconds", 0)) - inset
+        start, end = _longest_unprotected(
+            float(beat.get("start_seconds", 0)), float(beat.get("end_seconds", 0)),
+            [] if beat.get("protected") else protected)
+        start, end = start + inset, end - inset
         available = end - start
         if beat.get("protected"):
             skipped.append({

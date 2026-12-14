@@ -29,7 +29,7 @@ nonsense across a montage, a dialogue two-hander and a documentary interview.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 #: Audio and picture edits within this many frames of each other are the same
 #: join. Wider than a frame or two because audio edits get nudged by hand and a
@@ -66,6 +66,29 @@ def _edit_points(items: Sequence[Mapping[str, Any]]) -> List[int]:
     return sorted(frames)
 
 
+def _overlap_offset(audio_items: Sequence[Mapping[str, Any]], cut: int, window: int,
+                    min_split: int) -> Optional[int]:
+    """The split at a picture cut read from whole audio items, or None.
+
+    On checkerboarded tracks the outgoing sound ends on one track while the
+    incoming sound starts on another, so the nearest audio boundary is often
+    the one that sits exactly on the picture cut and hides the overlap.
+    """
+    offsets = []
+    for item in audio_items:
+        start, end = item.get("timeline_start_frame"), item.get("timeline_end_frame")
+        if start is None or end is None:
+            continue
+        start, end = int(start), int(end)
+        # A sound that runs a long way past the cut on both sides is a bed, not a lap.
+        lead, tail = cut - start, end - cut
+        if lead > window and min_split <= tail <= window:
+            offsets.append(tail)
+        elif tail > window and min_split <= lead <= window:
+            offsets.append(-lead)
+    return max(offsets, key=abs) if offsets else None
+
+
 def classify_joins(
     video_items: Sequence[Mapping[str, Any]],
     audio_items: Sequence[Mapping[str, Any]],
@@ -92,6 +115,10 @@ def classify_joins(
             continue
         nearest = min(sound, key=lambda s: abs(s - cut))
         offset = nearest - cut
+        if abs(offset) < min_split:
+            lap = _overlap_offset(audio_items, cut, pairing_window, min_split)
+            if lap is not None:
+                offset, nearest = lap, cut + lap
         if abs(offset) > pairing_window:
             unpaired.append(cut)
             continue

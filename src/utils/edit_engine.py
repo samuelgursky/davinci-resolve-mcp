@@ -8,9 +8,8 @@ supplies versioning + brain_edits for free.
 
 Plans persist under ``memory/edit_plans/<plan_id>.json`` with a content
 fingerprint. Execution revalidates it, which proves the plan file was not
-altered after it was saved. It does NOT prove the project is unchanged since
-planning: a plan can still run against a timeline that was edited after it
-was made.
+altered after it was saved. Plans made on a timeline also record what was on it
+(see edit_inventory), and are refused once that has changed.
 
 Loops:
 - E1 selects  — rank shots by select potential / best moments (deep-tier
@@ -35,8 +34,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from src.utils import analysis_memory, analysis_store, timeline_brain_db
 from src.utils import edit_handles as _edit_handles_mod
+from src.utils import edit_ripple as _edit_ripple_mod
 from src.utils import silence_ripple as _silence_ripple_mod
 from src.utils import transcript_edit as _transcript_edit_mod
+from src.utils.multicam import parse_frame_rate as _parse_fps
 from src.utils.output_paths import write_json_atomically
 
 PLAN_DIR_NAME = "edit_plans"
@@ -411,6 +412,136 @@ def _dedupe_skipped(skipped: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _item_frames(row: Mapping[str, Any]) -> Optional[Tuple[int, int, int]]:
+    """(timeline start, timeline end, source start) of an item row, or None."""
+    try:
+        return (int(row["timeline_start_frame"]), int(row["timeline_end_frame"]),
+                int(row.get("source_start_frame") or 0))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _analysed_clip(conn, row: Mapping[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:
+    """(clip uuid, clips row) of the media an item plays, or (None, {})."""
+    clip_uuid = analysis_store.resolve_clip_uuid(
+        conn, row.get("media_ref")
+    ) or analysis_store.resolve_clip_uuid(conn, row.get("media_path"))
+    if not clip_uuid:
+        return None, {}
+    found = conn.execute("SELECT * FROM clips WHERE clip_uuid = ?", (clip_uuid,)).fetchone()
+    return clip_uuid, dict(found) if found else {}
+
+
+def _media_fps(row: Mapping[str, Any], clip_row: Mapping[str, Any], timeline_fps: float) -> float:
+    """Source frames per second of the file: as analysed, then as the Media Pool says, then the timeline's."""
+    return (_parse_fps(clip_row.get("fps")) or _parse_fps(row.get("clip_fps")) or float(timeline_fps))
+
+
+_RETIMED = "retimed: its source time cannot be mapped 1:1, so it was NOT analysed"
+
+
+def _retimed(row: Mapping[str, Any]) -> bool:
+    return row.get("speed") == "retimed"
+
+
+def _is_clips_own(row: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
+    return row is item or row.get("item_id") == item.get("item_id")
+
+
+def _item_lifts(item, rows, fps, find, skipped):
+    """Lifts for one item, quiet in everything that has to be listened to for it.
+
+    `find(row)` returns (lifts, None), or (None, reason) when that sound could
+    not be checked; then nothing is cut, because silence in one sound is no
+    evidence about another.
+    """
+    own = _item_frames(item)
+    found = None
+    for row in _edit_ripple_mod.evidence_rows(item, rows, fps):
+        if _retimed(row):
+            lifts, why = None, {"reason": _RETIMED}
+        else:
+            lifts, why = find(row)
+        if lifts is None:
+            if not _is_clips_own(row, item):
+                why = {**why, "reason": f"its sound comes from '{row.get('item_name')}' "
+                                        f"({_edit_ripple_mod.track_label(row)}): {why['reason']}"}
+            skipped.append({"item": item.get("item_name"), **why})
+            return []
+        if not _is_clips_own(row, item):
+            lifts = [{**l, "listened_to": row.get("item_name")} for l in lifts]
+        found = lifts if found is None else _edit_ripple_mod.quiet_in_both(found, lifts, fps)
+    inside = [own[:2]]
+    return [{**_edit_ripple_mod.trim_lift(lift, start, end, fps), "item_name": item.get("item_name")}
+            for lift in found or []
+            for start, end in _edit_ripple_mod.intersect(
+                [(lift["timeline_start_frame"], lift["timeline_end_frame"])], inside)]
+
+
+def _ripple_inputs(items, inventory, include_audio):
+    """(items, rows): every row on the timeline, with `items` among them."""
+    if inventory is not None:
+        return list(items), list(inventory)
+    return _edit_ripple_mod.rows_from_items(
+        [{**item, "source_start_frame": item.get("source_start_frame") or 0} for item in items],
+        include_audio=include_audio)
+
+
+def _ripple_build(*, lifts, items, rows, fps, timeline_start_frame, include_audio,
+                  leave_out_tracks, cut_through_tracks, allow_omissions, inventory):
+    """(build result, None), or (None, the refusal a planner returns)."""
+    if timeline_start_frame is None:
+        starts = [r["timeline_start_frame"] for r in rows if r.get("timeline_start_frame") is not None]
+        timeline_start_frame = min(starts) if starts else 0
+    built = _edit_ripple_mod.build(
+        lifts=lifts, items=items, rows=rows, fps=fps, timeline_start=int(timeline_start_frame),
+        leave_out=leave_out_tracks, cut_through=cut_through_tracks, include_audio=include_audio,
+        # Without an inventory the caller only named picture items; those that
+        # cannot be placed are reported in `skipped`, as before.
+        allow_omissions=allow_omissions or inventory is None,
+    )
+    if built.get("unsupported"):
+        tracks = sorted({row["track"] for row in built["unsupported"]})
+        return None, {
+            "success": False,
+            "error": f"{len(built['unsupported'])} item(s) on {', '.join(tracks)} cannot be carried into a "
+                     "rebuilt timeline, so no plan was made.",
+            "unsupported": built["unsupported"],
+            "remediation": "Leave those tracks out of the new timeline with leave_out_tracks=[...], or pass "
+                           "allow_omissions=true to plan without just the items listed. Either way they have "
+                           "to be put back by hand.",
+        }
+    if not built["lifts"]:
+        return None, {
+            "success": False,
+            "error": "Every proposed cut runs under something that was not analysed, so none can be made.",
+            "blocked_lifts": built["blocked_lifts"],
+            "remediation": "Name a track in cut_through_tracks=[...] to let the cuts go through it (its items "
+                           "are cut at the same points), or in leave_out_tracks=[...] to leave it out of the "
+                           "new timeline.",
+        }
+    return built, None
+
+
+def _ripple_plan_fields(built: Mapping[str, Any]) -> Dict[str, Any]:
+    """What the plan and the planner's answer both say about what was protected."""
+    fields = {key: built[key] for key in ("blocked_lifts", "omitted", "left_out", "speed_unknown") if built[key]}
+    if built["short_frames"]:
+        fields["short_frames"] = built["short_frames"]
+        fields["short_frames_note"] = (
+            "Some media runs slower than the timeline, so a kept part cannot always end on the exact "
+            f"timeline frame. {built['short_frames']} frame(s) in all are left empty at those joins.")
+    return fields
+
+
+def _removed_frames(lifts: Sequence[Mapping[str, Any]]) -> int:
+    return sum(end - start for start, end in _edit_ripple_mod.merge(
+        (l["timeline_start_frame"], l["timeline_end_frame"]) for l in lifts))
+
+
+_NOT_CARRIED = ("Grades, transforms, effects and transitions are not carried into the new timeline. ")
+
+
 def plan_tighten(
     project_root: str,
     *,
@@ -421,67 +552,47 @@ def plan_tighten(
     min_pause_seconds: float = DEFAULT_MIN_PAUSE_SECONDS,
     handle_seconds: float = DEFAULT_HANDLE_SECONDS,
     include_audio: bool = True,
+    inventory: Optional[Sequence[Dict[str, Any]]] = None,
+    timeline_start_frame: Optional[int] = None,
+    leave_out_tracks: Sequence[str] = (),
+    cut_through_tracks: Sequence[str] = (),
+    allow_omissions: bool = False,
+    binding: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Propose dead-air lifts for a timeline.
 
     `items` rows come from the server (Resolve read): each needs
     {timeline_start_frame, timeline_end_frame, source_start_frame,
-     media_ref (clip id / path / hash), item_name?}. Optionally each row may
-    carry {audio_track_indices: [int, ...]} naming the audio tracks that hold
-    the item's linked audio. Lifts are returned in timeline frames, latest-first
-    ready.
+     media_ref (clip id / path / hash), item_name?}. Lifts are returned in
+    timeline frames, latest-first ready.
 
-    When ``include_audio`` (the default), each kept video range is mirrored onto
-    matching audio range(s) so the assembled variant carries sound — a
-    speech-driven cut would otherwise come out silent (see #67). Audio is
-    mirrored to the item's detected ``audio_track_indices``; absent that, it
-    falls back to audio track 1, which is where a single linked A/V clip's audio
-    lives.
+    `inventory` is every item on every track (see edit_inventory); `items` must
+    then be rows of it. Each item is carried from its own media, and a lift
+    never shortens an item that was not analysed: see edit_ripple. Without an
+    inventory each kept picture range is mirrored onto the item's
+    ``audio_track_indices`` (audio track 1 when the item does not say), so the
+    variant is not silent (see #67).
     """
     if not items:
         return {"success": False, "error": "No timeline items supplied"}
     fps = float(timeline_fps) if timeline_fps and float(timeline_fps) > 0 else 24.0
     conn = timeline_brain_db.connect(project_root)
+    items, rows = _ripple_inputs(items, inventory, include_audio)
 
-    lifts: List[Dict[str, Any]] = []
-    skipped: List[Dict[str, Any]] = []
-    item_specs: List[Dict[str, Any]] = []  # per usable item: source mapping for keep-range rebuild
-    timeline_total_frames = 0
-    for item_index, item in enumerate(items):
-        try:
-            tl_start = int(item["timeline_start_frame"])
-            tl_end = int(item["timeline_end_frame"])
-            src_start_frame = int(item.get("source_start_frame") or 0)
-        except (KeyError, TypeError, ValueError):
-            skipped.append({"item": item.get("item_name"), "reason": "missing frame fields"})
-            continue
-        timeline_total_frames += max(0, tl_end - tl_start)
-        clip_uuid = analysis_store.resolve_clip_uuid(
-            conn, item.get("media_ref")
-        ) or analysis_store.resolve_clip_uuid(conn, item.get("media_path"))
+    def pauses(row):
+        frames = _item_frames(row)
+        if frames is None:
+            return None, {"reason": "missing frame fields"}
+        tl_start, tl_end, src_start_frame = frames
+        clip_uuid, clip_row = _analysed_clip(conn, row)
         if not clip_uuid:
-            skipped.append({"item": item.get("item_name"), "reason": "no analysis for source media (db_ingest or analyze first)"})
-            item_specs.append({"item_index": item_index, "unanalyzed": True,
-                               "resolve_clip_id": None, "item": item})
-            continue
-        clip_row = conn.execute("SELECT * FROM clips WHERE clip_uuid = ?", (clip_uuid,)).fetchone()
-        clip_fps = _clip_fps(dict(clip_row)) if clip_row else fps
-        src_start_sec = src_start_frame / clip_fps
+            return None, {"reason": "no analysis for source media (db_ingest or analyze first)"}
+        src_start_sec = src_start_frame / _media_fps(row, clip_row, fps)
         src_end_sec = src_start_sec + (tl_end - tl_start) / fps
-        spec = {
-            "item_index": item_index,
-            "item": item,
-            "clip_uuid": clip_uuid,
-            "clip_fps": clip_fps,
-            "resolve_clip_id": dict(clip_row).get("resolve_clip_id") if clip_row else None,
-            "src_start_sec": src_start_sec,
-            "src_end_sec": src_end_sec,
-        }
-        item_specs.append(spec)
         speech = _speech_intervals(conn, clip_uuid)
         if not speech:
-            skipped.append({"item": item.get("item_name"), "reason": "no transcript segments — dead-air evidence unavailable"})
-            continue
+            return None, {"reason": "no transcript segments — dead-air evidence unavailable"}
+        found = []
         for gap_start, gap_end in _gaps_in_range(speech, src_start_sec, src_end_sec, min_gap=float(min_pause_seconds)):
             # Keep handles on both sides of the lift.
             lift_start_sec = gap_start + float(handle_seconds)
@@ -492,14 +603,12 @@ def plan_tighten(
             lift_end = tl_start + int(round((lift_end_sec - src_start_sec) * fps))
             if lift_end <= lift_start:
                 continue
-            lifts.append({
+            found.append({
                 "kind": "dead_air",
                 "action": "lift",
                 "timeline_start_frame": lift_start,
                 "timeline_end_frame": lift_end,
                 "duration_seconds": round((lift_end - lift_start) / fps, 3),
-                "item_name": item.get("item_name"),
-                "item_index": item_index,
                 "clip_uuid": clip_uuid,
                 "source_lift_seconds": [round(lift_start_sec, 3), round(lift_end_sec, 3)],
                 "rationale": (
@@ -511,6 +620,19 @@ def plan_tighten(
                     "basis": "transcript_segments",
                 },
             })
+        return found, None
+
+    lifts: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    timeline_total_frames = 0
+    for item_index, item in enumerate(items):
+        frames = _item_frames(item)
+        if frames is None:
+            skipped.append({"item": item.get("item_name"), "reason": "missing frame fields"})
+            continue
+        timeline_total_frames += max(0, frames[1] - frames[0])
+        lifts.extend({**lift, "item_index": item_index}
+                     for lift in _item_lifts(item, rows, fps, pauses, skipped))
 
     skipped = _dedupe_skipped(skipped)
     if not lifts:
@@ -532,73 +654,33 @@ def plan_tighten(
             chosen.append(lift)
             removed += (lift["timeline_end_frame"] - lift["timeline_start_frame"])
         lifts = chosen
+
+    built, refusal = _ripple_build(
+        lifts=lifts, items=items, rows=rows, fps=fps, timeline_start_frame=timeline_start_frame,
+        include_audio=include_audio, leave_out_tracks=leave_out_tracks,
+        cut_through_tracks=cut_through_tracks, allow_omissions=allow_omissions, inventory=inventory)
+    if refusal:
+        return {**refusal, "skipped": skipped}
     # Latest-first application order so earlier spans stay valid.
-    lifts.sort(key=lambda l: -l["timeline_start_frame"])
+    lifts = sorted(built["lifts"], key=lambda l: -l["timeline_start_frame"])
+    # Execution assembles a tightened VARIANT timeline from these (true partial
+    # trims; the original is never mutated).
+    keep_ranges = built["keep_ranges"]
+    protected = _ripple_plan_fields(built)
 
-    # Keep ranges: per item, the complement of its selected lifts, expressed as
-    # media-pool SOURCE frame ranges. Execution assembles a tightened VARIANT
-    # timeline from these (true partial trims; the original is never mutated).
-    keep_ranges: List[Dict[str, Any]] = []
-    lifts_by_item: Dict[int, List[Dict[str, Any]]] = {}
-    for lift in lifts:
-        lifts_by_item.setdefault(int(lift["item_index"]), []).append(lift)
-    for spec in item_specs:
-        item = spec["item"]
-        if spec.get("unanalyzed") or not spec.get("resolve_clip_id"):
-            # Items we can't trim ride along whole when their clip is known;
-            # otherwise they were already reported in `skipped`.
-            continue
-        clip_fps = spec["clip_fps"]
-        cursor = spec["src_start_sec"]
-        segments: List[Tuple[float, float]] = []
-        for lift in sorted(lifts_by_item.get(spec["item_index"], []), key=lambda l: l["source_lift_seconds"][0]):
-            lift_start_sec, lift_end_sec = lift["source_lift_seconds"]
-            if lift_start_sec - cursor > 0.05:
-                segments.append((cursor, lift_start_sec))
-            cursor = max(cursor, lift_end_sec)
-        if spec["src_end_sec"] - cursor > 0.05:
-            segments.append((cursor, spec["src_end_sec"]))
-        audio_indices: List[int] = []
-        if include_audio:
-            audio_indices = [int(i) for i in (item.get("audio_track_indices") or []) if int(i) > 0]
-            if not audio_indices:
-                audio_indices = [1]
-        for seg_start, seg_end in segments:
-            start_frame = int(round(seg_start * clip_fps))
-            # Half-open (exclusive) endFrame — duration = end - start. No -1, else
-            # every kept segment loses its last frame (see api_truth endFrame entry).
-            end_frame = max(start_frame + 1, int(round(seg_end * clip_fps)))
-            keep_ranges.append({
-                "clip_id": spec["resolve_clip_id"],
-                "start_frame": start_frame,
-                "end_frame": end_frame,
-                "track_type": "video",
-                "track_index": int(item.get("track_index") or 1),
-            })
-            # Mirror each kept video range onto its linked audio track(s) with
-            # identical source frames so the variant stays frame-locked and
-            # audible. mediaType 2 pulls the same media-pool item's audio.
-            for audio_index in audio_indices:
-                keep_ranges.append({
-                    "clip_id": spec["resolve_clip_id"],
-                    "start_frame": start_frame,
-                    "end_frame": end_frame,
-                    "track_type": "audio",
-                    "media_type": 2,
-                    "track_index": audio_index,
-                })
-
-    removed_frames = sum(l["timeline_end_frame"] - l["timeline_start_frame"] for l in lifts)
+    removed_frames = _removed_frames(lifts)
     audio_keep_range_count = sum(1 for r in keep_ranges if r.get("track_type") == "audio")
     video_keep_range_count = len(keep_ranges) - audio_keep_range_count
     plan = save_plan(project_root, {
         "kind": "tighten",
         "timeline_name": timeline_name,
         "timeline_fps": fps,
+        **(binding or {}),
         "lifts": lifts,
         "keep_ranges": keep_ranges,
         "include_audio": bool(include_audio),
         "skipped": skipped,
+        **protected,
         "summary": (
             f"{len(lifts)} dead-air lifts, ~{round(removed_frames / fps, 1)}s removed "
             f"from '{timeline_name}' (assembled as a tightened variant"
@@ -625,13 +707,13 @@ def plan_tighten(
         "audio_keep_range_count": audio_keep_range_count,
         "include_audio": bool(include_audio),
         "skipped": skipped,
+        **protected,
         "note": (
             "Dry-run plan. Execute with edit_engine(action='execute_tighten', "
             "params={plan_id}) — a tightened VARIANT timeline is assembled from "
-            "the keep ranges; the original timeline is never mutated. "
+            "the keep ranges; the original timeline is never mutated. " + _NOT_CARRIED
             + (
-                f"Audio is mirrored onto matching tracks ({audio_keep_range_count} "
-                "audio ranges) so the variant is audible."
+                f"Each audio item is carried from its own media ({audio_keep_range_count} audio ranges)."
                 if include_audio
                 else "include_audio=False: the variant will be VIDEO-ONLY (silent)."
             )
@@ -640,6 +722,10 @@ def plan_tighten(
 
 
 # ── E2b: waveform silence ripple (Resolve UI parity) ─────────────────────────
+
+
+class _FfmpegMissing(Exception):
+    pass
 
 
 def _resolve_media_path(conn, item: Dict[str, Any]) -> Optional[str]:
@@ -665,100 +751,60 @@ def plan_silence_ripple(
     timeline_name: str,
     timeline_fps: float,
     threshold_db: Optional[float] = None,
+    tightness: Optional[str] = None,
     min_strip_frames: float = DEFAULT_SILENCE_MIN_STRIP_FRAMES,
     pre_head_frames: float = DEFAULT_SILENCE_PRE_HEAD_FRAMES,
     post_tail_frames: float = DEFAULT_SILENCE_POST_TAIL_FRAMES,
     include_audio: bool = True,
+    inventory: Optional[Sequence[Dict[str, Any]]] = None,
+    timeline_start_frame: Optional[int] = None,
+    leave_out_tracks: Sequence[str] = (),
+    cut_through_tracks: Sequence[str] = (),
+    allow_omissions: bool = False,
+    binding: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Propose silence strips from waveform detection (ffmpeg silencedetect).
 
     Mirrors Resolve's *Clip → Audio Operations → Ripple Delete Silence*.
     Each timeline item is analyzed over its source trim; detected silences
-    become lifts assembled into a tightened VARIANT via keep_ranges.
+    become lifts assembled into a tightened VARIANT via keep_ranges. `tightness`
+    scales the frame settings exactly as in plan_dead_space_markers, so what was
+    marked for review is what this removes; "balanced" uses them as given.
+
+    An item whose linked sound comes from another file is judged by that file.
+    `inventory`, `leave_out_tracks`, `cut_through_tracks` and `allow_omissions`
+    work as in plan_tighten.
     """
     if not items:
         return {"success": False, "error": "No timeline items supplied"}
     fps = float(timeline_fps) if timeline_fps and float(timeline_fps) > 0 else 24.0
+    try:
+        scaled = _silence_ripple_mod.apply_tightness(
+            tightness=tightness, pre_head_frames=pre_head_frames,
+            post_tail_frames=post_tail_frames, min_strip_frames=min_strip_frames)
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+    min_strip_frames = scaled["min_strip_frames"]
     min_strip_sec = _silence_ripple_mod.frames_to_seconds(min_strip_frames, fps)
-    pre_head_sec = _silence_ripple_mod.frames_to_seconds(pre_head_frames, fps)
-    post_tail_sec = _silence_ripple_mod.frames_to_seconds(post_tail_frames, fps)
+    pre_head_sec = _silence_ripple_mod.frames_to_seconds(scaled["pre_head_frames"], fps)
+    post_tail_sec = _silence_ripple_mod.frames_to_seconds(scaled["post_tail_frames"], fps)
     conn = timeline_brain_db.connect(project_root)
+    items, rows = _ripple_inputs(items, inventory, include_audio)
 
-    lifts: List[Dict[str, Any]] = []
-    skipped: List[Dict[str, Any]] = []
-    item_specs: List[Dict[str, Any]] = []
-    timeline_total_frames = 0
+    calibrations: List[Dict[str, Any]] = []
+    source_bounds: Dict[Any, int] = {}
 
-    for item_index, item in enumerate(items):
-        try:
-            tl_start = int(item["timeline_start_frame"])
-            tl_end = int(item["timeline_end_frame"])
-            src_start_frame = int(item.get("source_start_frame") or 0)
-        except (KeyError, TypeError, ValueError):
-            skipped.append({"item": item.get("item_name"), "reason": "missing frame fields"})
-            continue
-        timeline_total_frames += max(0, tl_end - tl_start)
-
-        clip_uuid = analysis_store.resolve_clip_uuid(conn, item.get("media_ref"))
-        if not clip_uuid:
-            clip_uuid = analysis_store.resolve_clip_uuid(conn, item.get("media_path"))
-        clip_row = None
-        clip_fps = fps
-        resolve_clip_id = None
-        source_total_frames = None
-        if clip_uuid:
-            clip_row = conn.execute("SELECT * FROM clips WHERE clip_uuid = ?", (clip_uuid,)).fetchone()
-            if clip_row:
-                clip_fps = _clip_fps(dict(clip_row))
-                resolve_clip_id = dict(clip_row).get("resolve_clip_id")
-                # Needed to tell a keep range that ends mid-clip (has handles)
-                # from one that runs to the last frame (has none). Absent length
-                # means unverified, which is reported as such rather than
-                # assumed clean — see edit_handles.
-                _dur = dict(clip_row).get("duration_seconds")
-                if isinstance(_dur, (int, float)) and _dur > 0:
-                    source_total_frames = int(round(float(_dur) * clip_fps))
-        resolve_clip_id = resolve_clip_id or item.get("media_ref")
-        if not resolve_clip_id:
-            skipped.append({
-                "item": item.get("item_name"),
-                "reason": "no media reference — OMITTED from the assembled variant",
-            })
-            continue
-
+    def silences(row):
+        tl_start, tl_end, src_start_frame = _item_frames(row)
+        _clip_uuid, clip_row = _analysed_clip(conn, row)
+        clip_fps = _media_fps(row, clip_row, fps)
         src_start_sec = src_start_frame / clip_fps
         src_end_sec = src_start_sec + (tl_end - tl_start) / fps
-        spec = {
-            "item_index": item_index,
-            "item": item,
-            "clip_uuid": clip_uuid,
-            "clip_fps": clip_fps,
-            "resolve_clip_id": resolve_clip_id,
-            "src_start_sec": src_start_sec,
-            "src_end_sec": src_end_sec,
-            "source_total_frames": source_total_frames,
-            # Default: ride along whole. Overwritten below when waveform
-            # evidence is available for this item.
-            "keep_segments": [(src_start_sec, src_end_sec)],
-            "strip_regions": [],
-        }
-
-        media_path = _resolve_media_path(conn, item)
+        media_path = _resolve_media_path(conn, row)
         if not media_path:
-            skipped.append({
-                "item": item.get("item_name"),
-                "reason": "no readable media file path — kept whole in variant",
-            })
-            item_specs.append(spec)
-            continue
+            return None, {"reason": "no readable media file path — kept whole in variant"}
         if not _silence_ripple_mod.ffmpeg_available():
-            return {
-                "success": False,
-                "error": (
-                    "ffmpeg not found on PATH — waveform silence detection "
-                    "requires ffmpeg (see media_analysis capabilities)"
-                ),
-            }
+            raise _FfmpegMissing()
 
         # An explicit threshold is honoured as given; omitting it calibrates the
         # gate from this slice's own dynamics. An unusable calibration means no
@@ -767,21 +813,17 @@ def plan_silence_ripple(
         item_threshold = threshold_db
         calibration = None
         if item_threshold is None:
-            calibration = _silence_ripple_mod.calibrate_silence_gate(
-                media_path, src_start_sec, src_end_sec
-            )
-            spec["calibration"] = calibration.as_dict()
-            if not calibration.usable:
-                skipped.append({
-                    "item": item.get("item_name"),
-                    "reason": f"silence gate could not be calibrated — kept whole: {calibration.reason}",
-                    "calibration": calibration.as_dict(),
-                })
-                item_specs.append(spec)
-                continue
-            item_threshold = calibration.gate_db
+            measured = _silence_ripple_mod.calibrate_silence_gate(media_path, src_start_sec, src_end_sec)
+            calibration = measured.as_dict()
+            calibrations.append({"item": row.get("item_name"), **calibration})
+            if not measured.usable:
+                return None, {
+                    "reason": f"silence gate could not be calibrated — kept whole: {measured.reason}",
+                    "calibration": calibration,
+                }
+            item_threshold = measured.gate_db
 
-        strip_regions, keep_segments = _silence_ripple_mod.plan_item_silence_strips(
+        strip_regions, _keep = _silence_ripple_mod.plan_item_silence_strips(
             media_path,
             src_start_sec,
             src_end_sec,
@@ -790,37 +832,64 @@ def plan_silence_ripple(
             pre_head_sec=pre_head_sec,
             post_tail_sec=post_tail_sec,
         )
-        spec["keep_segments"] = keep_segments
-        spec["strip_regions"] = strip_regions
-        spec["threshold_db"] = float(item_threshold)
-        item_specs.append(spec)
-
+        found = []
         for strip_start, strip_end in strip_regions:
             lift_start = tl_start + int(round((strip_start - src_start_sec) * fps))
             lift_end = tl_start + int(round((strip_end - src_start_sec) * fps))
             if lift_end <= lift_start:
                 continue
-            lifts.append({
+            found.append({
                 "kind": "silence",
                 "action": "ripple_delete",
                 "timeline_start_frame": lift_start,
                 "timeline_end_frame": lift_end,
                 "duration_seconds": round((lift_end - lift_start) / fps, 3),
-                "item_name": item.get("item_name"),
-                "item_index": item_index,
                 "source_lift_seconds": [round(strip_start, 3), round(strip_end, 3)],
                 "rationale": (
                     f"Waveform silence {round(strip_start, 2)}s–{round(strip_end, 2)}s "
-                    f"(threshold {round(float(item_threshold), 1)} dB, min {min_strip_frames} frames)."
+                    f"(threshold {round(float(item_threshold), 1)} dB, min {min_strip_frames:g} frames)."
                 ),
                 "evidence": {
                     "basis": "ffmpeg_silencedetect",
                     "threshold_db": round(float(item_threshold), 2),
                     "threshold_source": "explicit" if threshold_db is not None else "calibrated",
-                    "calibration": spec.get("calibration"),
+                    "calibration": calibration,
                     "source_gap_seconds": [round(strip_start, 3), round(strip_end, 3)],
                 },
             })
+        return found, None
+
+    lifts: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    for item_index, item in enumerate(items):
+        if _item_frames(item) is None:
+            skipped.append({"item": item.get("item_name"), "reason": "missing frame fields"})
+            continue
+        _clip_uuid, clip_row = _analysed_clip(conn, item)
+        clip_id = item.get("media_ref") or clip_row.get("resolve_clip_id")
+        if not clip_id:
+            skipped.append({
+                "item": item.get("item_name"),
+                "reason": "no media reference — OMITTED from the assembled variant",
+            })
+            continue
+        # Needed to tell a keep range that ends mid-clip (has handles) from one
+        # that runs to the last frame (has none). Absent length means unverified,
+        # which is reported as such rather than assumed clean — see edit_handles.
+        length = clip_row.get("duration_seconds")
+        if isinstance(length, (int, float)) and length > 0:
+            source_bounds[clip_id] = int(round(float(length) * _media_fps(item, clip_row, fps)))
+        try:
+            lifts.extend({**lift, "item_index": item_index}
+                         for lift in _item_lifts(item, rows, fps, silences, skipped))
+        except _FfmpegMissing:
+            return {
+                "success": False,
+                "error": (
+                    "ffmpeg not found on PATH — waveform silence detection "
+                    "requires ffmpeg (see media_analysis capabilities)"
+                ),
+            }
 
     skipped = _dedupe_skipped(skipped)
     if not lifts:
@@ -830,72 +899,42 @@ def plan_silence_ripple(
             "skipped": skipped,
             "note": (
                 f"threshold_db={'auto-calibrated per item' if threshold_db is None else threshold_db}, "
-                f"min_strip_frames={min_strip_frames}; items without readable file paths carry no "
+                f"min_strip_frames={min_strip_frames:g}; items without readable file paths carry no "
                 "waveform evidence, and items whose gate could not be calibrated were kept whole "
                 "rather than stripped against an unvalidated threshold (both — see skipped)."
             ),
-            "calibrations": [
-                {"item": s["item"].get("item_name"), **s["calibration"]}
-                for s in item_specs
-                if s.get("calibration")
-            ],
+            "calibrations": calibrations,
         }
 
-    lifts.sort(key=lambda l: -l["timeline_start_frame"])
+    built, refusal = _ripple_build(
+        lifts=lifts, items=items, rows=rows, fps=fps, timeline_start_frame=timeline_start_frame,
+        include_audio=include_audio, leave_out_tracks=leave_out_tracks,
+        cut_through_tracks=cut_through_tracks, allow_omissions=allow_omissions, inventory=inventory)
+    if refusal:
+        return {**refusal, "skipped": skipped}
+    lifts = sorted(built["lifts"], key=lambda l: -l["timeline_start_frame"])
+    keep_ranges = built["keep_ranges"]
+    protected = _ripple_plan_fields(built)
 
-    keep_ranges: List[Dict[str, Any]] = []
-    for spec in item_specs:
-        item = spec["item"]
-        clip_fps = spec["clip_fps"]
-        audio_indices: List[int] = []
-        if include_audio:
-            audio_indices = [int(i) for i in (item.get("audio_track_indices") or []) if int(i) > 0]
-            if not audio_indices:
-                audio_indices = [1]
-        for seg_start, seg_end in spec.get("keep_segments") or []:
-            start_frame = int(round(seg_start * clip_fps))
-            end_frame = max(start_frame + 1, int(round(seg_end * clip_fps)))
-            keep_ranges.append({
-                "clip_id": spec["resolve_clip_id"],
-                "start_frame": start_frame,
-                "end_frame": end_frame,
-                "track_type": "video",
-                "track_index": int(item.get("track_index") or 1),
-            })
-            for audio_index in audio_indices:
-                keep_ranges.append({
-                    "clip_id": spec["resolve_clip_id"],
-                    "start_frame": start_frame,
-                    "end_frame": end_frame,
-                    "track_type": "audio",
-                    "media_type": 2,
-                    "track_index": audio_index,
-                })
-
-    removed_frames = sum(l["timeline_end_frame"] - l["timeline_start_frame"] for l in lifts)
+    removed_frames = _removed_frames(lifts)
     audio_keep_range_count = sum(1 for r in keep_ranges if r.get("track_type") == "audio")
     video_keep_range_count = len(keep_ranges) - audio_keep_range_count
 
     # A tighten optimizes for removing silence and knows nothing about the media
     # colour, VFX and sound need either side of a join. Surface it at plan time
     # rather than letting it be discovered after picture lock.
-    handle_report = _edit_handles_mod.check_keep_range_handles(
-        keep_ranges,
-        source_bounds={
-            spec["resolve_clip_id"]: spec["source_total_frames"]
-            for spec in item_specs
-            if spec.get("resolve_clip_id") and spec.get("source_total_frames")
-        },
-    )
+    handle_report = _edit_handles_mod.check_keep_range_handles(keep_ranges, source_bounds=source_bounds)
     plan = save_plan(project_root, {
         "kind": "silence_ripple",
         "handle_report": handle_report,
         "timeline_name": timeline_name,
         "timeline_fps": fps,
+        **(binding or {}),
         "lifts": lifts,
         "keep_ranges": keep_ranges,
         "include_audio": bool(include_audio),
         "skipped": skipped,
+        **protected,
         "summary": (
             f"{len(lifts)} silence strips, ~{round(removed_frames / fps, 1)}s removed "
             f"from '{timeline_name}' (waveform ripple-delete variant"
@@ -904,16 +943,13 @@ def plan_silence_ripple(
         "settings": {
             "threshold_db": threshold_db,
             "threshold_source": "explicit" if threshold_db is not None else "calibrated_per_item",
+            "tightness": scaled["tightness"],
             "min_strip_frames": min_strip_frames,
-            "pre_head_frames": pre_head_frames,
-            "post_tail_frames": post_tail_frames,
+            "pre_head_frames": scaled["pre_head_frames"],
+            "post_tail_frames": scaled["post_tail_frames"],
             "include_audio": bool(include_audio),
         },
-        "calibrations": [
-            {"item": s["item"].get("item_name"), **s["calibration"]}
-            for s in item_specs
-            if s.get("calibration")
-        ],
+        "calibrations": calibrations,
     })
     result = {
         "success": True,
@@ -928,14 +964,16 @@ def plan_silence_ripple(
         "video_keep_range_count": video_keep_range_count,
         "audio_keep_range_count": audio_keep_range_count,
         "include_audio": bool(include_audio),
+        "tightness": scaled["tightness"],
         "skipped": skipped,
+        **protected,
         "handle_report": handle_report,
         "note": (
             "Dry-run plan. Execute with edit_engine(action='execute_silence_ripple', "
             "params={plan_id}) — a tightened VARIANT timeline is assembled from "
-            "waveform silence detection; the original timeline is never mutated. "
-            "Tune threshold_db / min_strip_frames to match Resolve's "
-            "Ripple Delete Silence dialog."
+            "waveform silence detection; the original timeline is never mutated. " + _NOT_CARRIED +
+            "To match Resolve's Ripple Delete Silence dialog pass its values "
+            "with tightness='balanced', which uses them unscaled."
         ),
     }
     if video_keep_range_count == 0:
@@ -987,6 +1025,7 @@ def plan_dead_space_markers(
     min_strip_frames: float = DEFAULT_SILENCE_MIN_STRIP_FRAMES,
     pre_head_frames: float = DEFAULT_SILENCE_PRE_HEAD_FRAMES,
     post_tail_frames: float = DEFAULT_SILENCE_POST_TAIL_FRAMES,
+    timeline_origin_frame: int = 0,
 ) -> Dict[str, Any]:
     """Find dead space and propose MARKERS for a human to review — cut nothing.
 
@@ -1005,6 +1044,10 @@ def plan_dead_space_markers(
     The detection here is deliberately the *same* calibrated gate as the ripple
     path, so what you review is what you would get. The difference is only that
     this proposes an annotation instead of an edit.
+
+    Each marker carries `frame`, counted from the timeline's own start because
+    that is what Resolve's AddMarker takes; `timeline_origin_frame` is that
+    start. `timeline_start_frame` stays the absolute record frame.
     """
     if not items:
         return {"success": False, "error": "No timeline items supplied"}
@@ -1029,28 +1072,19 @@ def plan_dead_space_markers(
     skipped: List[Dict[str, Any]] = []
     calibrations: List[Dict[str, Any]] = []
     total_dead_frames = 0
+    analyzed = 0
 
     for item_index, item in enumerate(items):
-        try:
-            tl_start = int(item["timeline_start_frame"])
-            tl_end = int(item["timeline_end_frame"])
-            src_start_frame = int(item.get("source_start_frame") or 0)
-        except (KeyError, TypeError, ValueError):
+        frames = _item_frames(item)
+        if frames is None:
             skipped.append({"item": item.get("item_name"), "reason": "missing frame fields"})
             continue
-
-        clip_uuid = analysis_store.resolve_clip_uuid(conn, item.get("media_ref"))
-        if not clip_uuid:
-            clip_uuid = analysis_store.resolve_clip_uuid(conn, item.get("media_path"))
-        clip_fps = fps
-        if clip_uuid:
-            clip_row = conn.execute(
-                "SELECT * FROM clips WHERE clip_uuid = ?", (clip_uuid,)
-            ).fetchone()
-            if clip_row:
-                clip_fps = _clip_fps(dict(clip_row))
-
-        src_start_sec = src_start_frame / clip_fps
+        if _retimed(item):
+            skipped.append({"item": item.get("item_name"), "reason": _RETIMED})
+            continue
+        tl_start, tl_end, src_start_frame = frames
+        _clip_uuid, clip_row = _analysed_clip(conn, item)
+        src_start_sec = src_start_frame / _media_fps(item, clip_row, fps)
         src_end_sec = src_start_sec + (tl_end - tl_start) / fps
 
         media_path = _resolve_media_path(conn, item)
@@ -1097,6 +1131,7 @@ def plan_dead_space_markers(
             pre_head_sec=pre_head_sec,
             post_tail_sec=post_tail_sec,
         )
+        analyzed += 1
 
         for strip_start, strip_end in strip_regions:
             marker_start = tl_start + int(round((strip_start - src_start_sec) * fps))
@@ -1110,6 +1145,7 @@ def plan_dead_space_markers(
             # same red as an unambiguous hole. Yellow says "probably, check me".
             uncertain = _calibration_is_marginal(calibration)
             markers.append({
+                "frame": marker_start - int(timeline_origin_frame),
                 "timeline_start_frame": marker_start,
                 "duration_frames": duration,
                 "color": DEAD_SPACE_UNCERTAIN_MARKER_COLOR if uncertain else DEAD_SPACE_MARKER_COLOR,
@@ -1146,10 +1182,11 @@ def plan_dead_space_markers(
         "markers": markers,
         "calibrations": calibrations,
         "skipped": skipped,
-        "analyzed_item_count": len(items) - len(skipped),
+        "analyzed_item_count": analyzed,
         "note": (
             "Review-only. NOTHING is cut and no marker has been written yet — write "
-            "them with timeline_markers, delete the ones you disagree with, then "
+            "them with timeline_markers add(frame, duration_frames, color, name, note), "
+            "using each marker's `frame`, which counts from the timeline start; delete the ones you disagree with, then "
             "tighten. Detection is the same calibrated gate as "
             "plan_silence_ripple, so what you see marked here is what that would "
             "remove at this tightness. Items in `skipped` were NOT analyzed and are "
@@ -1169,6 +1206,7 @@ def plan_swap(
     timeline_fps: float,
     kind: str = "visual",
     limit: int = 5,
+    binding: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Rank alternate shots for one timeline item via the similarity index.
 
@@ -1184,7 +1222,6 @@ def plan_swap(
     if not clip_uuid:
         return {"success": False, "error": "No analysis for the item's source media (db_ingest or analyze first)"}
     clip_row = conn.execute("SELECT * FROM clips WHERE clip_uuid = ?", (clip_uuid,)).fetchone()
-    clip_fps = _clip_fps(dict(clip_row)) if clip_row else 24.0
     fps = float(timeline_fps) if timeline_fps and float(timeline_fps) > 0 else 24.0
     try:
         tl_start = int(item["timeline_start_frame"])
@@ -1192,6 +1229,10 @@ def plan_swap(
         src_start_frame = int(item.get("source_start_frame") or 0)
     except (KeyError, TypeError, ValueError):
         return {"success": False, "error": "item requires timeline_start_frame/timeline_end_frame/source_start_frame"}
+    if _retimed(item):
+        return {"success": False, "error": "The item is retimed, so the shot it shows cannot be located in its "
+                                           "source, and a swap would lose the speed change."}
+    clip_fps = _media_fps(item, dict(clip_row) if clip_row else {}, fps)
     src_mid_sec = src_start_frame / clip_fps + ((tl_end - tl_start) / fps) / 2.0
     shot_row = conn.execute(
         """
@@ -1238,7 +1279,7 @@ def plan_swap(
         start_frame = int(round(float(alt_start) * alt_fps))
         # Half-open (exclusive) endFrame — duration = end - start fills the slot
         # exactly. No -1, else the replacement lands one frame short of the slot.
-        end_frame = start_frame + int(round(needed_seconds * alt_fps))
+        end_frame = start_frame + _edit_ripple_mod.source_length(duration_frames, alt_fps, fps)
         return {
             "score": score,
             "clip_uuid": clip_uuid,
@@ -1299,7 +1340,10 @@ def plan_swap(
         "kind": "swap",
         "timeline_name": timeline_name,
         "timeline_fps": fps,
+        **(binding or {}),
         "item": {
+            "media_ref": item.get("media_ref"),
+            "item_id": item.get("item_id"),
             "timeline_start_frame": tl_start,
             "timeline_end_frame": tl_end,
             "track_index": item.get("track_index") or 1,
@@ -1327,8 +1371,10 @@ def plan_swap(
         "alternates": alternates,
         "note": (
             "Dry-run plan. Execute with edit_engine(action='execute_swap', "
-            "params={plan_id, alternate_index}) — the item is replaced on a "
-            "version-archived timeline (lift + positioned append, same slot)."
+            "params={plan_id, alternate_index, inherit_properties}) — the item is "
+            "replaced on a version-archived timeline (same slot). inherit_properties "
+            "has no default: true puts the outgoing item's grade, sizing, markers and "
+            "colour on the new one, false leaves the new one as it comes. Ask the user."
         ),
     }
 
@@ -1541,7 +1587,11 @@ def plan_prebalance(
             continue
         # Sample the middle of the used range: heads and tails catch fades,
         # slates and handles, none of which represent the shot.
-        source_start = float(item.get("source_start_frame") or 0) / fps
+        if _retimed(item):
+            unreadable.append({"clip": name, "reason": "retimed, so its middle frame cannot be located — NOT measured"})
+            continue
+        source_start = float(item.get("source_start_frame") or 0) / _media_fps(
+            item, _analysed_clip(conn, item)[1], fps)
         reading = _prebalance.measure_frame_levels(media_path, source_start + duration / 2.0)
         if not reading.get("success"):
             unreadable.append({"clip": name, "reason": reading.get("error") or "levels unreadable"})
@@ -1604,12 +1654,13 @@ def plan_reference_match(
     for item in items[:max_items]:
         media_path = _resolve_media_path(conn, item)
         name = item.get("item_name") or "(unnamed)"
-        if not media_path:
+        if not media_path or _retimed(item):
             targets.append({"name": name})
             continue
         start = item.get("timeline_start_frame") or 0
         end = item.get("timeline_end_frame") or start
-        source_start = float(item.get("source_start_frame") or 0) / fps
+        source_start = float(item.get("source_start_frame") or 0) / _media_fps(
+            item, _analysed_clip(conn, item)[1], fps)
         reading = _prebalance.measure_frame_levels(
             media_path, source_start + max(0.0, (end - start) / fps) / 2.0
         )

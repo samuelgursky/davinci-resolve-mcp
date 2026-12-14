@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 if not __package__:    # run as a file: only src/ is on the path
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from src.utils.confirm_tokens import token_supplied
 from src.utils.media_analysis import (
     _write_json as _atomic_write_json,
     analysis_index_status,
@@ -7773,7 +7774,7 @@ HTML = r"""<!doctype html>
         return `Execute edit plan ${id}: call edit_engine(action="execute_tighten", params={"plan_id": "${id}"}). It assembles a tightened VARIANT timeline from the keep ranges; the original timeline is never mutated. Show me the readback when done.`;
       }
       if (plan.kind === 'swap') {
-        return `Execute edit plan ${id} with alternate <N>: call edit_engine(action="execute_swap", params={"plan_id": "${id}", "alternate_index": <N>}) — replace <N> with the number of the alternate I picked below (0-based). The timeline is version-archived before the swap. Show me the readback when done.`;
+        return `Execute edit plan ${id} with alternate <N>: call edit_engine(action="execute_swap", params={"plan_id": "${id}", "alternate_index": <N>, "inherit_properties": TRUE_OR_FALSE}) — replace <N> with the number of the alternate I picked below (0-based), and ask me whether the new shot should take the old one's grade and sizing. The plan's timeline is version-archived before the swap. Show me the readback when done.`;
       }
       return `Load edit plan ${id} with edit_engine(action="get_plan", params={"plan_id": "${id}"}) and walk me through it.`;
     }
@@ -12741,7 +12742,7 @@ def _run_resolve_ai_op(body: Dict[str, Any], shown: Optional[Dict[str, Any]] = N
         return {"success": False, "error": f"server tools unavailable: {exc}"}
 
     def confirmed(tool: Any) -> Dict[str, Any]:
-        if params.get("confirm_token"):
+        if token_supplied(params):
             if body.get("confirmed_for") != _ai_op_place(op, target, params):
                 return {"success": False, "code": "PLACE_CHANGED",
                         "error": "The current folder or timeline in Resolve changed after you were asked, so nothing was run. Start it again."}

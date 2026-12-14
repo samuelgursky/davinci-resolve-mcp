@@ -258,6 +258,9 @@ def _picture_snapshot(snapshot, document, side, unknowns):
         total += len(items)
         if total > 10000:
             raise ValueError("Snapshot exceeds 10000 video items")
+        if type(track.get("enabled")) is bool:
+            items = [{**item, "track_enabled": track["enabled"]} if isinstance(item, dict) else item
+                     for item in items]
         indexed[index] = items
     return indexed, origin, fingerprint, uncertain
 
@@ -349,6 +352,12 @@ def compare_picture_impact(before: dict, after: dict, before_snapshot: dict,
                 if span is None:
                     unlocated[side] = True
             left, right = entries
+            if left and right and left[1] and right[1]:
+                # A snapshot saved before visibility was recorded says nothing about it.
+                for key in ("enabled", "track_enabled"):
+                    if (key in left[1]) != (key in right[1]):
+                        left[1].pop(key, None)
+                        right[1].pop(key, None)
             changed = (left is None or right is None or not compatible
                        or left[2] or right[2] or left[1] != right[1])
             if not changed:

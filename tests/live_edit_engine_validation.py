@@ -280,9 +280,11 @@ def main() -> int:
               f"alternates={len(plan3.get('alternates') or [])} error={plan3.get('error')} "
               f"first_item={first}")
         if plan3.get("success"):
-            gate3 = s.edit_engine("execute_swap", {"plan_id": plan3["plan_id"], "alternate_index": 0})
+            gate3 = s.edit_engine("execute_swap", {"plan_id": plan3["plan_id"], "alternate_index": 0,
+                                                   "inherit_properties": True})
             check("execute_swap gated", gate3.get("status") == "confirmation_required")
             done3 = s.edit_engine("execute_swap", {"plan_id": plan3["plan_id"], "alternate_index": 0,
+                                                   "inherit_properties": True,
                                                    "confirm_token": gate3.get("confirm_token")})
             check("execute_swap", done3.get("success"),
                   f"replacement={done3.get('replacement')} readback={done3.get('readback')}")

@@ -189,7 +189,7 @@ evidence; swap plans show the current item and each numbered alternate with
 its similarity score.
 
 The panel never executes a plan. Each detail view carries a copyable chat
-prompt (per kind, with the `alternate_index` placeholder for swaps) — paste
+prompt (per kind, with the `alternate_index` and `inherit_properties` placeholders for swaps) — paste
 it into your MCP chat session, which holds the confirm-token gate and the
 versioned execution path. Executed plans keep their execution readback
 inline.

@@ -22,7 +22,7 @@ def _integer(value, field, minimum=0):
 
 def _rate(value):
     text = str(value).strip()
-    match = re.fullmatch(r"(\d+(?:\.\d+)?(?:/\d+)?)\s*(?:DF|NDF)?", text)
+    match = re.fullmatch(r"(\d+(?:\.\d+)?(?:/\d+)?)\s*(?:DF|NDF)?", text, re.IGNORECASE)
     if not match:
         raise ValueError("timelineFrameRate must be a positive numeric frame rate")
     text = match[1]
@@ -31,7 +31,10 @@ def _rate(value):
     ntsc = {"23.976": 24000, "23.98": 24000, "29.97": 30000,
             "47.952": 48000, "59.94": 60000, "119.88": 120000}
     try:
-        rate = Fraction(ntsc[text], 1001) if text in ntsc else Fraction(text)
+        rate = Fraction(text)
+        if "/" not in text:
+            rate = next((Fraction(clock, 1001) for shown, clock in ntsc.items()
+                         if abs(rate - Fraction(shown)) <= Fraction(1, 2000)), rate)
     except (ValueError, ZeroDivisionError) as exc:
         raise ValueError("Invalid timelineFrameRate") from exc
     if rate <= 0 or rate > 1000:

@@ -578,7 +578,6 @@ class TimelineDeletionGuard(unittest.TestCase):
     take the handle from the call that made it, or from `timeline_identity`, never from a name."""
 
     REVIEWED = {
-        ("src/granular/media_pool.py", "delete_timelines_by_id"),  # the caller names ids
         ("src/server.py", "media_pool"),  # the caller names ids
         ("src/server.py", "_probe_interchange_roundtrip"),  # its own import
         ("src/utils/subtitle_live.py", "_capture_installed_preset"),  # its own capture

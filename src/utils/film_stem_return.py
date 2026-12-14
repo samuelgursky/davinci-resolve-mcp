@@ -25,6 +25,14 @@ def file_hash(path):
     return result.hexdigest()
 
 
+_ON_WINDOWS = os.name == 'nt'
+
+
+def _reserved_name(name):
+    """A Windows device name. Path.is_reserved() is gone in Python 3.15."""
+    return _ON_WINDOWS and re.fullmatch(r'(?i)con|prn|aux|nul|com[0-9]|lpt[0-9]', name) is not None
+
+
 def integer(value, name, minimum=0):
     if type(value) is not int or value < minimum or value > 2**53:
         raise ValueError(f'{name} must be an integer in [{minimum}, 2**53]')
@@ -68,7 +76,7 @@ def audit_package(delivery_dir):
         if name.casefold() in seen or stem.get('file') != name+'.wav': raise ValueError('Duplicate or unsafe filename')
         seen.add(name.casefold())
         target = root/stem['file']
-        if target.is_symlink() or target.resolve(strict=True).parent != root or target.is_reserved():
+        if target.is_symlink() or target.resolve(strict=True).parent != root or _reserved_name(name):
             raise ValueError('Stem path escapes delivery directory')
         sha = file_hash(target)
         if sha != stem.get('sha256'): raise ValueError(f'{name}: SHA-256 mismatch')
@@ -122,6 +130,24 @@ def _snapshot(tl):
             'fps':str(_rate(tl.GetSetting('timelineFrameRate'))),'tracks':tracks}
 
 
+def _picture(tl):
+    """What the picture is cut to, so a recut after the preview is noticed."""
+    count = integer(tl.GetTrackCount('video'),'video tracks')
+    tracks = []
+    for index in range(1,count+1):
+        items = tl.GetItemListInTrack('video',index)
+        if not isinstance(items,list): raise ValueError('Video track enumeration unavailable')
+        rows = []
+        for item in items:
+            # Titles have no source frame, and older builds may not answer.
+            try: source = item.GetSourceStartFrame()
+            except Exception: source = None
+            rows.append([item.GetUniqueId(),_number(item.GetStart(True)),_number(item.GetDuration(True)),
+                         source if type(source) in (int,float) else None])
+        tracks.append(rows)
+    return tracks
+
+
 def prepare_return(project, delivery_dir, preview=True, expected_timeline_id=None,
                    expected_fingerprint=None):
     if type(preview) is not bool: raise ValueError('preview must be boolean')
@@ -154,7 +180,7 @@ def prepare_return(project, delivery_dir, preview=True, expected_timeline_id=Non
     result = {'status':'already_present' if present else 'preview',
         'schema':'film-stem-return/v1','timeline_id':snapshot['id'],
         'package_id':audit['package_id'],'record_frame':record,'duration_frames':duration,
-        'track_names':names,'fingerprint':digest({'audit':audit,'timeline':snapshot}),
+        'track_names':names,'fingerprint':digest({'audit':audit,'timeline':snapshot,'picture':_picture(tl)}),
         'sample_boundary_rounding':'nearest sample; timeline placement at the requested picture frame',
         'capture_alignment_verified':False}
     if not preview and (snapshot['id']!=expected_timeline_id or result['fingerprint']!=expected_fingerprint):
@@ -196,11 +222,15 @@ def prepare_return(project, delivery_dir, preview=True, expected_timeline_id=Non
         for stem,name in zip(audit['stems'],names):
             same_target()
             if file_hash(stem['path'])!=stem['sha256']: raise ValueError('Stem changed after preview')
-            index = tl.GetTrackCount('audio')+1
+            before = _snapshot(tl)['tracks']
+            index = len(before)+1
             if not tl.AddTrack('audio',{'audioType':'mono' if stem['channels']==1 else 'stereo'}):
                 raise ValueError('AddTrack failed')
             created.append({'index':index,'name':name})
-            if tl.GetTrackCount('audio')!=index or tl.GetItemListInTrack('audio',index):
+            # Every track that was there must still be where it was: a track that
+            # landed anywhere else would mean renaming and filling somebody's audio.
+            tracks = _snapshot(tl)['tracks']
+            if len(tracks)!=index or tracks[:index-1]!=before or tracks[index-1]['items']:
                 raise ValueError('New track was not empty or track list changed')
             if not tl.SetTrackName('audio',index,name): raise ValueError('SetTrackName failed')
             same_target()

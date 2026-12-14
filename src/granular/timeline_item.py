@@ -2132,7 +2132,9 @@ def ti_copy_grades(
     from src.utils.confirm_tokens import timeline_ref as _timeline_ref
     tl_ref = _timeline_ref(tl)
     # Positions shift when the timeline is edited, so the token holds for these clips only.
-    clips = [item.GetUniqueId() for item in (source, *targets)]
+    from src.utils import confirm_targets
+    clips = confirm_targets.frozen([confirm_targets.timeline_item(source, role="source"),
+                                    *(confirm_targets.timeline_item(item) for item in targets)])
     if confirm_token is None and CONFIRM_TOKENS.required():
         return CONFIRM_TOKENS.issue(
             action="ti_copy_grades",

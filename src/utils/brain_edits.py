@@ -26,6 +26,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from src.utils import actor_identity, timeline_brain_db
+from src.utils.multicam import parse_frame_rate
 from src.utils.output_paths import write_json_atomically
 
 logger = logging.getLogger("resolve-mcp.brain-edits")
@@ -100,9 +101,8 @@ def capture_timeline_duration_seconds(timeline: Any) -> Optional[float]:
     try:
         start = int(timeline.GetStartFrame())
         end = int(timeline.GetEndFrame())
-        fps_setting = timeline.GetSetting("timelineFrameRate")
-        fps = float(fps_setting) if fps_setting else 24.0
-        if fps <= 0:
+        fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
+        if fps is None:
             return None
         return max(0.0, (end - start) / fps)
     except Exception as exc:  # pragma: no cover — Resolve API surface
@@ -136,8 +136,8 @@ def capture_timeline_gap_stats(timeline: Any, *, track_types=("video",)) -> Dict
     """
     out = {"gap_count": 0, "total_gap_frames": 0, "total_gap_seconds": None}
     try:
-        fps_setting = timeline.GetSetting("timelineFrameRate")
-        fps = float(fps_setting) if fps_setting else 24.0
+        # "29.97 DF" is a rate too. An unreadable one leaves the seconds unknown.
+        fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
         for tt in track_types:
             count = timeline.GetTrackCount(tt)
             if not count:
@@ -150,7 +150,7 @@ def capture_timeline_gap_stats(timeline: Any, *, track_types=("video",)) -> Dict
                     if gap_frames > 0:
                         out["gap_count"] += 1
                         out["total_gap_frames"] += gap_frames
-        if fps > 0:
+        if fps:
             out["total_gap_seconds"] = round(out["total_gap_frames"] / fps, 3)
     except Exception as exc:  # pragma: no cover
         logger.debug("capture_timeline_gap_stats failed: %s", exc)

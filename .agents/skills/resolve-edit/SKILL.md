@@ -90,8 +90,10 @@ absent on every build** — see the edit-kernel essentials below before you offe
   operation and point at Blackmagic's manual for their build. The same rule
   covers every other "do it in the UI" handoff in these skills.
 - `edit_engine` drives higher-level selects/tighten/swap flows
-  (plan → confirm → execute); tighten variants can carry audio via `keep_ranges`
-  mirror / `include_audio`. For a full dead-air pass over **one long single-take
+  (plan → confirm → execute); tighten variants carry every track's own sound
+  unless `include_audio=false`. A plan answers `PLAN_STALE` once its timeline has
+  changed: plan again. Before `execute_swap`, ask whether the new shot should
+  take the old one's grade and sizing (`inherit_properties`, no default). For a full dead-air pass over **one long single-take
   recording** — transcribe → plan → review → execute, with the source/record
   coordinate trap spelled out — use the `resolve-tighten-recording` skill.
 
@@ -103,8 +105,9 @@ absent on every build** — see the edit-kernel essentials below before you offe
   lose it. **Use this whenever the ask is "mark the dead space so I can review
   and approve"** — that is a request for this verb, not for a tighten. Red =
   confident, Yellow = the gate only just cleared its separation floor. Nothing
-  is written; pair the marker specs with `timeline_markers`.
-- **`tightness`** on the dead-space planner: `generous` (default) | `balanced` |
+  is written; pair the marker specs with `timeline_markers`, using each marker's
+  `frame`.
+- **`tightness`** on the dead-space planner and `plan_silence_ripple`: `generous` (default) | `balanced` |
   `tight`. Default is deliberately the loosest. A first assembly is supposed to
   be long — trimming a generous cut is fast and visible, while recovering
   material the machine already discarded is slow and invisible. Move to `tight`

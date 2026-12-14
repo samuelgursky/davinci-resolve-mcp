@@ -70,6 +70,7 @@ def _world(tmp: str):
     hero = mock.MagicMock(name="hero")
     hero.GetUniqueId.return_value = "hero-1"
     hero.GetName.return_value = "hero"
+    hero.GetMediaPoolItem.return_value.GetUniqueId.return_value = "hero-media"
     tl.GetItemListInTrack.return_value = [hero, item]
     proj.GetTimelineCount.return_value = 1
     proj.GetTimelineByIndex.return_value = tl
@@ -103,12 +104,16 @@ def _base_params(tmp: str):
 _PLAN = {
     "plan_id": "p1", "timeline_name": "TL", "kind": None,
     "keep_ranges": [{"track_type": "video", "start": 0, "end": 5}],
-    "alternates": [{"clip_id": "clip-1"}], "item": {},
+    "alternates": [{"resolve_clip_id": "clip-1", "source_frame_range": [0, 5]}],
+    "item": {"timeline_start_frame": 0, "timeline_end_frame": 10, "track_index": 1},
 }
 
 
-def _plan_of(kind):
-    return mock.patch.object(s._edit_engine_mod, "load_plan", return_value={**_PLAN, "kind": kind})
+def _plan_of(kind, tmp):
+    """A plan made on the fake world's own timeline, so it still fits it."""
+    tl = _world(tmp)[2].GetCurrentTimeline()
+    bound = s._edit_inventory_mod.binding(tl, s._edit_inventory_mod.read_state(tl))
+    return mock.patch.object(s._edit_engine_mod, "load_plan", return_value={**_PLAN, **bound, "kind": kind})
 
 
 #: (tool, action) -> (param overrides, list of patch factories taking tmp)
@@ -141,10 +146,11 @@ CASES = {
         lambda tmp: mock.patch.object(s._timeline_versioning, "plan_prune", return_value={
             "to_prune": [{"name": "TL__v1", "version": 1}], "kept": []}),
     ]),
-    ("edit_engine", "execute_selects"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("selects")]),
-    ("edit_engine", "execute_tighten"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("tighten")]),
-    ("edit_engine", "execute_silence_ripple"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("silence_ripple")]),
-    ("edit_engine", "execute_swap"): ({"plan_id": "p1", "alternate_index": 0}, [lambda tmp: _plan_of("swap")]),
+    ("edit_engine", "execute_selects"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("selects", tmp)]),
+    ("edit_engine", "execute_tighten"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("tighten", tmp)]),
+    ("edit_engine", "execute_silence_ripple"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("silence_ripple", tmp)]),
+    ("edit_engine", "execute_swap"): ({"plan_id": "p1", "alternate_index": 0, "inherit_properties": False},
+                                    [lambda tmp: _plan_of("swap", tmp)]),
     ("graph", "apply_grade_from_drx"): ({}, [
         lambda tmp: mock.patch.object(s, "_refuse_empty_track_grade", return_value=None)]),
     ("graph", "reset_all_grades"): ({}, []),

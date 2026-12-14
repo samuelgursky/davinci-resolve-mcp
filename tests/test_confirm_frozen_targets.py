@@ -324,11 +324,8 @@ class FrozenListTest(unittest.TestCase):
 class EveryTokenIsBoundToItsTargetsGuard(unittest.TestCase):
     """A new gated action must bind its token to what it resolved."""
 
-    #: Known gaps, not exemptions: the list each would remove or rebuild is not bound yet.
-    UNBOUND = {
-        "timeline_versioning.prune",
-        "edit_engine.execute_selects", "edit_engine.execute_tighten", "edit_engine.execute_silence_ripple",
-    }
+    #: Creates a new timeline from a plan that is loaded by id and checked against its fingerprint.
+    UNBOUND = {"edit_engine.execute_selects"}
     #: Functions whose key is a variable, and why they need no list.
     UNBOUND_FUNCTIONS = {
         "_apply_clip_data",  # rows are keyed by clip in the params
@@ -341,19 +338,21 @@ class EveryTokenIsBoundToItsTargetsGuard(unittest.TestCase):
             if fn.name in self.UNBOUND_FUNCTIONS:
                 continue
             for call in [n for n in ast.walk(fn) if isinstance(n, ast.Call)]:
-                if getattr(call.func, "id", "") not in ("_issue_confirm_token", "_consume_confirm_token"):
+                if getattr(call.func, "id", getattr(call.func, "attr", "")) not in ("_issue_confirm_token", "_consume_confirm_token"):
                     continue
                 words = {k.arg: k.value for k in call.keywords}
                 action = getattr(words.get("action"), "value", None)
                 if "bound_state" not in words and action not in self.UNBOUND:
-                    out.append(f"{fn.name}:{call.lineno} {call.func.id} {action or ''}")
+                    out.append(f"{fn.name}:{call.lineno} {ast.unparse(call.func)} {action or ''}")
         return sorted(set(out))
 
     def test_every_gated_action_binds_its_token(self):
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(repo, "src", "server.py"), encoding="utf-8") as fh:
-            tree = ast.parse(fh.read())
-        self.assertEqual(self._offenders(tree), [],
+        offenders = []
+        for name in ("server.py", "utils/edit_executor.py", "utils/edit_swap.py"):
+            with open(os.path.join(repo, "src", name), encoding="utf-8") as fh:
+                offenders += self._offenders(ast.parse(fh.read()))
+        self.assertEqual(offenders, [],
                          "pass bound_state=_frozen_targets(...) to both the issue and the consume call")
 
     def test_the_guard_sees_an_unbound_token(self):

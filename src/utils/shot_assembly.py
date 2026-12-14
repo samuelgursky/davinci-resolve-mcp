@@ -32,7 +32,8 @@ freelance: handhold it, and do not let it cut without permission.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+import math
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 #: Shots shorter than this are almost always flash frames or transition
 #: artefacts rather than content, and putting them in a string-out is noise.
@@ -47,8 +48,18 @@ STATIC_MOTION_THRESHOLD = 0.05
 CLUSTER_GAP_SECONDS = 30.0
 
 
-def _duration(shot: Mapping[str, Any]) -> float:
-    return max(0.0, float(shot.get("end_seconds", 0)) - float(shot.get("start_seconds", 0)))
+def _number(value: Any) -> Optional[float]:
+    """A finite float, or None for anything that is not a measurement."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _span(shot: Mapping[str, Any]) -> Optional[Tuple[float, float]]:
+    start, end = _number(shot.get("start_seconds", 0)), _number(shot.get("end_seconds", 0))
+    return None if start is None or end is None else (start, end)
 
 
 def rank_shots(shots: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -60,7 +71,11 @@ def rank_shots(shots: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     """
     usable, rejected = [], []
     for shot in shots:
-        duration = _duration(shot)
+        span = _span(shot)
+        if span is None:
+            rejected.append({"shot": shot.get("name"), "reason": "no readable start and end time"})
+            continue
+        duration = max(0.0, span[1] - span[0])
         if duration < MIN_USABLE_SECONDS:
             rejected.append({
                 "shot": shot.get("name"),
@@ -68,11 +83,11 @@ def rank_shots(shots: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
                           "almost certainly a flash frame or transition artefact",
             })
             continue
-        motion = shot.get("motion_energy")
+        motion = _number(shot.get("motion_energy"))
         usable.append({
             "shot": shot.get("name"),
-            "start_seconds": round(float(shot.get("start_seconds", 0)), 3),
-            "end_seconds": round(float(shot.get("end_seconds", 0)), 3),
+            "start_seconds": round(span[0], 3),
+            "end_seconds": round(span[1], 3),
             "duration_seconds": round(duration, 3),
             "motion_energy": round(float(motion), 4) if motion is not None else None,
             "motion_measured": motion is not None,
@@ -117,7 +132,7 @@ def cluster_shots(
     clusters: List[Dict[str, Any]] = []
     current: List[Mapping[str, Any]] = []
     for shot in ordered:
-        if current and float(shot.get("start_seconds", 0)) - float(current[-1].get("end_seconds", 0)) > gap_seconds:
+        if current and float(shot.get("start_seconds", 0)) - _cluster_end(current) > gap_seconds:
             clusters.append(_close_cluster(current, len(clusters) + 1))
             current = []
         current.append(shot)
@@ -126,12 +141,16 @@ def cluster_shots(
     return clusters
 
 
+def _cluster_end(shots: Sequence[Mapping[str, Any]]) -> float:
+    return max(float(s.get("end_seconds", 0)) for s in shots)
+
+
 def _close_cluster(shots: Sequence[Mapping[str, Any]], index: int) -> Dict[str, Any]:
     return {
         "cluster": index,
         "shot_count": len(shots),
         "start_seconds": round(float(shots[0].get("start_seconds", 0)), 3),
-        "end_seconds": round(float(shots[-1].get("end_seconds", 0)), 3),
+        "end_seconds": round(_cluster_end(shots), 3),
         "shots": [s.get("name") for s in shots],
     }
 
@@ -165,7 +184,8 @@ def plan_string_out(
         sorted(ranked["shots"], key=lambda s: s["start_seconds"])
         if order == "chronological" else ranked["shots"]
     )
-    clusters = cluster_shots(shots, gap_seconds=gap_seconds)
+    clusters = cluster_shots(
+        [{**s, "name": s["shot"]} for s in ranked["shots"]], gap_seconds=gap_seconds)
     total = sum(s["duration_seconds"] for s in sequence)
 
     return {
