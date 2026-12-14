@@ -345,11 +345,13 @@ def _decode_value(transport: BridgeTransport, value: Any) -> Any:
 # in this Resolve build" and took every server-authored Fusion graph with it.
 _FUSION_UNENUMERATED_METHODS = frozenset({"GetAttrs", "SetAttrs"})
 
-#: Names that positively identify a Fusion Tool or Composition, as opposed to a
-#: Resolve API object. Drawn from what `dir()` DOES report on each.
+#: Names that positively identify a Fusion Tool, Composition, Input or Output, as
+#: opposed to a Resolve API object. Drawn from what `dir()` DOES report on each.
 _FUSION_OBJECT_MARKERS = frozenset({
     "ConnectInput", "FindMainInput", "GetControlPageNames",   # Tool
     "AddTool", "FindTool", "GetToolList",                     # Composition
+    "ConnectTo", "GetConnectedOutput", "GetKeyFrames",        # Input
+    "GetConnectedInputs",                                     # Output
 })
 
 

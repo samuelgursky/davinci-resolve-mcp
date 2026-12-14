@@ -442,7 +442,9 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "methods that the enumeration omits, and identify a "
                        "Fusion object positively (ConnectInput / FindMainInput "
                        "/ GetControlPageNames on a Tool, AddTool / FindTool / "
-                       "GetToolList on a Composition) rather than relaxing the "
+                       "GetToolList on a Composition, ConnectTo / "
+                       "GetConnectedOutput / GetKeyFrames on an Input, "
+                       "GetConnectedInputs on an Output) rather than relaxing the "
                        "check globally, which would silently re-open capability "
                        "detection on Resolve API objects.",
         "tags": ["fusion", "introspection", "bridge", "free-edition"],
