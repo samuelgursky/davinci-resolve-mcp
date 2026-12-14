@@ -208,6 +208,8 @@ class ConfirmationRequiredTest(unittest.TestCase):
     def test_gates_that_depend_on_the_params(self):
         self.assertTrue(self._asks("timeline", "delete_clips", ripple=True))
         self.assertFalse(self._asks("timeline", "delete_clips"))
+        self.assertTrue(self._asks("resolve_control", "quit", discard_untitled=True))
+        self.assertFalse(self._asks("resolve_control", "quit"))
         self.assertTrue(self._asks("script_plugin", "probe_dctl_lifecycle", install=True))
         self.assertFalse(self._asks("script_plugin", "probe_dctl_lifecycle"))
         self.assertTrue(self._asks("render", "quick_export", params={"EnableUpload": True}))

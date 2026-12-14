@@ -887,7 +887,10 @@ Rules:
 - Teardown is `resolve_control(action="quit")`. It saves the open project, quits
   and waits for the process to go. It refuses when the save fails, a render is
   running, or a never-saved `Untitled Project` holds anything, so give the project
-  a name (`project_manager create`) before building in it.
+  a name (`project_manager create`) before building in it. When nothing in that
+  project is worth keeping, `quit(discard_untitled=true)` leaves it behind: it
+  previews what is lost, needs the returned `confirm_token`, and refuses any
+  project that has a name or was saved.
 
 The one thing headless genuinely cannot do is anything that needs a *visible
 panel* — `ExportStills` being the known case, and it fails in a panel-closed GUI
@@ -1158,7 +1161,8 @@ Key actions:
   the switch. `import_...` does not activate the imported preset — follow with
   `load_user_preferences_preset`
 - `quit` — saves the open project, terminates Resolve and waits until it has gone
-  (destructive; confirm with user first). `RESOLVE_STILL_RUNNING` usually means
+  (destructive; confirm with user first). `discard_untitled=true` drops a
+  never-saved `Untitled Project` instead, after a confirm_token. `RESOLVE_STILL_RUNNING` usually means
   Resolve shows a dialog: the user has to answer it, nothing is killed
 - `restore_state` — refuses when another project is open than the one the state was
   saved in, and returns `success: false` when any part did not come back
@@ -1825,6 +1829,12 @@ and clip-count readback plus `brain_edits` rationale rows. execute_selects,
 execute_tighten and execute_silence_ripple build a NEW timeline and archive
 nothing; execute_swap edits the plan's timeline in place, archives that
 timeline whichever one is open, and makes yours current again afterwards.
+
+Actions that take `timeline_name` also take `timeline_id`, which is safer: Resolve lets
+several timelines share a name. A plan or `picture_lock` given such a name answers
+`TIMELINE_NAME_AMBIGUOUS` and lists the ids. An audit reads the first one and says so in
+`warnings`. `timeline.set_current` and `create_timeline*` with `if_exists="reuse"` refuse
+too, and `apply_spec` stops.
 
 - `plan_selects(min_select_potential?, max_duration_seconds?, max_shots?,
   timeline_name?, analysis_root?)` — ranks shots by deep-tier
@@ -2893,6 +2903,11 @@ Key actions: `add_job`, `list_jobs`, `delete_job(job_id)`, `delete_all_jobs`,
 `get_resolutions(format, codec)`, `set_settings(settings)`,
 `list_presets`, `load_preset(name)`, `save_preset(name)`,
 `quick_export_presets`, `quick_export(preset, params?)`
+
+A render preset can carry a target folder of its own. After `load_preset`, `add_job`
+reads the folder off the queued job: outside the output folders the job is taken out
+again and refused (`OUTPUT_PATH_REFUSED`), and a folder that cannot be read is said in
+`warnings`. Pass a `TargetDir` with `set_settings` after loading to choose it yourself.
 
 `start` needs `job_ids`, or `all: true` for the whole queue. Without either it
 starts nothing and the refusal (`RENDER_JOBS_NOT_NAMED`) lists the queued jobs.

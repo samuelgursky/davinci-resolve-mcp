@@ -24,6 +24,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
+from src.utils.proc import safe_run
 from src.utils.render_start import all_starts, file_signature, job_output_path
 
 PASSED, FAILED, UNKNOWN = "passed", "failed", "unknown"
@@ -161,7 +162,7 @@ def _probe(path: str) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
     except MediaInputRefused as exc:
         return None, str(exc), False
     try:
-        done = subprocess.run(
+        done = safe_run(
             [ffprobe, "-v", "error", "-show_entries",
              "format=duration:stream=index,codec_type,nb_frames,duration,avg_frame_rate,r_frame_rate"
              ":stream_disposition=attached_pic", "-of", "json", *source],
@@ -253,7 +254,7 @@ def _decode(path: str, stream: str, seek: Optional[float], deadline: float) -> T
     kind = "-frames:a" if ":a" in stream else "-frames:v"
     try:
         # framemd5 prints one line per decoded frame, so silence is a failure too.
-        done = subprocess.run(
+        done = safe_run(
             [shutil.which("ffmpeg") or "ffmpeg", "-nostdin", "-v", "error", *(["-ss", f"{seek:.6f}"] if seek else []),
              *ffmpeg_input(path), "-map", stream, kind, "1", "-f", "framemd5", "-"],
             capture_output=True, encoding="utf-8", errors="replace", timeout=remaining, stdin=subprocess.DEVNULL)

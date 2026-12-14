@@ -15,6 +15,9 @@ from src.utils.render_target import (
     confine_render_output,
     missing_target_dir,
     missing_target_dir_message,
+    note_preset_loaded,
+    note_settings_applied,
+    queue_job,
     quick_export_upload_preview,
 )
 
@@ -1201,7 +1204,10 @@ def load_render_preset(preset_name: str) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    return _write(project, "LoadRenderPreset", preset_name, preset_name=preset_name)
+    result = _write(project, "LoadRenderPreset", preset_name, preset_name=preset_name)
+    if result["success"]:
+        note_preset_loaded(project, preset_name)
+    return result
 
 
 @mcp.tool()
@@ -1281,7 +1287,10 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    return _write(project, "SetRenderSettings", settings)
+    result = _write(project, "SetRenderSettings", settings)
+    if result["success"]:
+        note_settings_applied(project, settings)
+    return result
 
 
 @mcp.tool()
@@ -1695,6 +1704,8 @@ def add_render_job() -> Dict[str, Any]:
 
     Returns the unique job ID string for the new render job.
     Configure render settings first with set_render_settings, set_render_format_and_codec, etc.
+    After load_render_preset the job's folder is checked: outside the output folders the job is
+    removed and refused.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -1702,9 +1713,12 @@ def add_render_job() -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    job_id = project.AddRenderJob()
-    if job_id:
-        return {"success": True, "job_id": job_id}
+    try:
+        queued = queue_job(project)
+    except OutputPathRefused as exc:
+        return {"success": False, "error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
+    if queued["job_id"]:
+        return {"success": True, **queued}
     return {"success": False, "error": "Failed to add render job. Check render settings are configured."}
 
 

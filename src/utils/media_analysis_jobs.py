@@ -343,6 +343,18 @@ def records_from_paths(paths: Iterable[Any], *, recursive: bool = True) -> Tuple
     return records, warnings
 
 
+# Prompts of the jobs created in this process. A prompt that only the jobs file knows may
+# have been written by whoever else could edit that file.
+_prompts_given_here: Dict[str, str] = {}
+
+
+def _mark_saved_prompt(job_id: str, params: Dict[str, Any]) -> None:
+    vision = params.get("vision")
+    if not isinstance(vision, dict) or not vision.get("prompt"):
+        return
+    vision["prompt_is_saved_text"] = _prompts_given_here.get(job_id) != str(vision["prompt"])
+
+
 def create_batch_job(
     *,
     project_name: Any,
@@ -390,6 +402,9 @@ def create_batch_job(
     created_at = _utc_now()
     job_name = str(name or params.get("job_name") or params.get("jobName") or f"{target.get('type', 'analysis')} analysis")
     job_id = _job_id(job_name, target, f"{created_at}-{time.time_ns()}")
+    vision = params.get("vision")
+    if isinstance(vision, dict) and vision.get("prompt"):
+        _prompts_given_here[job_id] = str(vision["prompt"])
     conn = _connect_jobs(project_root)
     try:
         conn.execute(
@@ -748,6 +763,7 @@ def run_batch_job_slice(
         if job["status"] == "canceled":
             return {"success": False, "error": f"Batch job is canceled: {job_id}", "job": batch_job_status(root, job_id)}
         params = _read_json(job["params_json"])
+        _mark_saved_prompt(job_id, params)
         plan = _read_json(job["plan_json"])
         rows = conn.execute(
             """

@@ -44,11 +44,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 from typing import Any, Dict, List, Optional, Sequence
 
 from src.utils import clip_info_tracks
 from src.utils.multicam import timecode_to_frames
+from src.utils.proc import safe_run
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BRIDGE_SCRIPT = os.path.join(REPO_ROOT, "scripts", "author_interchange.mjs")
@@ -250,7 +250,7 @@ def author(
             "resolution": resolution,
         },
     }
-    process = subprocess.run(
+    process = safe_run(
         [shutil.which("node"), BRIDGE_SCRIPT],
         input=json.dumps(request).encode("utf-8"),
         capture_output=True,

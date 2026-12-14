@@ -205,6 +205,8 @@ def measure_track_levels(
     import shutil
     import subprocess
 
+    from src.utils.proc import safe_run
+
     from src.utils.local_media import MediaInputRefused, ffmpeg_input
 
     if not shutil.which("ffmpeg"):
@@ -226,7 +228,7 @@ def measure_track_levels(
         except MediaInputRefused as exc:
             return {"success": False, "error": str(exc), "code": exc.code}
         try:
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+            proc = safe_run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
         except (subprocess.SubprocessError, OSError) as exc:
             return {"success": False, "error": f"decode failed for {name}: {exc}"}
         if proc.returncode != 0 or not proc.stdout:

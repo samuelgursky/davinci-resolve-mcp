@@ -20,7 +20,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
-from src.utils import project_cleanup
+from src.utils import confirm_targets, project_cleanup
 
 logger = logging.getLogger("davinci-resolve-mcp.project_switch")
 
@@ -173,6 +173,46 @@ def leave_open_project(pm: Any, action: str, *, save: bool = True, stop_render: 
                        f"Could not {action}: Resolve did not save {now.name!r}{reason}, so unsaved work in "
                        "it would be lost. It is still open and nothing else was changed.", **kept)
     return SwitchResult(True, saved=now.name, **kept)
+
+
+def leave_unsaved_default(pm: Any, action: str) -> SwitchResult:
+    """`leave_open_project` for a user who chose to lose the never-saved default project.
+
+    Refuses every other project. One that was saved under the default's name is in the
+    project list, so a list that cannot be read refuses too.
+    """
+    now = read_open_project(pm)
+    if now.state == "unknown":
+        return leave_open_project(pm, action, now=now)
+    if now.state == "none" or now.name != project_cleanup.UNSAVED_DEFAULT_PROJECT:
+        return _refuse("NOT_AN_UNSAVED_PROJECT",
+                       f"Could not {action} and discard the open project: {_describe(now)}, and only a never-saved "
+                       f"{project_cleanup.UNSAVED_DEFAULT_PROJECT!r} can be discarded. Nothing was changed.",
+                       "Leave the discard flag out: the project is then saved first.")
+    try:
+        listed = pm.GetProjectListInCurrentFolder()
+        saved = None if listed is None else now.name in list(listed)
+    except Exception:
+        saved = None
+    if saved is not False:
+        why = "is in the project list, so it was saved" if saved else "could not be looked up in the project list"
+        return _refuse("NOT_AN_UNSAVED_PROJECT",
+                       f"Could not {action} and discard the open project: {now.name!r} {why}. Nothing was changed.")
+    return leave_open_project(pm, action, save=False, now=now)
+
+
+def contents_summary(project: Any) -> Dict[str, Any]:
+    """What is lost with `project`. None where it cannot be read."""
+    out: Dict[str, Any] = {"timelines": None, "clips_and_bins": None}
+    try:
+        out["timelines"] = int(project.GetTimelineCount())
+    except Exception:
+        logger.debug("Could not count timelines", exc_info=True)
+    try:
+        out["clips_and_bins"] = len(confirm_targets.folder(project.GetMediaPool().GetRootFolder())["contents"])
+    except Exception:
+        logger.debug("Could not count media pool contents", exc_info=True)
+    return out
 
 
 def _describe(now: OpenProject) -> str:

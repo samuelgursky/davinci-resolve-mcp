@@ -177,6 +177,11 @@ not the primary dial.
 - **Thorough (uncapped)** (`adaptive`) — content-aware with no per-clip ceiling
   (up to the absolute 512-frame hard cap). Use only when clips are short or few.
 
+  When a limit gives fewer frames than the mode wanted, the clip's result (and
+  the `motion` block of its report) has `sampling_limit: {frames_wanted, frames_used}`
+  and a warning. A `max_analysis_frames`
+  above 512 is lowered, and the plan says so in `warnings`.
+
 Tunables (`frames_per_minute`, `frame_floor`, `frame_ceiling`) apply to Balanced
 and Thorough. The first time you analyze without a saved default, the tool returns
 a `confirmation_required` response with a `sampling_mode_prompt`; re-run with

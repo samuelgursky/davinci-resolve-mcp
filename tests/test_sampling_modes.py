@@ -13,9 +13,11 @@ import asyncio
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from src.utils import media_analysis as m
 from src import server as srv
+from tests._analysis_folder import analysis_folder
 
 
 def _ca(shots, *, flashes=0, cuts=0):
@@ -160,6 +162,71 @@ class SampleTimesByMode(unittest.TestCase):
         self.assertGreater(len(times), 8)
         reps = [t for t in times if t["selection_reason"] == "shot_representative"]
         self.assertEqual(len(reps), 3)
+
+
+class ShortenedSampling(unittest.TestCase):
+    """A cap that gives fewer frames than were wanted is said in the result."""
+
+    def _motion(self, mode, budget, cuts=None, duration=3600.0):
+        with mock.patch.object(m, "_raw_frame", return_value=bytes(96 * 54 * 3)):
+            return m._motion_and_keyframes("x.mov", duration, [], {}, budget, fps=25.0, cut_analysis=cuts,
+                                           write_frames=False, sampling={"mode": mode})
+
+    def test_each_cap_names_the_number_wanted_and_used(self):
+        for mode, budget, cuts, wanted in (("fixed", 600, None, 600), ("per_minute", 8, None, 240),
+                                           ("adaptive", 900, {}, 900)):
+            with self.subTest(mode):
+                motion = self._motion(mode, budget, cuts)
+                limit = motion["sampling_limit"]
+                self.assertEqual(limit["frames_wanted"], wanted)
+                self.assertEqual(limit["frames_used"], motion["sample_count"])
+                self.assertLess(motion["sample_count"], wanted)
+                self.assertIn(str(wanted), motion["warnings"][0])
+
+    def test_an_answer_that_was_not_shortened_says_nothing(self):
+        for mode in ("fixed", "per_minute", "adaptive_capped"):
+            with self.subTest(mode):
+                motion = self._motion(mode, 8, duration=60.0)
+                self.assertNotIn("sampling_limit", motion)
+                self.assertNotIn("warnings", motion)
+
+    def test_a_plan_says_that_the_requested_number_was_lowered(self):
+        with tempfile.TemporaryDirectory() as root:
+            for asked, warned in ((5000, True), (512, False), (None, False)):
+                plan = m.build_plan(project_name="P", records=[], target={"type": "file"}, capabilities={},
+                                    params={"analysis_root": root, "max_analysis_frames": asked})
+                text = " ".join(plan.get("warnings") or [])
+                self.assertEqual("5000" in text and "512" in text, warned, plan)
+
+
+    def test_the_answer_of_a_run_carries_it(self):
+        caps = {"tools": {"ffmpeg": {"available": True}, "ffprobe": {"available": True}}, "vision": {"available": True}}
+        with analysis_folder() as root:
+            os.makedirs(os.path.join(root, "media"))
+            media = os.path.join(root, "media", "a.mov")
+            with open(media, "wb") as handle:
+                handle.write(b"x")
+            for minutes, shortened in ((60, True), (2, False)):
+                params = {"analysis_root": os.path.join(root, "out"), "sampling_mode": "per_minute",
+                          "vision": {"enabled": False}, "transcription": {"enabled": False}, "force_refresh": True,
+                          "dry_run": False, "cleanup_frames": True}
+                plan = m.build_plan(project_name="P", records=[{"clip_id": "c", "clip_name": "a", "file_path": media}],
+                                    target={}, params=params, capabilities=caps)
+                video = [{"duration_seconds": minutes * 60.0, "frame_rate": 25.0}]
+                with mock.patch.object(m, "_ffprobe", return_value={
+                        "success": True, "summary": {"duration_seconds": minutes * 60.0, "video": video, "audio": []}}), \
+                        mock.patch.object(m, "_readthrough_analysis", return_value={"success": True}), \
+                        mock.patch.object(m, "_raw_frame", return_value=bytes(96 * 54 * 3)):
+                    answer = m.execute_plan(plan, params=params, capabilities=caps)
+                self.assertIn("clips", answer, answer)
+                row = answer["clips"][0]
+                self.assertTrue(row["success"], row)
+                if shortened:
+                    self.assertEqual(row["sampling_limit"], {"frames_wanted": 240, "frames_used": 80})
+                    self.assertIn("240", row["warnings"][0])
+                else:
+                    self.assertNotIn("sampling_limit", row)
+                    self.assertNotIn("warnings", row)
 
 
 class CacheReuseRank(unittest.TestCase):

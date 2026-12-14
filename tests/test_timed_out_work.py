@@ -2,6 +2,7 @@
 import ast
 import json
 import os
+import shlex
 import sys
 import tempfile
 import threading
@@ -9,9 +10,11 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from src.utils import analysis_caps, bounded_work, media_analysis, proc, transport_provider
+from src import server
+from src.utils import analysis_caps, bounded_work, media_analysis, proc, sync_detection, transport_provider
 
 SRC = Path(__file__).resolve().parent.parent / "src"
 HANG = 30
@@ -66,6 +69,75 @@ class ProgramTests(TimedOutCase):
             started = time.monotonic()
             proc.safe_run([sys.executable, "-c", "import time; time.sleep(8)"], capture_output=True, timeout=0.2)
         self.assertLess(time.monotonic() - started, 7)
+
+
+    def test_every_runner_that_takes_any_program_ends_its_children(self):
+        hook = SimpleNamespace(command=shlex.join(parent_of(self.child)), name="h")
+        runners = {
+            "sync_detection": lambda: sync_detection._run_json(parent_of(self.child), STARTED),
+            "spec hook": lambda: server._make_spec_hook_runner(timeout=STARTED)(hook),
+        }
+        if os.name == "nt":
+            del runners["spec hook"]  # shlex.join quotes for a POSIX shell
+        for name, run in runners.items():
+            with self.subTest(name):
+                for path in (self.ready, self.go, self.late):
+                    if os.path.exists(path):
+                        os.remove(path)
+                run()
+                self.assert_child_ended()
+
+
+#: Programs that answer at once and start nothing of their own.
+SHORT_PROGRAMS = {"ps", "lsof", "git", "osascript", "powershell", "powershell.exe", "tasklist", "wmic", "icacls",
+                  "wmctrl", "xdotool"}
+#: The same, where the program is not a literal in the call: file and function.
+SHORT_CALLS = {
+    ("src/utils/resolve_runtime.py", "_process_table"),
+    ("src/server.py", "_find_luac"), ("src/server.py", "_validate_lua_syntax"),
+    ("src/analysis_dashboard.py", "_launch_claude_code_terminal"), ("src/analysis_dashboard.py", "_native_directory_picker"),
+}
+
+
+def plain_runs_with_a_limit(source):
+    """(line, function, program) of each subprocess call whose limit ends only the program itself."""
+    found = []
+
+    def walk(node, function):
+        for child in ast.iter_child_nodes(node):
+            inside = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
+            if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                    and child.func.attr in ("run", "call", "check_call", "check_output", "communicate")
+                    and any(word.arg == "timeout" for word in child.keywords)
+                    and (child.func.attr == "communicate" or getattr(child.func.value, "id", "") in
+                         ("subprocess", "_subprocess", "sp"))):
+                argv = child.args[0] if child.args else None
+                first = argv.elts[0] if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts else None
+                found.append((child.lineno, inside, first.value if isinstance(first, ast.Constant) else None))
+            walk(child, inside)
+
+    walk(ast.parse(source), "")
+    return found
+
+
+class LimitGuardTest(unittest.TestCase):
+    def test_a_long_program_with_a_limit_goes_through_safe_run(self):
+        offenders = []
+        for path in sorted(SRC.rglob("*.py")):
+            name = path.relative_to(SRC.parent).as_posix()
+            if name in ("src/utils/bounded_work.py", "src/utils/media_analysis.py"):
+                continue  # the two places that end the whole tree themselves
+            offenders += [f"{name}:{line} ({function})" for line, function, program
+                          in plain_runs_with_a_limit(path.read_text(encoding="utf-8"))
+                          if program not in SHORT_PROGRAMS and (name, function) not in SHORT_CALLS]
+        self.assertEqual(offenders, [], "subprocess.run ends only the program, not what it started: use "
+                                        "src.utils.proc.safe_run, or add a short program to the list here")
+
+    def test_the_guard_sees_a_new_offender(self):
+        source = ("def a():\n    subprocess.run(['ffmpeg', '-i', x], timeout=5)\n"
+                  "def b():\n    safe_run(['ffmpeg'], timeout=5)\n"
+                  "def c():\n    subprocess.run(['ps'], timeout=5)\n")
+        self.assertEqual(plain_runs_with_a_limit(source), [(2, "a", "ffmpeg"), (6, "c", "ps")])
 
 
 class JobTests(TimedOutCase):

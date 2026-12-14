@@ -353,7 +353,8 @@ def quit_app(force: bool = False, save_project: bool = True) -> str:
     if resolve is None:
         return "Error: Not connected to DaVinci Resolve"
     
-    result = quit_resolve_app(resolve, force, save_project)
+    result = quit_resolve_app(resolve, force, save_project, discard_hint=(
+        "Or call quit_app with save_project=False: everything in the project is lost."))
     if not result["success"]:
         return f"Error: {result['error']} {result['remediation']}".strip()
     return "DaVinci Resolve quit successfully" if result["exited"] else f"Successfully sent. {result['note']}"
@@ -615,7 +616,8 @@ def quit_resolve() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    return quit_resolve_app(resolve)
+    return quit_resolve_app(resolve, discard_hint=(
+        "Or call quit_app with save_project=False: everything in the project is lost."))
 
 
 @mcp.tool()

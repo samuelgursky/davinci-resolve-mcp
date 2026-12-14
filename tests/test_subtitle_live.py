@@ -35,7 +35,7 @@ class SubtitleLiveTest(unittest.TestCase):
 
     def call(self, params=None, inventories=None):
         with patch.object(live.shutil, 'which', return_value='node'), \
-             patch.object(live.subprocess, 'run', side_effect=[
+             patch.object(live, 'safe_run', side_effect=[
                  Mock(returncode=0, stdout=json.dumps({'templateId': 'Word Highlight', 'after': {'textRed': 0}})),
                  Mock(returncode=0, stdout=json.dumps({'templateId': 'Word Highlight', 'inputs': {'textRed': 0}}))]), \
              patch.object(live, '_inventory', side_effect=inventories or [{'edit': 1}, {'edit': 1}]):
@@ -172,7 +172,7 @@ class SubtitleLiveTest(unittest.TestCase):
             Mock(returncode=0, stdout=json.dumps({'templateId': 'Word Highlight', 'inputs': {'textRed': 1}})),
         ]
         with patch.object(live.shutil, 'which', return_value='node'), \
-             patch.object(live.subprocess, 'run', side_effect=responses), \
+             patch.object(live, 'safe_run', side_effect=responses), \
              patch.object(live, '_inventory', return_value={'edit': 1}):
             result = live.set_subtitle_preset(self.r, self.p, self.t,
                                              {'inputs': {'textRed': 0}, 'revision_name': 'Revision'},
@@ -184,7 +184,7 @@ class SubtitleLiveTest(unittest.TestCase):
     def test_missing_node_deps_fail_before_node_is_spawned(self):
         with patch.object(live.shutil, 'which', return_value='node'), \
              patch.object(live, 'subtitle_codec_gap', return_value='missing jszip'), \
-             patch.object(live.subprocess, 'run') as run:
+             patch.object(live, 'safe_run') as run:
             result = live.set_subtitle_preset(
                 self.r, self.p, self.t, {'inputs': {'textRed': 0}}, lambda _: self.tmp.name)
         self.assertFalse(result['success'])
@@ -236,7 +236,7 @@ class SubtitleLiveTest(unittest.TestCase):
                      patch.object(live.shutil, 'which', return_value='node'), \
                      patch.object(live, '_inventory', return_value={}), \
                      patch.object(live, '_capture_installed_preset') as capture, \
-                     patch.object(live.subprocess, 'run', return_value=Mock(returncode=0, stdout='{}')):
+                     patch.object(live, 'safe_run', return_value=Mock(returncode=0, stdout='{}')):
                     result = server.timeline_ai('set_subtitle_preset', {key: value})
                     self.assertTrue(result['success'], result)
                     self.assertTrue(result['dry_run'])
@@ -275,7 +275,7 @@ class SubtitleLiveTest(unittest.TestCase):
     def captions(self, readback_text='new', params=None):
         cap = lambda text: {'captions': [{'id': 'x', 'text': text, 'start': 10, 'end': 20,
                                           'words': [{'text': text, 'start': 10, 'end': 20}]}]}
-        with patch.object(live.shutil, 'which', return_value='node'),              patch.object(live.subprocess, 'run', side_effect=[
+        with patch.object(live.shutil, 'which', return_value='node'),              patch.object(live, 'safe_run', side_effect=[
                  Mock(returncode=0, stdout=json.dumps(cap('new'))),
                  Mock(returncode=0, stdout=json.dumps({**cap(readback_text), 'fps': 30}))]) as run,              patch.object(live, '_inventory', return_value={'edit': 1}) as inventory:
             result = live.write_captions_live(self.r, self.p, self.t, params or {
@@ -314,7 +314,7 @@ class SubtitleLiveTest(unittest.TestCase):
     def test_caption_check_is_read_only_and_passes_qc_options(self):
         qc = {'ok': False, 'issues': [{'id': '10', 'code': 'too_short'}], 'fps': 30}
         with patch.object(live.shutil, 'which', return_value='node'), \
-             patch.object(live.subprocess, 'run', return_value=Mock(returncode=0, stdout=json.dumps(qc))) as run:
+             patch.object(live, 'safe_run', return_value=Mock(returncode=0, stdout=json.dumps(qc))) as run:
             result = live.check_captions_live(self.r, self.t, {'min_frames_per_word': 3}, lambda _: self.tmp.name)
         self.assertTrue(result['success'], result)
         self.assertFalse(result['ok'])

@@ -24,6 +24,9 @@ _NOT_SAID = ("Resolve did not say whether the export finished. Check the Deliver
 _STILL_RUNNING = ("Resolve has started the export and is still working on it; do not start it again. "
                   "Check the output file when it has ended.")
 
+_FOLDER_NOT_READ = ("No TargetDir was given, so the export went where the preset or Resolve sends it. That folder "
+                    "cannot be read and was not checked. Pass TargetDir to choose it.")
+
 
 def _field(status: Dict[str, Any], *names: str) -> Any:
     return next((v for k, v in status.items() if str(k).lower() in names and v not in (None, "")), None)
@@ -72,6 +75,7 @@ def run_quick_export(project: Any, preset: Any, params: Optional[Dict[str, Any]]
     """{success, finished, status, outputs?, error?, note?}. finished None: not known."""
     params = params or {}
     folder, name = params.get("TargetDir"), params.get("CustomName")
+    unchecked = {} if folder else {"folder_note": _FOLDER_NOT_READ}
     before = None
     if isinstance(folder, str) and folder:
         try:
@@ -82,12 +86,12 @@ def run_quick_export(project: Any, preset: Any, params: Optional[Dict[str, Any]]
     failure, finished = read_status(status)
     if failure is None and finished is not True:
         if _still_running(project):
-            return {"success": True, "finished": False, "status": status, "note": _STILL_RUNNING}
+            return {"success": True, "finished": False, "status": status, "note": _STILL_RUNNING, **unchecked}
         if finished is False:
             failure = f"The export stopped at {_field(status, 'completionpercentage')}%"
     if failure is not None:
         return {"success": False, "finished": finished, "status": status, "error": failure}
-    result: Dict[str, Any] = {"success": True, "finished": finished, "status": status}
+    result: Dict[str, Any] = {"success": True, "finished": finished, "status": status, **unchecked}
     if before is not None:
         result.update(_judge_files(folder, name, before))
     elif finished is None:

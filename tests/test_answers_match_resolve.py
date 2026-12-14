@@ -169,7 +169,7 @@ class ProjectTest(OnFakeResolve):
                                       ("posix", ["C:toolssync.exe", r"D:\My Show\x"])):
             with mock.patch.object(server, "os", SimpleNamespace(name=platform_name, environ=os.environ,
                                                                  path=os.path)), \
-                    mock.patch.object(server.subprocess, "run",
+                    mock.patch.object(server, "safe_run",
                                       return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
                 server._make_spec_hook_runner()(hook)
             self.assertEqual(run.call_args.args[0], wanted)

@@ -79,7 +79,7 @@ class ImageQcLutPathTests(unittest.TestCase):
             seen["vf"] = args[args.index("-vf") + 1]
             return subprocess.CompletedProcess(args, 1, b"", b"")
 
-        with mock.patch.object(image_qc.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(image_qc, "safe_run", side_effect=fake_run):
             image_qc._decode_frame(__file__, 0.0, lut_path=lut_path)
         return seen["vf"]
 

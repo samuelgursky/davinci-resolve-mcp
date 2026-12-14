@@ -1109,6 +1109,7 @@ class RiskClassificationHook(LifecycleHook):
         return (
             pair in CONFIRM_GATED_ACTIONS
             or (pair == ("timeline", "delete_clips") and coerce_bool(params.get("ripple")))
+            or (pair == ("resolve_control", "quit") and coerce_bool(params.get("discard_untitled")))
             or (pair in cls._INSTALLING_PROBES and coerce_bool(params.get("install")))
             or (pair == ("render", "quick_export") and _uploads(params))
         )

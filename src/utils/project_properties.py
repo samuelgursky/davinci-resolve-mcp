@@ -14,6 +14,7 @@ import json
 from typing import Dict, List, Any, Optional, Union
 
 from src.utils.resolve_probe import has_method
+from src.utils.timeline_identity import timeline_id
 from src.utils.verified_write import verified_write
 
 # Configure logging
@@ -517,14 +518,14 @@ def get_project_info(project_obj) -> Dict[str, Any]:
         # Add timeline information
         timeline_count = project_obj.GetTimelineCount()
         current_timeline = project_obj.GetCurrentTimeline()
-        current_timeline_name = current_timeline.GetName() if current_timeline else None
+        current_id = timeline_id(current_timeline) if current_timeline else None
         
         for i in range(1, timeline_count + 1):
             timeline = project_obj.GetTimelineByIndex(i)
             if timeline:
                 timeline_info = {
                     "name": timeline.GetName(),
-                    "isCurrent": timeline.GetName() == current_timeline_name,
+                    "isCurrent": current_id is not None and timeline_id(timeline) == current_id,
                     "duration": timeline.GetEndFrame() - timeline.GetStartFrame()
                 }
                 project_info["timelines"].append(timeline_info)

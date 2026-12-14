@@ -174,6 +174,11 @@ CASES = {
         "frame_paths": ["/a.png", "/b.png"], "operation_class": "opaque",
         "cdl_delta_or_artifact": {"copy_source": "hero-1"}, "execute": True,
     }, []),
+    ("resolve_control", "quit"): ({"discard_untitled": True}, [
+        lambda tmp: mock.patch.object(s.project_switch, "leave_unsaved_default", return_value=s.project_switch.SwitchResult(
+            True, name="Untitled Project", project=mock.Mock(**{"GetTimelineCount.return_value": 1}))),
+        lambda tmp: mock.patch.object(s.app_control, "quit_resolve_app", return_value={"success": True}),
+    ]),
 }
 
 
@@ -231,7 +236,7 @@ class _Harness(unittest.TestCase):
 
 class EveryGatedActionTest(_Harness):
     def test_cases_cover_every_gated_action(self):
-        gated = set(s._TOKEN_GATED_DESTRUCTIVE_ACTIONS) | {("timeline", "delete_clips")}
+        gated = set(s._TOKEN_GATED_DESTRUCTIVE_ACTIONS) | {("timeline", "delete_clips"), ("resolve_control", "quit")}
         self.assertEqual(set(CASES), gated)
 
     #: Token action keys that do not spell "<tool>.<action>".

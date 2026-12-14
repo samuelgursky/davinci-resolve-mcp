@@ -57,6 +57,7 @@ from src.utils.media_analysis_jobs import (
 from src.utils.output_paths import write_json_atomically
 from src.utils.platform import setup_environment
 from src.utils.private_state import token_fingerprint
+from src.utils.proc import safe_run
 from src.utils.resolve_connection import configured_remote_host, connect_resolve, remote_not_answering
 from src.utils.resolve_probe import has_method
 from src.utils.analysis_memory import read_panel_state, write_panel_state
@@ -15467,7 +15468,7 @@ def _native_directory_picker(initial: Optional[str] = None) -> Dict[str, Any]:
     # thread, this is a request thread, and a window left open must not hold it.
     try:
         import subprocess
-        proc = subprocess.run(
+        proc = safe_run(
             [sys.executable, "-I", "-c", _TK_PICKER, initial_dir],
             stdin=subprocess.DEVNULL,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -16022,7 +16023,7 @@ def _run_advanced_bridge(surface: str, op: str, args: Optional[Dict[str, Any]] =
         return {"success": False, "error": f"panel bridge missing: {bridge}"}
     try:
         # stdin=DEVNULL: never let a child race-read a protocol/stdin stream (api_truth).
-        proc = subprocess.run(
+        proc = safe_run(
             [node, bridge, str(surface), str(op), json.dumps(args or {})],
             # The bridge answers in JSON that carries clip and project names;
             # decoding those with the locale codepage is how a non-ASCII name

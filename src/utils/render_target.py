@@ -67,6 +67,64 @@ def confine_render_output(settings: Any) -> Any:
     return settings
 
 
+# Projects whose current render settings came from a preset, and which one. The preset may
+# carry a TargetDir of its own, and nothing in Resolve reports it before a job is queued.
+_preset_in_use: Dict[str, str] = {}
+
+
+def _project_key(project: Any) -> str:
+    try:
+        return str(project.GetUniqueId())
+    except Exception:
+        return ""
+
+
+def note_preset_loaded(project: Any, preset: Any) -> None:
+    _preset_in_use[_project_key(project)] = str(preset)
+
+
+def note_settings_applied(project: Any, settings: Any) -> None:
+    """A folder the caller named, and that was checked, replaced the preset's."""
+    if isinstance(settings, dict) and settings.get("TargetDir"):
+        _preset_in_use.pop(_project_key(project), None)
+
+
+def queue_job(project: Any) -> Dict[str, Any]:
+    """AddRenderJob: {job_id[, target_dir, warnings]}, with job_id empty when Resolve queued none.
+
+    After a preset was loaded here, the job's folder is read back and checked like one the
+    caller named. A job outside the output folders is removed and OutputPathRefused raised.
+    """
+    job_id = project.AddRenderJob()
+    preset = _preset_in_use.get(_project_key(project))
+    if not job_id or preset is None:
+        return {"job_id": job_id}
+    from src.utils import output_paths
+
+    try:
+        jobs = project.GetRenderJobList() or []
+        target = next((j.get("TargetDir") for j in jobs if isinstance(j, dict) and j.get("JobId") == job_id), None)
+    except Exception:
+        target = None
+    if not isinstance(target, str) or not target:
+        return {"job_id": job_id, "warnings": [
+            f"The folder this job renders to could not be read, so it was not checked. It may come from the preset "
+            f"{preset!r}. Set a TargetDir and queue the job again to be sure of it."]}
+    try:
+        output_paths.confine_output_path(target, field="TargetDir", kind="dir")
+    except output_paths.OutputPathRefused as exc:
+        try:
+            removed = bool(project.DeleteRenderJob(job_id))
+        except Exception:
+            removed = False
+        raise output_paths.OutputPathRefused(
+            f"The render preset {preset!r} was loaded, and the job would render to its folder. {exc} "
+            + ("The job was taken out of the queue again." if removed else
+               f"The job {job_id} is still in the render queue: delete it.")
+            + " Set a TargetDir with the render settings, then queue the job.") from exc
+    return {"job_id": job_id, "target_dir": target}
+
+
 def quick_export_upload_preview(preset: Any, target_dir: Any = None) -> Dict[str, Any]:
     """What a confirm token for a Quick Export with EnableUpload agrees to.
 

@@ -17,7 +17,7 @@ class SpecHookNoShellTest(unittest.TestCase):
 
     def test_command_is_split_and_run_without_shell(self):
         runner = s._make_spec_hook_runner()
-        with mock.patch("subprocess.run") as run:
+        with mock.patch.object(s, "safe_run") as run:
             run.return_value = mock.Mock(returncode=0)
             ok = runner(self._hook('echo hello'))
         self.assertTrue(ok)
@@ -27,7 +27,7 @@ class SpecHookNoShellTest(unittest.TestCase):
 
     def test_injection_string_is_argv_not_shell(self):
         runner = s._make_spec_hook_runner()
-        with mock.patch("subprocess.run") as run:
+        with mock.patch.object(s, "safe_run") as run:
             run.return_value = mock.Mock(returncode=0)
             runner(self._hook('rm -rf /; echo pwned'))
         # The injection is parsed as argv tokens for `rm`, never as a shell
@@ -40,7 +40,7 @@ class SpecHookNoShellTest(unittest.TestCase):
 
     def test_empty_command_returns_false_without_running(self):
         runner = s._make_spec_hook_runner()
-        with mock.patch("subprocess.run") as run:
+        with mock.patch.object(s, "safe_run") as run:
             self.assertFalse(runner(self._hook("   ")))
             run.assert_not_called()
 

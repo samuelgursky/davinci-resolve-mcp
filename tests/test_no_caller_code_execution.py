@@ -101,7 +101,7 @@ class SpecHooksAreNotRunByTheServerTest(unittest.TestCase):
         pm = mock.Mock()
         for flag in (True, "true", 1):
             with self.subTest(run_hooks=flag), \
-                 mock.patch("subprocess.run") as run, \
+                 mock.patch("subprocess.Popen") as run, \
                  mock.patch.object(server, "_make_spec_hook_runner") as runner, \
                  mock.patch.object(server, "_SpecLiveExecutor") as executor, \
                  mock.patch.object(server._project_spec, "load_spec") as load:
@@ -123,7 +123,7 @@ class SpecHooksAreNotRunByTheServerTest(unittest.TestCase):
         from src import server
 
         with mock.patch.object(server, "get_resolve", return_value=mock.Mock()), \
-             mock.patch("subprocess.run") as run, \
+             mock.patch("subprocess.Popen") as run, \
              mock.patch.object(server, "_SpecLiveExecutor") as executor:
             result = server.project_manager("apply_spec", {"spec": _HOOK_SPEC, "run_hooks": True})
         self.assertIn("SPEC_HOOKS_NOT_RUN", json.dumps(result), result)
@@ -133,7 +133,7 @@ class SpecHooksAreNotRunByTheServerTest(unittest.TestCase):
     def test_without_run_hooks_the_hooks_are_reported_not_run(self) -> None:
         from src import server
 
-        with mock.patch("subprocess.run") as run, \
+        with mock.patch("subprocess.Popen") as run, \
              mock.patch.object(server, "_SpecLiveExecutor", _FakeExecutor):
             result = server._spec_action(mock.Mock(), mock.Mock(), "apply_spec", {"spec": _HOOK_SPEC})
         self.assertTrue(result.get("success"), result)

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
+from src.utils.proc import safe_run
 from src.utils.resolve_writes import set_current_timeline, describe_switch_failure, unique_id
 from src.utils.title_library import find_subtitle_preset
 
@@ -121,7 +122,7 @@ def _name_of(timeline):
 
 def _codec(node, request, default_error="Subtitle codec failed"):
     """Run one bridge operation and return its decoded JSON result."""
-    completed = subprocess.run([node, str(BRIDGE)], input=json.dumps(request),
+    completed = safe_run([node, str(BRIDGE)], input=json.dumps(request),
                                capture_output=True, text=True, encoding="utf-8", errors="replace",
                                timeout=60, check=False)
     if completed.returncode:

@@ -50,7 +50,7 @@ class ServerProbeSiteTests(unittest.TestCase):
         self.server = server
         patches = [
             mock.patch.object(server.shutil, "which", return_value="/usr/bin/ffprobe"),
-            mock.patch.object(server.subprocess, "run", side_effect=_no_spawn),
+            mock.patch.object(server, "safe_run", side_effect=_no_spawn),
         ]
         for patch in patches:
             patch.start()
@@ -127,7 +127,7 @@ class ImageQcSiteTests(unittest.TestCase):
         from src.utils import image_qc
 
         with mock.patch.object(image_qc.shutil, "which", return_value="/usr/bin/ffprobe"), \
-                mock.patch.object(image_qc.subprocess, "run", side_effect=_no_spawn):
+                mock.patch.object(image_qc, "safe_run", side_effect=_no_spawn):
             self.assertIsNone(image_qc._probe_color_transfer(OPTION))
 
 
@@ -144,7 +144,7 @@ class SoundDensityDurationTests(unittest.TestCase):
             return mock.Mock(returncode=1, stdout=b"", stderr=b"stop")
 
         with mock.patch("shutil.which", return_value="/usr/bin/ffmpeg"), \
-                mock.patch("subprocess.run", side_effect=capture):
+                mock.patch("src.utils.proc.safe_run", side_effect=capture):
             sound_density.measure_track_levels({"A1": __file__}, duration_seconds=12)
         cmd = seen[0]
         self.assertEqual(cmd[cmd.index("-i") + 1], os.path.abspath(__file__))

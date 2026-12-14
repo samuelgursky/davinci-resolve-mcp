@@ -35,6 +35,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src.utils import timeline_brain_db
 from src.utils.local_media import MediaInputRefused, ffmpeg_input
+from src.utils.proc import safe_run
 from src.utils.saved_paths import SavedFrames
 
 OLLAMA_URL = os.environ.get("DAVINCI_RESOLVE_MCP_OLLAMA_URL", "http://127.0.0.1:11434")
@@ -401,7 +402,7 @@ def _extract_audio_window(file_path: str, start_seconds: float, duration_seconds
         "-f", "f32le", "-",
     ]
     try:
-        proc = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
+        proc = safe_run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0 or not proc.stdout:

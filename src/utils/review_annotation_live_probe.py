@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 
 from src.utils.disposable_project import DisposableProject
 from src.utils.timeline_kernel_probe import ProbeRecorder, render_markdown_report, utc_timestamp
+from .proc import safe_run
 from .resolve_writes import set_current_timeline, describe_switch_failure
 
 
@@ -61,7 +62,7 @@ def _record_tool_result(
 
 
 def _run_ffmpeg(args: list[str]) -> None:
-    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", *args], stdin=subprocess.DEVNULL, check=True, timeout=120)
+    safe_run(["ffmpeg", "-hide_banner", "-loglevel", "error", *args], stdin=subprocess.DEVNULL, check=True, timeout=120)
 
 
 def _make_synthetic_video(work_dir: Path) -> Path:

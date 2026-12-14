@@ -48,7 +48,11 @@ def plan_timeline(host: Any, proj: Any, plan: Dict[str, Any], p: Dict[str, Any])
     uid = plan.get("timeline_uid")
     tl = host._find_timeline_by_id(proj, uid)[0] if uid else None
     if tl is None:
-        tl = host._find_timeline_by_name(proj, plan.get("timeline_name"))[0]
+        tl, ambiguous = host._named_timeline(
+            proj, plan.get("timeline_name"),
+            remediation="Make the plan again with timeline_id; timeline(action='list') returns each id.")
+        if ambiguous:
+            return None, ambiguous
     if tl is None:
         return None, host._err(f"Timeline '{plan.get('timeline_name')}' not found")
     stale = host._edit_inventory_mod.check_binding(
@@ -116,7 +120,7 @@ def run_variant(host: Any, proj: Any, project_root: str, p: Dict[str, Any], kind
     })
     if not variant.get("success"):
         return {"success": False, "error": f"variant assembly failed: {variant.get('error')}", "variant": variant}
-    new_tl, _index = host._find_timeline_by_name(proj, variant.get("name") or variant_name)
+    new_tl, _index = host._find_timeline_by_id(proj, variant.get("id"))
     after = host._edit_engine_capture(new_tl) if new_tl else {}
     # Cross-name structural diff (source vs variant): trustworthy readback
     # without archived version rows — variants are new-name timelines.

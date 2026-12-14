@@ -230,6 +230,8 @@ def measure_frame_levels(media_path: str, at_seconds: float = 0.0) -> Dict[str, 
     import shutil
     import subprocess
 
+    from src.utils.proc import safe_run
+
     from src.utils.local_media import MediaInputRefused, ffmpeg_input
 
     if not shutil.which("ffmpeg"):
@@ -254,7 +256,7 @@ def measure_frame_levels(media_path: str, at_seconds: float = 0.0) -> Dict[str, 
         "-vf", f"scale={width}:{height}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
     try:
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        proc = safe_run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     except (subprocess.SubprocessError, OSError) as exc:
         return {"success": False, "error": f"frame extraction failed: {exc}"}
     expected = width * height * 3

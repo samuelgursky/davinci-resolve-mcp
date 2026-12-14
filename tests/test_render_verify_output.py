@@ -81,6 +81,19 @@ class VerifyOutputTest(unittest.TestCase):
         self.assertFalse(result["output_exists"])
         self.assertTrue(any("does not exist" in w for w in result["warnings"]))
 
+    def test_several_timelines_with_the_jobs_name_are_said(self):
+        twins = [_timeline(items=[(86400, 86496)]), _timeline(items=[(86400, 86496)])]
+        for uid, twin in zip(("uid-1", "uid-2"), twins):
+            twin.GetUniqueId.return_value = uid
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = _proj([_job(target_dir=tmp)], {"JobStatus": "Complete", "CompletionPercentage": 100})
+            one = self._call(proj, {"job_id": "job-1"})
+            proj.GetTimelineCount.return_value = 2
+            proj.GetTimelineByIndex.side_effect = lambda i: twins[i - 1]
+            two = self._call(proj, {"job_id": "job-1"})
+        self.assertFalse(any("timelines are named" in w for w in one["warnings"]), one)
+        self.assertTrue(any("uid-1, uid-2" in w for w in two["warnings"]), two)
+
     def test_existing_full_length_output_verifies(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not installed")

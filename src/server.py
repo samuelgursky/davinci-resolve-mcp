@@ -83,6 +83,7 @@ from src.utils.output_paths import OutputPathRefused as _OutputPathRefused
 from src.utils.output_paths import same_file as _same_file
 from src.utils.output_paths import write_atomically as _write_atomically
 from src.utils.output_paths import write_text_atomically as _write_text_atomically
+from src.utils import render_target as _render_target
 from src.utils.render_target import confine_render_output as _confine_render_output
 from src.utils.preset_files import preset_export_file as _preset_export_file
 from src.utils import magic_mask_scan as _magic_mask_scan
@@ -251,6 +252,7 @@ from src.utils import analysis_runs as _analysis_runs
 from src.utils import brain_edits as _brain_edits
 from src.utils import edit_engine as _edit_engine_mod
 from src.utils import edit_executor as _edit_executor_mod
+from src.utils import timeline_identity as _timeline_identity_mod
 from src.utils import edit_inventory as _edit_inventory_mod
 from src.utils import edit_report as _edit_report_mod
 from src.utils import edit_ripple as _edit_ripple_mod
@@ -1560,6 +1562,10 @@ def _action_will_gate_pending_confirm(
         and action == "delete_clips"
         and isinstance(params, dict)
         and _coerce_bool(params.get("ripple"))
+    ) or (
+        (tool_name, action) == ("resolve_control", "quit")
+        and isinstance(params, dict)
+        and _coerce_bool(params.get("discard_untitled"))
     )
     if not gated:
         return False
@@ -2265,12 +2271,7 @@ class _CallScope:
                         state={"timeline_name": str(want_name)},
                     )
                 if len(named) > 1:
-                    return _err(
-                        f"{len(named)} timelines are named {want_name!r}",
-                        code="TIMELINE_NAME_AMBIGUOUS", category="invalid_input",
-                        remediation="Pass timeline_id instead; timeline(action='list') returns each id.",
-                        state={"ids": [tl.GetUniqueId() for tl in named]},
-                    )
+                    return _timeline_name_ambiguous(want_name, named)
                 target = named[0]
         return self._pin_to(proj, target)
 
@@ -10969,6 +10970,37 @@ def _find_timeline_by_name(proj, name: Any):
     return None, None
 
 
+def _timelines_named(proj, name: Any) -> List[Any]:
+    """Every timeline called `name`: Resolve does not keep names unique."""
+    every = (proj.GetTimelineByIndex(index) for index in range(1, int(proj.GetTimelineCount() or 0) + 1))
+    return [tl for tl in every if tl and str(tl.GetName()) == str(name or "")]
+
+
+def _timeline_name_ambiguous(name: Any, named: List[Any],
+                             remediation: str = "Pass timeline_id instead; timeline(action='list') returns each id.",
+                             ) -> Dict[str, Any]:
+    return _err(
+        f"{len(named)} timelines are named {name!r}",
+        code="TIMELINE_NAME_AMBIGUOUS", category="invalid_input", remediation=remediation,
+        state={"ids": [_timeline_identity_mod.timeline_id(tl) for tl in named]},
+    )
+
+
+def _first_of_several_note(name: Any, named: List[Any]) -> str:
+    ids = ", ".join(str(_timeline_identity_mod.timeline_id(tl)) for tl in named)
+    return f"{len(named)} timelines are named {name!r} ({ids}). The first was read."
+
+
+def _named_timeline(proj, name: Any, *, remediation: Optional[str] = None):
+    """(timeline, None), or (None, error) when several have the name. (None, None) when none has it."""
+    tl = _find_timeline_by_name(proj, name)[0]
+    if tl is not None:
+        named = _timelines_named(proj, name)
+        if len(named) > 1:
+            return None, _timeline_name_ambiguous(name, named, *([remediation] if remediation else []))
+    return tl, None
+
+
 def _find_timeline_by_id(proj, timeline_id: Any):
     want = str(timeline_id or "")
     for index in range(1, int(proj.GetTimelineCount() or 0) + 1):
@@ -11022,6 +11054,10 @@ def _resolve_timeline_create_policy(proj, p: Dict[str, Any]) -> Tuple[Optional[s
     if not existing:
         return requested_name, None, None
     if policy == "reuse":
+        named = _timelines_named(proj, requested_name)
+        if len(named) > 1:
+            return None, existing, _timeline_name_ambiguous(
+                requested_name, named, "Work on one of them by its id, or pass if_exists='version' for a new timeline.")
         return requested_name, existing, _ok(
             name=existing.GetName(),
             id=existing.GetUniqueId(),
@@ -17137,7 +17173,7 @@ def _ffprobe_media_summary(path: str) -> Optional[Dict[str, Any]]:
     except MediaInputRefused as exc:
         return {"error": str(exc), "code": exc.code}
     try:
-        proc = subprocess.run(
+        proc = safe_run(
             [ffprobe, "-v", "error", "-show_entries",
              "format=duration,size:stream=codec_type,codec_name",
              "-of", "json", *source_args],
@@ -17181,7 +17217,7 @@ def _probe_media_file(path: str):
     except MediaInputRefused as exc:
         return {"success": False, "code": exc.code, "error": str(exc), "path": path}
     try:
-        proc = subprocess.run(
+        proc = safe_run(
             [
                 ffprobe,
                 "-v",
@@ -19636,12 +19672,9 @@ def _playhead_frame_capture(p: Dict[str, Any]):
     wanted = p.get("timeline_name", p.get("timelineName"))
     original_tl = None
     if wanted and (tl.GetName() or "") != wanted:
-        target = None
-        for idx in range(1, (proj.GetTimelineCount() or 0) + 1):
-            candidate = proj.GetTimelineByIndex(idx)
-            if candidate and candidate.GetName() == wanted:
-                target = candidate
-                break
+        target, ambiguous = _named_timeline(proj, wanted)
+        if ambiguous:
+            return ambiguous
         if not target:
             return _err(
                 f"No timeline named {wanted!r} in this project",
@@ -21297,10 +21330,12 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         visit during playback has hung Resolve's main thread (Studio 19.1.3.7).
       get_keyframe_mode() -> {mode}
       set_keyframe_mode(mode) -> {success}
-      quit() -> {success, exited, saved_project?}
+      quit(discard_untitled?) -> {success, exited, saved_project?, discarded_project?}
         Saves the open project, quits, and waits until Resolve has gone. Refuses when
         the save fails, a render is running, or the open project is a never-saved
-        "Untitled Project" with anything in it. exited is null when this server cannot
+        "Untitled Project" with anything in it. discard_untitled=true quits without that
+        project, after a confirm_token step, and everything in it is lost; it is refused
+        for any other project. exited is null when this server cannot
         see the process (a remote Resolve). Nothing is killed: an error saying Resolve
         is still running usually means it shows a dialog.
       get_fairlight_presets() -> {presets}
@@ -21836,7 +21871,25 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     elif action == "set_keyframe_mode":
         return _write(r, "SetKeyframeMode", p["mode"])
     elif action == "quit":
-        left = app_control.quit_resolve_app(r)
+        discard = _coerce_bool(p.get("discard_untitled"))
+        if discard:
+            allowed = project_switch.leave_unsaved_default(r.GetProjectManager(), "quit Resolve")
+            if not allowed.ok:
+                return _err(allowed.message, code=allowed.code, category="precondition", retryable=False,
+                            remediation=allowed.remediation)
+            lost = project_switch.contents_summary(allowed.project)
+            bound = _frozen_targets([], **lost)
+            if not _token_supplied(p) and _confirm_token_required():
+                return _issue_confirm_token(action="resolve_control.quit", params=p, bound_state=bound, preview={
+                    "operation": "resolve_control.quit", "project": allowed.name, "contents": lost,
+                    "warning": f"Quits Resolve and discards the never-saved {allowed.name!r}. "
+                               "Everything in it is lost and cannot be recovered."})
+            blocked = _consume_confirm_token(action="resolve_control.quit", params=p, bound_state=bound)
+            if blocked:
+                return blocked
+        left = app_control.quit_resolve_app(r, discard_untitled=discard, discard_hint=(
+            "Or pass discard_untitled=true to quit without it: that asks for confirmation, "
+            "and everything in the project is lost."))
         if left["success"]:
             return left
         return _err(left["error"], code=left["code"], category="precondition", retryable=False,
@@ -22498,7 +22551,7 @@ def _pick_dashboard_python(repo_root: str) -> Tuple[str, Optional[str]]:
         if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
             continue
         try:
-            result = subprocess.run(
+            result = safe_run(
                 [candidate, "-c", "import mcp"],
                 capture_output=True,
                 timeout=5,
@@ -23838,19 +23891,17 @@ def _project_boundary_report(resolve_obj, pm, project, p: Dict[str, Any]) -> Dic
 
 
 def _find_project_timeline(project, name: str):
-    """Return the timeline named `name` in `project`, or None."""
+    """The timeline a spec names, or None. Several with the name stop the run: a spec has only names."""
     try:
-        count = int(project.GetTimelineCount() or 0)
+        named = _timelines_named(project, name)
     except Exception:
         return None
-    for i in range(1, count + 1):
-        tl = project.GetTimelineByIndex(i)
-        try:
-            if tl and tl.GetName() == name:
-                return tl
-        except Exception:
-            continue
-    return None
+    if len(named) > 1:
+        raise _project_spec.SpecError(
+            f"{len(named)} timelines are named {name!r}, so the spec does not say which one to change. "
+            "That timeline was not changed. Rename the others and run apply_spec again.",
+            state={"ids": [_timeline_identity_mod.timeline_id(tl) for tl in named]})
+    return named[0] if named else None
 
 
 class _SpecLiveExecutor:
@@ -24063,7 +24114,7 @@ def _make_spec_hook_runner(timeout: float = 120.0):
             logger.warning("spec hook '%s' has an empty command", hook.name or "")
             return False
         try:
-            proc = subprocess.run(
+            proc = safe_run(
                 argv,
                 shell=False,
                 timeout=timeout,
@@ -25250,6 +25301,7 @@ def _render_preset_pin(proj, preset_name: str):
             remediation="Check render(action='list_presets'), then retry.",
             state={"requested_preset": preset_name, "available_presets": available},
         )
+    _render_target.note_preset_loaded(proj, preset_name)
     return {"preset": preset_name, "loaded": True}, None
 
 
@@ -25394,6 +25446,8 @@ def _safe_set_render_settings(proj, p: Dict[str, Any]):
     }
     if restore:
         result.update(_render_settings.restore_settings(proj, settings, before["settings"]))
+    elif success:
+        _render_target.note_settings_applied(proj, settings)
     return result
 
 
@@ -25476,6 +25530,8 @@ def _prepare_render_job(proj, p: Dict[str, Any]):
                 },
             )
     settings_success = _took(proj, "SetRenderSettings", settings)
+    if settings_success:
+        _render_target.note_settings_applied(proj, settings)
     job_id = proj.AddRenderJob() if settings_success else None
     result = {
         "success": bool(job_id),
@@ -25836,7 +25892,10 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
     Actions:
       get_audio_formats() -> {formats} — documented on Resolve 21.1+.
       get_audio_codecs(format) -> {codecs} — documented on Resolve 21.1+. Audio file extension, e.g. wav.
-      add_job() -> {job_id}
+      add_job() -> {job_id, target_dir?, warnings?}
+        After load_preset the job's folder is read back and checked like a
+        TargetDir you pass: outside the output folders the job is removed
+        and refused. A folder that cannot be read is said in warnings.
       delete_job(job_id) -> {success}
       delete_all_jobs() -> {success}
       list_jobs() -> {jobs}
@@ -25961,8 +26020,8 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         return err
 
     if action == "add_job":
-        jid = proj.AddRenderJob()
-        return {"job_id": jid} if jid else _err("Failed to add render job")
+        queued = _render_target.queue_job(proj)
+        return queued if queued["job_id"] else _err("Failed to add render job")
     elif action == "delete_job":
         return _write(proj, "DeleteRenderJob", p["job_id"])
     elif action == "delete_all_jobs":
@@ -26022,11 +26081,11 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
             warnings.append("expected_frames / expected_duration_seconds is not a number and was not used.")
         tl_for_job = None
         try:
-            for i in range(1, int(proj.GetTimelineCount() or 0) + 1):
-                cand = proj.GetTimelineByIndex(i)
-                if cand and cand.GetName() == job.get("TimelineName"):
-                    tl_for_job = cand
-                    break
+            named = _timelines_named(proj, job["TimelineName"]) if job.get("TimelineName") else []
+            tl_for_job = named[0] if named else None
+            if len(named) > 1:
+                warnings.append(_first_of_several_note(job["TimelineName"], named)
+                                + " The job does not say which one it renders.")
         except Exception:
             tl_for_job = None
         if tl_for_job is not None:
@@ -26285,6 +26344,8 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
             return _err(message, **target_refusal)
         settings = _confine_render_output(settings)
         result = _write(proj, "SetRenderSettings", settings)
+        if result.get("success"):
+            _render_target.note_settings_applied(proj, settings)
         if ignored_settings:
             result["ignored_settings"] = ignored_settings
         # Accepted-then-ignored key combinations (21.0.4 AddFrameHandles under
@@ -26300,7 +26361,10 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
     elif action == "list_presets":
         return {"presets": proj.GetRenderPresetList()}
     elif action == "load_preset":
-        return _write(proj, "LoadRenderPreset", p["name"])
+        loaded = _write(proj, "LoadRenderPreset", p["name"])
+        if loaded.get("success"):
+            _render_target.note_preset_loaded(proj, p["name"])
+        return loaded
     elif action == "save_preset":
         return _write(proj, "SaveAsNewRenderPreset", p["name"])
     elif action == "delete_preset":
@@ -29748,6 +29812,48 @@ def _edit_engine_timeline_fps(tl) -> float:
     return fps
 
 
+def _edit_engine_timeline(proj, p: Dict[str, Any], *, reads_only: bool = False):
+    """(timeline, error, warnings) for the timeline the call names, else the current one.
+
+    A name several timelines have is refused, except when `reads_only`: then the first is
+    read and the warning says so.
+    """
+    want_id = p.get("timeline_id") or p.get("timelineId")
+    name = p.get("timeline_name") or p.get("timelineName")
+    if want_id:
+        tl = _find_timeline_by_id(proj, want_id)[0]
+        if tl is None:
+            return None, _err(
+                f"No timeline with id {want_id!r} in this project",
+                code="TIMELINE_NOT_FOUND", category="invalid_input",
+                remediation="List timelines with timeline(action='list') and pass one of their ids."), []
+        if name and str(tl.GetName()) != str(name):
+            return None, _err(
+                f"timeline_id {want_id!r} is {tl.GetName()!r}, not {name!r}",
+                code="TIMELINE_SELECTOR_MISMATCH", category="invalid_input",
+                remediation="Pass either timeline_id or timeline_name, or a pair that names the same timeline."), []
+        return tl, None, []
+    warnings: List[str] = []
+    if not name:
+        tl, err = proj.GetCurrentTimeline(), None
+    elif reads_only:
+        named = _timelines_named(proj, name)
+        tl, err = (named[0] if named else None), None
+        if len(named) > 1:
+            warnings = [_first_of_several_note(name, named) + " Pass timeline_id to choose."]
+    else:
+        tl, err = _named_timeline(proj, name)
+    if err is None and not tl:
+        err = _err("Timeline not found")
+    return tl, err, warnings
+
+
+def _with_warnings(result: Dict[str, Any], warnings: List[str]) -> Dict[str, Any]:
+    if warnings and isinstance(result, dict):
+        result["warnings"] = [*(result.get("warnings") or []), *warnings]
+    return result
+
+
 def _edit_engine_root(p: Dict[str, Any]) -> Optional[str]:
     """The caller's analysis_root when it exists. It wins over the project's own:
     the evidence DB the caller analyzed into may differ from the derived root."""
@@ -29969,6 +30075,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     timeline is archived. execute_swap edits the plan's timeline in place,
     archives a version of that timeline first, and makes your current timeline
     current again afterwards.
+    Wherever an action takes timeline_name? it takes timeline_id? too. When several
+    timelines have the name, plans and picture_lock refuse (TIMELINE_NAME_AMBIGUOUS,
+    with the ids); audits read the first and say so in warnings.
     A tighten, silence-ripple or swap plan runs only on the timeline it was made
     on, as it was then: after any change the execute call answers PLAN_STALE and
     changes nothing, so plan again. Plans saved by older versions need
@@ -30141,9 +30250,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
+        tl, err, _ = _edit_engine_timeline(proj, p)
+        if err:
+            return err
         inputs, err = _edit_engine_ripple_inputs(tl, p)
         if err:
             return err
@@ -30241,9 +30350,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
+        tl, err, _ = _edit_engine_timeline(proj, p)
+        if err:
+            return err
         inputs, err = _edit_engine_ripple_inputs(tl, p)
         if err:
             return err
@@ -30269,29 +30378,29 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
+        tl, err, several = _edit_engine_timeline(proj, p, reads_only=True)
+        if err:
+            return err
         _fps = _edit_engine_timeline_fps(tl)
-        return _attach_audit_report(_edit_engine_mod.rule_of_six_audit(
+        return _with_warnings(_attach_audit_report(_edit_engine_mod.rule_of_six_audit(
             items=_edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex")),
             timeline_name=tl.GetName(),
             timeline_fps=_fps,
             story_beats=_edit_engine_marker_beats(tl, _fps),
-        ), p)
+        ), p), several)
 
     if action == "split_edit_audit":
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
-        return _edit_engine_mod.split_edit_audit(
+        tl, err, several = _edit_engine_timeline(proj, p, reads_only=True)
+        if err:
+            return err
+        return _with_warnings(_edit_engine_mod.split_edit_audit(
             video_items=_edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex")),
             audio_items=_edit_engine_collect_audio_items(tl),
             timeline_fps=_edit_engine_timeline_fps(tl),
-        )
+        ), several)
 
     if action == "sound_density_audit":
         _r, _proj, project_root, err = _project_context(need_resolve=False)
@@ -30313,14 +30422,14 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
-        return _attach_audit_report(_edit_engine_mod.setup_sheet(
+        tl, err, several = _edit_engine_timeline(proj, p, reads_only=True)
+        if err:
+            return err
+        return _with_warnings(_attach_audit_report(_edit_engine_mod.setup_sheet(
             items=_edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex")),
             timeline_name=tl.GetName(),
             timeline_fps=_edit_engine_timeline_fps(tl),
-        ), p)
+        ), p), several)
 
     if action == "first_impression":
         # Measures nothing. Captures the one perception that cannot be recovered
@@ -30416,9 +30525,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             _r2, proj2, _pr, err2 = _project_context(need_resolve=True)
             if err2:
                 return err2
-            tl = (_find_timeline_by_name(proj2, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj2.GetCurrentTimeline())
-            if not tl:
-                return _err("Timeline not found")
+            tl, err, _ = _edit_engine_timeline(proj2, p)
+            if err:
+                return err
             return _journal_mod.set_picture_lock(
                 project_root, timeline_name=tl.GetName(),
                 items=_edit_engine_collect_items(tl),
@@ -30428,13 +30537,13 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             _r2, proj2, _pr, err2 = _project_context(need_resolve=True)
             if err2:
                 return err2
-            tl = (_find_timeline_by_name(proj2, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj2.GetCurrentTimeline())
-            if not tl:
-                return _err("Timeline not found")
-            return {"success": True, **_journal_mod.check_picture_lock(
+            tl, err, several = _edit_engine_timeline(proj2, p, reads_only=True)
+            if err:
+                return err
+            return _with_warnings({"success": True, **_journal_mod.check_picture_lock(
                 project_root, timeline_name=tl.GetName(),
                 items=_edit_engine_collect_items(tl),
-            )}
+            )}, several)
         if op == "status":
             _pc = p.get("percent_complete") if p.get("percent_complete") is not None else p.get("percentComplete")
             return {"success": True, "report_markdown": _journal_mod.render_status(
@@ -30457,9 +30566,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         if not ref:
             return _err("reference_media is required (path to the graded reference still or clip)",
                         code="MISSING_REFERENCE", category="invalid_input")
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
+        tl, err, _ = _edit_engine_timeline(proj, p)
+        if err:
+            return err
         _at = p.get("reference_at_seconds") if p.get("reference_at_seconds") is not None else p.get("referenceAtSeconds")
         _max = p.get("max_items") if p.get("max_items") is not None else p.get("maxItems")
         return _edit_engine_mod.plan_reference_match(
@@ -30521,15 +30630,15 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
+        tl, err, several = _edit_engine_timeline(proj, p, reads_only=True)
+        if err:
+            return err
         items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"), for_lint=True)
-        return _attach_audit_report(_conform_lint_mod.lint_timeline({
+        return _with_warnings(_attach_audit_report(_conform_lint_mod.lint_timeline({
             "timeline_name": tl.GetName(),
             "timeline_fps": _edit_engine_timeline_fps(tl),
             "items": items,
-        }), p)
+        }), p), several)
 
     if action == "plan_beat_cuts":
         _r, proj, project_root, err = _project_context(need_resolve=False)
@@ -30552,9 +30661,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
+        tl, err, _ = _edit_engine_timeline(proj, p)
+        if err:
+            return err
         items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"), speeds=True)
         _max = p.get("max_items") if p.get("max_items") is not None else p.get("maxItems")
         return _edit_engine_mod.plan_prebalance(
@@ -30569,9 +30678,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
+        tl, err, _ = _edit_engine_timeline(proj, p)
+        if err:
+            return err
         return _edit_engine_mod.plan_dead_space_markers(
             project_root,
             items=_edit_engine_video_rows(_edit_engine_inventory(tl), p),
@@ -30596,9 +30705,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         _r, proj, project_root, err = _project_context(need_resolve=True)
         if err:
             return err
-        tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
-        if not tl:
-            return _err("Timeline not found")
+        tl, err, _ = _edit_engine_timeline(proj, p)
+        if err:
+            return err
         state = _edit_inventory_mod.read_state(tl)
         if state["unreadable"]:
             return _err(f"Could not read {', '.join(state['unreadable'])}, so no plan was made.",
@@ -30662,7 +30771,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err("No media pool")
         root_folder = mp.GetRootFolder()
         name = str(plan.get("timeline_name") or "Selects")
-        if _find_timeline_by_name(proj, name)[0]:
+        if _timelines_named(proj, name):
             name = f"{name} {time.strftime('%H%M%S')}"
         tl = mp.CreateEmptyTimeline(name)
         if not tl:
@@ -31348,8 +31457,12 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         if selector_id or selector_name:
             # An id that matches nothing must not fall back to the name: the caller
             # would be moved to another timeline and told it worked.
-            tl = (_find_timeline_by_id(proj, selector_id)[0] if selector_id
-                  else _find_timeline_by_name(proj, selector_name)[0])
+            tl, ambiguous = (
+                (_find_timeline_by_id(proj, selector_id)[0], None) if selector_id
+                else _named_timeline(proj, selector_name,
+                                     remediation="Pass id instead; timeline(action='list') returns each id."))
+            if ambiguous:
+                return ambiguous
             if tl is None:
                 return _err(f"No timeline matching {selector_id or selector_name!r}")
             if selector_id and selector_name and tl.GetName() != selector_name:

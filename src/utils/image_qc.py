@@ -56,6 +56,7 @@ except ImportError:  # pragma: no cover - exercised on minimal installs
 from src.utils import colorimetry as _cm
 from src.utils import ffmpeg_filter
 from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
+from src.utils.proc import safe_run
 
 #: Every public entry point calls `_require()` before touching numpy, so the
 #: internals below treat `_np` as present. Declared machine-readably rather
@@ -177,7 +178,7 @@ def _decode_frame(
         "-f", "rawvideo", "-",
     ]
     try:
-        proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
+        proc = safe_run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.debug("frame decode failed for %s: %s", path, exc)
         return None
@@ -202,7 +203,7 @@ def _probe_color_transfer(path: str) -> Optional[str]:
         "-show_entries", "stream=color_transfer", "-of", "default=nw=1:nk=1", *source,
     ]
     try:
-        proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+        proc = safe_run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=30, check=False)
     except (subprocess.TimeoutExpired, OSError):
         return None

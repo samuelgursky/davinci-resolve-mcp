@@ -115,6 +115,70 @@ class QuitTest(_Processes):
             self.assertEqual((self.resolve.quits, self.pm.calls["SaveProject"]), (0, 0))
         self.each(prepare, check)
 
+    def _untitled(self, **kwargs):
+        self.resolve.manager = self.pm = FakeProjectManager(UNTITLED, **kwargs)
+
+    def test_the_refusal_names_the_way_to_discard(self):
+        self._untitled()
+        self.assertIn("discard_untitled", str(s.resolve_control("quit")))
+        self._untitled()
+        self.assertIn("save_project=False", resolve_control.quit_app())
+        self._untitled()
+        self.assertIn("save_project=False", str(resolve_control.quit_resolve()))
+
+    def test_an_unsaved_untitled_project_is_discarded_when_confirmed(self):
+        self._untitled()
+        asked = s.resolve_control("quit", {"discard_untitled": True})
+        self.assertEqual(asked.get("status"), "confirmation_required", asked)
+        self.assertEqual(self.resolve.quits, 0)
+        self.assertEqual(asked["preview"]["project"], UNTITLED)
+        done = s.resolve_control("quit", {"discard_untitled": True, "confirm_token": asked["confirm_token"]})
+        self.assertTrue(done.get("success"), done)
+        self.assertEqual((self.resolve.quits, self.pm.calls["SaveProject"]), (1, 0))
+        self.assertEqual(done["discarded_project"], UNTITLED)
+
+    def test_the_confirmation_is_for_the_contents_it_showed(self):
+        self._untitled()
+        asked = s.resolve_control("quit", {"discard_untitled": True})
+        self.pm.fail["Project.GetTimelineCount"] = 3
+        refused = s.resolve_control("quit", {"discard_untitled": True, "confirm_token": asked["confirm_token"]})
+        self.assertFalse(_ok(refused), refused)
+        self.assertEqual(self.resolve.quits, 0)
+
+    def test_discard_is_refused_unless_the_project_is_unsaved_and_untitled(self):
+        def saved_under_that_name():
+            self._untitled()
+            self.pm.saved[UNTITLED] = self.pm.open
+
+        def list_unreadable(answer):
+            def prepare():
+                self._untitled()
+                self.pm.fail["GetProjectListInCurrentFolder"] = answer
+            return prepare
+
+        def rendering():
+            self._untitled()
+            self.pm.open.rendering = True
+        for label, prepare in (("named", lambda: None), ("saved", saved_under_that_name),
+                               ("no list", list_unreadable(None)), ("list fails", list_unreadable(RuntimeError("x"))),
+                               ("rendering", rendering)):
+            for token in ({}, {"confirm_token": "made-up"}):
+                with self.subTest(label, token=token):
+                    self.doCleanups()
+                    self.setUp()
+                    prepare()
+                    result = s.resolve_control("quit", {"discard_untitled": True, **token})
+                    self.assertFalse(_ok(result), result)
+                    self.assertNotIn("confirm_token", result)
+                    self.assertEqual((self.resolve.quits, self.pm.lost), (0, []))
+
+    def test_a_flag_that_is_not_true_discards_nothing(self):
+        for value in (False, "false", None, "perhaps"):
+            with self.subTest(value=value):
+                self._untitled()
+                self.assertFalse(_ok(s.resolve_control("quit", {"discard_untitled": value})))
+                self.assertEqual(self.resolve.quits, 0)
+
     def test_a_resolve_that_stays_is_not_a_success(self):
         """Resolve can answer Quit with a dialog. It is left running, and nothing is killed."""
         def check(result):

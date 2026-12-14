@@ -260,7 +260,7 @@ class CodexClient(unittest.TestCase):
 
 class FolderPicker(unittest.TestCase):
     def pick(self, **done):
-        with mock.patch.object(dash.sys, "platform", "linux"), mock.patch("subprocess.run", **done) as run:
+        with mock.patch.object(dash.sys, "platform", "linux"), mock.patch.object(dash, "safe_run", **done) as run:
             return dash._native_directory_picker(initial=str(REPO)), run
 
     def test_the_window_opens_in_its_own_process_with_a_limit(self):

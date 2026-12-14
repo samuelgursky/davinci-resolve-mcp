@@ -60,7 +60,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from . import delivery_targets, loudness_parse
 from .local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
 from .output_paths import write_atomically
-from .proc import option_like_path_error, safe_popen
+from .proc import option_like_path_error, safe_popen, safe_run
 
 try:
     import numpy as _np
@@ -126,7 +126,7 @@ parse_loudness = loudness_parse.parse_loudness
 
 
 def _run(args: Sequence[str]) -> Tuple[int, bytes, str]:
-    process = subprocess.run(
+    process = safe_run(
         list(args), stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=600
     )
     return process.returncode, process.stdout, process.stderr.decode("utf-8", "replace")

@@ -43,7 +43,8 @@ def _wait_for(ready: Callable[[], Any], seconds: float, pause: float) -> Any:
 
 
 def quit_resolve_app(resolve_obj, force: bool = False, save_project: bool = True,
-                     wait_seconds: float = EXIT_WAIT_SECONDS) -> Dict[str, Any]:
+                     wait_seconds: float = EXIT_WAIT_SECONDS, discard_untitled: bool = False,
+                     discard_hint: str = "") -> Dict[str, Any]:
     """Save the open project, quit Resolve, and wait until its process is gone.
 
     `save_project=False` and `force=True` are the two ways to quit with unsaved work:
@@ -51,17 +52,26 @@ def quit_resolve_app(resolve_obj, force: bool = False, save_project: bool = True
     quits during a render, and neither kills a process. Resolve refuses Quit behind a
     dialog no script can close, so a process that stays is reported, not a success.
 
-    Returns {"success", "exited"[, "saved_project", "note"]}, or {"success": False,
+    `discard_untitled=True` quits without saving only when the open project is a never-saved
+    "Untitled Project", and refuses every other one. `discard_hint` tells the caller how to
+    ask for that, and is added to the refusal it applies to.
+
+    Returns {"success", "exited"[, "saved_project", "discarded_project", "note"]}, or {"success": False,
     "code", "error", "remediation"}. `exited` is None when the process cannot be seen
     from here: a remote Resolve, or an unreadable process list.
     """
     remote = configured_remote_host()
     ours = set() if remote else resolve_runtime.running_pids() or set()
 
-    left = project_switch.leave_open_project(
-        resolve_obj.GetProjectManager(), "quit Resolve", save=save_project)
-    if not left.ok and not (force and left.code != "RENDER_IN_PROGRESS"):
-        return _refused(left.code, left.message, left.remediation)
+    manager = resolve_obj.GetProjectManager()
+    if discard_untitled:
+        left = project_switch.leave_unsaved_default(manager, "quit Resolve")
+    else:
+        left = project_switch.leave_open_project(manager, "quit Resolve", save=save_project)
+    if not left.ok and not (force and not discard_untitled and left.code != "RENDER_IN_PROGRESS"):
+        hint = f" {discard_hint}" if discard_hint and left.code == "UNSAVED_PROJECT" else ""
+        return _refused(left.code, left.message, left.remediation + hint)
+    said = {**left.note(), **({"discarded_project": left.name} if discard_untitled else {})}
 
     quit_error = ""
     try:
@@ -71,7 +81,7 @@ def quit_resolve_app(resolve_obj, force: bool = False, save_project: bool = True
 
     if not ours:
         why = f"it runs on {remote!r}" if remote else "its process could not be seen"
-        return {"success": not quit_error, "exited": None, **left.note(),
+        return {"success": not quit_error, "exited": None, **said,
                 **({"code": "QUIT_FAILED", "error": quit_error.strip(), "remediation": ""} if quit_error else {}),
                 "note": f"Resolve was asked to quit. Whether it has gone is not confirmed: {why}."}
 
@@ -85,7 +95,7 @@ def quit_resolve_app(resolve_obj, force: bool = False, save_project: bool = True
             f"Resolve was asked to quit but is still running after {wait_seconds:.0f}s.{quit_error} "
             "Nothing was killed.", "Resolve is probably showing a dialog: answer it in Resolve.",
             exited=False, **left.note())
-    return {"success": True, "exited": True, **left.note()}
+    return {"success": True, "exited": True, **said}
 
 
 def get_app_state(resolve_obj) -> Dict[str, Any]:
