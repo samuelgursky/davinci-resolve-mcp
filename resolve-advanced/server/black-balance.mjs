@@ -8,20 +8,12 @@
  * already neutral (nothing to do — skip-not-fake). LOCAL & deterministic; no Resolve.
  */
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { generateAssertedAffineDRX } from './contrast-normalize.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { outputFileIn } from './safe-path.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
+import { readFramePixels } from './frame-pixels.mjs';
+import { intentSkip } from './shot-intent.mjs';
 
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'black-balance'));
-  }
-}
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 function percentile(sorted, p) {
   if (!sorted.length) return 0;
@@ -31,17 +23,10 @@ function percentile(sorted, p) {
 
 /** Per-channel black point (p1, 0..1). Returns {r,g,b} or null. */
 export async function measureBlackPoint(pngPath, opts = {}) {
-  const sharp = loadSharp();
-  const lowP = opts.lowPct ?? 1,
-    maxSide = opts.maxSide ?? 480;
-  let data, ch;
-  try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
-    data = out.data;
-    ch = out.info.channels;
-  } catch {
-    return null;
-  }
+  const lowP = opts.lowPct ?? 1;
+  const px = await readFramePixels(pngPath, { feature: 'black-balance', maxSide: opts.maxSide });
+  if (!px) return null;
+  const { data, ch } = px;
   const R = [],
     G = [],
     B = [];
@@ -50,7 +35,6 @@ export async function measureBlackPoint(pngPath, opts = {}) {
     G.push(data[i + 1]);
     B.push(data[i + 2]);
   }
-  if (!R.length) return null;
   R.sort((a, b) => a - b);
   G.sort((a, b) => a - b);
   B.sort((a, b) => a - b);
@@ -72,6 +56,11 @@ export async function computeBlackBalance(clips, opts = {}) {
   const skipped = [];
   const report = {};
   for (const c of clips) {
+    const intended = intentSkip(opts.intentTags, c.id);
+    if (intended) {
+      skipped.push({ id: c.id, reason: intended });
+      continue;
+    }
     const bp = await measureBlackPoint(c.png, opts);
     if (!bp) {
       skipped.push({ id: c.id, reason: 'unreadable frame' });

@@ -6,58 +6,82 @@
  *
  * Resolves by exact basename, by reel+TC, and by naming-variant (proxy↔original,
  * e.g. a "…4K-2K…" proxy → its "…4K…" scan) — the proxy/scan naming relationship.
+ *
+ * The rule every lookup keeps: only words that describe the ENCODING (extension,
+ * proxy/codec words, the "-2K" marker) may differ between a name and its match.
+ * A number, a take letter or any other word that differs means a different clip,
+ * and two files that answer equally well are a question for a person. Both come
+ * back from suggest(), never as a match.
  */
 
-function normTokens(name) {
+/** Words that describe the encoding, so a proxy and its original may differ in them. */
+const VARIANT_NOISE = new Set(['2k', 'proxy', 'prores', 'h264', 'dnx']);
+
+const SUGGESTION_MIN_SCORE = 0.3;
+const MAX_SUGGESTIONS = 3;
+
+/** Lower-cased, composed (macOS hands out decomposed names), without the extension. A
+ *  purely numeric ending ("plate.0012") is a frame or clip number, not an extension. */
+function stem(name) {
   return String(name || '')
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/\.[a-z0-9]+$/, '')
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 2);
+    .replace(/\.(?=[a-z0-9]*[a-z])[a-z0-9]+$/, '');
 }
 
+function allTokens(name) {
+  return stem(name)
+    .split(/[^\p{L}\p{N}\p{M}]+/u)
+    .filter(Boolean);
+}
+
+/** Word tokens of two or more characters. */
+function normTokens(name) {
+  return allTokens(name).filter((t) => t.length >= 2);
+}
+
+/** The ordered tokens that say WHICH clip this is: everything but the encoding words. */
+function identityTokens(name) {
+  return allTokens(name).filter((t) => !VARIANT_NOISE.has(t));
+}
+
+const identityKey = (name) => identityTokens(name).join(' ');
+
 /**
- * A normalized basename key for proxy↔original EXACT matching, before the fuzzy
- * IDF tier. Unlike normTokens this PRESERVES single-char discriminators (a take
- * marker like "#1" vs "#2" — different rescans of the same shot — must not
- * collapse), and only erases the deterministic proxy/duplicate decorations:
- *   - the extension (proxy .mp4 ↔ original .mov),
- *   - the proxy resolution marker "4k-2k" → "4k",
- *   - a trailing "_<n>" Premiere duplicate-import suffix ("…0303a_1" → "…0303a").
- * Whitespace is collapsed; the take marker (#2) and roll/clip ids survive.
+ * A normalized basename key for proxy↔original matching. Erases only the
+ * extension, the proxy resolution marker "4k-2k" → "4k" and repeated whitespace.
+ * Take markers (#2), roll ids and trailing numbers survive.
  */
 function normalizedKey(name) {
-  return String(name || '')
-    .toLowerCase()
-    .replace(/\.[a-z0-9]+$/, '')
+  return stem(name)
     .replace(/4k-2k/g, '4k')
-    .replace(/_\d+$/, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-/** Proxy-ish tokens that shouldn't block a proxy↔original match. */
-const VARIANT_NOISE = new Set(['2k', 'proxy', 'prores', 'h264', 'dnx']);
+function addTo(map, key, path) {
+  if (!map.has(key)) map.set(key, new Set());
+  map.get(key).add(path);
+}
+
+const onlyOne = (paths) => (paths && paths.size === 1 ? [...paths][0] : null);
 
 class MediaIndex {
   /** @param {object[]} media  [{ path, basename, reel?, startTc?, role? }] */
   constructor(media = []) {
-    this.media = media.map((m) => ({ ...m, _tokens: new Set(normTokens(m.basename)) }));
-    this.byBasenameMap = new Map(this.media.map((m) => [m.basename, m.path]));
-    // Normalized-key map for the proxy↔original exact tier. A key with >1
-    // candidate is AMBIGUOUS — we store the list and refuse to guess (byNormalized
-    // returns null), letting the caller fall to IDF or flag it.
+    this.media = media.map((m) => ({ ...m, _tokens: new Set(identityTokens(m.basename)) }));
+    // Each map holds every path for a key: a key with more than one path is
+    // ambiguous and answers null rather than whichever file was listed last.
+    this.byBasenameMap = new Map();
     this.byNormalizedMap = new Map();
+    this.byIdentityMap = new Map();
     for (const m of this.media) {
-      const k = normalizedKey(m.basename);
-      if (!this.byNormalizedMap.has(k)) this.byNormalizedMap.set(k, []);
-      this.byNormalizedMap.get(k).push(m.path);
+      addTo(this.byBasenameMap, m.basename, m.path);
+      addTo(this.byNormalizedMap, normalizedKey(m.basename), m.path);
+      addTo(this.byIdentityMap, identityKey(m.basename), m.path);
     }
-    // Document frequency per token, for IDF weighting in findTrueSource: generic
-    // tokens (camera/format/resolution words common to nearly every name) weigh
-    // ~nothing; distinctive tokens (the roll/date) carry the match. This is what
-    // stops a generic-only overlap (e.g. a TEST roll vs a production scan) from
-    // scoring high on shared boilerplate.
+    // Document frequency per token, for ranking suggestions: words common to
+    // nearly every name weigh ~nothing; distinctive ones (the roll/date) carry it.
     this.N = this.media.length;
     this.df = new Map();
     for (const m of this.media) for (const t of m._tokens) this.df.set(t, (this.df.get(t) || 0) + 1);
@@ -68,67 +92,56 @@ class MediaIndex {
     return Math.log((this.N + 1) / ((this.df.get(token) || 0) + 1)) + 1;
   }
 
+  /** The one file with exactly this name; null when none, or several in different folders. */
   byBasename(basename) {
-    return this.byBasenameMap.get(basename) || null;
+    return onlyOne(this.byBasenameMap.get(basename));
   }
 
-  /**
-   * Exact match on the normalized key (proxy↔original, take-marker preserving).
-   * Returns the path only when EXACTLY one candidate normalizes to the same key;
-   * null when none or when ambiguous (caller falls back to IDF / flags it).
-   */
+  /** The one file whose normalized key is the same; null when none or ambiguous. */
   byNormalized(basename) {
-    const hits = this.byNormalizedMap.get(normalizedKey(basename));
-    return hits && hits.length === 1 ? hits[0] : null;
+    return onlyOne(this.byNormalizedMap.get(normalizedKey(basename)));
   }
 
+  /** The one file on this reel (at this start timecode, when given); null when none or ambiguous. */
   byReelTc(reel, startTc) {
-    const m = this.media.find((x) => x.reel === reel && (startTc == null || x.startTc === startTc));
-    return m ? m.path : null;
+    return onlyOne(new Set(this.media.filter((x) => x.reel === reel && (startTc == null || x.startTc === startTc)).map((x) => x.path)));
   }
 
   /**
-   * Find the best true-source match for a name (OCR'd or proxy basename), using
-   * token overlap with proxy-noise tolerance. Returns { path, score } or null.
+   * The one file that is the same clip under a differently decorated name: same
+   * numbers, letters and words in the same order, ignoring separators and
+   * encoding words. Returns { path, basename, score: 1 } or null. Anything
+   * weaker is in suggest().
+   *
+   * Origin separation (test vs production) is the CALLER's job: index only the
+   * finishing trees, or pass opts.excludePathContains.
    */
   findTrueSource(name, opts = {}) {
-    const want = [...new Set(normTokens(name))].filter((t) => !VARIANT_NOISE.has(t));
-    if (!want.length) return null;
-    // IDF-weighted token overlap (§10.5): distinctive roll/date tokens carry the
-    // score; boilerplate (camera/format/resolution words in nearly every name)
-    // weighs ~nothing. This is what stops a TEST roll from false-matching a
-    // production scan on shared boilerplate alone: they share only generic tokens,
-    // so the score stays well under threshold.
-    //
-    // Origin separation (test vs production, exclude the Tests tree) is the
-    // CALLER's job: it's done by index composition — a finishing relink builds the
-    // index from the finishing trees only — not by a name heuristic here, because
-    // not every test source carries a "test" token (some test/dev rolls are named
-    // only by look). opts.excludePathContains lets a caller drop trees inline if it
-    // prefers.
-    const excludePathContains = opts.excludePathContains || [];
-    const totalIdf = want.reduce((s, t) => s + this.idf(t), 0);
-    let best = null;
+    const key = identityKey(name);
+    if (!key) return null;
+    const excluded = opts.excludePathContains || [];
+    const paths = [...(this.byIdentityMap.get(key) || [])].filter((p) => !excluded.some((x) => String(p || '').includes(x)));
+    if (paths.length !== 1) return null;
+    return { path: paths[0], basename: this.media.find((m) => m.path === paths[0]).basename, score: 1 };
+  }
+
+  /**
+   * Near matches for a person to choose from, best first: [{ path, basename, score }].
+   * A suggestion shares at least one word that not every file has.
+   */
+  suggest(name, opts = {}) {
+    const want = [...new Set(identityTokens(name))];
+    const total = want.reduce((s, t) => s + this.idf(t), 0);
+    if (!total) return [];
+    const min = opts.minScore != null ? opts.minScore : SUGGESTION_MIN_SCORE;
+    const found = new Map();
     for (const m of this.media) {
-      if (excludePathContains.length && excludePathContains.some((p) => (m.path || '').includes(p))) continue;
-      // A match must share at least one DISCRIMINATING token — one not present in
-      // every candidate (df < N). Boilerplate alone (camera/format/resolution words
-      // shared by the whole index) can never carry a match, so a TEST roll cannot
-      // resolve to a production scan on boilerplate even in a small index. (Skipped
-      // for a single-candidate index, where df==N for everything by definition.)
-      let matchedIdf = 0;
-      let discriminating = this.N <= 1;
-      for (const t of want) {
-        if (!m._tokens.has(t)) continue;
-        matchedIdf += this.idf(t);
-        if ((this.df.get(t) || 0) < this.N) discriminating = true;
-      }
-      if (!discriminating) continue;
-      const score = totalIdf ? matchedIdf / totalIdf : 0;
-      if (!best || score > best.score) best = { path: m.path, basename: m.basename, score };
+      const shared = want.filter((t) => m._tokens.has(t));
+      if (this.N > 1 && !shared.some((t) => this.df.get(t) < this.N) && identityKey(name) !== identityKey(m.basename)) continue;
+      const score = Math.round((shared.reduce((s, t) => s + this.idf(t), 0) / total) * 1000) / 1000;
+      if (score >= min && !found.has(m.path)) found.set(m.path, { path: m.path, basename: m.basename, score });
     }
-    const min = opts.minScore != null ? opts.minScore : 0.6;
-    return best && best.score >= min ? best : null;
+    return [...found.values()].sort((a, b) => b.score - a.score).slice(0, opts.limit || MAX_SUGGESTIONS);
   }
 }
 

@@ -14,42 +14,19 @@
  * deterministic; no Resolve. rect = {x,y,w,h} as fractions 0..1 (per-clip rect allowed).
  */
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { generateAssertedGainDRX } from './exposure-level.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { outputFileIn } from './safe-path.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
+import { readFramePixels, meanRGB } from './frame-pixels.mjs';
+import { noSignal, pickHero } from './match-support.mjs';
+import { intentSkip } from './shot-intent.mjs';
 
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'white-balance-match'));
-  }
-}
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 
-/** Mean RGB inside a fractional rect of a PNG. Returns null if unreadable/empty. */
-export async function measurePatchMeanRGB(pngPath, rect, opts = {}) {
-  const sharp = loadSharp();
-  const r = { x: rect?.x ?? 0, y: rect?.y ?? 0, w: rect?.w ?? 1, h: rect?.h ?? 1 };
-  try {
-    const meta = await sharp(pngPath).metadata();
-    const W = meta.width,
-      H = meta.height;
-    const left = Math.max(0, Math.round(r.x * W)),
-      top = Math.max(0, Math.round(r.y * H));
-    const width = Math.max(1, Math.min(W - left, Math.round(r.w * W)));
-    const height = Math.max(1, Math.min(H - top, Math.round(r.h * H)));
-    // NOTE: sharp's.stats() reads the ORIGINAL input and ignores a prior.extract() in
-    // the same pipeline — so materialize the crop to a buffer first, then stat that.
-    const cropped = await sharp(pngPath).extract({ left, top, width, height }).png().toBuffer();
-    const s = await sharp(cropped).stats();
-    return { r: s.channels[0].mean, g: s.channels[1].mean, b: s.channels[2].mean };
-  } catch {
-    return null;
-  }
+/** Mean RGB inside a fractional rect of a PNG. Returns null if unreadable or outside the picture. */
+export async function measurePatchMeanRGB(pngPath, rect) {
+  const px = await readFramePixels(pngPath, { feature: 'white-balance-match', maxSide: null, rect: rect || {} });
+  return px && meanRGB(px);
 }
 
 /**
@@ -81,26 +58,36 @@ export async function computeWhiteBalanceMatch(clips, opts = {}) {
 
   for (const [group, gclips] of byGroup) {
     for (const c of gclips) {
-      c.patch = await measurePatchMeanRGB(c.png, c.rect || opts.rect, opts);
+      c.patch = await measurePatchMeanRGB(c.png, c.rect || opts.rect);
     }
-    const usable = gclips.filter((c) => c.patch);
-    for (const c of gclips.filter((c) => !c.patch)) skipped.push({ id: c.id, group, reason: 'unreadable patch' });
+    const usable = [];
+    for (const c of gclips) {
+      const reason = c.patch ? noSignal(c.patch) : 'unreadable patch';
+      if (reason) skipped.push({ id: c.id, group, reason });
+      else usable.push(c);
+    }
     if (!usable.length) {
-      report[group] = { error: 'no readable patch' };
+      report[group] = { error: 'no usable patch' };
       continue;
     }
 
     let hero = null;
     if (mode === 'hero') {
-      hero = usable.find((c) => c.id === opts.heroId);
-      if (!hero) {
-        report[group] = { skipped: `heroId ${opts.heroId} not in group` };
+      const picked = pickHero(gclips, usable, opts.heroId, skipped);
+      if (picked.refused) {
+        report[group] = { skipped: picked.refused };
         continue;
       }
+      hero = picked.hero;
     }
 
     let maxCorr = 0;
     for (const c of usable) {
+      const intended = intentSkip(opts.intentTags, c.id);
+      if (intended) {
+        skipped.push({ id: c.id, group, reason: intended });
+        continue;
+      }
       let gain;
       if (mode === 'neutralize') {
         const lumaT = (c.patch.r + c.patch.g + c.patch.b) / 3;

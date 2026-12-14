@@ -20,9 +20,10 @@ import { createRequire } from 'node:module';
 import { callerRegex } from './caller-regex.mjs';
 import { hostBasename } from './host-path.mjs';
 import { probeMedia } from './ffprobe-media.mjs';
-import { requireFfmpeg, optionalDepMessage } from './capabilities.mjs';
+import { requireFfmpeg } from './capabilities.mjs';
 import { conclude } from './verdict.mjs';
 import { runEbur128, chosenStreams, shortfall } from './loudness-measure.mjs';
+import { readFramePixels } from './frame-pixels.mjs';
 
 const require = createRequire(import.meta.url);
 const { localMediaInput } = require('../vendor/local-media.js');
@@ -218,13 +219,6 @@ export function loudnessQc(file, target = {}, opts = {}) {
 }
 
 // ── reframe_blanking_check ─────────────────────────────────────────────
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'reframe_blanking_check'));
-  }
-}
 
 /**
  * reframe_blanking_check: detect letterbox/pillarbox bars + active-picture bounds + illegal
@@ -233,20 +227,11 @@ function loadSharp() {
  * @param {{blackThreshold?:number, barFraction?:number, maxSide?:number}} opts
  */
 export async function reframeBlankingCheck(pngPath, opts = {}) {
-  const sharp = loadSharp();
-  const maxSide = opts.maxSide ?? 480;
   const blk = opts.blackThreshold ?? 16; // ≤ this (per channel) counts as blanking
   const barFrac = opts.barFraction ?? 0.98; // a row/col is a bar if ≥98% of its pixels are black
-  let data, ch, W, H;
-  try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest', withoutEnlargement: true }).raw().toBuffer({ resolveWithObject: true });
-    data = out.data;
-    ch = out.info.channels;
-    W = out.info.width;
-    H = out.info.height;
-  } catch {
-    return null;
-  }
+  const px = await readFramePixels(pngPath, { feature: 'reframe_blanking_check', maxSide: opts.maxSide });
+  if (!px) return null;
+  const { data, ch, width: W, height: H } = px;
   const isBlack = (i) => data[i] <= blk && data[i + 1] <= blk && data[i + 2] <= blk;
   const rowBlack = (y) => {
     let n = 0;
@@ -302,7 +287,7 @@ export async function reframeBlankingCheck(pngPath, opts = {}) {
     letterboxed: top + bottom > 0,
     pillarboxed: left + right > 0,
     edgeMaxLuma: edgeMax,
-blankingMaxLuma: blankingMax,
+    blankingMaxLuma: blankingMax,
     illegalEdge: blankingMax > blk || seam,
   };
 }

@@ -25,20 +25,12 @@
  * the max-correction warning flag these; review before applying.
  */
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { generateAssertedGainDRX } from './exposure-level.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { outputFileIn } from './safe-path.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
-
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'shot-match (frame stats)'));
-  }
-}
+import { readFramePixels } from './frame-pixels.mjs';
+import { noSignal, pickHero } from './match-support.mjs';
+import { intentSkip } from './shot-intent.mjs';
 
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 const median = (a) => {
@@ -53,25 +45,18 @@ const median = (a) => {
  * @returns {Promise<{median:{r,g,b}|null, nTotal:number}>}
  */
 export async function measureToneRGB(pngPath, opts = {}) {
-  const sharp = loadSharp();
-  const maxSide = opts.maxSide ?? 96; // ~thousands of px: plenty for a median, cheap to sort
-  let data, channels;
-  try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
-    data = out.data;
-    channels = out.info.channels;
-  } catch {
-    return { median: null, nTotal: 0 };
-  }
+  // ~thousands of px: plenty for a median, cheap to sort
+  const px = await readFramePixels(pngPath, { feature: 'shot-match (frame stats)', maxSide: opts.maxSide ?? 96 });
+  if (!px) return { median: null, nTotal: 0 };
+  const { data, ch } = px;
   const R = [],
     G = [],
     B = [];
-  for (let i = 0; i < data.length; i += channels) {
+  for (let i = 0; i < data.length; i += ch) {
     R.push(data[i]);
     G.push(data[i + 1]);
     B.push(data[i + 2]);
   }
-  if (!R.length) return { median: null, nTotal: 0 };
   return { median: { r: median(R), g: median(G), b: median(B) }, nTotal: R.length };
 }
 
@@ -107,24 +92,34 @@ export async function computeShotMatch(clips, opts = {}) {
       const t = await measureToneRGB(c.png, opts);
       c.tone = t.median;
     }
-    const usable = sclips.filter((c) => c.tone);
-    for (const c of sclips.filter((c) => !c.tone)) skipped.push({ id: c.id, scene, reason: 'unreadable frame' });
+    const usable = [];
+    for (const c of sclips) {
+      const reason = c.tone ? noSignal(c.tone) : 'unreadable frame';
+      if (reason) skipped.push({ id: c.id, scene, reason });
+      else usable.push(c);
+    }
     if (!usable.length) {
-      report[scene] = { error: 'no readable frames' };
+      report[scene] = { error: 'no usable frames' };
       continue;
     }
 
     let hero = null;
     if (mode === 'hero') {
-      hero = usable.find((c) => c.id === opts.heroId);
-      if (!hero) {
-        report[scene] = { skipped: `heroId ${opts.heroId} not in this scene` };
+      const picked = pickHero(sclips, usable, opts.heroId, skipped);
+      if (picked.refused) {
+        report[scene] = { skipped: picked.refused };
         continue;
       }
+      hero = picked.hero;
     }
 
     let maxCorr = 0;
     for (const c of usable) {
+      const intended = intentSkip(opts.intentTags, c.id);
+      if (intended) {
+        skipped.push({ id: c.id, scene, reason: intended });
+        continue;
+      }
       let gain;
       if (mode === 'neutralize') {
         const lumaT = (c.tone.r + c.tone.g + c.tone.b) / 3; // target = this shot's own grey level

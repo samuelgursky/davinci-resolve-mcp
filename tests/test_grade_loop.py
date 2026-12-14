@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -155,7 +156,7 @@ class _StubAssessor:
 
     def __call__(self, source_path, *, time_seconds, lut_path, working_space, cost_tier):
         strength = 1.0 if lut_path.endswith("look.cube") else int(
-            os.path.basename(lut_path).rsplit("_", 1)[1].split(".")[0]) / 1000
+            os.path.basename(lut_path).rsplit("_", 1)[1].split(".")[0]) / 10000
         self.calls.append((round(strength, 3), time_seconds))
         flags = self.verdicts.get(round(strength, 3), {}).get(time_seconds, [])
         return {
@@ -279,6 +280,44 @@ class TestLadder(unittest.TestCase):
         chosen = result["chosen"]["lut_path"]
         self.assertTrue(chosen.startswith(os.path.join(self.dir, "out")))
         self.assertNotEqual(os.path.dirname(chosen), os.path.dirname(self.source))
+
+    def test_a_grade_that_survives_more_frames_beats_one_that_failed_at_once(self):
+        """The harsh rung stops at its first bad frame, so it shows fewer flags, not less damage."""
+        times = [0.0, 5.0, 9.0]
+        result, _ = self._run(
+            {
+                1.0: {0.0: ["clipped"]},
+                0.8: {0.0: ["clipped"]},
+                0.64: {0.0: [], 5.0: [], 9.0: ["banding", "noisy"]},
+            },
+            times=times)
+        self.assertEqual(result["chosen"]["strength"], 0.64)
+
+    def test_strengths_that_round_alike_keep_their_own_files(self):
+        result, _ = self._run({}, times=[0.0], strength=0.3334)
+        other, _ = self._run({}, times=[0.0], strength=0.3332)
+        self.assertNotEqual(result["chosen"]["lut_path"], other["chosen"]["lut_path"])
+
+    def test_the_way_to_apply_it_keeps_the_current_grade(self):
+        how = self._run({}, times=[0.0])[0]["apply_manifest"]["apply_with"]
+        self.assertIn("add_version", how)
+        self.assertNotIn("grade_version_snapshot", how)
+
+    def test_readings_that_cannot_be_trusted_never_converge(self):
+        def unreliable(source_path, **kwargs):
+            calls.append(kwargs)
+            return {"acceptable": False, "measurement_reliable": False, "flags": [],
+                    "warnings": ["tagged smpte2084"], "grade_shift_delta_e2000": 1.0}
+
+        calls = []
+        with mock.patch.object(grade_loop.image_qc, "assess_grade", unreliable):
+            result = grade_loop.run(self.source, self.lut, times=[0.0, 5.0],
+                                    output_dir=os.path.join(self.dir, "out"))
+        self.assertFalse(result["converged"] or result["acceptable"])
+        self.assertFalse(result["apply_manifest"]["safe_to_apply"])
+        self.assertIn("smpte2084", result["apply_manifest"]["blocked_reason"])
+        self.assertIn("smpte2084", result["summary"])
+        self.assertEqual(len(calls), 1, "a lower strength reads no better")
 
 
 class TestPlanAndValidation(unittest.TestCase):

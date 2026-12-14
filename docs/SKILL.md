@@ -683,6 +683,16 @@ Operating rules an agent must know:
   filesystem traversal, preserves MOV/MP4 filtering and proxy exclusions, and
   does not follow nested directory symlinks. Explicit `media` lists bypass
   directory indexing.
+- **Conform matches names exactly.** Numbers, letters and words in a file name
+  are never dropped to make a match, and two files of one name in different
+  folders are ambiguous. Near names come back in `warnings.nearMatches` as
+  suggestions: show them to the user, never relink on one by yourself.
+- **Conform QC verdicts belong to the files they were made from.** `qc` measures
+  a cut again when either file or any setting changed (`stale` counts those). A
+  repair counts as fixed only after a re-check.
+- **Grade matchers** (`drx` `shot_match`, `skin_match`, `level_clips`, ...) list
+  frames with nothing to measure in `skipped`, never swap in another clip for a
+  `heroId` they cannot use, and leave clips marked in `intentTags` alone.
 - **Guards are load-bearing.** Advanced tools refuse rather than fabricate
   (silent-lie guards): a thrown "refused" error usually means wrong input space,
   log-encoded frames, or missing media — read the message before retrying.
@@ -1139,7 +1149,9 @@ at 200,000 rows and then returns `rowCountIsMinimum: true`.
 `measure_loudness`, `mix_plan` / `mix_plan_capabilities` (dialogue-anchored rough mix
 with dialogue-following ducking, rendered and re-measured), and `assess_grade` /
 `grade_loop` / `grade_loop_capabilities` (numeric grade-damage QC and the retry ladder
-that backs a look off until it stops damaging the picture). See
+that backs a look off until it stops damaging the picture). A file tagged as HDR or log
+under a display-referred `working_space` gives `measurement_reliable: false` and is never
+`acceptable`. See
 `docs/kernels/audio-fairlight-kernel.md` and `docs/kernels/color-grade-kernel.md`.
 
 **`layout_presets`** — Save, load, export, import, delete UI layout presets.
@@ -1832,7 +1844,10 @@ timeline whichever one is open, and makes yours current again afterwards.
   windows are **refused in code**, not merely discouraged. Clipped highlights and
   crushed shadows are flagged as `ASST: TECH/CREATIVE` markers, never silently
   fixed. It has scopes and no eyes: numeric balance is defensible, look development
-  is not, and it cannot know the dim shot was dim on purpose.
+  is not, and it cannot know the dim shot was dim on purpose. Each clip is balanced
+  on its own, not to the hero. `applies_as` says how `lift` and `gain` combine: use
+  them as a CDL offset and slope, not on the Lift wheel. A channel with no range is
+  listed in `flat_channels` and only moved.
 - `rule_of_six_audit(timeline_name?, track_index?)` — audits a timeline against
   the **Rule of Six** — the classical weighted cut criteria — and is loud about
   what it cannot see. Those weights
@@ -2804,7 +2819,9 @@ same. Without `EnableUpload`, Quick Export is MEDIUM and needs no token, and
 `safe_quick_export` always forces `EnableUpload` off.
 
 Before rendering graded clips on Resolve 21+, `find_magic_masks(mark_in?, mark_out?)`
-lists the nodes that use Magic Mask. An untracked mask can fail the render with
+lists the nodes that use Magic Mask, on every node-stack layer. `limits` names what
+it cannot see (Fusion masks, nodes Resolve does not count), so an empty list is not
+proof. An untracked mask can fail the render with
 "Unable to load project", and the API cannot say which masks are tracked.
 
 During a long render, poll `check_progress(job_id?, wait_seconds?, stall_seconds?)`

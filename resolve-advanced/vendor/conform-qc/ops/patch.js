@@ -58,7 +58,8 @@ function rippleUpdate(currentClips, diff) {
   const touched = new Set();
   const rippled = sorted.map((c, i) => {
     const ch = changedBySeq.get(c.seqstart);
-    const next = { ...c, seqstart: c.seqstart + shift, seqend: c.seqend + shift };
+    // The revised cut says what plays; the current one keeps its id and anything the revision does not mention.
+    const next = { ...c, ...(ch ? ch.cut : {}), cutId: c.cutId, seqstart: c.seqstart + shift, seqend: c.seqend + shift };
     if (ch) {
       const oldDur = c.seqend - c.seqstart;
       const newDur = ch.cut.seqend - ch.cut.seqstart;

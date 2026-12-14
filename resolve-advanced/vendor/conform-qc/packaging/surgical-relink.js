@@ -9,37 +9,24 @@
  * conform must change ONLY the two things that are wrong after a 4K relink and
  * leave every other byte of the editor's turnover untouched:
  *   1. <pathurl> — repoint each proxy to its high-res original (MediaIndex:
- *      exact basename → normalized proxy↔original key → IDF true-source).
+ *      exact basename → normalized proxy↔original key → same clip identity).
  *   2. the Basic-Motion <scale> value — undo Premiere's seqW/srcW double-count
  *      (spec §9): corrected = round(scale * srcW / seqW, 3). Per CLIPITEM, because
  *      the same source can carry per-clip scale tweaks (179, 165.391, …).
  *
  * Generators (no camera media) and full-frame sources (srcW == seqW, e.g. 3600
- * VFX/graphics/leader) are left untouched — neither relinked nor rescaled.
+ * VFX/graphics/leader) are left untouched — neither relinked nor rescaled. They are
+ * listed in relink.skipped, with `availableMatch` when the index holds another file
+ * for one of them.
  *
  * Pure-ish: takes the XML string + a MediaIndex, returns the new XML + a report.
  * No file IO (the caller reads/writes).
  */
 
-/** Encode an absolute path into a file://localhost pathurl the way Premiere does. */
-function encodePathUrl(absPath) {
-  const enc = String(absPath)
-    .split('/')
-    .map((seg) => encodeURIComponent(seg))
-    .join('/');
-  return `file://localhost${enc}`;
-}
+const { pathToUrl, urlToPath, urlBasename, pathBasename, escapeXml, unescapeXml } = require('./path-url');
 
-/** Decode a basename out of a (possibly %-encoded) pathurl. */
-function basenameOfPathUrl(pathurl) {
-  let p = String(pathurl);
-  try {
-    p = decodeURIComponent(p);
-  } catch (e) {
-    /* leave encoded */
-  }
-  return p.slice(p.lastIndexOf('/') + 1);
-}
+/** A full <file id="…">…</file> definition (a self-closing reference does not match). */
+const FILE_DEF = /<file\s+id="([^"]+)"\s*>([\s\S]*?)<\/file>/g;
 
 /**
  * Collect full <file> definitions (those carrying a <pathurl>) from raw XML:
@@ -48,18 +35,16 @@ function basenameOfPathUrl(pathurl) {
  */
 function collectFileDefs(xml) {
   const defs = new Map();
-  const re = /<file\s+id="([^"]+)"\s*>([\s\S]*?)<\/file>/g;
-  let m;
-  while ((m = re.exec(xml))) {
+  for (const m of xml.matchAll(FILE_DEF)) {
     const id = m[1];
     const inner = m[2];
-    const pathurl = (inner.match(/<pathurl>([^<]+)<\/pathurl>/) || [])[1] || null;
+    const pathurl = unescapeXml((inner.match(/<pathurl>([^<]+)<\/pathurl>/) || [])[1] || '');
     if (!pathurl) continue; // generator / no media
     // first <width>/<height> inside the def is the video samplecharacteristics size
     const w = (inner.match(/<width>(\d+)<\/width>/) || [])[1];
     const h = (inner.match(/<height>(\d+)<\/height>/) || [])[1];
     if (!defs.has(id)) {
-      defs.set(id, { pathurl, srcW: w != null ? Number(w) : null, srcH: h != null ? Number(h) : null, basename: basenameOfPathUrl(pathurl) });
+      defs.set(id, { pathurl, srcW: w != null ? Number(w) : null, srcH: h != null ? Number(h) : null, basename: urlBasename(pathurl) });
     }
   }
   return defs;
@@ -116,39 +101,38 @@ function surgicalRelink(xml, mediaIndex, opts = {}) {
   const resolved = [];
   const unresolved = [];
   const skipped = []; // full-frame (srcW==seqW) or otherwise intentionally left
-  const pathReplacements = []; // { oldPathurl, newPathurl, oldBase, newBase }
+  const replacements = new Map(); // fileId -> { newPathurl, oldBase, newBase }
   for (const [id, d] of defs) {
+    const exact = mediaIndex.byBasename(d.basename) || mediaIndex.byNormalized(d.basename);
+    const hit = exact ? { path: exact, score: 1 } : mediaIndex.findTrueSource(d.basename, { minScore });
     if (d.srcW != null && d.srcW >= seqW) {
-      skipped.push({ id, basename: d.basename, srcW: d.srcW, reason: 'full-frame (srcW >= seqW)' });
+      // Left alone, but never quietly: name the file it could have been pointed at.
+      const entry = { id, basename: d.basename, srcW: d.srcW, reason: 'full-frame (srcW >= seqW)' };
+      if (hit && pathToUrl(hit.path) !== pathToUrl(urlToPath(d.pathurl))) entry.availableMatch = hit.path;
+      skipped.push(entry);
       continue;
     }
-    const exact = mediaIndex.byBasename(d.basename);
-    const norm = exact ? null : mediaIndex.byNormalized(d.basename);
-    const hit = exact
-      ? { path: exact, score: 1 }
-      : norm
-        ? { path: norm, score: 1 }
-        : mediaIndex.findTrueSource(d.basename, { minScore });
     if (!hit) {
-      unresolved.push({ id, basename: d.basename, srcW: d.srcW });
+      unresolved.push({ id, basename: d.basename, srcW: d.srcW, suggestions: mediaIndex.suggest(d.basename) });
       continue;
     }
-    const newBase = hit.path.slice(hit.path.lastIndexOf('/') + 1);
+    const newBase = pathBasename(hit.path);
     resolved.push({ id, oldBase: d.basename, newBase, score: round3(hit.score), path: hit.path });
-    pathReplacements.push({
-      oldPathurl: d.pathurl,
-      newPathurl: encodePathUrl(hit.path),
-      oldBase: d.basename,
-      newBase,
-    });
+    replacements.set(id, { newPathurl: pathToUrl(hit.path), oldBase: d.basename, newBase });
   }
 
-  // ── Pass B: apply pathurl + basename text replacements (global, exact) ──────
-  let out = xml;
-  for (const r of pathReplacements) {
-    out = out.split(r.oldPathurl).join(r.newPathurl);
-    if (r.oldBase !== r.newBase) out = out.split(`<name>${r.oldBase}</name>`).join(`<name>${r.newBase}</name>`);
-  }
+  // ── Pass B: repoint each file definition, and rename only what names that file ──
+  const withName = (text, r) =>
+    text.replace(/<name>([^<]*)<\/name>/g, (whole, name) => (unescapeXml(name) === r.oldBase ? `<name>${escapeXml(r.newBase)}</name>` : whole));
+  let out = xml.replace(FILE_DEF, (def, id) => {
+    const r = replacements.get(id);
+    return r ? withName(def, r).replace(/<pathurl>[^<]+<\/pathurl>/, () => `<pathurl>${r.newPathurl}</pathurl>`) : def;
+  });
+  out = out.replace(/<(clip|clipitem)(?=[\s>])[\s\S]*?<\/\1>/g, (block) => {
+    const ref = block.match(/<file\s+id="([^"]+)"/);
+    const r = ref && replacements.get(ref[1]);
+    return r ? withName(block, r) : block;
+  });
 
   // ── Pass C: per-clipitem scale correction + optional rescan reframe-Y ────────
   let edits = 0;
@@ -192,4 +176,4 @@ function surgicalRelink(xml, mediaIndex, opts = {}) {
   };
 }
 
-module.exports = { surgicalRelink, correctedScalePercent, encodePathUrl, basenameOfPathUrl, collectFileDefs };
+module.exports = { surgicalRelink, correctedScalePercent, encodePathUrl: pathToUrl, basenameOfPathUrl: urlBasename, collectFileDefs };

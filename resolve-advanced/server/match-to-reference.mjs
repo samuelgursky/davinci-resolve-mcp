@@ -16,42 +16,27 @@
  * deterministic; no Resolve, no LLM. Frames must be display-referred (like every matcher).
  */
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { generateAssertedAffineDRX } from './contrast-normalize.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { isSkin } from './skin-match.mjs';
 import { outputFileIn } from './safe-path.mjs';
 import { hostBasename } from './host-path.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
+import { readFramePixels } from './frame-pixels.mjs';
+import { intentSkip } from './shot-intent.mjs';
 
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'match-to-reference'));
-  }
-}
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+const MIN_STD = 0.5 / 255;
 const lumaW = { r: 0.2126, g: 0.7152, b: 0.0722 };
 
 /**
  * Per-channel mean+std (0..1) over the whole frame OR skin-gated pixels.
  * @returns {Promise<{mean:{r,g,b}, std:{r,g,b}, skinFrac:number}|null>}
+ *   null for an unreadable frame; mean and std null when the gate let nothing through.
  */
 export async function measureMeanStd(pngPath, opts = {}) {
-  const sharp = loadSharp();
-  const maxSide = opts.maxSide ?? 480;
-  let data, ch, n;
-  try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
-    data = out.data;
-    ch = out.info.channels;
-    n = Math.floor(data.length / ch);
-  } catch {
-    return null;
-  }
-  if (!n) return null;
+  const px = await readFramePixels(pngPath, { feature: 'match-to-reference', maxSide: opts.maxSide });
+  if (!px) return null;
+  const { data, ch, count: n } = px;
   const skinGate = opts.skinGate;
   let sr = 0,
     sg = 0,
@@ -76,7 +61,7 @@ export async function measureMeanStd(pngPath, opts = {}) {
     sbb += b * b;
     cnt++;
   }
-  if (!cnt) return null;
+  if (!cnt) return { mean: null, std: null, skinFrac: 0 };
   const mk = (s, ss) => {
     const m = s / cnt;
     return { mean: m / 255, std: Math.sqrt(Math.max(0, ss / cnt - m * m)) / 255 };
@@ -114,7 +99,7 @@ export async function computeMatchToReference(clips, opts = {}) {
     let gated = false;
     if (whole && opts.skinGate !== false && whole.skinFrac >= minSkinFrac) {
       const skin = await measureMeanStd(refPath, { skinGate: true });
-      if (skin) {
+      if (skin && skin.mean) {
         stats = skin;
         gated = true;
       }
@@ -125,6 +110,11 @@ export async function computeMatchToReference(clips, opts = {}) {
   }
 
   for (const c of clips) {
+    const intended = intentSkip(opts.intentTags, c.id);
+    if (intended) {
+      skipped.push({ id: c.id, reason: intended });
+      continue;
+    }
     const refPath = c.reference || opts.reference;
     if (!refPath) {
       skipped.push({ id: c.id, reason: 'no reference provided' });
@@ -139,14 +129,19 @@ export async function computeMatchToReference(clips, opts = {}) {
     // Target: gate to skin iff the reference was skin-gated (compare like with like).
     const tgt = await measureMeanStd(c.png, { skinGate: ref.gated });
     if (!tgt) {
-      skipped.push({ id: c.id, reason: ref.gated ? 'target has no skin pixels to match' : 'target unreadable' });
+      skipped.push({ id: c.id, reason: 'target unreadable' });
+      continue;
+    }
+    if (ref.gated && (!tgt.mean || tgt.skinFrac < minSkinFrac)) {
+      skipped.push({ id: c.id, reason: 'the reference is matched on its skin and the target has too little', skinFrac: +(100 * tgt.skinFrac).toFixed(2) });
       continue;
     }
     const gain = {},
       offset = {};
     for (const k of ['r', 'g', 'b']) {
-      const st = tgt.std[k] || 1e-6;
-      gain[k] = clamp(ref.std[k] / st, glo, ghi);
+      // A flat side says nothing about contrast: move the level and leave the contrast.
+      const flat = Math.min(tgt.std[k], ref.std[k]) < MIN_STD;
+      gain[k] = flat ? 1 : clamp(ref.std[k] / tgt.std[k], glo, ghi);
       offset[k] = clamp(ref.mean[k] - gain[k] * tgt.mean[k], olo, ohi);
     }
     if (lumaPreserve) {

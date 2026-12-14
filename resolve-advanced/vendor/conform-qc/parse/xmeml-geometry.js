@@ -10,9 +10,9 @@
  * that only make sense once mapped back to their full definition).
  *
  * Output per clip:
- *   { seqstart, seqend, xml_in, xml_out, pproTicksIn, pproTicksOut,
+ *   { track, seqstart, seqend, xml_in, xml_out, pproTicksIn, pproTicksOut,
  *     is_subclip, subclip_startoffset, scale_premiere, speed, reverse, fileId,
- *     source_basename, srcW, srcH, edges_resolved, transition_in, transition_out }
+ *     source_basename, source_path, srcW, srcH, edges_resolved, transition_in, transition_out }
  *   (-1 edges from Resolve's FCP7 writer resolve to the adjacent transition's
  *   junction; transition_in/out are the windows the clip's edges sit in)
  *
@@ -20,6 +20,9 @@
  */
 
 const { XMLParser } = require('fast-xml-parser');
+const { urlBasename, urlToPath } = require('../packaging/path-url');
+
+const PREMIERE_TICKS_PER_SECOND = 254016000000;
 
 const PARSER = new XMLParser({
   ignoreAttributes: false,
@@ -42,16 +45,7 @@ function num(v) {
 /** Decode a file://… pathurl (or fall back to a name) to a basename. */
 function basenameFromFile(fileDef) {
   const raw = fileDef.pathurl != null ? String(fileDef.pathurl) : null;
-  if (raw) {
-    let p = raw;
-    try {
-      p = decodeURIComponent(p);
-    } catch (e) {
-      /* leave encoded if malformed */
-    }
-    const idx = p.lastIndexOf('/');
-    return idx >= 0 ? p.slice(idx + 1) : p;
-  }
+  if (raw) return urlBasename(raw);
   return fileDef.name != null ? String(fileDef.name) : null;
 }
 
@@ -84,7 +78,7 @@ function collectFileDefs(node, map) {
           const isFullDef = f.media !== undefined || f.pathurl !== undefined;
           if (isFullDef && !map[id]) {
             const { srcW, srcH } = sourceDims(f);
-            map[id] = { basename: basenameFromFile(f), srcW, srcH };
+            map[id] = { basename: basenameFromFile(f), path: urlToPath(f.pathurl), srcW, srcH };
           }
         }
       }
@@ -196,6 +190,14 @@ function videoTransitions(sequence) {
   return out;
 }
 
+/** Frames per second of a <rate>: timebase 24 with <ntsc>TRUE runs at 24000/1001. */
+function realRate(rate) {
+  const timebase = rate ? num(rate.timebase) : null;
+  if (timebase == null) return null;
+  const ntsc = String(rate.ntsc).toUpperCase() === 'TRUE' && Number.isInteger(timebase);
+  return ntsc ? (timebase * 1000) / 1001 : timebase;
+}
+
 function sequenceInfo(sequence) {
   const sc =
     sequence &&
@@ -203,12 +205,13 @@ function sequenceInfo(sequence) {
     sequence.media.video &&
     sequence.media.video.format &&
     sequence.media.video.format.samplecharacteristics;
-  const rate = sc && sc.rate;
+  // The sequence's own rate is what Resolve and Premiere cut by; the format's is the fallback.
+  const rate = (sequence && sequence.rate) || (sc && sc.rate);
   return {
     name: sequence && sequence.name != null ? String(sequence.name) : null,
     width: sc ? num(sc.width) : null,
     height: sc ? num(sc.height) : null,
-    fps: rate ? num(rate.timebase) : null,
+    fps: realRate(rate),
   };
 }
 
@@ -240,7 +243,10 @@ function parseGeometry(xml) {
   // every consumer downstream (oracle null, reference sampled at frame 0).
   const clips = [];
   const tracks = asArray(sequence && sequence.media && sequence.media.video && sequence.media.video.track);
-  for (const track of tracks) {
+  const seq = sequenceInfo(sequence);
+  // Ticks move with <in>, or an adjusted edge reads as a retime downstream.
+  const addFrames = (ticks, frames) => (ticks != null && frames && seq.fps ? ticks + Math.round((frames * PREMIERE_TICKS_PER_SECOND) / seq.fps) : ticks);
+  for (const [trackIndex, track] of tracks.entries()) {
     const junctions = trackJunctions(track);
     const js = junctions.map((j) => j.frame).sort((a, b) => a - b);
     // Clips are written in record order, so a clip whose BOTH edges are -1
@@ -294,12 +300,13 @@ function parseGeometry(xml) {
       const inWin = start != null && start >= 0 ? junctions.find((j) => start >= j.start && start <= j.end) : null;
       const outWin = end != null && end >= 0 ? junctions.find((j) => end >= j.start && end <= j.end) : null;
       clips.push({
+        track: trackIndex + 1,
         seqstart: start,
         seqend: end,
         xml_in: inF != null ? inF + inAdj : inF,
         xml_out: outF != null ? outF + inAdj : outF,
-        pproTicksIn: num(ci.pproTicksIn),
-        pproTicksOut: num(ci.pproTicksOut),
+        pproTicksIn: addFrames(num(ci.pproTicksIn), inAdj),
+        pproTicksOut: addFrames(num(ci.pproTicksOut), inAdj),
         is_subclip: startoffset != null,
         subclip_startoffset: startoffset != null ? startoffset : 0,
         subclip_endoffset: endoffset != null ? endoffset : 0,
@@ -311,6 +318,7 @@ function parseGeometry(xml) {
         crop: transform.crop,
         fileId,
         source_basename: def ? def.basename : null,
+        source_path: def ? def.path : null,
         srcW: def ? def.srcW : null,
         srcH: def ? def.srcH : null,
         edges_resolved: edgesResolved,
@@ -322,7 +330,7 @@ function parseGeometry(xml) {
     }
   }
 
-  return { sequence: sequenceInfo(sequence), fileDefs, clips, transitions: videoTransitions(sequence) };
+  return { sequence: seq, fileDefs, clips, transitions: videoTransitions(sequence) };
 }
 
 module.exports = { parseGeometry, basenameFromFile };

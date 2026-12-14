@@ -27,7 +27,8 @@ const DEFAULT_ORDER = [
  *   order?            strategy list (default DEFAULT_ORDER)
  *   knowledge?        a ConformKnowledge store (created if absent)
  *   confidenceGate?   default 0.90 (§15 SSIM threshold)
- *   reverify?(cut, proposal, ctx) -> Promise<{ ok:boolean, confidence:number }>  optional re-sample+compare
+ *   reverify?(cut, proposal, ctx) -> Promise<{ ok:boolean, confidence:number }>  optional re-sample+compare;
+ *                     without it every fix stays 'propose-only'
  * }
  */
 function makeRepairLadder(opts = {}) {
@@ -41,20 +42,24 @@ function makeRepairLadder(opts = {}) {
       const proposal = s.propose(cut, ctx);
       const hasFix = proposal && proposal.fix != null;
 
-      // Re-verify the proposed fix if a verifier is injected; else trust the
-      // strategy's own confidence (deterministic strategies derive exact values).
-      let reverified = null;
+      // A fix is only a proposal until the repaired cut has been looked at again.
+      // The strategy's own confidence says how sure the arithmetic is, not that
+      // the picture is right, so it never stands in for the re-check.
       let confidence = proposal && proposal.confidence != null ? proposal.confidence : null;
-      if (opts.reverify && hasFix) {
-        reverified = await opts.reverify(cut, proposal, ctx);
-        confidence = reverified.confidence;
+      let verified = false;
+      const rechecked = !!opts.reverify && hasFix;
+      if (rechecked) {
+        const result = (await opts.reverify(cut, proposal, ctx)) || {};
+        confidence = result.confidence != null ? result.confidence : null;
+        verified = result.ok === true && confidence != null && confidence >= gate;
       }
 
-      const reverifyOk = reverified ? reverified.ok : true;
-      const accepted = hasFix && s.deterministic && reverifyOk && (confidence == null || confidence >= gate);
-      const mode = accepted ? 'auto-apply' : (hasFix ? (s.deterministic ? 'auto-rejected' : 'propose-only') : 'flag-v2');
-      const outcome = hasFix && reverifyOk ? 'success' : 'failure';
-      knowledge.record({ class: s.klass, scope: proposal.scope }, { strategy: s.id, outcome });
+      const accepted = verified && s.deterministic;
+      const mode = !hasFix ? 'flag-v2' : accepted ? 'auto-apply' : rechecked && s.deterministic ? 'auto-rejected' : 'propose-only';
+      // An untested proposal is neither a success nor a failure.
+      if (rechecked || !hasFix) {
+        knowledge.record({ class: s.klass, scope: proposal.scope }, { strategy: s.id, outcome: verified ? 'success' : 'failure' });
+      }
 
       return {
         strategy: s.id,
@@ -62,6 +67,7 @@ function makeRepairLadder(opts = {}) {
         deterministic: !!s.deterministic,
         proposal,
         accepted,
+        verified,
         mode,
         confidence,
         diagnosis: proposal.diagnosis,

@@ -7,43 +7,30 @@
  * overall mode uses the whole frame. LOCAL & deterministic; no Resolve. Round-trip-asserted.
  */
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { drxTool } from './tools/drx.mjs';
 import { writeGeneratedDrx } from './drx-write.mjs';
 import { provenanceLabel } from './node-provenance.mjs';
 import { isSkin } from './skin-match.mjs';
 import { outputFileIn } from './safe-path.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
+import { readFramePixels } from './frame-pixels.mjs';
+import { pickHero } from './match-support.mjs';
+import { intentSkip } from './shot-intent.mjs';
 
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'saturation-match'));
-  }
-}
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+// Below this a frame is black and white, and scaling its saturation changes nothing.
+const MIN_SAT = 0.005;
 const satOf = (r, g, b) => {
   const mx = Math.max(r, g, b),
     mn = Math.min(r, g, b);
   return mx ? (mx - mn) / mx : 0;
 };
 
-/** Mean HSV saturation (0..1), whole-frame or skin-gated. Returns {sat, skinFrac} or null. */
+/** Mean HSV saturation (0..1), whole-frame or skin-gated. Returns {sat, skinFrac}, with
+ *  sat null when the gate let nothing through, or null for an unreadable frame. */
 export async function measureSaturation(pngPath, opts = {}) {
-  const sharp = loadSharp();
-  const maxSide = opts.maxSide ?? 480;
-  let data, ch, n;
-  try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
-    data = out.data;
-    ch = out.info.channels;
-    n = Math.floor(data.length / ch);
-  } catch {
-    return null;
-  }
-  if (!n) return null;
+  const px = await readFramePixels(pngPath, { feature: 'saturation-match', maxSide: opts.maxSide });
+  if (!px) return null;
+  const { data, ch, count: n } = px;
   let s = 0,
     cnt = 0,
     nSkin = 0;
@@ -57,8 +44,7 @@ export async function measureSaturation(pngPath, opts = {}) {
     s += satOf(r, g, b);
     cnt++;
   }
-  if (!cnt) return null;
-  return { sat: s / cnt, skinFrac: nSkin / n };
+  return { sat: cnt ? s / cnt : null, skinFrac: nSkin / n };
 }
 
 /** Generate a saturation grade + THROW if a non-unity sat scale decodes empty. */
@@ -87,19 +73,33 @@ export async function computeSaturationMatch(clips, opts = {}) {
 
   for (const c of clips) {
     const m = await measureSaturation(c.png, { skinGate });
+    c.readable = m != null;
     c.sat = m ? m.sat : null;
     c.skinFrac = m ? m.skinFrac : 0;
   }
-  const usable = clips.filter((c) => c.sat != null && (!skinGate || c.skinFrac >= minSkinFrac));
-  const skipped = clips.filter((c) => !usable.includes(c)).map((c) => ({ id: c.id, reason: skinGate ? 'insufficient skin' : 'unreadable' }));
+  const usable = [];
+  const skipped = [];
+  for (const c of clips) {
+    const reason = !c.readable ? 'unreadable frame'
+      : skinGate && (c.sat == null || c.skinFrac < minSkinFrac) ? 'insufficient skin'
+        : c.sat < MIN_SAT ? 'there is no colour in the frame to scale' : null;
+    if (reason) skipped.push({ id: c.id, reason });
+    else usable.push(c);
+  }
   if (!usable.length) return { grades: [], report: { error: 'no usable clips' }, warnings: [], skipped };
 
-  const hero = (opts.heroId != null && usable.find((c) => c.id === opts.heroId)) || usable[0];
+  const { hero, refused } = pickHero(clips, usable, opts.heroId, skipped);
+  if (refused) return { grades: [], report: { skipped: refused }, warnings: [], skipped };
   const grades = [];
   const warnings = [];
   let maxCorr = 0;
   for (const c of usable) {
-    const scale = clamp((hero.sat || 1e-6) / (c.sat || 1e-6), lo, hi);
+    const intended = intentSkip(opts.intentTags, c.id);
+    if (intended) {
+      skipped.push({ id: c.id, reason: intended });
+      continue;
+    }
+    const scale = clamp(hero.sat / c.sat, lo, hi);
     const corr = Math.abs(scale - 1);
     maxCorr = Math.max(maxCorr, corr);
     const drxPath = outputFileIn(opts.outDir, { id: c.id }, '_sat.drx', opts);

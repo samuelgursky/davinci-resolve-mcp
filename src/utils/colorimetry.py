@@ -20,31 +20,39 @@ discontinuities where naive implementations disagree.
 
 from __future__ import annotations
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # a minimal install: image_qc refuses before calling in here
+    np = None
+
+_OPTIONAL_DEPENDENCY_CONTRACT = (
+    "numpy: image_qc, the only caller, refuses without it before calling anything here"
+)
 
 # sRGB (IEC 61966-2-1) companding thresholds.
 _SRGB_THRESH = 0.04045
 _SRGB_LIN_THRESH = 0.0031308
 
-# sRGB primaries → XYZ (D65).
-_RGB2XYZ = np.array(
-    [
-        [0.4124564, 0.3575761, 0.1804375],
-        [0.2126729, 0.7151522, 0.0721750],
-        [0.0193339, 0.1191920, 0.9503041],
-    ],
-    dtype=np.float64,
-)
-_XYZ2RGB = np.linalg.inv(_RGB2XYZ)
+if np is not None:
+    # sRGB primaries → XYZ (D65).
+    _RGB2XYZ = np.array(
+        [
+            [0.4124564, 0.3575761, 0.1804375],
+            [0.2126729, 0.7151522, 0.0721750],
+            [0.0193339, 0.1191920, 0.9503041],
+        ],
+        dtype=np.float64,
+    )
+    _XYZ2RGB = np.linalg.inv(_RGB2XYZ)
 
-#: D65 reference white, derived from the matrix rather than quoted.
-#:
-#: The usual rounded literal [0.95047, 1.0, 1.08883] is *not* exactly the white
-#: this matrix produces from RGB 1,1,1 — they disagree in the 6th decimal, which
-#: leaves sRGB white landing at L* = 100.0000039 with a non-zero a*/b*. Deriving
-#: it keeps the two constants consistent by construction, so white is exactly
-#: neutral and the Lab round-trip closes.
-_D65 = _RGB2XYZ @ np.ones(3, dtype=np.float64)
+    #: D65 reference white, derived from the matrix rather than quoted.
+    #:
+    #: The usual rounded literal [0.95047, 1.0, 1.08883] is *not* exactly the white
+    #: this matrix produces from RGB 1,1,1 — they disagree in the 6th decimal, which
+    #: leaves sRGB white landing at L* = 100.0000039 with a non-zero a*/b*. Deriving
+    #: it keeps the two constants consistent by construction, so white is exactly
+    #: neutral and the Lab round-trip closes.
+    _D65 = _RGB2XYZ @ np.ones(3, dtype=np.float64)
 
 # CIE Lab constants, in the exact-rational form (CIE 15:2004) rather than the
 # rounded 0.008856 / 903.3 that older references use — the rounded pair puts a

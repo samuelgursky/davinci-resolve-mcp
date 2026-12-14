@@ -191,5 +191,39 @@ class PlanTests(unittest.TestCase):
             pb.validate_plan(plan)
 
 
+def _applied(plan, channel, value):
+    """What the plan says happens to one level."""
+    ops = plan["operations"]
+    return value * ops["gain"][channel] + ops["lift"][channel]
+
+
+class KnownAnswerTests(unittest.TestCase):
+    def test_both_end_points_land_where_the_plan_says(self) -> None:
+        points = {"r": (0.10, 0.60), "g": (0.05, 0.70), "b": (0.20, 0.95)}
+        plan = pb.propose_balance(levels(**points))
+        for channel, (black, white) in points.items():
+            self.assertAlmostEqual(_applied(plan, channel, black), pb.TARGET_BLACK, places=4)
+            self.assertAlmostEqual(_applied(plan, channel, white), pb.TARGET_WHITE, places=4)
+        self.assertIn("in * gain + lift", plan["applies_as"])
+
+    def test_the_limiter_does_not_cut_into_the_plans_own_targets(self) -> None:
+        limit = pb.propose_balance(levels(b=(0.12, 0.80)))["operations"]["legal_limit"]
+        self.assertLessEqual(limit["black"], pb.TARGET_BLACK)
+        self.assertGreaterEqual(limit["white"], pb.TARGET_WHITE)
+
+    def test_a_channel_with_no_range_is_moved_but_not_stretched(self) -> None:
+        plan = pb.propose_balance(levels(r=(0.30, 0.305)))
+        self.assertEqual(plan["operations"]["gain"]["r"], 1.0)
+        self.assertEqual(plan["flat_channels"], ["r"])
+        self.assertNotIn("flat_channels", pb.propose_balance(levels(r=(0.10, 0.60))))
+
+    def test_clips_are_not_said_to_be_matched_to_the_hero(self) -> None:
+        clips = [{"name": n, "setup": "s", "duration_seconds": d, "levels": levels(r=(b, 0.8))}
+                 for n, d, b in (("a", 9, 0.1), ("b", 2, 0.2))]
+        out = pb.plan_prebalance(clips)
+        self.assertEqual([p["is_hero"] for p in out["plans"]], [True, False])
+        self.assertIn("not to the hero", out["hero_note"])
+
+
 if __name__ == "__main__":
     unittest.main()

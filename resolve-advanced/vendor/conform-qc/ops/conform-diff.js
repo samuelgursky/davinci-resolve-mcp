@@ -22,13 +22,25 @@ function approx(a, b, tol) {
   return Math.abs(a - b) <= tol;
 }
 
-/** Infer the record-start offset (db.start - truth.seqstart) as the modal delta. */
+const VIDEO_NAME = /\.[a-z0-9]{2,4}$/i;
+
+/** Do both names name a file, and not the same one? A clip renamed in Resolve says nothing. */
+function otherFile(truthName, dbName) {
+  if (!VIDEO_NAME.test(truthName || '') || !VIDEO_NAME.test(dbName || '')) return false;
+  return truthName.normalize('NFC').toLowerCase() !== dbName.normalize('NFC').toLowerCase();
+}
+
+/** Infer the record-start offset (db.start - truth.seqstart): the one most cuts agree on,
+ *  and on a tie the one that lines up the first cuts. */
 function inferOffset(truthClips, dbClips) {
   const ts = [...truthClips].map((c) => c.seqstart).sort((a, b) => a - b);
   const ds = [...dbClips].map((c) => c.start).sort((a, b) => a - b);
-  // align by the smallest of each (first content clip)
   if (!ts.length || !ds.length) return 0;
-  return ds[0] - ts[0];
+  const votes = new Map([[ds[0] - ts[0], 0]]);
+  for (const d of ds) for (const t of ts) votes.set(d - t, (votes.get(d - t) || 0) + 1);
+  let best = ds[0] - ts[0];
+  for (const [delta, n] of votes) if (n > votes.get(best)) best = delta;
+  return best;
 }
 
 /**
@@ -59,6 +71,7 @@ function diffConform(truth, db, opts = {}) {
     }
     matchedDb.add(d);
     const issues = [];
+    if (otherFile(t.source.basename, d.name)) issues.push({ attr: 'source', truth: t.source.basename, db: d.name });
     if (!approx(t.transform.zoomX, d.zoomX, zoomTol)) {
       issues.push({ attr: 'scaling', truth: t.transform.zoomX, db: d.zoomX, confidence: t.flags.scaleConfidence, aspectMismatch: t.flags.aspectMismatch });
     }
@@ -94,7 +107,7 @@ function diffConform(truth, db, opts = {}) {
       withIssues: withIssues.length,
       missing: missing.length,
       extra: extra.length,
-      byAttr: ['scaling', 'timing', 'sourceFrame', 'retime'].reduce((m, a) => {
+      byAttr: ['source', 'scaling', 'timing', 'sourceFrame', 'retime'].reduce((m, a) => {
         m[a] = withIssues.filter((c) => c.issues.some((i) => i.attr === a)).length;
         return m;
       }, {}),

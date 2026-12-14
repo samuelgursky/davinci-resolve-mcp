@@ -129,13 +129,19 @@ export function resolvePosition(at, probe) {
   throw new Error(`extract_frames: cannot resolve position '${at}'`);
 }
 
+// The frame is found by decoding from the start, so a late frame of a long file takes minutes.
+const EXTRACT_TIMEOUT_MS = 10 * 60 * 1000;
+
 function runFfmpegToFile(args, ffmpegPath) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'], timeout: EXTRACT_TIMEOUT_MS, killSignal: 'SIGKILL' });
     const err = [];
     proc.stderr.on('data', (d) => err.push(d));
     proc.on('error', reject);
-    proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${Buffer.concat(err).toString().slice(-300)}`))));
+    proc.on('close', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${signal ? `ffmpeg was stopped (${signal})` : `ffmpeg exited ${code}`}: ${Buffer.concat(err).toString().slice(-300)}`));
+    });
   });
 }
 

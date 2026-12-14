@@ -16,6 +16,7 @@
  */
 
 const { spawnSync } = require('child_process');
+const { dirname } = require('path');
 const { ffprobeInput } = require('../../local-media.js');
 
 /** Parse an `r_frame_rate`/`avg_frame_rate` "24000/1001" string to a number. */
@@ -100,15 +101,21 @@ const FFPROBE_ARGS = [
   '-of', 'json',
 ];
 
-/** Probe one file via ffprobe. Returns the normalized record (ok:false on failure). */
-function probeMedia(path, { ffprobePath = 'ffprobe' } = {}) {
+// Reading a header takes a moment even on a slow network volume; a dead one never answers.
+const PROBE_TIMEOUT_MS = 30000;
+
+/** Probe one file via ffprobe. Returns the normalized record (ok:false on failure,
+ *  timedOut:true when the file did not answer). */
+function probeMedia(path, { ffprobePath = 'ffprobe', timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   let input;
   try {
     input = ffprobeInput(path);
   } catch (e) {
     return { path, ok: false, error: `refused: ${e.message}` };
   }
-  const r = spawnSync(ffprobePath, [...FFPROBE_ARGS, ...input], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+  const r = spawnSync(ffprobePath, [...FFPROBE_ARGS, ...input], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: timeoutMs, killSignal: 'SIGKILL' });
+  if (r.error && r.error.code === 'ETIMEDOUT') return { path, ok: false, timedOut: true, error: `did not answer within ${timeoutMs / 1000} seconds (is its volume still connected?)` };
+  if (r.error) return { path, ok: false, error: `ffprobe could not run: ${r.error.message}` };
   if (r.status !== 0) return { path, ok: false, error: (r.stderr || 'ffprobe failed').slice(-200) };
   return parseFfprobe(r.stdout, path);
 }
@@ -135,8 +142,11 @@ function qualityRank(info) {
 
 /** Probe a list of paths; returns records sorted by quality (best first). */
 function analyzeMediaList(paths, opts = {}) {
+  const silent = new Set(); // folders where a file never answered: the next one would not either
   const out = (paths || []).map((p) => {
-    const info = probeMedia(p, opts);
+    const folder = dirname(String(p));
+    const info = silent.has(folder) ? { path: p, ok: false, error: 'not tried: another file in this folder did not answer' } : probeMedia(p, opts);
+    if (info.timedOut) silent.add(folder);
     return { ...info, qualityRank: qualityRank(info) };
   });
   out.sort((a, b) => b.qualityRank - a.qualityRank);

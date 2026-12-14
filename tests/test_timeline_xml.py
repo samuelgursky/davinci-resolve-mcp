@@ -13,6 +13,7 @@ from unittest import mock
 from src.utils.timeline_xml import (
     analyze_timeline_xml,
     sanitize_timeline_xml,
+    _disk_to_pathurl,
     _pathurl_to_disk,
 )
 from src.utils import timeline_xml
@@ -74,6 +75,16 @@ class TimelineXmlSanitizeTest(unittest.TestCase):
         self.assertEqual(_pathurl_to_disk("file:///a%20b/c.mov"), "/a b/c.mov")
         self.assertIsNone(_pathurl_to_disk(None))
 
+    def test_disk_to_pathurl_is_a_url_for_every_kind_of_path(self):
+        for disk, url in (
+            ("/a b/c#1.mov", "file://localhost/a%20b/c%231.mov"),
+            ("C:\\My Clips\\a.mov", "file://localhost/C%3A/My%20Clips/a.mov"),
+            ("D:/x/a.mov", "file://localhost/D%3A/x/a.mov"),
+            ("\\\\server\\share\\a b.mov", "file://server/share/a%20b.mov"),
+        ):
+            with self.subTest(disk=disk):
+                self.assertEqual(_disk_to_pathurl(disk), url)
+
     def test_pathurl_to_disk_windows_drive_letter(self):
         # Premiere on Windows writes file://localhost/C%3a/dir/clip.mov
         with mock.patch.object(timeline_xml, "_IS_WINDOWS", True):
@@ -83,6 +94,7 @@ class TimelineXmlSanitizeTest(unittest.TestCase):
             )
             self.assertEqual(_pathurl_to_disk("file:///d:/x/y.mov"), "d:/x/y.mov")
             self.assertEqual(_pathurl_to_disk("file://localhost/C%3a"), "C:")
+            self.assertEqual(_pathurl_to_disk("file://server/share/a%20b.mov"), "//server/share/a b.mov")
             # not a drive letter: left alone
             self.assertEqual(_pathurl_to_disk("file://localhost/a%20b/c.mov"), "/a b/c.mov")
             self.assertEqual(_pathurl_to_disk("file://localhost/ab:/c.mov"), "/ab:/c.mov")

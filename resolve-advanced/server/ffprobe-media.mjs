@@ -45,8 +45,14 @@ export function probeMedia(file, opts = {}) {
   } catch {
     return null;
   }
+  return describeProbe(j);
+}
+
+/** The compact shape of a parsed ffprobe report. */
+export function describeProbe(j) {
   const streams = j.streams || [];
-  const vs = streams.find((s) => s.codec_type === 'video') || null;
+  // Cover art arrives as a video stream of its own.
+  const vs = streams.find((s) => s.codec_type === 'video' && !(s.disposition && s.disposition.attached_pic)) || null;
   const as = streams.filter((s) => s.codec_type === 'audio');
   const fmt = j.format || {};
   const fps = vs ? ratio(vs.r_frame_rate) : 0;
@@ -62,7 +68,7 @@ export function probeMedia(file, opts = {}) {
         fps: +fps.toFixed(4),
         fpsExact: vs.r_frame_rate,
         fieldOrder: vs.field_order || 'progressive',
-        scan: vs.field_order && vs.field_order !== 'progressive' ? 'interlaced' : 'progressive',
+        scan: !vs.field_order || vs.field_order === 'progressive' ? 'progressive' : vs.field_order === 'unknown' ? 'unknown' : 'interlaced',
         pixFmt: vs.pix_fmt || 'unknown',
         colorPrimaries: vs.color_primaries || 'unknown',
         colorTransfer: vs.color_transfer || 'unknown',

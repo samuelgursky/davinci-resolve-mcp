@@ -24,7 +24,7 @@
  * rather than trusted silently.
  */
 
-const { ssimStructure, coarseToFinePeak } = require('./metrics');
+const { correlation, coarseToFinePeak } = require('./metrics');
 
 const DEFAULTS = Object.freeze({
   coarseStep: 8,
@@ -49,16 +49,16 @@ async function locateByContent(refGray, conformAt, lo, hi, opts = {}) {
   const scoreAt = async (frame) => {
     const g = await conformAt(frame);
     if (!g) return -Infinity;
-    return ssimStructure(refGray, g, mask);
+    return correlation(refGray, g, mask); // a flat frame scores 0, never a perfect match
   };
   const peak = await coarseToFinePeak(scoreAt, lo, hi, o.coarseStep);
   // Margin: how much the peak beats a neighbour a coarse-step away (ambiguity guard).
-  const near = await Promise.all([
-    scoreAt(Math.max(lo, peak.x - o.coarseStep)),
-    scoreAt(Math.min(hi, peak.x + o.coarseStep)),
-  ]);
+  // At the edge of the range the nearest frame inside it is the peak itself, which
+  // says nothing about ambiguity.
+  const neighbours = [...new Set([Math.max(lo, peak.x - o.coarseStep), Math.min(hi, peak.x + o.coarseStep)])].filter((x) => x !== peak.x);
+  const near = await Promise.all(neighbours.map(scoreAt));
   const neighbour = Math.max(...near.filter((s) => Number.isFinite(s)), -Infinity);
-  const margin = Number.isFinite(neighbour) ? peak.score - neighbour : Infinity;
+  const margin = !neighbours.length ? 0 : Number.isFinite(neighbour) ? peak.score - neighbour : Infinity;
 
   let confidence = 'low';
   if (peak.score >= o.highScore && margin >= o.minMargin) confidence = 'high';

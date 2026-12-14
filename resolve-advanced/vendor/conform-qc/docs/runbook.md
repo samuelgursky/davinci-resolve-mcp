@@ -45,6 +45,8 @@ truth loop runs fully deterministic.
   host application — the engine has no LLM dependency and makes no network calls.
 
 ## Repair (§9) — auto-apply policy (DECIDED)
+A fix is recorded as applied only after the repaired cut was compared again and passed; without a
+re-check it is a proposal. Near file names are suggestions, never a match.
 Auto-apply **only** deterministic strategies (subclip / ticks / scale / relink-by-exact-name)
 that re-verify content-identity **SSIM ≥ 0.90** (brightness-normalized, burn-in-masked) **or
 PSNR ≥ 25** fallback. True-source-search + measured X/Y/scale offsets are **propose-only**.

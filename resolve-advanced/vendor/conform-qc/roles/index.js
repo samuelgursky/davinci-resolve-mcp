@@ -41,6 +41,8 @@ class MediaRelationshipStore {
   }
 }
 
+const IS_4K = /(?<![a-z0-9])4k(?![a-z0-9])/i; // \b would miss SHOT_4K_v02
+
 /**
  * Resolution order (§10): which media does this reference conform to?
  *   explicit MediaRelationship → project override → version editorialRole
@@ -66,7 +68,7 @@ function resolveMedia(ref, ctx = {}) {
   const byRole = versions.find((v) => v.role === 'finishing') || versions.find((v) => v.role === 'online');
   if (byRole) return { path: byRole.path, via: 'role', role: byRole.role };
   // 4. naming convention: a "4K" version (not the "4K-2K" proxy).
-  const scan = versions.find((v) => /\b4k\b/i.test(v.name || '') && !/4k-2k/i.test(v.name || ''));
+  const scan = versions.find((v) => IS_4K.test(v.name || '') && !/4k-2k/i.test(v.name || ''));
   if (scan) return { path: scan.path, via: 'naming' };
   // 5. highest-resolution version.
   const top = versions.reduce((best, v) => (best == null || (v.width || 0) > (best.width || 0) ? v : best), null);
@@ -82,7 +84,7 @@ function ingestHeuristic(asset, opts = {}) {
   const w = asset.width || 0;
   let role = 'other';
   if (/proxy|4k-2k/.test(name) || (w > 0 && w <= 1024)) role = 'proxy';
-  else if (/\b4k\b/.test(name) || w >= 3600) role = 'finishing';
+  else if (IS_4K.test(name) || w >= 3600) role = 'finishing';
   else if (/online|finish/.test(name)) role = 'online';
   else if (/offline/.test(name)) role = 'offline';
   const out = { role };

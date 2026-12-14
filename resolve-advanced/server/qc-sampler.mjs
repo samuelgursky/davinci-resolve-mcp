@@ -32,13 +32,17 @@ function grab(src, label, sec, out, vf, ffmpegPath) {
   const a = ['-nostdin', '-v', 'error', '-y', '-ss', sec.toFixed(3), ...ffmpegInput(src, label), '-frames:v', '1'];
   if (vf) a.push('-vf', vf);
   a.push(out);
-  return spawnSync(ffmpegPath || 'ffmpeg', a, { timeout: 60000 }).status === 0 && fs.existsSync(out);
+  const r = spawnSync(ffmpegPath || 'ffmpeg', a, { timeout: 60000 });
+  // Without ffmpeg every cut would read as offline.
+  if (r.error && r.error.code === 'ENOENT') throw Object.assign(new Error('conform.qc run needs ffmpeg on PATH; it was not found'), { code: 'FFMPEG_MISSING' });
+  return r.status === 0 && fs.existsSync(out);
 }
 
 /**
  * opts: { referenceMovie, mediaMap?:{basename:path}, refOffset=0, fps=24, seqW, seqH,
  * hrW, hrH, decodeW=1200, decodeH=720, ffmpegPath?, tmpDir?, burnInRegions? }
- * Returns { sampleConform, sampleReference, mask, width, height }.
+ * Returns { sampleConform, sampleReference, mask, settings, width, height }. `settings` is every
+ * number that shapes a sampled frame, defaults filled in; qcSnapshot keys its cache by it.
  */
 export function makeSamplers(opts = {}) {
   const dim = (field, fallback) => ff.number(opts[field] === undefined ? fallback : opts[field], { field, ...DIMENSION });
@@ -92,12 +96,14 @@ export function makeSamplers(opts = {}) {
     const p = path.join(tmp, `conf-${n++}.png`);
     try {
       if (!grab(src, 'source', srcFrame / fps, p, vf, opts.ffmpegPath)) return null;
-    } catch {
+    } catch (e) {
+      if (e.code === 'FFMPEG_MISSING') throw e;
       return null; // not a usable local file: this cut has no source picture
     }
     // classify() consumes a raw Float64Array — unwrap the decode result.
     return (await decodeGrayNormalized(p, { width: DW, height: DH })).data;
   };
 
-  return { sampleConform, sampleReference, mask, width: DW, height: DH, tmpDir: tmp };
+  const settings = { decodeW: DW, decodeH: DH, seqW, seqH, hrW, hrH, fps, refOffset };
+  return { sampleConform, sampleReference, mask, settings, width: DW, height: DH, tmpDir: tmp };
 }

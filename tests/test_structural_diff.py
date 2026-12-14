@@ -63,5 +63,34 @@ class StructuralDiffTest(unittest.TestCase):
         self.assertEqual(d["changes"][0]["op"], "changed")
 
 
+class RepeatedItemsTest(unittest.TestCase):
+    """The same clip can sit on a timeline more than once."""
+
+    @staticmethod
+    def _cuts(*starts, name="A"):
+        return [{"media_pool_item_id": name, "start": start} for start in starts]
+
+    def test_identical_lists_have_no_changes(self):
+        cuts = self._cuts(0, 10, 20)
+        self.assertTrue(sd.compare(cuts, [dict(cut) for cut in cuts]).is_empty())
+
+    def test_one_more_use_is_one_addition(self):
+        diff = sd.compare(self._cuts(0), self._cuts(0, 10))
+        self.assertEqual([(c.op, c.after["start"]) for c in diff.changes], [("added", 10)])
+
+    def test_removing_the_middle_use_names_that_one(self):
+        diff = sd.compare(self._cuts(0, 10, 20), self._cuts(0, 20))
+        self.assertEqual([(c.op, c.before["start"]) for c in diff.changes], [("removed", 10)])
+
+    def test_a_changed_use_is_told_apart_from_the_others(self):
+        diff = sd.compare(self._cuts(0, 10, 20), self._cuts(0, 12, 20))
+        self.assertEqual([(c.op, c.before, c.after) for c in diff.changes], [("changed", 10, 12)])
+        self.assertIn("#2", diff.changes[0].path)
+
+    def test_a_single_use_keeps_its_plain_path(self):
+        diff = sd.compare(self._cuts(0), self._cuts(5))
+        self.assertEqual(diff.changes[0].path, "[media_pool_item_id=A].start")
+
+
 if __name__ == "__main__":
     unittest.main()

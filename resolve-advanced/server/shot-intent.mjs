@@ -80,3 +80,8 @@ export const INTENT_EXCLUDE_TAGS = new Set(['motivated_warm', 'motivated_cool', 
 export function shouldExcludeFromNeutralize(tags = []) {
   return (tags || []).some((t) => INTENT_EXCLUDE_TAGS.has(typeof t === 'string' ? t : t.tag));
 }
+
+/** Why a matcher leaves this clip alone ({clipId: tags[]}), or null. It may still lead the others. */
+export function intentSkip(intentTags, id) {
+  return shouldExcludeFromNeutralize((intentTags || {})[id]) ? 'intent-tagged (an intentional look), left as it is' : null;
+}

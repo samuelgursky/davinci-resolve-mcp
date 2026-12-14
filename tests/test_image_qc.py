@@ -11,8 +11,10 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -301,6 +303,49 @@ class VisionEscalationTests(unittest.TestCase):
     def test_default_tier_is_the_recommended_one(self) -> None:
         self.assertEqual(image_qc.DEFAULT_COST_TIER, "vision_on_doubt")
         self.assertIn(image_qc.DEFAULT_COST_TIER, image_qc.COST_TIERS)
+
+
+class DeclaredSpaceTests(unittest.TestCase):
+    def test_every_usual_spelling_of_a_display_space_is_accepted(self) -> None:
+        for name in ("Rec.709", "rec 709", "REC-709", "BT.709", "Display-P3", "Display P3", "display_p3", "sRGB", "Rec.1886"):
+            with self.subTest(name=name):
+                self.assertEqual(image_qc._check_working_space([], name), [])
+        for name in ("P3-PQ", "Rec.2100", "ACEScct", "", None):
+            with self.subTest(name=name), self.assertRaises(image_qc.ImageQcError):
+                image_qc._check_working_space([], name)
+
+    @unittest.skipUnless(image_qc._np is not None, "numpy required")
+    def test_a_file_that_contradicts_the_declared_space_gets_no_pass(self) -> None:
+        frame = image_qc._np.full((90, 160, 3), 0.5)
+        frame[:45] = 0.2
+        for transfer, reliable in (("smpte2084", False), ("bt709", True), (None, True)):
+            with self.subTest(transfer=transfer), \
+                    mock.patch.object(image_qc, "_require"), \
+                    mock.patch.object(image_qc, "_decode_frame", return_value=frame), \
+                    mock.patch.object(image_qc, "_probe_color_transfer", return_value=transfer):
+                report = image_qc.assess_grade(__file__, lut_path=__file__, time_seconds=0.0)
+                self.assertEqual(report["flags"], [])
+                self.assertIs(report["measurement_reliable"], reliable)
+                self.assertIs(report["acceptable"], reliable)
+
+
+class WithoutNumpyTests(unittest.TestCase):
+    def test_the_module_loads_and_says_what_is_missing(self) -> None:
+        code = (
+            "import sys\n"
+            "sys.modules['numpy'] = None\n"
+            "from src.utils import image_qc\n"
+            "assert image_qc.capabilities()['numpy'] is False\n"
+            "try:\n"
+            "    image_qc.assess_grade('a', lut_path='b', time_seconds=0)\n"
+            "except image_qc.ImageQcError as exc:\n"
+            "    print(exc)\n"
+        )
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True,
+                              encoding="utf-8", timeout=120, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("numpy is required", done.stdout)
 
 
 if __name__ == "__main__":

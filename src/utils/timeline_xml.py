@@ -67,6 +67,8 @@ def _pathurl_to_disk(pathurl: Optional[str]) -> Optional[str]:
     # prefix is gone that is "/C:/dir/clip.mov", which Windows does not resolve.
     if _IS_WINDOWS and _DRIVE_AFTER_SLASH.match(p):
         p = p[1:]
+    elif _IS_WINDOWS and p and p[0] not in "/\\" and pathurl.strip().startswith("file://"):
+        p = "//" + p  # file://server/share/clip.mov
     return p
 
 
@@ -77,12 +79,10 @@ def _media_exists(pathurl: Optional[str]) -> bool:
 
 def _disk_to_pathurl(disk_path: str) -> str:
     """Build a Premiere-style file URL from a local path (matches xmeml convention)."""
-    if _IS_WINDOWS:
-        disk_path = disk_path.replace("\\", "/")
-        if disk_path.startswith("//"):
-            return "file:" + urllib.parse.quote(disk_path)
-        if not disk_path.startswith("/"):
-            disk_path = "/" + disk_path
+    if re.match(r"[A-Za-z]:[\\/]", disk_path):
+        return "file://localhost/" + urllib.parse.quote(disk_path.replace("\\", "/"))
+    if disk_path.startswith("\\\\") or (_IS_WINDOWS and disk_path.startswith("//")):  # \\server\share
+        return "file:" + urllib.parse.quote(disk_path.replace("\\", "/"))
     return "file://localhost" + urllib.parse.quote(disk_path)
 
 

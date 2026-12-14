@@ -16,23 +16,14 @@
  * deterministic; no Resolve, no LLM. Display-referred frames only (like every matcher).
  */
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { drxTool } from './tools/drx.mjs';
 import { writeGeneratedDrx } from './drx-write.mjs';
 import { provenanceLabel } from './node-provenance.mjs';
-import { shouldExcludeFromNeutralize } from './shot-intent.mjs';
+import { intentSkip } from './shot-intent.mjs';
 import { outputFileIn } from './safe-path.mjs';
 import { hostBasename } from './host-path.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
+import { readFramePixels } from './frame-pixels.mjs';
 
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'tone-curve-transfer'));
-  }
-}
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 const lumaOf = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
@@ -42,18 +33,9 @@ export const DEFAULT_XS = [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1];
 
 /** 256-bin luma CDF (normalized 0..1) of a PNG. Returns null if unreadable. */
 export async function measureLumaCDF(pngPath, opts = {}) {
-  const sharp = loadSharp();
-  const maxSide = opts.maxSide ?? 480;
-  let data, ch, n;
-  try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
-    data = out.data;
-    ch = out.info.channels;
-    n = Math.floor(data.length / ch);
-  } catch {
-    return null;
-  }
-  if (!n) return null;
+  const px = await readFramePixels(pngPath, { feature: 'tone-curve-transfer', maxSide: opts.maxSide });
+  if (!px) return null;
+  const { data, ch, count: n } = px;
   const hist = new Array(256).fill(0);
   for (let i = 0; i < data.length; i += ch) {
     const y = clamp(Math.round(lumaOf(data[i], data[i + 1], data[i + 2])), 0, 255);
@@ -82,7 +64,7 @@ function invCdf(cdf, p) {
 export function computeToneCurve(srcCdf, refCdf, opts = {}) {
   const xs = opts.xs || DEFAULT_XS;
   const strength = opts.strength ?? 0.8;
-  const maxSlope = opts.maxSlope ?? 3;
+  const maxSlope = Math.max(1, opts.maxSlope ?? 3); // under 1 the curve could not reach white
   const minSlope = opts.minSlope ?? 0; // never invert (monotonic non-decreasing)
   const raw = xs.map((x) => ({ x, y: invCdf(refCdf, cdfAt(srcCdf, x)) }));
   // Anchor endpoints to identity (a tone curve keeps black at black / white at white).
@@ -99,7 +81,9 @@ export function computeToneCurve(srcCdf, refCdf, opts = {}) {
     if (slope < minSlope) y = raw[i - 1].y + minSlope * dx;
     raw[i].y = clamp(y, 0, 1);
   }
-  raw[raw.length - 1].y = 1; // re-anchor white after clamping
+  // White stays white, so the points before it rise as far as the slope limit needs.
+  raw[raw.length - 1].y = 1;
+  for (let i = raw.length - 2; i > 0; i--) raw[i].y = Math.max(raw[i].y, raw[i + 1].y - maxSlope * (raw[i + 1].x - raw[i].x));
   return raw.map((p) => ({ x: +p.x.toFixed(4), y: +p.y.toFixed(4) }));
 }
 
@@ -129,7 +113,6 @@ export async function computeToneCurveTransfer(clips, opts = {}) {
   fs.mkdirSync(opts.outDir, { recursive: true });
   const nearIdentity = opts.nearIdentity ?? 0.01;
   const overCorrWarn = opts.overCorrWarn ?? 0.3;
-  const intentTags = opts.intentTags || {};
 
   const grades = [];
   const warnings = [];
@@ -145,8 +128,9 @@ export async function computeToneCurveTransfer(clips, opts = {}) {
   }
 
   for (const c of clips) {
-    if (shouldExcludeFromNeutralize(intentTags[c.id])) {
-      skipped.push({ id: c.id, reason: 'intent-tagged (intentional look) — a tone curve is a look decision, excluded' });
+    const intended = intentSkip(opts.intentTags, c.id);
+    if (intended) {
+      skipped.push({ id: c.id, reason: intended });
       continue;
     }
     const refPath = c.reference || opts.reference;

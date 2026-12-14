@@ -7,7 +7,7 @@ flat, milky, crunchy, or banded.
 
 The point is to give an agent deterministic grounds to **reject its own grade**
 and iterate, instead of shipping the first look that rendered. Flags carry a
-remedy, not just a label, and `acceptable` is simply "no flags".
+remedy, not just a label, and `acceptable` is simply "no flags", on a frame the metrics apply to.
 
 ## Measured on the real frame, never on the transform
 
@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 from typing import Any, Dict, List, Optional
@@ -209,11 +210,14 @@ def _probe_color_transfer(path: str) -> Optional[str]:
     return value or None
 
 
+def _space_key(name: Any) -> str:
+    """Rec.709, rec-709 and REC 709 are one space."""
+    return re.sub(r"[-_. ]", "", str(name or "").lower())
+
+
 def _check_working_space(paths: List[str], working_space: str) -> List[str]:
     """Refuse non-display-referred declarations; warn on a contradicted tag."""
-    space = str(working_space or "").strip().lower().replace("-", "").replace(" ", "")
-    space = {"bt709": "bt709", "rec709": "rec709", "srgb": "srgb"}.get(space, space)
-    if space not in DISPLAY_REFERRED_SPACES:
+    if _space_key(working_space) not in {_space_key(name) for name in DISPLAY_REFERRED_SPACES}:
         raise ImageQcError(
             f"working_space {working_space!r} is not display-referred. These metrics are "
             f"defined on sRGB-encoded L*/chroma; a log or scene-referred frame (ACEScct, "
@@ -488,7 +492,9 @@ def assess_grade(
     )
 
     report: Dict[str, Any] = {
-        "acceptable": not flags,
+        # No flags on a frame these metrics do not apply to says nothing about it.
+        "acceptable": not flags and not warnings,
+        "measurement_reliable": not warnings,
         "flags": flags,
         "basis": basis,
         "working_space": working_space,

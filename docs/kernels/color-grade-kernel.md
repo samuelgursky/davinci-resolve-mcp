@@ -138,6 +138,10 @@ silent no-op):
 | `scope_read` / `intent_tags` / `gamut_legal` | Read frames: parade/vectorscope/clip%, shot-intent tags, broadcast-legal QC. |
 | `verify_grade` | Intended vs applied `.drx` → landed/drifted/missing/unverifiable. Nothing compared, or a node it could not judge, is `unverifiable` (cannot tell), never `landed`. |
 
+A frame with nothing to measure (a black channel, no contrast, no colour) is listed in `skipped` with the reason.
+A `heroId` that is missing or cannot be measured stops its group; no other clip stands in. Every matcher takes
+`intentTags` (`{clipId: tags[]}`): clips ratified as an intentional look get no grade, though they may still lead.
+
 Cross-server rules an agent must know:
 
 - **Value space.** `drx` `generate`/`merge` default to `space:'ui'` (Resolve

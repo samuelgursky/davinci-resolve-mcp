@@ -105,7 +105,7 @@ test('propose-timeline: auto-applied fixes vs V2 flag track (V1 gap per flag)', 
 });
 
 test('P3 ACCEPTANCE: broken SAMPLE variant — correct fixes proposed, only irreducible flagged', async () => {
-  const ladder = makeRepairLadder({});
+  const ladder = makeRepairLadder({ reverify: async () => ({ ok: true, confidence: 0.99 }) });
   // The "broken variant": all 327 clips carry un-normalized scale (the v3 scale mistake).
   const results = [];
   for (const c of GOLDEN.clips) {

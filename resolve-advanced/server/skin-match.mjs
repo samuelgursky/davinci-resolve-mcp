@@ -18,20 +18,12 @@
  * the loud signal that frames were extracted in the wrong space.
  */
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { generateAssertedGainDRX } from './exposure-level.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { outputFileIn } from './safe-path.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
-
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'skin-match (frame stats)'));
-  }
-}
+import { readFramePixels } from './frame-pixels.mjs';
+import { pickHero } from './match-support.mjs';
+import { intentSkip } from './shot-intent.mjs';
 
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
@@ -63,21 +55,13 @@ export function isSkin(r, g, b, opts = {}) {
  * @returns {Promise<{mean:{r,g,b}|null, skinFrac:number, nSkin:number, nTotal:number}>}
  */
 export async function measureSkinMeanRGB(pngPath, opts = {}) {
-  const sharp = loadSharp();
-  const maxSide = opts.maxSide ?? 480;
-  let data, channels;
-  try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
-    data = out.data;
-    channels = out.info.channels;
-  } catch {
-    return { mean: null, skinFrac: 0, nSkin: 0, nTotal: 0 };
-  }
+  const px = await readFramePixels(pngPath, { feature: 'skin-match (frame stats)', maxSide: opts.maxSide });
+  if (!px) return { mean: null, skinFrac: 0, nSkin: 0, nTotal: 0 };
+  const { data, ch: channels, count: nTotal } = px;
   let sr = 0,
     sg = 0,
     sb = 0,
     nSkin = 0;
-  const nTotal = Math.floor(data.length / channels);
   for (let i = 0; i < data.length; i += channels) {
     const r = data[i],
       g = data[i + 1],
@@ -125,6 +109,7 @@ export async function computeSkinMatch(clips, opts = {}) {
       const s = await measureSkinMeanRGB(c.png, opts.skin || {});
       c.skin = s.mean;
       c.skinFrac = s.skinFrac;
+      c.readable = s.nTotal > 0;
       if (s.mean) anySkinAnywhere = true;
       // Skin-line sanity: the Kovac RGB gate passes fire/wood/orange content too
       // (live finding 2026-07-03: a car fire read 8.3% "skin"). Real faces sit within
@@ -148,14 +133,18 @@ export async function computeSkinMatch(clips, opts = {}) {
     // A clip is usable only if it cleared the skin-fraction floor.
     const usable = gclips.filter((c) => c.skin && c.skinFrac >= minSkinFrac);
     for (const c of gclips.filter((c) => !usable.includes(c))) {
-      skipped.push({ id: c.id, group, skinFrac: +(100 * (c.skinFrac || 0)).toFixed(2), reason: 'insufficient skin pixels' });
+      skipped.push({ id: c.id, group, skinFrac: +(100 * (c.skinFrac || 0)).toFixed(2), reason: c.readable ? 'insufficient skin pixels' : 'unreadable frame' });
     }
     if (!usable.length) {
       report[group] = { error: 'no clip cleared the skin-fraction floor', minSkinFracPct: 100 * minSkinFrac };
       continue;
     }
 
-    const hero = (opts.heroId != null && usable.find((c) => c.id === opts.heroId)) || usable[0];
+    const { hero, refused } = pickHero(gclips, usable, opts.heroId, skipped);
+    if (refused) {
+      report[group] = { skipped: refused };
+      continue;
+    }
     const H = hero.skin;
     // v2 metric='chroma' (skin-LINE preserving): match each clip's skin CHROMATICITY (channel/luma)
     // to the hero, preserving the clip's OWN luma. This matches skin hue/chroma direction without
@@ -166,6 +155,11 @@ export async function computeSkinMatch(clips, opts = {}) {
     const Hl = lumaOf(H) || 1e-6;
     let maxCorr = 0;
     for (const c of usable) {
+      const intended = intentSkip(opts.intentTags, c.id);
+      if (intended) {
+        skipped.push({ id: c.id, group, reason: intended });
+        continue;
+      }
       let gain;
       if (metric === 'chroma') {
         const cl = lumaOf(c.skin) || 1e-6;
@@ -198,7 +192,7 @@ export async function computeSkinMatch(clips, opts = {}) {
   }
 
   // Loud guard: zero skin anywhere almost always means log/wrong-space frames, not a real "no people" job.
-  if (!anySkinAnywhere)
+  if (!anySkinAnywhere && clips.some((c) => c.readable))
     throw new Error(
       'skin_match found NO skin-tone pixels in ANY frame — frames are likely LOG/scene-referred (skin gate assumes display-referred Rec.709/sRGB). Re-extract display-referred frames, or this is the wrong tool.',
     );

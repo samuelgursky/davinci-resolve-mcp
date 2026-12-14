@@ -41,10 +41,23 @@ def connect():
     return r
 
 
+def nothing_in(project):
+    folder = project.GetMediaPool().GetRootFolder()
+    return not project.GetTimelineCount() and not folder.GetClipList() and not folder.GetSubFolderList()
+
+
 def get_project(pm, name):
-    p = pm.LoadProject(name)
+    """The driver's own project. Loading it closes the open one, unsaved work and all."""
+    current = pm.GetCurrentProject()
+    if current is not None:
+        opened = current.GetName()
+        if opened == name:
+            return current
+        if opened != "Untitled Project" or not nothing_in(current):
+            out({"ok": False, "error": "project %r is open in Resolve; save and close it first" % opened})
+    p = pm.LoadProject(name) or pm.CreateProject(name)
     if p is None:
-        p = pm.CreateProject(name)
+        out({"ok": False, "error": "could not open or create project %r" % name})
     return p
 
 
@@ -93,7 +106,8 @@ def cmd_export_drp(r, xml, out_path, proj_name):
     import zipfile
     pm = r.GetProjectManager()
     proj = get_project(pm, proj_name)
-    import_timeline(proj, xml, "cqc_drp")
+    if not import_timeline(proj, xml, "cqc_drp"):
+        out({"ok": False, "error": "import failed, so there is nothing to export"})
     ok_export = pm.ExportProject(proj_name, out_path)
     # Validate it "opens clean" WITHOUT polluting the DB: a .drp is a zip archive —
     # confirm it exists, is non-trivial, and is a well-formed archive. (A full

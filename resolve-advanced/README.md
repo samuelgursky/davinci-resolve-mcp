@@ -210,6 +210,9 @@ Each dispatches on an `action`. Highlights:
 Frame-stats → arithmetic → `.drx` grade. Frame extraction and grade **apply** are the caller's job;
 these compute the grade offline. Each carries guards that refuse to fabricate a match rather than emit
 a silent no-op.
+A frame with nothing to measure (a black channel, no contrast, no colour) is listed in `skipped` with the reason.
+A `heroId` that is missing or cannot be measured stops its group; no other clip stands in. Every matcher takes
+`intentTags` (`{clipId: tags[]}`): clips ratified as an intentional look get no grade, though they may still lead.
 
 | Action | What |
 |---|---|

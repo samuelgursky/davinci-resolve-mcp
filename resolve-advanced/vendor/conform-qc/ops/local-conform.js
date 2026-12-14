@@ -35,7 +35,7 @@ function listFootage(footageDir, { findPath = 'find' } = {}) {
  *   model?|xmlPath?, footageDir?, media?, outputDir,
  *   target?, formats?, minScore?, version?, referenceProvider?, visionValidator?, thresholds?, findPath?
  * }
- * @returns {Promise<{summary, perCut, relink, dropped, delivered:string[], outputDir}>}
+ * @returns {Promise<{summary, perCut, relink, dropped, fcp7Timecode, delivered:string[], outputDir}>}
  */
 async function runLocalConform(req = {}) {
   const { footageDir, outputDir } = req;
@@ -55,6 +55,8 @@ async function runLocalConform(req = {}) {
     perCut: core.report.perCut,
     relink: core.relink,
     dropped: core.dropped,
+    // importable:false means Resolve will refuse the whole conform.xml (a clip has no media timecode).
+    fcp7Timecode: core.pkg.fcp7Timecode || null,
     delivered,
     outputDir,
   };

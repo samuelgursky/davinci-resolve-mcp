@@ -18,16 +18,6 @@
  *
  * This is a MEASURE-only primitive (gate: none) — it decides nothing, emits no grade.
  */
-import { createRequire } from 'node:module';
-
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'scope-read (frame stats)'));
-  }
-}
 
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
@@ -73,33 +63,7 @@ function hueOf(r, g, b) {
 // Import the skin gate so the skin-line readout uses the SAME classifier as skin_match
 // (one source of truth for "what is a skin pixel").
 import { isSkin } from './skin-match.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
-
-/**
- * Read raw downsampled pixels from a PNG, optionally cropped to a fractional rect.
- * @returns {Promise<{data:Buffer, ch:number, width:number, height:number}|null>}
- */
-async function readPixels(pngPath, opts = {}) {
-  const sharp = loadSharp();
-  const maxSide = opts.maxSide ?? 480;
-  try {
-    let img = sharp(pngPath);
-    if (opts.rect) {
-      const meta = await img.metadata();
-      const W = meta.width || 0;
-      const H = meta.height || 0;
-      const x = clamp(Math.round(opts.rect.x * W), 0, Math.max(0, W - 1));
-      const y = clamp(Math.round(opts.rect.y * H), 0, Math.max(0, H - 1));
-      const w = clamp(Math.round(opts.rect.w * W), 1, W - x);
-      const h = clamp(Math.round(opts.rect.h * H), 1, H - y);
-      img = sharp(pngPath).extract({ left: x, top: y, width: w, height: h });
-    }
-    const out = await img.resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
-    return { data: out.data, ch: out.info.channels, width: out.info.width, height: out.info.height };
-  } catch {
-    return null;
-  }
-}
+import { readFramePixels } from './frame-pixels.mjs';
 
 /**
  * Full frame readout. Single downsample + single pass.
@@ -108,7 +72,7 @@ async function readPixels(pngPath, opts = {}) {
  * @returns {Promise<object|null>} null if unreadable (skip-not-fake).
  */
 export async function scopeRead(pngPath, opts = {}) {
-  const px = await readPixels(pngPath, opts);
+  const px = await readFramePixels(pngPath, { feature: 'scope-read', maxSide: opts.maxSide, rect: opts.rect });
   if (!px) return null;
   const { data, ch } = px;
   const nTotal = Math.floor(data.length / ch);

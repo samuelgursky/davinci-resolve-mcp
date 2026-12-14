@@ -31,11 +31,9 @@ function matchElementToSlot(element, timeline, opts = {}) {
   return null;
 }
 
-/** Resolve to the latest APPROVED version of an element (§9 wrong-version). */
+/** The latest version nobody rejected (§9 wrong-version); null when all of them were. */
 function resolveLatestVersion(versions) {
-  const approved = versions.filter((v) => v.approved !== false);
-  const pool = approved.length ? approved : versions;
-  return pool.reduce((best, v) => (best == null || v.version > best.version ? v : best), null);
+  return versions.filter((v) => v.approved !== false).reduce((best, v) => (best == null || v.version > best.version ? v : best), null);
 }
 
 /**

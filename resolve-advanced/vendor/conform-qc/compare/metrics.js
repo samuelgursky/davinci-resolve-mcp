@@ -75,6 +75,7 @@ function maskedCovariance(a, b, ma, mb, mask) {
 
 const C2 = 0.03 ** 2;
 const C1 = 0.01 ** 2;
+const FLAT_STD = 1e-6;
 
 /**
  * SSIM STRUCTURE component: (cov + C2/2) / (σa·σb + C2/2). Brightness- AND
@@ -86,6 +87,17 @@ function ssimStructure(a, b, mask) {
   const sb = maskedStats(b, mask);
   const cov = maskedCovariance(a, b, sa.mean, sb.mean, mask);
   return (cov + C2 / 2) / (sa.std * sb.std + C2 / 2);
+}
+
+/**
+ * Plain correlation of two pictures, -1..1. ssimStructure's stabiliser makes any
+ * two near-flat frames score ~1; this has none, and a flat frame scores 0.
+ */
+function correlation(a, b, mask) {
+  const sa = maskedStats(a, mask);
+  const sb = maskedStats(b, mask);
+  if (sa.std < FLAT_STD || sb.std < FLAT_STD) return 0;
+  return maskedCovariance(a, b, sa.mean, sb.mean, mask) / (sa.std * sb.std);
 }
 
 /**
@@ -362,8 +374,16 @@ function classify(a, b, opts = {}) {
 
   const sa = maskedStats(a, mask);
   const sb = maskedStats(b, mask);
-  if (sa.std < 1e-6 || sb.std < 1e-6) {
+  if (sa.std < FLAT_STD || sb.std < FLAT_STD) {
     return { verdict: 'UNREADABLE', structure: null, psnrNorm: null, offset: null };
+  }
+  // Too little contrast for ssimStructure, whose stabiliser would outweigh the
+  // picture: only a real correlation counts, and anything less is not evidence
+  // of a wrong frame either.
+  if (sa.std * sb.std < C2) {
+    const structure = correlation(a, b, mask);
+    const same = structure >= t.structure;
+    return { verdict: same ? 'MATCH' : 'UNREADABLE', structure, psnrNorm: psnrNormalized(a, b, mask), offset: same ? { dx: 0, dy: 0, ds: 0 } : null };
   }
 
   const structure = ssimStructure(a, b, mask);
@@ -394,6 +414,7 @@ module.exports = {
   maskedStats,
   buildBurnInMask,
   ssimStructure,
+  correlation,
   ssimFull,
   psnrNormalized,
   findOffset,

@@ -30,12 +30,12 @@ test('normalizedKey: erases proxy decoration but preserves the take marker', () 
     normalizedKey('Sample S16mm 9R 4K 0202 SC B01-B03 A08-A012 #2.mp4'),
     normalizedKey('Sample S16mm 9R 4K 0202 SC B01-B03 A08-A012 #1.mov'),
   );
-  // 4K-2K proxy marker and trailing _1 dup-import suffix are erased.
+  // The 4K-2K proxy marker is erased; a trailing number never is.
   assert.equal(
     normalizedKey('Studio Sample of Light S16mm 9R MNO 4K-2K 0101 SC A01 A02 A03.mov'),
     normalizedKey('Studio Sample of Light S16mm 9R MNO 4K 0101 SC A01 A02 A03.mov'),
   );
-  assert.equal(normalizedKey('Studio S16mm 4412 LowCn 4K 0303a_1.mov'), normalizedKey('Studio S16mm 4412 LowCn 4K 0303a.mov'));
+  assert.notEqual(normalizedKey('Studio S16mm 4412 LowCn 4K 0303a_1.mov'), normalizedKey('Studio S16mm 4412 LowCn 4K 0303a.mov'));
 });
 
 test('byNormalized: #2 proxy resolves to the #2 original, not #1', () => {
@@ -45,15 +45,13 @@ test('byNormalized: #2 proxy resolves to the #2 original, not #1', () => {
   assert.equal(hit1, '/hr/Pickups/Sample S16mm 9R 4K 0202 SC B01-B03 A08-A012 #1.mov');
 });
 
-test('byNormalized: 4K-2K proxy + _1 dup-suffix resolve to the original scan', () => {
+test('byNormalized: a 4K-2K proxy resolves to the original scan; a _1 copy is only suggested', () => {
   assert.equal(
     idx.byNormalized('Studio Sample of Light S16mm 9R MNO 4K-2K 0101 SC A01 A02 A03.mov'),
     '/hr/ProRes4444XQ/Studio Sample of Light S16mm 9R MNO 4K 0101 SC A01 A02 A03.mov',
   );
-  assert.equal(
-    idx.byNormalized('Studio S16mm 4412 LowCn 4K 0303a_1.mov'),
-    '/hr/Tests/Studio S16mm 4412 LowCn 4K 0303a.mov',
-  );
+  assert.equal(idx.byNormalized('Studio S16mm 4412 LowCn 4K 0303a_1.mov'), null);
+  assert.equal(idx.suggest('Studio S16mm 4412 LowCn 4K 0303a_1.mov')[0].path, '/hr/Tests/Studio S16mm 4412 LowCn 4K 0303a.mov');
 });
 
 test('byNormalized: refuses to guess when the key is ambiguous', () => {

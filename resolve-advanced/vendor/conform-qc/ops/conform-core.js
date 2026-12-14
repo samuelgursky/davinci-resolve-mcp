@@ -4,7 +4,7 @@
  * ops/conform-core.js — the surface-agnostic conform core shared by the local
  * (post-assistant) and cloud (render-node/library) runtimes. Given a turnover
  * (raw XML or parsed model) and a media list, it: parses + filters → verifies →
- * relinks (IDF true-source) → builds a CONFORMED timeline → builds a package.
+ * relinks → builds a CONFORMED timeline → builds a package.
  *
  * It does NOT choose where media comes from (a `find` vs a library listing) or
  * where the package goes (a folder vs an enqueue sink) — those are the adapters
@@ -47,7 +47,7 @@ function modelFromTurnover(xmlPath) {
       conformable.push(c);
     }
   }
-  const model = { sequence: parsed.sequence, ticksPerFrame: PREMIERE_TICKS_PER_SECOND / fps, clips: conformable };
+  const model = { sequence: parsed.sequence, ticksPerFrame: Math.round(PREMIERE_TICKS_PER_SECOND / fps), clips: conformable };
   return { model, dropped };
 }
 
@@ -84,8 +84,8 @@ async function buildConformPackage(req = {}) {
     thresholds: req.thresholds,
   });
 
-  // RELINK — resolve each distinct source (exact basename, then IDF true-source).
-  const ctx = { ticksPerFrame: model.ticksPerFrame, sequenceWidth: model.sequence.width };
+  // RELINK — resolve each distinct source (exact basename, then the same name under a proxy's spelling).
+  const ctx = { ticksPerFrame: model.ticksPerFrame, sequenceWidth: model.sequence.width, sequenceHeight: model.sequence.height };
   const pathByBase = new Map();
   const resolved = [];
   const unresolved = [];
@@ -96,7 +96,7 @@ async function buildConformPackage(req = {}) {
     const m = exact
       ? { path: exact, basename: c.source_basename, score: 1 }
       : norm
-        ? { path: norm, basename: norm.split('/').pop(), score: 1 }
+        ? { path: norm, score: 1 }
         : index.findTrueSource(c.source_basename, { minScore });
     pathByBase.set(c.source_basename, m ? m.path : null);
     if (m) resolved.push({ base: c.source_basename, path: m.path, score: m.score });
@@ -111,6 +111,7 @@ async function buildConformPackage(req = {}) {
       const d = oracle.derive(c, ctx);
       return {
         cutId: `seq${c.seqstart}`,
+        track: c.track,
         seqstart: c.seqstart,
         seqend: c.seqend,
         sourceFrame: d.derivedSourceFrame,
@@ -119,16 +120,22 @@ async function buildConformPackage(req = {}) {
         source_basename: c.source_basename,
         srcW: c.srcW,
         srcH: c.srcH,
-        path: pathByBase.get(c.source_basename) || `file://unresolved/${c.source_basename}`,
+        path: pathByBase.get(c.source_basename) || `file://unresolved/${encodeURIComponent(c.source_basename)}`,
       };
     }),
   };
 
-  const v2Flags = unresolved.map((b) => ({
-    kind: 'unresolved-source',
-    source_basename: b,
-    note: 'no media matched — manual relink',
-  }));
+  const v2Flags = unresolved.map((b) => {
+    const suggestions = index.suggest(b);
+    return {
+      kind: 'unresolved-source',
+      source_basename: b,
+      note: suggestions.length
+        ? `no media matched — manual relink. Near matches to check: ${suggestions.map((s) => s.basename).join(', ')}`
+        : 'no media matched — manual relink',
+      suggestions,
+    };
+  });
   const pkg = P.buildPackage(conformed, { mediaMode: 'relink', formats, v2Flags, version: req.version });
 
   return { report, conformed, relink: { resolved, unresolved, total: pathByBase.size }, dropped, v2Flags, pkg };

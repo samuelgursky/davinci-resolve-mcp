@@ -62,7 +62,7 @@ async function ocrRegion(framePath, region, lift) {
   const tmp = path.join(dir, 'crop.png');
   try {
     fs.writeFileSync(tmp, buf);
-    return execFileSync('tesseract', [tmp, 'stdout', '--psm', '7'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return execFileSync('tesseract', [tmp, 'stdout', '--psm', '7'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000, killSignal: 'SIGKILL' }).trim();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -87,8 +87,9 @@ async function readBurnIn(frames, opts = {}) {
     } catch (e) {
       /* top TC optional */
     }
-    const tcMatch = (topTc.match(TC_RE) || bottom.match(TC_RE) || [])[1] || null;
-    perFrame.push({ frame: f, bottom, topTc, tc: tcMatch });
+    // The bottom strip carries the RECORD timecode; it never stands in for the source one.
+    const read = (text) => (text.match(TC_RE) || [])[1] || null;
+    perFrame.push({ frame: f, bottom, topTc, tc: read(topTc), recordTc: read(bottom) });
   }
   // Consensus: the most common non-null TC across frames; concatenated bottom text.
   const tcVotes = {};

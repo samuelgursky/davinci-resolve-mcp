@@ -18,6 +18,7 @@
 
 import { createRequire } from 'node:module';
 import * as lineage from './lineage-db.mjs';
+import { fileIdentity, qcCacheKey } from './qc-cache-key.mjs';
 
 const require = createRequire(import.meta.url);
 const metrics = require('../vendor/conform-qc/compare/metrics.js');
@@ -138,11 +139,12 @@ export function pickQcFrame(cut) {
   let src = cut.oracle_source_frame ?? null;
   if (src != null && offset) {
     let k = 1;
-    if (cut.speed != null && Number.isFinite(Number(cut.speed)) && Number(cut.speed) !== 0) k = Math.abs(Number(cut.speed)) / 100;
+    // A speed of 0 is a freeze: every record frame shows the same source frame.
+    if (cut.speed != null && Number.isFinite(Number(cut.speed))) k = Math.abs(Number(cut.speed)) / 100;
     else if (cut.record_end != null && cut.xml_in != null && cut.xml_out != null && cut.record_end > rs) {
       const recSpan = cut.record_end - rs;
       const srcSpan = Math.abs(cut.xml_out - cut.xml_in);
-      if (srcSpan && srcSpan !== recSpan) k = srcSpan / recSpan;
+      k = srcSpan / recSpan;
     }
     src = Math.round(src + (cut.reverse ? -1 : 1) * offset * k);
   }
@@ -154,8 +156,12 @@ export function pickQcFrame(cut) {
  * opts.sampleConform(cut) -> Float64 gray | null
  * opts.sampleReference(cut) -> Float64 gray | null
  * opts.satisfiability(cut) -> { sourceOnline, frameInRange, aspectOk } (optional → red/yellow split)
- * opts: { referenceRef, width, height, mask, maxShift, incremental(default true), now }
- * Returns { scanned, cached, counts, results }. Verdicts persist in the lineage store.
+ * opts: { referenceRef, referencePath, mediaMap, samplerSettings, width, height, mask, maxShift,
+ * incremental(default true), now }
+ * Returns { scanned, cached, stale, counts, results }. Verdicts persist in the lineage store
+ * with the key of what they compared (qc-cache-key.mjs); `stale` counts the stored ones that
+ * were about other files or settings and were replaced. A frame that could not be read is
+ * reported but stored without a key, so the next run tries it again.
  */
 export async function qcSnapshot(dbPath, snapshotId, opts = {}) {
   const snap = lineage.getSnapshot(dbPath, snapshotId);
@@ -164,25 +170,38 @@ export async function qcSnapshot(dbPath, snapshotId, opts = {}) {
   const results = [];
   let scanned = 0;
   let cached = 0;
+  let stale = 0;
+  const reference = fileIdentity(opts.referencePath);
+  const settings = {
+    sampler: opts.samplerSettings, width: opts.width, height: opts.height, mask: opts.mask, maxShift: opts.maxShift,
+    thresholds: opts.thresholds, refBlackLevel: opts.refBlackLevel, refBlankFraction: opts.refBlankFraction,
+  };
   for (const cut of snap.cuts) {
+    // E107: compare a frame CLEAR of the cut's transition windows — samplers
+    // read qc_record_frame / qc_source_frame when present.
+    const pick = pickQcFrame(cut);
+    const sat = opts.satisfiability ? opts.satisfiability(cut) : {};
+    const cacheKey = qcCacheKey({
+      reference, settings, sat,
+      source: fileIdentity((opts.mediaMap && opts.mediaMap[cut.source_basename]) || cut.source_path),
+      cut: { name: cut.source_basename, record: pick.recordFrame, source: pick.sourceFrame, scale: cut.scale_corrected, compound: !!cut.is_compound },
+    });
     if (opts.incremental !== false) {
       const existing = lineage.getVerdict(dbPath, snapshotId, cut.cut_index, ref);
-      if (existing) {
+      if (existing && existing.cache_key === cacheKey) {
         cached += 1;
         results.push(existing);
         continue;
       }
+      if (existing && existing.cache_key) stale += 1;
     }
-    // E107: compare a frame CLEAR of the cut's transition windows — samplers
-    // read qc_record_frame / qc_source_frame when present.
-    const pick = pickQcFrame(cut);
     const cutForSample = { ...cut, qc_record_frame: pick.recordFrame, qc_source_frame: pick.sourceFrame };
     // A flattened COMPOUND cut (E122) has no flat source to sample: the XML
     // writer left only its name. Judging it against the reference could only
     // ever read WRONG — a false red — so it is review, with the reason.
     const isCompoundCut = !!cut.is_compound;
     const conform = isCompoundCut ? null : await opts.sampleConform(cutForSample);
-    const reference = isCompoundCut ? null : await opts.sampleReference(cutForSample);
+    const referenceFrame = isCompoundCut ? null : await opts.sampleReference(cutForSample);
     const refFrame = pick.recordFrame ?? cut.record_start;
     let v;
     if (isCompoundCut) {
@@ -196,7 +215,7 @@ export async function qcSnapshot(dbPath, snapshotId, opts = {}) {
         ran_at: opts.now ?? null,
       };
       pick.note = `compound clip "${cut.source_basename || ''}" — no flat source to sample; QC its inner cuts from an OTIO export (nested Stacks flatten)`;
-    } else if (!reference) {
+    } else if (!referenceFrame) {
       // can't sample the reference → can't verify → human review
       v = {
         snapshot_id: snapshotId,
@@ -207,7 +226,7 @@ export async function qcSnapshot(dbPath, snapshotId, opts = {}) {
         category: 'review',
         ran_at: opts.now ?? null,
       };
-    } else if (referenceIsBlank(reference, { mask: opts.mask, blackLevel: opts.refBlackLevel, blankFraction: opts.refBlankFraction })) {
+    } else if (referenceIsBlank(referenceFrame, { mask: opts.mask, blackLevel: opts.refBlackLevel, blankFraction: opts.refBlankFraction })) {
       // reference is black/flat → shot was offline upstream → can't adjudicate (NOT a conform error)
       v = {
         snapshot_id: snapshotId,
@@ -230,8 +249,7 @@ export async function qcSnapshot(dbPath, snapshotId, opts = {}) {
         ran_at: opts.now ?? null,
       };
     } else {
-      const c = classifyCut(conform, reference, opts);
-      const sat = opts.satisfiability ? opts.satisfiability(cut) : {};
+      const c = classifyCut(conform, referenceFrame, opts);
       const mc = c.verdict === 'MATCH' ? { category: 'ok' } : markerCategory(c.verdict, sat);
       v = {
         snapshot_id: snapshotId,
@@ -248,6 +266,12 @@ export async function qcSnapshot(dbPath, snapshotId, opts = {}) {
         ran_at: opts.now ?? null,
       };
     }
+    const unread = !isCompoundCut && (!referenceFrame || (!conform && v.verdict !== 'REF_OFFLINE'));
+    if (unread) {
+      const which = !referenceFrame ? 'reference' : 'source';
+      pick.note = [pick.note, `no frame could be read from the ${which} (missing file, frame outside it, or a failed decode) — tried again on the next run`].filter(Boolean).join('; ');
+    }
+    v.cache_key = unread ? null : cacheKey;
     lineage.writeVerdict(dbPath, v);
     // The sampling note rides on the result (not the verdict row): where the
     // frame came from is part of the evidence, not part of the verdict.
@@ -256,7 +280,7 @@ export async function qcSnapshot(dbPath, snapshotId, opts = {}) {
   }
   const counts = {};
   for (const r of results) counts[r.verdict] = (counts[r.verdict] || 0) + 1;
-  return { snapshotId, referenceRef: ref, scanned, cached, total: results.length, counts, results };
+  return { snapshotId, referenceRef: ref, scanned, cached, stale, total: results.length, counts, results };
 }
 
 /**
@@ -265,21 +289,20 @@ export async function qcSnapshot(dbPath, snapshotId, opts = {}) {
  */
 export function propagateVerdicts(dbPath, fromId, toId, referenceRef = null) {
   const d = lineage.diffSnapshots(dbPath, fromId, toId);
-  const changedRecs = new Set(d.changed.map((c) => c.record_start));
   const from = lineage.getSnapshot(dbPath, fromId);
   const to = lineage.getSnapshot(dbPath, toId);
-  const toByRec = new Map(to.cuts.map((c) => [c.record_start, c]));
+  // Several cuts can start at one record frame (one per track), so changed cuts
+  // are known by their index, not by where they start.
+  const changed = new Set(d.changed.map((c) => c.cut_index));
   let copied = 0;
-  for (const fc of from.cuts) {
-    if (changedRecs.has(fc.record_start)) continue; // changed → must re-QC
-    const tc = toByRec.get(fc.record_start);
-    if (!tc) continue;
-    const v = lineage.getVerdict(dbPath, fromId, fc.cut_index, referenceRef);
+  for (const { a, b } of lineage.pairCuts(from.cuts, to.cuts).pairs) {
+    if (changed.has(b.cut_index)) continue; // must re-QC
+    const v = lineage.getVerdict(dbPath, fromId, a.cut_index, referenceRef);
     if (!v) continue;
-    lineage.writeVerdict(dbPath, { ...v, snapshot_id: toId, cut_index: tc.cut_index });
+    lineage.writeVerdict(dbPath, { ...v, snapshot_id: toId, cut_index: b.cut_index });
     copied += 1;
   }
-  return { copied, mustReQC: [...changedRecs] };
+  return { copied, mustReQC: [...new Set(d.changed.map((c) => c.record_start))] };
 }
 
 /** Build the marker plan (agent places via timeline_markers) from cached verdicts. */

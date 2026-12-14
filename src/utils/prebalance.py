@@ -44,12 +44,14 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 #: `validate_plan`, which is called before any plan is returned.
 ALLOWED_OPERATIONS = frozenset({"lift", "gain", "gamma_master", "legal_limit"})
 
-#: Broadcast-legal limits, 0-1 normalized (Rec.709 10-bit 64-940 → 0.0625-0.918).
+#: Broadcast-legal limits on the scale the levels are measured on: full-range RGB, where 0.0 and
+#: 1.0 are what a Rec.709 file stores as 10-bit 64 and 940. (The same limits as a share of the
+#: stored code values are 0.0625 and 0.918; used here they would cut into the targets below.)
 #: Present from the first node rather than bolted on at delivery: the craft is
 #: blunt that a grade violating legal levels is an instant QC rejection, and a
 #: limiter added at the end changes an image someone already approved.
-LEGAL_BLACK = 0.0625
-LEGAL_WHITE = 0.918
+LEGAL_BLACK = 0.0
+LEGAL_WHITE = 1.0
 
 #: Pass depths. Named after the assistant-colorist convention so a colorist can
 #: ask for a level and get what they expect. Rates are for planning, not
@@ -150,6 +152,44 @@ MIN_MEANINGFUL_ADJUSTMENT = 0.004
 TARGET_TOLERANCE = 0.03
 
 
+#: Under this much range between its black and white points a channel is flat, and a gain worked
+#: out from it would only stretch noise.
+MIN_CHANNEL_SPAN = 0.02
+#: A match that needs more than this is not a correction.
+MAX_GAIN = 4.0
+
+#: How `lift` and `gain` are meant to be applied. In Resolve that is a CDL with gain as the slope
+#: and lift as the offset; the Lift wheel does something else.
+APPLIES_AS = "out = in * gain + lift, per channel, on 0-1 full-range RGB (a CDL: slope = gain, offset = lift)"
+
+
+def end_point_move(black: float, white: float, to_black: float, to_white: float) -> Dict[str, Any]:
+    """The lift and gain that put one channel's black and white points on their targets.
+
+    `limit` is None, or "flat" (no range to stretch, so the black point only moves) or
+    "gain_limited" (the black point lands, the white point falls short).
+    """
+    span = white - black
+    limit = None
+    if span < MIN_CHANNEL_SPAN:
+        gain, limit = 1.0, "flat"
+    else:
+        gain = (to_white - to_black) / span
+        if gain > MAX_GAIN:
+            gain, limit = MAX_GAIN, "gain_limited"
+    return {"lift": round(to_black - gain * black, 5), "gain": round(gain, 5), "limit": limit}
+
+
+def limited_channels(moves: Mapping[str, Mapping[str, Any]]) -> Dict[str, List[str]]:
+    """`{"flat_channels": [...], "gain_limited_channels": [...]}`, without the empty ones."""
+    out: Dict[str, List[str]] = {}
+    for limit in ("flat", "gain_limited"):
+        channels = [channel for channel, move in moves.items() if move["limit"] == limit]
+        if channels:
+            out[f"{limit}_channels"] = channels
+    return out
+
+
 class GuardrailViolation(Exception):
     """Raised when a plan contains an operation a pre-balance may not make."""
 
@@ -241,13 +281,9 @@ def measure_frame_levels(media_path: str, at_seconds: float = 0.0) -> Dict[str, 
 def propose_balance(levels: Mapping[str, Any]) -> Dict[str, Any]:
     """Lift and gain offsets that align the channels and set the end points.
 
-    Black balance first (align the bottoms), then white (align the tops). The
-    two interact — moving gain shifts where the blacks sit — so the black
-    correction is computed first and the gain is derived from the *corrected*
-    range rather than the raw one.
+    The two interact: gain moves where the blacks sit. So they are worked out
+    together, and both end points land when the pair is used as `applies_as` says.
     """
-    lift: Dict[str, float] = {}
-    gain: Dict[str, float] = {}
     reasons: List[str] = []
 
     within_tolerance = all(
@@ -268,10 +304,12 @@ def propose_balance(levels: Mapping[str, Any]) -> Dict[str, Any]:
             "no_op": True,
         }
 
-    for channel in ("r", "g", "b"):
-        black = float(levels[channel]["black"])
-        offset = TARGET_BLACK - black
-        lift[channel] = round(offset, 5)
+    moves = {
+        c: end_point_move(float(levels[c]["black"]), float(levels[c]["white"]), TARGET_BLACK, TARGET_WHITE)
+        for c in ("r", "g", "b")
+    }
+    lift = {c: move["lift"] for c, move in moves.items()}
+    gain = {c: move["gain"] for c, move in moves.items()}
 
     biggest = max(("r", "g", "b"), key=lambda c: abs(lift[c]))
     if abs(lift[biggest]) >= MIN_MEANINGFUL_ADJUSTMENT:
@@ -279,12 +317,6 @@ def propose_balance(levels: Mapping[str, Any]) -> Dict[str, Any]:
             f"Black balance: {biggest.upper()} moved {lift[biggest]:+.3f} to align the "
             f"channel bottoms on the parade (spread was {levels['black_spread']:.3f})."
         )
-
-    for channel in ("r", "g", "b"):
-        corrected_black = TARGET_BLACK
-        corrected_white = float(levels[channel]["white"]) + lift[channel]
-        span = corrected_white - corrected_black
-        gain[channel] = round((TARGET_WHITE - corrected_black) / span, 5) if span > 1e-6 else 1.0
 
     if any(abs(gain[c] - 1.0) >= MIN_MEANINGFUL_ADJUSTMENT for c in "rgb"):
         reasons.append(
@@ -307,8 +339,10 @@ def propose_balance(levels: Mapping[str, Any]) -> Dict[str, Any]:
         },
         "reasons": reasons + [
             f"Legal limiter in the tree from the first node ({LEGAL_BLACK:.3f}-"
-            f"{LEGAL_WHITE:.3f}), not added at delivery."
+            f"{LEGAL_WHITE:.3f} in full-range RGB), not added at delivery."
         ],
+        "applies_as": APPLIES_AS,
+        **limited_channels(moves),
         # Stated explicitly in the output, not just in the docs, because it is
         # the thing most likely to be "improved" by someone later.
         "midtones": (
@@ -380,7 +414,7 @@ def group_by_setup(clips: Sequence[Mapping[str, Any]]) -> Dict[str, List[Mapping
     Balancing in timeline order means re-deriving the same correction for every
     angle of the same setup and getting slightly different answers each time —
     which is precisely the scene-to-scene inconsistency the pass exists to
-    prevent. Group first, balance the hero, match the rest to it.
+    prevent. The groups say which plans should come out alike.
     """
     groups: Dict[str, List[Mapping[str, Any]]] = {}
     for clip in clips:
@@ -390,11 +424,11 @@ def group_by_setup(clips: Sequence[Mapping[str, Any]]) -> Dict[str, List[Mapping
 
 
 def pick_hero(group: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
-    """The clip the rest of a setup is matched to.
+    """The clip to look at first in a setup. The plan itself does not use it.
 
     Longest on screen, tie-broken by the widest usable range — the shot with
     most screen time carries the audience's sense of what the scene looks like,
-    and a well-exposed one gives the match something honest to aim at.
+    and a well-exposed one is the fairest check on the rest.
     """
     if not group:
         return None
@@ -410,7 +444,10 @@ def pick_hero(group: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]
 
 
 def plan_prebalance(clips: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Build a per-clip pre-balance plan, grouped by setup, hero-matched.
+    """Build a per-clip pre-balance plan, grouped by setup.
+
+    Every clip is balanced to the same neutral targets on its own levels, not to
+    the hero of its setup.
 
     Each clip: `{"name", "duration_seconds", "setup"|"scene", "levels"}` where
     `levels` came from `channel_levels`. Clips with no levels are reported as
@@ -459,6 +496,10 @@ def plan_prebalance(clips: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         "balanced_count": len(plans),
         "setup_count": len(groups),
         "plans": plans,
+        "hero_note": (
+            "is_hero marks the clip to check first in each setup. Every clip is balanced to the "
+            "same neutral targets, not to the hero."
+        ),
         "flagged": flags,
         "unanalyzed": unanalyzed,
         "guardrails": {

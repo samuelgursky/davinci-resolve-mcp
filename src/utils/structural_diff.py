@@ -103,25 +103,39 @@ def _align_lists(
     Returns a list of (left_item, right_item, label) triples. When a shared
     identity key exists, elements are matched by it (so reorders don't read as
     delete+add); otherwise alignment is positional. `label` is the path segment
-    used for the pair (``[key=value]`` for keyed, ``[i]`` for positional).
+    used for the pair (``[key=value]`` for keyed, ``[i]`` for positional). Items
+    that share an identity (one clip used twice) are paired equal ones first,
+    then in order, and are labelled ``[key=value#2]`` from the second on.
     """
     # Try keyed alignment first: only viable if *both* sides expose the same key.
     left_keyed = [(_identity_key(x, list_keys), x) for x in left]
     right_keyed = [(_identity_key(x, list_keys), x) for x in right]
     if all(k is not None for k, _ in left_keyed) and all(k is not None for k, _ in right_keyed):
         pairs: List[Tuple[Optional[Any], Optional[Any], str]] = []
-        right_by_key: Dict[Tuple[str, Any], Any] = {k: v for k, v in right_keyed}  # type: ignore[misc]
-        consumed: set = set()
-        for k, lv in left_keyed:
-            label = f"[{k[0]}={k[1]}]"  # type: ignore[index]
-            if k in right_by_key:
-                pairs.append((lv, right_by_key[k], label))
-                consumed.add(k)
-            else:
-                pairs.append((lv, None, label))
-        for k, rv in right_keyed:
-            if k not in consumed:
-                pairs.append((None, rv, f"[{k[0]}={k[1]}]"))  # type: ignore[index]
+        right_by_key: Dict[Tuple[str, Any], List[int]] = {}
+        for index, (k, _) in enumerate(right_keyed):
+            right_by_key.setdefault(k, []).append(index)  # type: ignore[arg-type]
+        partner: Dict[int, int] = {}
+        for by_value in (True, False):
+            for index, (k, lv) in enumerate(left_keyed):
+                waiting = right_by_key.get(k, [])  # type: ignore[arg-type]
+                if index in partner or not waiting:
+                    continue
+                match = next((r for r in waiting if right[r] == lv), None) if by_value else waiting[0]
+                if match is not None:
+                    partner[index] = match
+                    waiting.remove(match)
+        seen: Dict[Tuple[str, Any], int] = {}
+
+        def label(k: Any) -> str:
+            seen[k] = seen.get(k, 0) + 1
+            return f"[{k[0]}={k[1]}]" if seen[k] == 1 else f"[{k[0]}={k[1]}#{seen[k]}]"
+
+        for index, (k, lv) in enumerate(left_keyed):
+            pairs.append((lv, right[partner[index]] if index in partner else None, label(k)))
+        for k in right_by_key:
+            for index in right_by_key[k]:
+                pairs.append((None, right[index], label(k)))
         return pairs
 
     # Positional fallback.

@@ -16,24 +16,35 @@ const { selectFrame } = require('../../ffmpeg-filter.js');
 const { ffmpegInput } = require('../../local-media.js');
 
 /** Run ffmpeg, capture stdout (the extracted PNG) as a Buffer. */
-function runFfmpeg(args, ffmpegPath) {
+function runFfmpeg(args, ffmpegPath, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs, killSignal: 'SIGKILL' });
     const out = [];
-    const err = [];
-    proc.stdout.on('data', (d) => out.push(d));
-    proc.stderr.on('data', (d) => err.push(d));
+    let size = 0;
+    let err = '';
+    proc.stdout.on('data', (d) => {
+      size += d.length;
+      if (size <= MAX_FRAME_BYTES) out.push(d);
+      else proc.kill('SIGKILL');
+    });
+    proc.stderr.on('data', (d) => { err = (err + d).slice(-4096); });
     proc.on('error', reject);
-    proc.on('close', (code) => {
-      if (code === 0) resolve(Buffer.concat(out));
-      else reject(new Error(`ffmpeg exited ${code}: ${Buffer.concat(err).toString().slice(-500)}`));
+    proc.on('close', (code, signal) => {
+      if (signal) reject(new Error(size > MAX_FRAME_BYTES ? `ffmpeg stopped: one frame was over ${MAX_FRAME_BYTES} bytes` : `ffmpeg stopped after ${timeoutMs / 1000} seconds`));
+      else if (code === 0) resolve(Buffer.concat(out));
+      else reject(new Error(`ffmpeg exited ${code}: ${err.slice(-500)}`));
     });
   });
 }
 
+// The frame is found by decoding from the start, so a late frame of a long file takes minutes.
+const FRAME_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_FRAME_BYTES = 512 * 1024 * 1024;
+
 class LocalFfmpegFrameSampler extends FrameSampler {
-  constructor({ ffmpegPath = 'ffmpeg' } = {}) {
+  constructor({ ffmpegPath = 'ffmpeg', timeoutMs = FRAME_TIMEOUT_MS } = {}) {
     super();
+    this.timeoutMs = timeoutMs;
     this.ffmpegPath = ffmpegPath;
   }
 
@@ -56,7 +67,7 @@ class LocalFfmpegFrameSampler extends FrameSampler {
       '-c:v', 'png',
       '-',
     ];
-    const png = await runFfmpeg(args, this.ffmpegPath);
+    const png = await runFfmpeg(args, this.ffmpegPath, this.timeoutMs);
     if (!png || png.length === 0) {
       throw new Error(`LocalFfmpegFrameSampler: no frame ${frame} extracted from ${mediaRef}`);
     }

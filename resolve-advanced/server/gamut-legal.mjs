@@ -11,36 +11,19 @@
  * here — this flags what the frame shows. For true scope-legal QC use the timeline
  * scopes; this is the cheap local pre-check. LOCAL & deterministic; no Resolve.
  */
-import { createRequire } from 'node:module';
-import { optionalDepMessage } from './capabilities.mjs';
+import { readFramePixels } from './frame-pixels.mjs';
 
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'gamut-legal'));
-  }
-}
 const pct = (n, d) => (d ? +((100 * n) / d).toFixed(3) : 0);
 
 /**
  * @returns {Promise<{channels:Object, illegalPct:number, clippedPct:number, nTotal:number}|null>}
  */
 export async function measureLegal(pngPath, opts = {}) {
-  const sharp = loadSharp();
   const low = opts.low ?? 16,
-    high = opts.high ?? 235,
-    maxSide = opts.maxSide ?? 480;
-  let data, ch;
-  try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
-    data = out.data;
-    ch = out.info.channels;
-  } catch {
-    return null;
-  }
-  const nTotal = Math.floor(data.length / ch);
+    high = opts.high ?? 235;
+  const px = await readFramePixels(pngPath, { feature: 'gamut-legal', maxSide: opts.maxSide });
+  if (!px) return null;
+  const { data, ch, count: nTotal } = px;
   const names = ['r', 'g', 'b'];
   const acc = names.map(() => ({ min: 255, max: 0, below: 0, above: 0, at0: 0, at255: 0 }));
   let illegalPx = 0,

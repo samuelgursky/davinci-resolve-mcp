@@ -18,15 +18,17 @@ const { ResolveDriver } = require('./resolve-driver');
 
 const DRIVER_PY = path.join(__dirname, 'resolve', 'driver.py');
 
+// Where macOS keeps them. An address already set on this computer wins.
 const DEFAULT_ENV = {
   RESOLVE_SCRIPT_API: '/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting',
   RESOLVE_SCRIPT_LIB: '/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so',
 };
 
 function resolveEnv(extra) {
-  const env = { ...process.env, ...DEFAULT_ENV, ...(extra || {}) };
-  const modules = `${DEFAULT_ENV.RESOLVE_SCRIPT_API}/Modules/`;
-  env.PYTHONPATH = env.PYTHONPATH ? `${modules}:${env.PYTHONPATH}` : modules;
+  const env = { ...(process.platform === 'darwin' ? DEFAULT_ENV : {}), ...process.env, ...(extra || {}) };
+  if (env.RESOLVE_SCRIPT_API) {
+    env.PYTHONPATH = [path.join(env.RESOLVE_SCRIPT_API, 'Modules'), env.PYTHONPATH].filter(Boolean).join(path.delimiter);
+  }
   return env;
 }
 

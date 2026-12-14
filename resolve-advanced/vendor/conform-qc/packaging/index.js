@@ -65,7 +65,8 @@ function applyGatedAutoApply(conformed, repairResults) {
   const undo = [];
   const deferred = [];
   const clips = conformed.clips.map((c) => {
-    const r = byCut[c.cutId || `seq${c.seqstart}`];
+    const cutId = c.cutId || `seq${c.seqstart}`;
+    const r = byCut[cutId];
     if (r && r.repair && r.repair.mode === 'auto-apply' && r.repair.proposal && r.repair.proposal.fix) {
       const fix = r.repair.proposal.fix;
       const next = { ...c };
@@ -74,11 +75,11 @@ function applyGatedAutoApply(conformed, repairResults) {
         before[k] = c[k] != null ? c[k] : null;
         next[k] = fix[k];
       }
-      applied.push({ cutId: c.cutId, strategy: r.repair.strategy });
-      undo.push({ cutId: c.cutId, before });
+      applied.push({ cutId, strategy: r.repair.strategy });
+      undo.push({ cutId, before });
       return next;
     }
-    if (r && r.repair && r.repair.mode !== 'auto-apply') deferred.push({ cutId: c.cutId, mode: r.repair.mode });
+    if (r && r.repair && r.repair.mode !== 'auto-apply') deferred.push({ cutId, mode: r.repair.mode });
     return c;
   });
   return { conformed: { ...conformed, clips }, applied, undo, deferred };

@@ -27,8 +27,10 @@ help.
 
 ## The best attempt is the gentlest one
 
-When nothing converges, attempts are ranked by flag count and ties broken by the
-*smallest* colour shift. A tie on damage means choosing between two equally-flawed
+When nothing converges, attempts are ranked by how many frames they cleared before the
+one that failed, then by flag count, with ties broken by the *smallest* colour shift. A
+harsh rung that fails on its first frame shows few flags only because it was not measured
+further. A tie on damage means choosing between two equally-flawed
 grades, and the one that moved the image less is the one a human has less to undo.
 
 ## Cost
@@ -181,12 +183,13 @@ def run(
 
     attempts: List[Dict[str, Any]] = []
     converged: Optional[Dict[str, Any]] = None
+    unreliable: Optional[str] = None
 
     for rung in schedule:
         if rung >= 1.0:
             candidate = lut_path
         else:
-            candidate = os.path.join(target_dir, f"{base}_{int(round(rung * 1000)):04d}.cube")
+            candidate = os.path.join(target_dir, f"{base}_{int(round(rung * 10000)):05d}.cube")
             cube_lut.attenuate_file(lut_path, rung, candidate)
 
         frames: List[Dict[str, Any]] = []
@@ -210,6 +213,8 @@ def run(
             )
             if not report.get("acceptable"):
                 failing_frame = seconds
+                if report.get("measurement_reliable") is False:
+                    unreliable = " ".join(report.get("warnings") or ["The frame cannot be measured."])
                 # No point measuring the rest of the frames at a strength already known
                 # to fail; the next rung has to run regardless.
                 break
@@ -235,15 +240,18 @@ def run(
         if failing_frame is None:
             converged = attempt
             break
+        if unreliable:
+            break  # it is the source that cannot be read, at any strength
 
     if converged is not None:
         chosen = converged
     else:
-        # Fewest flags first; ties to the gentlest grade. A shift of None sorts last so
+        # Most frames cleared, then fewest flags; ties to the gentlest grade. A shift of None sorts last so
         # an unmeasurable attempt never wins on a missing number.
         chosen = min(
             attempts,
             key=lambda item: (
+                1 - item["frames_measured"],  # every one but the last was clean
                 len(item["flags"]),
                 item["max_grade_shift_delta_e2000"]
                 if item["max_grade_shift_delta_e2000"] is not None
@@ -263,6 +271,7 @@ def run(
         "converged": converged is not None,
         "needs_human": converged is None,
         "acceptable": converged is not None,
+        "measurement_reliable": unreliable is None,
         "chosen": {
             "strength": chosen["strength"],
             "lut_path": chosen["lut_path"],
@@ -288,12 +297,15 @@ def run(
         "output_dir": target_dir,
         "working_space": working_space,
         "cost_tier": cost_tier,
-        "apply_manifest": _apply_manifest(chosen, converged is not None),
-        "summary": _summary(chosen, converged is not None, schedule, attempts),
+        "apply_manifest": _apply_manifest(chosen, converged is not None, unreliable),
+        "summary": (
+            f"Not judged, and not safe to apply. {unreliable}" if unreliable
+            else _summary(chosen, converged is not None, schedule, attempts)
+        ),
     }
 
 
-def _apply_manifest(chosen: Dict[str, Any], converged: bool) -> Dict[str, Any]:
+def _apply_manifest(chosen: Dict[str, Any], converged: bool, unreliable: Optional[str] = None) -> Dict[str, Any]:
     """How to put the chosen LUT into Resolve, and whether it should be put there yet.
 
     The ladder does not touch the project. Applying a grade is a separate, versioned,
@@ -307,10 +319,12 @@ def _apply_manifest(chosen: Dict[str, Any], converged: bool) -> Dict[str, Any]:
         "apply_with": (
             "graph(action='set_lut', params={'source': 'item', 'track_type': 'video', "
             "'track_index': ..., 'item_index': ..., 'node_index': ..., 'lut_path': ...}) "
-            "— raw graph writes take no version snapshot, so first take one with "
-            "timeline_item_color(action='grade_version_snapshot', ...)"
+            "— a raw graph write replaces the grade it lands on, so first give it a version of "
+            "its own with timeline_item_color(action='add_version', params={'name': ..., "
+            "'type': 0, ...}). The new version becomes the current one and the old one keeps "
+            "its grade"
         ),
-        "blocked_reason": None if converged else (
+        "blocked_reason": None if converged else unreliable or (
             "The grade still carries measured damage at every strength tried. Read the "
             "remedies, adjust the look, or accept it deliberately — do not apply on the "
             "strength of this report alone."

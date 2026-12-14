@@ -57,7 +57,7 @@ test('repair: stale-relink re-resolves by exact basename via the media index', (
 
 test('repair ladder: auto-applies a deterministic fix and records to ConformKnowledge', async () => {
   const knowledge = new ConformKnowledge();
-  const ladder = makeRepairLadder({ knowledge });
+  const ladder = makeRepairLadder({ knowledge, reverify: async () => ({ ok: true, confidence: 0.99 }) });
   // A subclip cut with scale already normalized (so subclip is the matching strategy).
   const cut = { cutId: 'c1', is_subclip: true, subclip_startoffset: 5146, xml_in: 406, pproTicksIn: 406 * CTX.ticksPerFrame, scale_premiere: 100, srcW: CTX.sequenceWidth };
   const res = await ladder.repair(cut, CTX);

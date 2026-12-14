@@ -12,6 +12,8 @@
  * { ticksPerFrame, sequenceWidth, mediaIndex? }.
  */
 
+const { deriveScaleCorrected } = require('../oracle/resolve');
+
 const TPF_24 = 10584000000;
 
 /** Scale double-count (§9): Premiere scale bakes in seqW/srcW; normalize per source width. */
@@ -21,13 +23,13 @@ const scaleDoubleCount = {
   deterministic: true,
   detect(cut, ctx) {
     if (cut.scale_premiere == null || !cut.srcW || !ctx.sequenceWidth) return false;
-    // Signature: the raw scale is ~ the seqW/srcW fit factor (i.e. not yet normalized to ~100).
-    const fit = (ctx.sequenceWidth / cut.srcW) * 100;
-    return Math.abs(cut.scale_premiere - fit) > 0.5 || cut.scale_premiere > 110 || cut.scale_premiere < 90;
+    // Nothing to undo when the source already fits the sequence at its own size:
+    // any other scale there is the editor's push-in.
+    return Math.abs(deriveScaleCorrected(cut, ctx) - cut.scale_premiere) > 0.01;
   },
   propose(cut, ctx) {
-    const corrected = (cut.scale_premiere * cut.srcW) / ctx.sequenceWidth;
-    return { fix: { scale: corrected }, diagnosis: `scale ${cut.scale_premiere} normalized per source width -> ${corrected.toFixed(3)}`, confidence: 1 };
+    const corrected = deriveScaleCorrected(cut, ctx);
+    return { fix: { scale: corrected }, diagnosis: `scale ${cut.scale_premiere} normalized per source size -> ${corrected.toFixed(3)}`, confidence: 1 };
   },
 };
 
@@ -63,6 +65,12 @@ const ticksRetime = {
   },
 };
 
+/** " — near matches to check: …" for a diagnosis, or ''. */
+function nearMatches(mediaIndex, name) {
+  const near = mediaIndex.suggest ? mediaIndex.suggest(name) : [];
+  return near.length ? ` — near matches to check: ${near.map((s) => s.path).join(', ')}` : '';
+}
+
 /** Stale relink path (§9): path not found; re-resolve by exact basename via the media index. */
 const staleRelink = {
   id: 'relink-by-exact-basename',
@@ -73,7 +81,7 @@ const staleRelink = {
   },
   propose(cut, ctx) {
     const path = ctx.mediaIndex.byBasename ? ctx.mediaIndex.byBasename(cut.source_basename) : null;
-    if (!path) return { fix: null, diagnosis: `stale relink: no exact-basename match for ${cut.source_basename}`, confidence: 0 };
+    if (!path) return { fix: null, diagnosis: `stale relink: no single exact-basename match for ${cut.source_basename}${nearMatches(ctx.mediaIndex, cut.source_basename)}`, confidence: 0 };
     return { fix: { path }, diagnosis: `relinked ${cut.source_basename} -> ${path}`, confidence: 1 };
   },
 };
@@ -166,7 +174,7 @@ const wrongSource = {
   propose(cut, ctx) {
     const name = cut.burnInName || cut.source_basename;
     const found = ctx.mediaIndex.findTrueSource(name, { minScore: 0.5 });
-    if (!found) return { fix: null, diagnosis: `wrong source: no true-source match for "${name}"`, confidence: 0 };
+    if (!found) return { fix: null, diagnosis: `wrong source: no true-source match for "${name}"${nearMatches(ctx.mediaIndex, name)}`, confidence: 0 };
     return { fix: { path: found.path, source_basename: found.basename }, diagnosis: `true source for "${name}" -> ${found.basename} (score ${found.score.toFixed(2)})`, confidence: Math.min(0.9, found.score) };
   },
 };

@@ -21,8 +21,23 @@ def _masks_in_graph(graph: Any) -> Tuple[List[Dict[str, Any]], int]:
     return found, count
 
 
-def scan(timeline: Any, mark_in: Optional[int] = None, mark_out: Optional[int] = None) -> Dict[str, Any]:
-    """Magic Mask nodes of the enabled video items that touch [mark_in, mark_out]."""
+def stack_layers(setting: Any) -> Optional[int]:
+    """The project's nodeStackLayers setting (Resolve returns text) as a count, or None."""
+    try:
+        count = int(setting)
+    except (TypeError, ValueError):
+        return None
+    return count if count >= 1 else None
+
+
+def scan(
+    timeline: Any, mark_in: Optional[int] = None, mark_out: Optional[int] = None, layers: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Magic Mask nodes of the enabled video items that touch [mark_in, mark_out].
+
+    `layers` is how many node-stack layers each clip has (see `stack_layers`); None
+    reads the first layer only and says so.
+    """
     hits: List[Dict[str, Any]] = []
     unreadable: List[Dict[str, Any]] = []
     scanned = 0
@@ -48,8 +63,10 @@ def scan(timeline: Any, mark_in: Optional[int] = None, mark_out: Optional[int] =
             if item.GetClipEnabled() is False:
                 continue
             scanned += 1
-            look("item", item.GetNodeGraph, {"track_index": track, "item_index": index, "name": item.GetName(),
-                                             "start": start, "end": end})
+            where = {"track_index": track, "item_index": index, "name": item.GetName(), "start": start, "end": end}
+            look("item", item.GetNodeGraph, where)
+            for layer in range(2, (layers or 1) + 1):
+                look("item", lambda layer=layer: item.GetNodeGraph(layer), {**where, "layer": layer})
             group = item.GetColorGroup()
             if group:
                 groups.setdefault(str(group.GetName()), group)
@@ -57,4 +74,11 @@ def scan(timeline: Any, mark_in: Optional[int] = None, mark_out: Optional[int] =
         look("color_group_pre", group.GetPreClipNodeGraph, {"color_group": name})
         look("color_group_post", group.GetPostClipNodeGraph, {"color_group": name})
     look("timeline", timeline.GetNodeGraph, {"name": timeline.GetName()})
-    return {"items_scanned": scanned, "magic_masks": hits, "unreadable": unreadable}
+    limits = [
+        "Masks inside Fusion compositions are not looked for.",
+        "Resolve can report fewer nodes than a graph built on the Color page has, so no hit is not proof of no mask.",
+    ]
+    if layers is None:
+        limits.insert(0, "Resolve did not say how many node-stack layers the clips have; only the first layer was read.")
+    return {"items_scanned": scanned, "layers_scanned": layers or 1, "magic_masks": hits,
+            "unreadable": unreadable, "limits": limits}

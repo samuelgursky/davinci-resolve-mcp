@@ -14,21 +14,13 @@
  * different shots (b-roll) or different framings/cameras (use skin-match there).
  */
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { drxTool } from './tools/drx.mjs';
 import { writeGeneratedDrx } from './drx-write.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { outputFileIn } from './safe-path.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
-
-const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'exposure-level (frame stats)'));
-  }
-}
+import { readFramePixels, meanRGB } from './frame-pixels.mjs';
+import { noSignal } from './match-support.mjs';
+import { intentSkip } from './shot-intent.mjs';
 
 const luma = (m) => 0.2126 * m.r + 0.7152 * m.g + 0.0722 * m.b;
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
@@ -38,10 +30,10 @@ const std = (a) => {
   return Math.sqrt(mean(a.map((x) => (x - m) ** 2)));
 };
 
-/** Per-channel mean (0..max) of a PNG. */
+/** Per-channel mean (0..255) of a PNG, over every pixel. Returns null if unreadable. */
 export async function measureMeanRGB(pngPath) {
-  const s = await loadSharp()(pngPath).stats();
-  return { r: s.channels[0].mean, g: s.channels[1].mean, b: s.channels[2].mean };
+  const px = await readFramePixels(pngPath, { feature: 'exposure-level (frame stats)', maxSide: null });
+  return px && meanRGB(px);
 }
 
 /** Generate a Primary-Balance DRX for a per-channel gain, then decode it and THROW if
@@ -68,7 +60,7 @@ export async function generateAssertedGainDRX(gain, label, outPath) {
 /**
  * @param {Array<{id:string|number, png:string, group:string}>} clips
  * @param {{outDir:string, mode?:string, clampGain?:[number,number], maxCorrWarn?:number}} opts
- * @returns {Promise<{grades:Array, report:Object, warnings:string[]}>}
+ * @returns {Promise<{grades:Array, report:Object, warnings:string[], skipped:Array}>}
  */
 export async function computeLevels(clips, opts = {}) {
   const mode = opts.mode || 'within_camera_mean';
@@ -91,24 +83,32 @@ export async function computeLevels(clips, opts = {}) {
   const grades = [];
   const report = {};
   const warnings = [];
+  const skipped = [];
   for (const [group, gclips] of byGroup) {
+    const valid = [];
     for (const c of gclips) {
-      try {
-        c.mean = await measureMeanRGB(c.png);
-        c.luma = luma(c.mean);
-      } catch {
-        c.mean = null;
+      c.mean = await measureMeanRGB(c.png);
+      const reason = c.mean ? noSignal(c.mean) : 'unreadable frame';
+      if (reason) {
+        skipped.push({ id: c.id, group, reason });
+        continue;
       }
+      c.luma = luma(c.mean);
+      valid.push(c);
     }
-    const valid = gclips.filter((c) => c.mean);
     if (!valid.length) {
       report[group] = { error: 'no measurable frames' };
       continue;
     }
-    const H = valid[0].mean; // hero = first clip in group order
+    const H = valid[0].mean; // hero = first usable clip in group order
     const lr = valid.map((c) => c.luma);
     let maxCorr = 0;
     for (const c of valid) {
+      const intended = intentSkip(opts.intentTags, c.id);
+      if (intended) {
+        skipped.push({ id: c.id, group, reason: intended });
+        continue;
+      }
       const gain = { r: clamp(H.r / c.mean.r, lo, hi), g: clamp(H.g / c.mean.g, lo, hi), b: clamp(H.b / c.mean.b, lo, hi) };
       const corr = Math.max(...['r', 'g', 'b'].map((k) => Math.abs(gain[k] - 1)));
       maxCorr = Math.max(maxCorr, corr);
@@ -128,5 +128,5 @@ export async function computeLevels(clips, opts = {}) {
         `${group}: max correction ${(100 * maxCorr).toFixed(1)}% > ${(100 * maxCorrWarn).toFixed(0)}% — likely NOT one-camera drift (different shots?). Review before applying.`,
       );
   }
-  return { grades, report, warnings };
+  return { grades, report, warnings, skipped };
 }

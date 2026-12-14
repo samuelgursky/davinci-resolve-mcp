@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS cuts (snapshot_id TEXT, cut_index INTEGER, record_sta
  cut_hash TEXT, PRIMARY KEY (snapshot_id, cut_index));
 CREATE TABLE IF NOT EXISTS qc_verdicts (snapshot_id TEXT, cut_index INTEGER, reference_ref TEXT, reference_frame INTEGER,
  verdict TEXT, category TEXT, structure REAL, psnr REAL, dx INTEGER, dy INTEGER,
- scale_residual REAL, ran_at TEXT, PRIMARY KEY (snapshot_id, cut_index, reference_ref));
+ scale_residual REAL, ran_at TEXT, cache_key TEXT, PRIMARY KEY (snapshot_id, cut_index, reference_ref));
 CREATE INDEX IF NOT EXISTS idx_snapshots_reel ON snapshots(reel);
 CREATE INDEX IF NOT EXISTS idx_snapshots_hash ON snapshots(content_hash);
 `;
@@ -91,6 +91,8 @@ export function openStore(dbPath) {
   const cols = db.prepare('PRAGMA table_info(cuts)').all().map((c) => c.name);
   if (!cols.includes('speed')) db.exec('ALTER TABLE cuts ADD COLUMN speed REAL');
   if (!cols.includes('is_compound')) db.exec('ALTER TABLE cuts ADD COLUMN is_compound INTEGER');
+  const verdictCols = db.prepare('PRAGMA table_info(qc_verdicts)').all().map((c) => c.name);
+  if (!verdictCols.includes('cache_key')) db.exec('ALTER TABLE qc_verdicts ADD COLUMN cache_key TEXT');
   return db;
 }
 
@@ -194,7 +196,13 @@ function writeSnapshot(dbPath, cuts, meta) {
   const db = openStore(dbPath);
   try {
     const existing = db.prepare('SELECT snapshot_id FROM snapshots WHERE reel IS ? AND content_hash = ?').get(meta.reel ?? null, contentHash);
-    if (existing) return { snapshotId: existing.snapshot_id, contentHash, cutCount: cuts.length, deduped: true };
+    if (existing) {
+      // Same edit, perhaps relinked: where the media is now is not part of the
+      // edit's identity, but frame-QC has to read the file the XML names today.
+      const follow = db.prepare('UPDATE cuts SET source_path = @path WHERE snapshot_id = @id AND cut_index = @index AND source_path IS NOT @path');
+      const pathsUpdated = db.transaction(() => cuts.reduce((n, c) => n + (c.source_path ? follow.run({ id: existing.snapshot_id, index: c.cut_index, path: c.source_path }).changes : 0), 0))();
+      return { snapshotId: existing.snapshot_id, contentHash, cutCount: cuts.length, deduped: true, pathsUpdated };
+    }
     const snapshotId = sha1(`${meta.reel ?? ''}:${contentHash}:${meta.label ?? ''}:${meta.now ?? ''}`).slice(0, 24);
     const insertSnap = db.prepare(`INSERT INTO snapshots
  (snapshot_id, reel, kind, source_ref, label, parent_id, content_hash, seq_w, seq_h, fps, cut_count, created_at, provenance)
@@ -341,11 +349,16 @@ export async function ingestLiveTimeline(dbPath, opts = {}) {
 export function writeVerdict(dbPath, v) {
   const db = openStore(dbPath);
   try {
-    db.prepare(
-      `INSERT OR REPLACE INTO qc_verdicts
- (snapshot_id, cut_index, reference_ref, reference_frame, verdict, category, structure, psnr, dx, dy, scale_residual, ran_at)
- VALUES (@snapshot_id,@cut_index,@reference_ref,@reference_frame,@verdict,@category,@structure,@psnr,@dx,@dy,@scale_residual,@ran_at)`,
-    ).run({ reference_frame: null, structure: null, psnr: null, dx: null, dy: null, scale_residual: null, ran_at: null, ...v });
+    const row = { reference_ref: null, reference_frame: null, category: null, structure: null, psnr: null, dx: null, dy: null, scale_residual: null, ran_at: null, cache_key: null, ...v };
+    db.transaction(() => {
+      // Not INSERT OR REPLACE: SQLite never sees two NULL references as the same row.
+      db.prepare('DELETE FROM qc_verdicts WHERE snapshot_id=@snapshot_id AND cut_index=@cut_index AND reference_ref IS @reference_ref').run(row);
+      db.prepare(
+        `INSERT INTO qc_verdicts
+ (snapshot_id, cut_index, reference_ref, reference_frame, verdict, category, structure, psnr, dx, dy, scale_residual, ran_at, cache_key)
+ VALUES (@snapshot_id,@cut_index,@reference_ref,@reference_frame,@verdict,@category,@structure,@psnr,@dx,@dy,@scale_residual,@ran_at,@cache_key)`,
+      ).run(row);
+    })();
   } finally {
     db.close();
   }
@@ -354,7 +367,7 @@ export function writeVerdict(dbPath, v) {
 export function getVerdict(dbPath, snapshotId, cutIndex, referenceRef) {
   const db = openForRead(dbPath);
   try {
-    return db.prepare('SELECT * FROM qc_verdicts WHERE snapshot_id=? AND cut_index=? AND reference_ref=?').get(snapshotId, cutIndex, referenceRef) || null;
+    return db.prepare('SELECT * FROM qc_verdicts WHERE snapshot_id=? AND cut_index=? AND reference_ref IS ?').get(snapshotId, cutIndex, referenceRef ?? null) || null;
   } finally {
     db.close();
   }
@@ -432,6 +445,27 @@ function changeKind(deltas) {
 }
 
 /**
+ * Line up two versions' cuts by record start. Cuts that start together (one per
+ * track) pair in their own order, so none of them stands in for another.
+ * @returns {{ pairs: Array<{a, b}>, removed: object[], added: object[] }}
+ */
+export function pairCuts(aCuts, bCuts) {
+  const waiting = new Map();
+  for (const b of bCuts) {
+    if (!waiting.has(b.record_start)) waiting.set(b.record_start, []);
+    waiting.get(b.record_start).push(b);
+  }
+  const pairs = [];
+  const removed = [];
+  for (const a of aCuts) {
+    const b = (waiting.get(a.record_start) || []).shift();
+    if (b) pairs.push({ a, b });
+    else removed.push(a);
+  }
+  return { pairs, removed, added: [...waiting.values()].flat() };
+}
+
+/**
  * Diff two snapshots → per-cut deltas. Cuts align by record_start; an A-only vs B-only
  * pair sharing (source_basename, xml_in) is reported as MOVED. The `changed` list (with
  * its `kinds`) is the incremental frame-QC worklist — only these cuts need re-comparing.
@@ -441,42 +475,14 @@ export function diffSnapshots(dbPath, aId, bId) {
   const B = getSnapshot(dbPath, bId);
   if (!A) throw new Error(`no snapshot ${aId}`);
   if (!B) throw new Error(`no snapshot ${bId}`);
-  const byRec = (cuts) => {
-    const m = new Map();
-    for (const c of cuts) {
-      const k = c.record_start;
-      (m.get(k) || m.set(k, []).get(k)).push(c);
-    }
-    return m;
-  };
-  const aMap = byRec(A.cuts);
-  const bMap = byRec(B.cuts);
+  const { pairs, removed, added } = pairCuts(A.cuts, B.cuts);
   const changed = [];
   const unchanged = [];
-  const removed = [];
-  const added = [];
-  const seenB = new Set();
-  for (const [rec, aCuts] of aMap) {
-    const bCuts = bMap.get(rec) || [];
-    aCuts.forEach((a, i) => {
-      const b = bCuts[i];
-      if (!b) {
-        removed.push(a);
-        return;
-      }
-      seenB.add(`${rec}#${i}`);
-      const deltas = fieldDeltas(a, b); // canonical — robust across XML/live kinds
-      if (Object.keys(deltas).length === 0) {
-        unchanged.push(rec);
-        return;
-      }
-      changed.push({ record_start: rec, cut_index: b.cut_index, kinds: changeKind(deltas), deltas });
-    });
+  for (const { a, b } of pairs) {
+    const deltas = fieldDeltas(a, b); // canonical — robust across XML/live kinds
+    if (Object.keys(deltas).length === 0) unchanged.push(a.record_start);
+    else changed.push({ record_start: a.record_start, cut_index: b.cut_index, kinds: changeKind(deltas), deltas });
   }
-  for (const [rec, bCuts] of bMap)
-    bCuts.forEach((b, i) => {
-      if (!seenB.has(`${rec}#${i}`)) added.push(b);
-    });
   // pair removed↔added on (source_basename, xml_in) → moved
   const moved = [];
   for (let r = removed.length - 1; r >= 0; r--) {
@@ -509,9 +515,9 @@ export function diffSnapshots(dbPath, aId, bId) {
 export function rollbackPlan(dbPath, currentId, targetId) {
   const d = diffSnapshots(dbPath, currentId, targetId);
   const target = getSnapshot(dbPath, targetId);
-  const byRec = new Map(target.cuts.map((c) => [c.record_start, c]));
+  const byIndex = new Map(target.cuts.map((c) => [c.cut_index, c]));
   const changes = d.changed.map((ch) => {
-    const t = byRec.get(ch.record_start) || {};
+    const t = byIndex.get(ch.cut_index) || {};
     const actions = [];
     if (ch.kinds.includes('source_frame') || ch.kinds.includes('reverse')) {
       actions.push({ tool: 'conform.fix_reverse_clip', for: 'source frame / reverse', targetFrame: t.oracle_source_frame, reverse: !!t.reverse });

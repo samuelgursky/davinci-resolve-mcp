@@ -120,5 +120,28 @@ class PlanTests(unittest.TestCase):
         self.assertFalse(rm.plan_reference_match(levels(), [])["success"])
 
 
+class KnownAnswerTests(unittest.TestCase):
+    def test_both_end_points_land_on_the_references(self) -> None:
+        reference, target = levels(0.10, 0.70, b_black=0.2), levels(0.05, 0.45)
+        ops = rm.propose_match(reference, target)["operations"]
+        for channel in "rgb":
+            for end in ("black", "white"):
+                got = target[channel][end] * ops["gain"][channel] + ops["lift"][channel]
+                self.assertAlmostEqual(got, reference[channel][end], places=4)
+
+    def test_one_flat_channel_is_never_high_confidence(self) -> None:
+        flat_blue = pb.channel_levels({"r": {"black": 0.02, "white": 0.9}, "g": {"black": 0.02, "white": 0.9},
+                                       "b": {"black": 0.40, "white": 0.402}})
+        plan = rm.propose_match(levels(), flat_blue)
+        self.assertEqual(plan["confidence"]["band"], "low")
+        self.assertIn("B", plan["confidence"]["reason"])
+        self.assertEqual(plan["operations"]["gain"]["b"], 1.0)
+
+    def test_one_channel_out_of_step_decides_the_confidence(self) -> None:
+        narrow_blue = pb.channel_levels({"r": {"black": 0.02, "white": 0.9}, "g": {"black": 0.02, "white": 0.9},
+                                         "b": {"black": 0.02, "white": 0.3}})
+        self.assertEqual(rm.match_confidence(levels(), narrow_blue)["band"], "low")
+
+
 if __name__ == "__main__":
     unittest.main()

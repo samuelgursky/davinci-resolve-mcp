@@ -8,7 +8,6 @@
  * (verdicts are deterministic; vision/LLM output is advisory-only, §8.1).
  */
 
-const { verify } = require('../ops/verify');
 const pkg = require('../packaging');
 
 const TOOLS = Object.freeze([
@@ -42,7 +41,8 @@ const TOOLS = Object.freeze([
 async function dispatch(name, input, deps = {}) {
   switch (name) {
     case 'conform_qc_verify':
-      return (deps.verify || verify)(input.model, input.options || {});
+      // Loaded on use: it needs sharp, which a managed install leaves out.
+      return (deps.verify || require('../ops/verify').verify)(input.model, input.options || {});
     case 'conform_qc_package':
       return (deps.buildPackage || pkg.buildPackage)(input.conformed, { mediaMode: input.mediaMode, formats: input.formats });
     default:

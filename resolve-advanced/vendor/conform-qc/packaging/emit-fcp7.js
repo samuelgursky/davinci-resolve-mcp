@@ -53,19 +53,20 @@
  *      than emitting a plausible 00:00:00:00 that kills the import.
  */
 
+const { pathToUrl } = require('./path-url');
+const { layoutTracks } = require('./tracks');
+
+const TICKS_PER_SECOND = 254016000000;
 const TPF_24 = 10584000000;
+
+/** Premiere ticks in one frame; a fractional rate is its NTSC one (23.976 is 24000/1001). */
+function ticksPerFrame(fps) {
+  const n = Number(fps);
+  return Number.isInteger(n) ? TICKS_PER_SECOND / n : Math.round((TICKS_PER_SECOND * 1001) / (Math.round(n) * 1000));
+}
 
 function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-/**
- * A local path → a Premiere-style file URL, percent-encoded PER SEGMENT so the '/'
- * separators survive. `encodeURIComponent` on the whole path would turn them into %2F.
- */
-function pathToUrl(p) {
-  if (!p) return '';
-  return `file://localhost${String(p).split('/').map(encodeURIComponent).join('/')}`;
 }
 
 /** Frames dropped per drop-frame minute: 2 at 29.97, 4 at 59.94. */
@@ -122,9 +123,9 @@ function framesToTc(frame, fps, drop) {
  */
 function clipTimecode(c, seqFps) {
   const fps = Number(c.startTcFps || c.srcFps || seqFps || 24);
-  const drop = Boolean(c.startTcDrop);
+  const drop = c.startTcDrop != null ? Boolean(c.startTcDrop) : String(c.startTc || '').includes(';');
   let frame = c.startTcFrame != null ? Math.round(Number(c.startTcFrame)) : null;
-  if (frame == null && c.startTc != null) frame = tcToFrames(c.startTc, fps, c.startTcDrop);
+  if (frame == null && c.startTc != null) frame = tcToFrames(c.startTc, fps, drop);
   if (frame == null || !Number.isFinite(frame)) return null;
   return { frame, string: framesToTc(frame, fps, drop), fps, drop };
 }
@@ -159,17 +160,17 @@ function timecodeBlock(tc, indent) {
 
 function toFcp7Xml(conformed, opts = {}) {
   const seq = conformed.sequence || {};
-  const tpf = conformed.ticksPerFrame || opts.ticksPerFrame || TPF_24;
   const W = seq.width || 1920;
   const H = seq.height || 1080;
   const fps = seq.fps || 24;
+  const tpf = conformed.ticksPerFrame || opts.ticksPerFrame || ticksPerFrame(fps);
+  const ntsc = Number.isInteger(Number(fps)) ? 'FALSE' : 'TRUE';
 
-  const clipitems = conformed.clips
-    .map((c, i) => {
+  const toClipitem = ({ clip: c, index: i }) => {
       const inFrame = c.sourceFrame;
       const dur = (c.seqend || c.seqstart) - c.seqstart;
-      const ticksIn = inFrame * tpf; // CONSISTENT with <in>
-      const ticksOut = (inFrame + dur) * tpf;
+      const ticksIn = Math.round(inFrame * tpf); // CONSISTENT with <in>
+      const ticksOut = Math.round((inFrame + dur) * tpf);
       const fileId = `file-${i + 1}`;
       const url = pathToUrl(c.path);
       const tc = clipTimecode(c, fps);
@@ -188,7 +189,10 @@ function toFcp7Xml(conformed, opts = {}) {
           <parameter><parameterid>scale</parameterid><value>${c.scaleRaw != null ? c.scaleRaw : c.scale != null ? c.scale : 100}</value></parameter>
         </effect></filter>
       </clipitem>`;
-    })
+  };
+  const tracks = layoutTracks(conformed.clips);
+  const trackXml = (tracks.length ? tracks : [[]])
+    .map((items) => `    <track>\n${items.map(toClipitem).join('\n')}\n    </track>`)
     .join('\n');
 
   const seqDur = conformed.clips.reduce((m, c) => Math.max(m, c.seqend || c.seqstart || 0), 0);
@@ -202,12 +206,10 @@ function toFcp7Xml(conformed, opts = {}) {
 <sequence id="seq-conform">
   <name>${esc(seq.name || 'conform')}</name>
   <duration>${seqDur}</duration>
-  <rate><timebase>${Math.round(fps)}</timebase><ntsc>${Number.isInteger(Number(fps)) ? 'FALSE' : 'TRUE'}</ntsc></rate>${seqTc ? timecodeBlock(seqTc, '  ') : ''}
+  <rate><timebase>${Math.round(fps)}</timebase><ntsc>${ntsc}</ntsc></rate>${seqTc ? timecodeBlock(seqTc, '  ') : ''}
   <media><video>
-    <format><samplecharacteristics><rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate><width>${W}</width><height>${H}</height></samplecharacteristics></format>
-    <track>
-${clipitems}
-    </track>
+    <format><samplecharacteristics><rate><timebase>${Math.round(fps)}</timebase><ntsc>${ntsc}</ntsc></rate><width>${W}</width><height>${H}</height></samplecharacteristics></format>
+${trackXml}
   </video></media>
 </sequence>
 </xmeml>`;

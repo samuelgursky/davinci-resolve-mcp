@@ -18185,7 +18185,8 @@ def _render_find_magic_masks(proj, p: Dict[str, Any]) -> Dict[str, Any]:
     tl = proj.GetCurrentTimeline()
     if not tl:
         return _err("No current timeline", code="NO_TIMELINE", category="precondition")
-    result = _magic_mask_scan.scan(tl, **marks)
+    layers = _magic_mask_scan.stack_layers(proj.GetSetting("nodeStackLayers"))
+    result = _magic_mask_scan.scan(tl, layers=layers, **marks)
     if result["magic_masks"]:
         result["note"] = (
             "Resolve does not report whether a mask has been tracked, so these are clips to check, not known "
@@ -25293,7 +25294,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         'Project.StartRendering'): a freshly configured job can return False
         and stay Ready while an identical later job completes. Read the job
         status and the output; this action does not retry.
-      find_magic_masks(mark_in?, mark_out?, allow_node_scan?) -> {items_scanned, magic_masks, unreadable}
+      find_magic_masks(mark_in?, mark_out?, allow_node_scan?) -> {items_scanned, layers_scanned, magic_masks, unreadable, limits}
         Run before rendering graded clips: an untracked Magic Mask can fail the
         render with 'Unable to load project' (issue #430). Lists the clip, color
         group and timeline nodes that use Magic Mask; the API cannot say which
@@ -29418,7 +29419,8 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       outstanding?, project?, to?, timeline_name?, technical?, included?) —
       append-only session journal. Never rewrites or deletes a record.
     - plan_prebalance(timeline_name?, track_index?, max_items?) — measures
-      levels per item and proposes a neutral pre-balance. Dry run.
+      levels per item and proposes a neutral pre-balance, each clip on its own
+      (not matched to is_hero). `applies_as` says how lift and gain combine. Dry run.
     - plan_reference_match(reference_media, timeline_name?,
       reference_at_seconds?, max_items?, track_index?) — matches timeline clips
       to a graded reference still (a local file). Dry run.

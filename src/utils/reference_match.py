@@ -52,10 +52,8 @@ MATCH_NODE_LABEL = "ASST: Match to ref"
 DISSIMILARITY_WARN = 0.25
 
 
-def _spread(levels: Mapping[str, Any]) -> float:
-    return max(
-        float(levels[c]["white"]) - float(levels[c]["black"]) for c in ("r", "g", "b")
-    )
+def _spread(levels: Mapping[str, Any], channel: str) -> float:
+    return float(levels[channel]["white"]) - float(levels[channel]["black"])
 
 
 def match_confidence(reference: Mapping[str, Any], target: Mapping[str, Any]) -> Dict[str, Any]:
@@ -66,11 +64,14 @@ def match_confidence(reference: Mapping[str, Any], target: Mapping[str, Any]) ->
     comparable, while a night exterior and a white-cyc interior are not, even if
     their end points happen to be close.
     """
-    ref_spread, tgt_spread = _spread(reference), _spread(target)
-    if ref_spread <= 0 or tgt_spread <= 0:
-        return {"band": "low", "dissimilarity": None,
-                "reason": "one of the images has no usable tonal range"}
-    ratio = min(ref_spread, tgt_spread) / max(ref_spread, tgt_spread)
+    ratios = {}
+    for channel in ("r", "g", "b"):
+        low, high = sorted((_spread(reference, channel), _spread(target, channel)))
+        if low < _pb.MIN_CHANNEL_SPAN:
+            return {"band": "low", "dissimilarity": None,
+                    "reason": f"the {channel.upper()} channel of one of the images has no usable tonal range"}
+        ratios[channel] = low / high
+    ratio = min(ratios.values())  # the match is only as good as its worst channel
     dissimilarity = round(1.0 - ratio, 3)
     if dissimilarity <= 0.10:
         band, reason = "high", "the two images have comparable tonal range"
@@ -93,22 +94,17 @@ def propose_match(
 ) -> Dict[str, Any]:
     """Lift and gain that bring the target's end points to the reference's.
 
-    Same order of operations as a pre-balance: black point first, then the gain
-    derived from the *corrected* range rather than the raw one.
+    The same sums as a pre-balance, see `prebalance.end_point_move`.
     """
-    lift: Dict[str, float] = {}
-    gain: Dict[str, float] = {}
-    for channel in ("r", "g", "b"):
-        ref_black = float(reference[channel]["black"])
-        tgt_black = float(target[channel]["black"])
-        lift[channel] = round(ref_black - tgt_black, 5)
-
-    for channel in ("r", "g", "b"):
-        ref_black = float(reference[channel]["black"])
-        ref_white = float(reference[channel]["white"])
-        corrected_white = float(target[channel]["white"]) + lift[channel]
-        span = corrected_white - ref_black
-        gain[channel] = round((ref_white - ref_black) / span, 5) if span > 1e-6 else 1.0
+    moves = {
+        c: _pb.end_point_move(
+            float(target[c]["black"]), float(target[c]["white"]),
+            float(reference[c]["black"]), float(reference[c]["white"]),
+        )
+        for c in ("r", "g", "b")
+    }
+    lift = {c: move["lift"] for c, move in moves.items()}
+    gain = {c: move["gain"] for c, move in moves.items()}
 
     confidence = match_confidence(reference, target)
     plan = {
@@ -119,10 +115,12 @@ def propose_match(
             "gain": gain,
             "legal_limit": {"black": _pb.LEGAL_BLACK, "white": _pb.LEGAL_WHITE},
         },
+        "applies_as": _pb.APPLIES_AS,
+        **_pb.limited_channels(moves),
         "confidence": confidence,
         "reasons": [
             f"Black points moved to the reference's ({reference_name or 'reference'}).",
-            "Gain derived from the corrected range so the white point lands with it.",
+            "Gain and lift worked out together so the white point lands with it.",
             f"Legal limiter in the tree from the first node "
             f"({_pb.LEGAL_BLACK:.3f}-{_pb.LEGAL_WHITE:.3f}).",
         ],

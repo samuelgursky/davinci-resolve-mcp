@@ -36,7 +36,7 @@ async function verify(model, opts = {}) {
   if (!model || !model.sequence || !Array.isArray(model.clips)) {
     throw new Error('verify: model must be { sequence, ticksPerFrame, clips[] }');
   }
-  const ctx = { ticksPerFrame: model.ticksPerFrame, sequenceWidth: model.sequence.width };
+  const ctx = { ticksPerFrame: model.ticksPerFrame, sequenceWidth: model.sequence.width, sequenceHeight: model.sequence.height };
   const rep = report.makeReport({
     target: opts.target || 'resolve',
     oracleVersion: opts.oracleVersion || '1',

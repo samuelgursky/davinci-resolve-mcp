@@ -42,7 +42,10 @@ import { authorLook, carryLook } from '../season-look.mjs';
 import { applyLut } from '../lut-apply.mjs';
 import { computeToneCurveTransfer } from '../tone-curve-transfer.mjs';
 
+const intentTagsField = z.record(z.array(z.string())).optional().describe('{clipId: tags[]}: clips ratified as an intentional look (motivated_warm, low_key, gelled, ...) get no grade; they may still lead the others');
+
 const levelSchema = z.object({
+  intentTags: intentTagsField,
   clips: z
     .array(z.object({ id: z.union([z.string(), z.number()]), png: z.string(), group: z.string() }))
     .describe('Frames to level: [{id, png (extracted frame), group (camera/role)}]'),
@@ -52,6 +55,7 @@ const levelSchema = z.object({
 });
 
 const skinMatchSchema = z.object({
+  intentTags: intentTagsField,
   clips: z
     .array(z.object({ id: z.union([z.string(), z.number()]), png: z.string(), group: z.string() }))
     .describe('Frames to skin-match: [{id, png (DISPLAY-REFERRED frame), group (camera/role)}]'),
@@ -70,10 +74,11 @@ const toneCurveTransferSchema = z.object({
   reference: z.string().optional().describe('Shared reference PNG for clips without their own'),
   strength: z.number().optional().describe('Blend toward identity (0..1, default 0.8) — keeps the curve a nudge'),
   maxSlope: z.number().optional().describe('Max per-segment slope (anti-crush/band, default 3)'),
-  intentTags: z.record(z.array(z.string())).optional().describe('{clipId: tags[]} — intentional/low-key clips are excluded'),
+  intentTags: intentTagsField,
 });
 
 const matchToReferenceSchema = z.object({
+  intentTags: intentTagsField,
   clips: z
     .array(z.object({ id: z.union([z.string(), z.number()]), png: z.string(), reference: z.string().optional() }))
     .describe('[{id, png (display-referred), reference? (per-clip reference PNG)}]'),
@@ -86,6 +91,7 @@ const matchToReferenceSchema = z.object({
 });
 
 const saturationMatchSchema = z.object({
+  intentTags: intentTagsField,
   clips: z.array(z.object({ id: z.union([z.string(), z.number()]), png: z.string(), group: z.string().optional() })).describe('[{id, png (display-referred)}]'),
   outDir: z.string().describe('Where to write the per-clip saturation DRX grades'),
   mode: z.enum(['overall', 'skin']).optional().describe("overall = whole-frame sat (default); skin = gate to skin pixels"),
@@ -94,12 +100,14 @@ const saturationMatchSchema = z.object({
 });
 
 const blackBalanceSchema = z.object({
+  intentTags: intentTagsField,
   clips: z.array(z.object({ id: z.union([z.string(), z.number()]), png: z.string(), group: z.string().optional() })).describe('[{id, png (display-referred)}]'),
   outDir: z.string().describe('Where to write the per-clip black-balance DRX grades'),
   clampOffset: z.array(z.number()).length(2).optional(),
 });
 
 const shotMatchSchema = z.object({
+  intentTags: intentTagsField,
   clips: z
     .array(z.object({ id: z.union([z.string(), z.number()]), png: z.string(), scene: z.string().optional() }))
     .describe('B-roll frames: [{id, png (display-referred frame), scene? (cluster key)}]'),
@@ -147,6 +155,7 @@ const gradeTransferSchema = z
   .refine((a) => (a.drpPath && a.group) || a.drxPath || a.content, { message: 'provide drpPath+group, or drxPath/content' });
 
 const contrastNormSchema = z.object({
+  intentTags: intentTagsField,
   clips: z
     .array(z.object({ id: z.union([z.string(), z.number()]), png: z.string(), group: z.string() }))
     .describe('Frames: [{id, png (display-referred), group}]'),
@@ -165,6 +174,7 @@ const gamutLegalSchema = z.object({
 
 const rectSchema = z.object({ x: z.number(), y: z.number(), w: z.number(), h: z.number() });
 const wbMatchSchema = z.object({
+  intentTags: intentTagsField,
   clips: z
     .array(z.object({ id: z.union([z.string(), z.number()]), png: z.string(), group: z.string().optional(), rect: rectSchema.optional() }))
     .describe('Frames: [{id, png, group?, rect? (per-clip neutral patch, fractions 0..1)}]'),
@@ -722,7 +732,7 @@ export const drxTool = {
     'extract_frames', 'intent_tags', 'gamut_legal',
   ],
   description:
-    "DaVinci Resolve per-clip grade (.drx) codec — offline, no Resolve required. A file that already exists, in outDir too, is replaced only with overwrite: true. Actions: parse (decode node graph + qualifiers/curves/windows/OFX), generate (params → .drx), generate_from_request, export_cdl (→ ASC CDL/CCC), merge, level_clips, skin_match, shot_match, cdl_io (import ASC CDL→ .drx; export_cdl is the reverse), white_balance_match (neutral-patch WB), grade_transfer (lossless Body copy → apply-ready .drx), relayout (tidy node-graph LAYOUT only — rewrites node x/y to Resolve's clean row, grade content byte-preserved; live recipe: grab still → relayout → reset_all_grades → ApplyGradeFromDRX. The reset is REQUIRED: same-structure applies keep the existing layout, positions in the .drx are ignored), contrast_normalize (black/white-point match), gamut_legal (broadcast-legal/clip QC), scope_read (frame stats + colorist readouts: parade delta, vectorscope skin-line, black-balance, %clip/%crush + deterministic intent signals). parse/export_cdl include a `valueFidelity` marker — decoded values are exact only for the calibrated native control set (OFX/uncalibrated params are raw; keyframed grades flagged), so don't treat decoded values as ground truth. Structural WRITE paths live-verified 2026-07: power windows (incl. polygon/curve vertex shapes), HSL/RGB/luma qualifiers, HDR zones + zone DEFINITIONS (custom Max Range/falloff), ColorSlice, sat/lum-axis + hue-axis HSL curves (single- and multi-band canonical cage), blur/key/motionEffects palettes, LUT attach (lut_apply; .cube must be Resolve-resolvable, e.g. the LUT dir), and OFX plugin params (any pluginId; params are self-describing name/value pairs, enum strings are PER-PLUGIN vocabularies — use the ResolveFX registry/observed values). Still experimental to write: Color Warper on Resolve 19 (R21 wire format). See CALIBRATION-STATUS.md.",
+    "DaVinci Resolve per-clip grade (.drx) codec — offline, no Resolve required. A file that already exists, in outDir too, is replaced only with overwrite: true. Actions: parse (decode node graph + qualifiers/curves/windows/OFX), generate (params → .drx), generate_from_request, export_cdl (→ ASC CDL/CCC), merge, level_clips, skin_match, shot_match, cdl_io (import ASC CDL→ .drx; export_cdl is the reverse), white_balance_match (neutral-patch WB), grade_transfer (lossless Body copy → apply-ready .drx), relayout (tidy node-graph LAYOUT only — rewrites node x/y to Resolve's clean row, grade content byte-preserved; live recipe: grab still → relayout → reset_all_grades → ApplyGradeFromDRX. The reset is REQUIRED: same-structure applies keep the existing layout, positions in the .drx are ignored), contrast_normalize (black/white-point match), gamut_legal (broadcast-legal/clip QC); the matchers list unmeasurable frames in `skipped`, refuse a heroId they cannot use, and leave clips tagged in `intentTags` ungraded, scope_read (frame stats + colorist readouts: parade delta, vectorscope skin-line, black-balance, %clip/%crush + deterministic intent signals). parse/export_cdl include a `valueFidelity` marker — decoded values are exact only for the calibrated native control set (OFX/uncalibrated params are raw; keyframed grades flagged), so don't treat decoded values as ground truth. Structural WRITE paths live-verified 2026-07: power windows (incl. polygon/curve vertex shapes), HSL/RGB/luma qualifiers, HDR zones + zone DEFINITIONS (custom Max Range/falloff), ColorSlice, sat/lum-axis + hue-axis HSL curves (single- and multi-band canonical cage), blur/key/motionEffects palettes, LUT attach (lut_apply; .cube must be Resolve-resolvable, e.g. the LUT dir), and OFX plugin params (any pluginId; params are self-describing name/value pairs, enum strings are PER-PLUGIN vocabularies — use the ResolveFX registry/observed values). Still experimental to write: Color Warper on Resolve 19 (R21 wire format). See CALIBRATION-STATUS.md.",
   async handler({ action, args }) {
     args = confineLibraryOutputs(action, args);
     if (action === 'parse') {
@@ -831,11 +841,12 @@ export const drxTool = {
 
     if (action === 'level_clips') {
       const p = levelSchema.parse(args);
-      const r = await computeLevels(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), mode: p.mode, clampGain: p.clampGain });
+      const r = await computeLevels(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), intentTags: p.intentTags, mode: p.mode, clampGain: p.clampGain });
       // compact: don't echo every gain — return report + warnings + grade paths
       return {
         groups: r.report,
         warnings: r.warnings,
+        skipped: r.skipped,
         gradeCount: r.grades.length,
         grades: r.grades.map((g) => ({ id: g.id, group: g.group, correctionPct: g.correctionPct, drxPath: g.drxPath })),
       };
@@ -843,7 +854,7 @@ export const drxTool = {
 
     if (action === 'skin_match') {
       const p = skinMatchSchema.parse(args);
-      const r = await computeSkinMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), heroId: p.heroId, clampGain: p.clampGain, minSkinFrac: p.minSkinFrac, metric: p.metric });
+      const r = await computeSkinMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), intentTags: p.intentTags, heroId: p.heroId, clampGain: p.clampGain, minSkinFrac: p.minSkinFrac, metric: p.metric });
       return {
         groups: r.report,
         warnings: r.warnings,
@@ -855,7 +866,7 @@ export const drxTool = {
 
     if (action === 'shot_match') {
       const p = shotMatchSchema.parse(args);
-      const r = await computeShotMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), mode: p.mode, heroId: p.heroId, clampGain: p.clampGain });
+      const r = await computeShotMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), intentTags: p.intentTags, mode: p.mode, heroId: p.heroId, clampGain: p.clampGain });
       return {
         scenes: r.report,
         warnings: r.warnings,
@@ -874,7 +885,7 @@ export const drxTool = {
 
     if (action === 'white_balance_match') {
       const p = wbMatchSchema.parse(args);
-      const r = await computeWhiteBalanceMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), rect: p.rect, mode: p.mode, heroId: p.heroId, clampGain: p.clampGain });
+      const r = await computeWhiteBalanceMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), intentTags: p.intentTags, rect: p.rect, mode: p.mode, heroId: p.heroId, clampGain: p.clampGain });
       return {
         groups: r.report,
         warnings: r.warnings,
@@ -925,7 +936,7 @@ export const drxTool = {
 
     if (action === 'contrast_normalize') {
       const p = contrastNormSchema.parse(args);
-      const r = await computeContrastNormalize(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), heroId: p.heroId, clampGain: p.clampGain, clampOffset: p.clampOffset });
+      const r = await computeContrastNormalize(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), intentTags: p.intentTags, heroId: p.heroId, clampGain: p.clampGain, clampOffset: p.clampOffset });
       return {
         groups: r.report,
         warnings: r.warnings,
@@ -972,6 +983,7 @@ export const drxTool = {
       const p = matchToReferenceSchema.parse(args);
       const r = await computeMatchToReference(p.clips, {
         outDir: p.outDir, overwrite: wantsOverwrite(args),
+        intentTags: p.intentTags,
         reference: p.reference,
         lumaPreserve: p.lumaPreserve,
         skinGate: p.skinGate,
@@ -989,13 +1001,13 @@ export const drxTool = {
 
     if (action === 'saturation_match') {
       const p = saturationMatchSchema.parse(args);
-      const r = await computeSaturationMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), mode: p.mode, heroId: p.heroId, clampScale: p.clampScale });
+      const r = await computeSaturationMatch(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), intentTags: p.intentTags, mode: p.mode, heroId: p.heroId, clampScale: p.clampScale });
       return { report: r.report, warnings: r.warnings, skipped: r.skipped, gradeCount: r.grades.length, grades: r.grades.map((g) => ({ id: g.id, satScale: g.satScale, correctionPct: g.correctionPct, drxPath: g.drxPath })) };
     }
 
     if (action === 'black_balance') {
       const p = blackBalanceSchema.parse(args);
-      const r = await computeBlackBalance(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), clampOffset: p.clampOffset });
+      const r = await computeBlackBalance(p.clips, { outDir: p.outDir, overwrite: wantsOverwrite(args), intentTags: p.intentTags, clampOffset: p.clampOffset });
       return { report: r.report, warnings: r.warnings, skipped: r.skipped, gradeCount: r.grades.length, grades: r.grades.map((g) => ({ id: g.id, castSpreadPct: g.castSpreadPct, drxPath: g.drxPath })) };
     }
 

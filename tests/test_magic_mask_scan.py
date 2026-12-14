@@ -23,7 +23,7 @@ def _item(start, end, graph, enabled=True, group=None):
 
 
 class FindMagicMasks(unittest.TestCase):
-    def run_scan(self, items, version=21, timeline_graph=None, track_enabled=True, **params):
+    def run_scan(self, items, version=21, timeline_graph=None, track_enabled=True, layers=None, **params):
         tl = mock.Mock()
         tl.GetName.return_value = "T"
         tl.GetTrackCount.return_value = 1
@@ -32,6 +32,7 @@ class FindMagicMasks(unittest.TestCase):
         tl.GetNodeGraph.return_value = timeline_graph
         proj, resolve = mock.Mock(), mock.Mock()
         proj.GetCurrentTimeline.return_value = tl
+        proj.GetSetting.side_effect = lambda name: layers if name == "nodeStackLayers" else ""
         resolve.GetVersion.return_value = [version, 0, 0, 0, ""]
         with mock.patch.object(server, "_check", lambda: (None, proj, None)), \
                 mock.patch.object(server, "get_resolve", lambda: resolve):
@@ -71,6 +72,27 @@ class FindMagicMasks(unittest.TestCase):
         self.assertEqual(out["error"]["code"], "NODE_SCAN_CAN_CRASH")
         graph.GetToolsInNode.assert_not_called()
         self.assertEqual(len(self.run_scan([_item(0, 10, graph)], version=19, allow_node_scan=True)["magic_masks"]), 1)
+
+    def test_every_layer_of_the_node_stack_is_read(self):
+        item = _item(0, 10, None)
+        stack = {1: _graph(["Primary"]), 2: None, 3: _graph(["AI Magic Mask"])}
+        item.GetNodeGraph.side_effect = lambda layer=1: stack[layer]
+        out = self.run_scan([item], layers="3")
+        self.assertEqual([(h["graph"], h["layer"]) for h in out["magic_masks"]], [("item", 3)])
+        self.assertEqual(out["layers_scanned"], 3)
+
+    def test_an_unknown_layer_count_is_said_not_assumed(self):
+        for answer in (None, "", "0", "many"):
+            with self.subTest(answer=answer):
+                out = self.run_scan([_item(0, 10, _graph(["Primary"]))], layers=answer)
+                self.assertEqual(out["layers_scanned"], 1)
+                self.assertTrue(any("layer" in limit for limit in out["limits"]))
+        self.assertFalse(any("layer" in limit for limit in self.run_scan([], layers="1")["limits"]))
+
+    def test_an_empty_answer_is_not_a_clean_bill(self):
+        out = self.run_scan([_item(0, 10, _graph(["Primary"]))], layers="1")
+        self.assertEqual(out["magic_masks"], [])
+        self.assertTrue(any("Fusion" in limit for limit in out["limits"]))
 
     def test_bad_marks_are_refused(self):
         for params in ({"mark_in": "x"}, {"mark_in": 20, "mark_out": 10}):

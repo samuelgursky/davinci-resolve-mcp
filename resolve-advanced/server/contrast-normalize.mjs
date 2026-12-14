@@ -27,16 +27,11 @@ import { drxTool } from './tools/drx.mjs';
 import { writeGeneratedDrx } from './drx-write.mjs';
 import { provenanceLabel, gist } from './node-provenance.mjs';
 import { outputFileIn } from './safe-path.mjs';
-import { optionalDepMessage } from './capabilities.mjs';
+import { readFramePixels } from './frame-pixels.mjs';
+import { pickHero } from './match-support.mjs';
+import { intentSkip } from './shot-intent.mjs';
 
 const require = createRequire(import.meta.url);
-function loadSharp() {
-  try {
-    return require('sharp');
-  } catch {
-    throw new Error(optionalDepMessage('sharp', 'contrast-normalize'));
-  }
-}
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 function percentile(sorted, p) {
   if (!sorted.length) return 0;
@@ -44,20 +39,16 @@ function percentile(sorted, p) {
   return sorted[idx];
 }
 
+// Under two code values between black and white there is only noise to stretch.
+const MIN_SPAN = 2 / 255;
+
 /** Per-channel black/white points (normalized 0..1) at the given percentiles. */
 export async function measureBWPoints(pngPath, opts = {}) {
-  const sharp = loadSharp();
   const lowP = opts.lowPct ?? 1,
-    highP = opts.highPct ?? 99,
-    maxSide = opts.maxSide ?? 480;
-  let data, ch;
-  try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
-    data = out.data;
-    ch = out.info.channels;
-  } catch {
-    return null;
-  }
+    highP = opts.highPct ?? 99;
+  const px = await readFramePixels(pngPath, { feature: 'contrast-normalize', maxSide: opts.maxSide });
+  if (!px) return null;
+  const { data, ch } = px;
   const R = [],
     G = [],
     B = [];
@@ -66,7 +57,6 @@ export async function measureBWPoints(pngPath, opts = {}) {
     G.push(data[i + 1]);
     B.push(data[i + 2]);
   }
-  if (!R.length) return null;
   R.sort((a, b) => a - b);
   G.sort((a, b) => a - b);
   B.sort((a, b) => a - b);
@@ -145,23 +135,36 @@ export async function computeContrastNormalize(clips, opts = {}) {
     for (const c of gclips) {
       c.bw = await measureBWPoints(c.png, opts);
     }
-    const usable = gclips.filter((c) => c.bw);
-    for (const c of gclips.filter((c) => !c.bw)) skipped.push({ id: c.id, group, reason: 'unreadable frame' });
+    const usable = [];
+    for (const c of gclips) {
+      const flat = c.bw && ['r', 'g', 'b'].filter((k) => c.bw[k].white - c.bw[k].black < MIN_SPAN);
+      const reason = !c.bw ? 'unreadable frame' : flat.length ? `the ${flat.join(', ')} channel is flat, so it has no contrast to match` : null;
+      if (reason) skipped.push({ id: c.id, group, reason });
+      else usable.push(c);
+    }
     if (!usable.length) {
-      report[group] = { error: 'no readable frames' };
+      report[group] = { error: 'no usable frames' };
       continue;
     }
-    const hero = (opts.heroId != null && usable.find((c) => c.id === opts.heroId)) || usable[0];
+    const { hero, refused } = pickHero(gclips, usable, opts.heroId, skipped);
+    if (refused) {
+      report[group] = { skipped: refused };
+      continue;
+    }
 
     let maxCorr = 0;
     for (const c of usable) {
+      const intended = intentSkip(opts.intentTags, c.id);
+      if (intended) {
+        skipped.push({ id: c.id, group, reason: intended });
+        continue;
+      }
       const gain = {},
         offset = {};
       for (const k of ['r', 'g', 'b']) {
         const H = hero.bw[k],
           C = c.bw[k];
-        const span = C.white - C.black || 1e-6;
-        const scale = clamp((H.white - H.black) / span, glo, ghi);
+        const scale = clamp((H.white - H.black) / (C.white - C.black), glo, ghi);
         const shift = clamp(H.black - scale * C.black, olo, ohi);
         gain[k] = scale;
         offset[k] = shift;
