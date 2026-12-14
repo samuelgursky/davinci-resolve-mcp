@@ -58,7 +58,12 @@ export function verifyFiles(manifest, opts = {}) {
     }
     let actual;
     try {
-      if (!fs.statSync(p).size) {
+      const found = fs.statSync(p);
+      if (found.isDirectory()) {  // its size is 0 on Windows, which is not an empty copy
+        bad('unreadable', { reason: 'there is a folder with this name, not a file' });
+        continue;
+      }
+      if (!found.size) {
         bad('empty');
         continue;
       }

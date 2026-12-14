@@ -102,6 +102,11 @@ class CombinedReview(unittest.TestCase):
         self.assertEqual(partly["missing_clip_ids"], ["gone"])
 
 
+#: The tools a job asks for, whether or not this machine has them.
+CAPS = {"tools": {"ffmpeg": {"available": True}, "ffprobe": {"available": True}},
+        "transcription": {"available": True, "backends": ["fake"]}}
+
+
 class BatchJobs(unittest.TestCase):
     def job(self, root, clips=1):
         paths = []
@@ -111,9 +116,10 @@ class BatchJobs(unittest.TestCase):
             with open(path, "wb") as handle:
                 handle.write(b"RIFF")
             paths.append(path)
-        made = jobs.create_batch_job_from_paths(
-            project_name="Show", project_id="id", paths=paths, analysis_root=os.path.join(root, "analysis"),
-            params={"auto_build_index": False})
+        with mock.patch.object(jobs, "detect_capabilities", return_value=CAPS):
+            made = jobs.create_batch_job_from_paths(
+                project_name="Show", project_id="id", paths=paths, analysis_root=os.path.join(root, "analysis"),
+                params={"auto_build_index": False})
         self.assertTrue(made["success"], made)
         return made["plan"]["output_root"]["project_root"], made["job"]["job_id"]
 
