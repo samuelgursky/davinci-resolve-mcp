@@ -40,12 +40,26 @@ starting a listener, which is how the question gets answered empirically.
   never travels on the wire.
 - Timestamp freshness **plus** one-use nonces, with the nonce cache retained for
   twice the skew — see `_NONCE_RETENTION_FACTOR` for why one skew is not enough.
-- Bounded before authentication: a read deadline, a byte cap enforced before any
-  allocation, and a concurrent-connection cap. An unauthenticated local process
-  must not be able to pin threads or memory inside Resolve.
+- Bounded before authentication: one total deadline for the whole first request
+  (sending a byte now and then does not extend it), a byte cap enforced before
+  any allocation, and connection slots of their own, so an unauthenticated local
+  process can neither pin threads or memory inside Resolve nor keep clients out.
 - Operations are **named and allowlisted**. A method-name prefix match is a
   spelling convention, not a security boundary: `startswith("Delete")` admits
   `DeleteProject`, and arbitrary `Import`/`Export` admit arbitrary paths.
+
+## A request runs once
+
+A reply can be lost (a dropped connection, a reload) after Resolve did the work,
+and a client that then repeats the call makes the edit twice. So a changing
+request carries `remember`, and `RequestMemory` keeps its id: a second request
+with the same id gets the first reply or is refused, never run. The ids are also
+written to disk before the call runs, because a restart loses everything else. A
+request that waited for its turn longer than the client allowed, or whose client
+has gone, is refused and not run.
+
+`health` and `shutdown` do not queue behind a running call: they are what a
+client needs while one is stuck.
 
 ## Stopping without restarting Resolve
 
@@ -93,7 +107,8 @@ _NONCE_RETENTION_FACTOR = 2
 MAX_REQUEST_BYTES = 1_048_576
 PREAUTH_READ_TIMEOUT_S = 5.0
 MAX_CONCURRENT_CONNECTIONS = 16
-#: Post-auth: a real Resolve call can be slow, but not unbounded.
+#: Post-auth: how long sending a reply may take. It does not bound the call in
+#: Resolve, which nothing can interrupt; see `queue_limit` for the ones waiting.
 OPERATION_TIMEOUT_S = 300.0
 #: How long an authenticated connection may sit idle between requests (#327).
 #: One TCP connection per request cost a handshake plus a TIME_WAIT socket per
@@ -103,6 +118,19 @@ OPERATION_TIMEOUT_S = 300.0
 #: The client retires an idle connection well before this (KEEPALIVE_REUSE_S in
 #: the client), so the server never closes one a request is already in flight on.
 KEEPALIVE_IDLE_S = 30.0
+#: Connections that may wait for their first request, and that may sit idle after
+#: one. Each has its own limit, apart from the requests being served, and past it
+#: the oldest is closed: a newcomer is never turned away because of them.
+MAX_LOGIN_CONNECTIONS = 16
+MAX_IDLE_CONNECTIONS = 16
+#: How long a request waits for its turn when it does not say (`queue_limit`): the
+#: clients that do not say give up after 30 s. And the most one may ask for.
+QUEUE_LIMIT_S = 30.0
+MAX_QUEUE_LIMIT_S = 3600.0
+#: How long `health` waits for the running call before it answers without Resolve.
+HEALTH_WAIT_S = 0.25
+#: One reply. Far above any real one; past it the client gets an error that says so.
+MAX_REPLY_BYTES = 64 * 1_048_576
 #: Replies after which the connection is closed instead of kept: the request was
 #: never authenticated, so nothing vouches for the peer.
 _CLOSE_AFTER_CODES = frozenset({
@@ -118,6 +146,8 @@ RUNTIME_MODULES = ("resolve_bridge.py", "resolve_bridge_ops.py")
 #: How long `serve()` waits for in-flight requests to finish before closing the
 #: listener, so the reply to `shutdown` reaches the client that asked for it.
 STOP_DRAIN_TIMEOUT_S = 5.0
+#: The ids of the changing requests that were started, next to the bridge config.
+REQUEST_LOG_NAME = "bridge-requests.log"
 
 #: Parent-process names that mean "this script is a child of Resolve".
 #: `scripts/resolve_bridge_probe.py` duplicates this list because it must be
@@ -126,6 +156,7 @@ PARENT_MARKERS = ("resolve", "fuscript", "fusion")
 
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _SIGNATURE_RE = re.compile(r"^[0-9a-f]{64}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}\Z")
 
 
 class BridgeConfigError(RuntimeError):
@@ -188,8 +219,9 @@ def _host_model(
     parent_name = reader(parent_pid) or ""
 
     # In-process means THIS interpreter is Resolve itself. A Resolve-launched
-    # child runs fuscript or a python binary, neither of which is the app.
-    self_is_host = bool(executable) and executable.rstrip("/").endswith("/Resolve")
+    # child runs fuscript or a python binary, neither of which is the app. The
+    # binary is `Resolve` on macOS, `Resolve.exe` on Windows, `resolve` on Linux.
+    self_is_host = re.split(r"[\\/]", executable.rstrip("/"))[-1].lower() in ("resolve", "resolve.exe")
     parent_looks_like_resolve = any(m in parent_name.lower() for m in PARENT_MARKERS)
     is_child = not self_is_host
 
@@ -392,6 +424,16 @@ def parent_has_exited(expected_pid: int, expected_name: str = "",
     return False
 
 
+def _parent_changed(expected_pid: int, _expected_name: str = "") -> bool:
+    """`parent_has_exited` where orphans are reparented (POSIX).
+
+    An unchanged parent pid is proof there: the number cannot be reused while this
+    process still has it as its parent. Asking for the parent's name as well meant
+    starting `ps` once a second on macOS for as long as the bridge ran.
+    """
+    return os.getppid() != expected_pid
+
+
 def probe_host_model() -> Dict[str, Any]:
     """Report the host model without starting a listener.
 
@@ -442,7 +484,26 @@ def load_config(path: str) -> Dict[str, Any]:
         if not isinstance(roots, list) or not all(isinstance(r, str) and r.strip() for r in roots):
             raise BridgeConfigError(f"{key} must be a list of non-empty path strings")
         config[key] = list(roots)
+    # Beside the config, because that folder is the one a sandboxed Resolve can reach.
+    config["request_log"] = os.path.join(os.path.dirname(os.path.abspath(path)), REQUEST_LOG_NAME)
     return config
+
+
+def runtime_fingerprint(runtime_root: str) -> str:
+    """Identifies the runtime files in a folder; "" when they cannot be read."""
+    digest = hashlib.sha256()
+    for name in RUNTIME_MODULES:
+        try:
+            with open(os.path.join(runtime_root, name), "rb") as handle:
+                digest.update(handle.read() + b"\0")
+        except OSError:
+            return ""
+    return digest.hexdigest()[:16]
+
+
+_RUNTIME_ROOT = os.path.dirname(os.path.abspath(__file__))
+#: The version this process is running, which the files on disk may have left behind.
+LOADED_RUNTIME = runtime_fingerprint(_RUNTIME_ROOT)
 
 
 def validate_runtime_sources(runtime_root: str) -> list:
@@ -536,53 +597,269 @@ def authenticate(
     return None
 
 
+# ── requests that must not run twice ─────────────────────────────────────────
+
+
+def _refusal(code: str, message: str) -> Dict[str, Any]:
+    return {"ok": False, "error": {"code": code, "message": message}}
+
+
+class RequestMemory:
+    """Which changing requests were started here, so a repeated one is not run again.
+
+    In memory: the state of each id, and the last few replies, so that a client
+    whose connection dropped can still be given its answer. On disk, when `path`
+    is usable: one line per id, written before the call runs, so that a restarted
+    bridge still refuses it.
+
+    `id` names this memory and travels with every reply. A client sends it along
+    when it repeats a request; a bridge with another memory cannot know whether
+    the first one ran, and says so rather than running it.
+    """
+
+    _HEADER = "memory "
+
+    def __init__(self, path: str = "", *, capacity: int = 8192, replies_kept: int = 16) -> None:
+        self.id = os.urandom(8).hex()
+        self._capacity = capacity
+        self._replies_kept = replies_kept
+        self._lock = threading.Lock()
+        self._states: "OrderedDict[str, str]" = OrderedDict()
+        self._replies: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._path = path
+        self._fd: Optional[int] = None
+        self._lines = 0
+        if path:
+            self._load()
+
+    def claim(self, request_id: str, resend_to: Any) -> Optional[Dict[str, Any]]:
+        """None when the request is new here and may run; otherwise the answer to it."""
+        with self._lock:
+            state = self._states.get(request_id)
+            if state is None:
+                if resend_to is not None and resend_to != self.id:
+                    return _refusal("outcome_unknown", (
+                        "the bridge restarted and has no record of whether this call ran; it was not repeated"))
+                self._states[request_id] = "waiting"
+                return None
+            reply = self._replies.get(request_id)
+            if reply is not None:
+                return dict(reply, replayed=True)
+            if state in ("waiting", "running"):
+                return _refusal("request_in_progress", "this call is still being worked on")
+            return _refusal("outcome_unknown", "this call was already started once; it was not repeated")
+
+    def started(self, request_id: str) -> None:
+        """Call this right before the request runs: from here on it is never run again."""
+        with self._lock:
+            self._states[request_id] = "running"
+            self._append(request_id)
+
+    def finished(self, request_id: str, reply: Dict[str, Any], *, ran: bool) -> None:
+        with self._lock:
+            if not ran:
+                self._states.pop(request_id, None)
+                return
+            self._states[request_id] = "done"
+            self._replies[request_id] = reply
+            while len(self._replies) > self._replies_kept:
+                self._replies.popitem(last=False)
+            while len(self._states) > self._capacity:
+                oldest, state = next(iter(self._states.items()))
+                if state != "done":
+                    self._states.move_to_end(oldest)
+                    continue
+                del self._states[oldest]
+
+    def close(self) -> None:
+        with self._lock:
+            self._close()
+
+    # -- the file -----------------------------------------------------------
+
+    def _open(self, path: str, flags: int) -> int:
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        if not no_follow and os.path.islink(path):
+            raise OSError("a symbolic link")
+        return os.open(path, flags | os.O_CREAT | no_follow | getattr(os, "O_BINARY", 0), 0o600)
+
+    def _close(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+    def _load(self) -> None:
+        try:
+            with open(self._path, "r", encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()
+        except OSError:
+            lines = []
+        if lines and lines[0].startswith(self._HEADER):
+            self.id = lines[0][len(self._HEADER):]
+            for line in lines[1:][-self._capacity:]:
+                self._states[line] = "done"
+            self._lines = len(lines)
+            if self._lines > 4 * self._capacity:
+                self._compact()
+        else:
+            self._compact()
+
+    def _append(self, request_id: str) -> None:
+        if not self._path:
+            return
+        try:
+            if self._lines > 4 * self._capacity:
+                self._compact()
+            if self._fd is None:
+                self._fd = self._open(self._path, os.O_WRONLY | os.O_APPEND)
+            os.write(self._fd, (request_id + "\n").encode("ascii"))
+            self._lines += 1
+        except OSError:
+            self._forget_file()
+
+    def _compact(self) -> None:
+        """Start the file again with the ids still remembered."""
+        fresh = self._path + ".new"
+        try:
+            self._close()
+            if os.path.lexists(fresh):
+                os.unlink(fresh)
+            fd = self._open(fresh, os.O_WRONLY | os.O_EXCL)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    kept = [self._HEADER + self.id] + list(self._states)
+                    handle.write(("\n".join(kept) + "\n").encode("utf-8"))
+            except BaseException:
+                os.unlink(fresh)
+                raise
+            os.replace(fresh, self._path)
+            self._lines = len(kept)
+        except OSError:
+            self._forget_file()
+
+    def _forget_file(self) -> None:
+        """The file cannot be written, so it must not vouch for what runs from now on."""
+        path, self._path = self._path, ""
+        self.id = os.urandom(8).hex()
+        try:
+            self._close()
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 # ── server ───────────────────────────────────────────────────────────────────
 
 
-class _Handler(socketserver.StreamRequestHandler):
-    def handle(self) -> None:  # pragma: no cover - exercised via integration
+class _Handler(socketserver.BaseRequestHandler):
+    def setup(self) -> None:
+        self._unread = b""
+
+    def handle(self) -> None:
         bridge: "Bridge" = self.server.bridge  # type: ignore[attr-defined]
-        if not bridge.acquire_slot():
-            self._write({"ok": False, "error": {"code": "too_many_connections"}})
-            return
-        bridge.track_connection(self.request)
         try:
-            # The first request gets the pre-auth bound; later ones arrive on a
-            # connection whose previous request authenticated.
-            read_timeout = PREAUTH_READ_TIMEOUT_S
-            while True:
-                self.request.settimeout(read_timeout)
-                try:
-                    line = self.rfile.readline(MAX_REQUEST_BYTES + 1)
-                except OSError:  # idle timeout, or closed by stop()
-                    return
-                if len(line) > MAX_REQUEST_BYTES:
-                    self._write({"ok": False, "error": {"code": "request_too_large"}})
-                    return
-                if not line:
-                    return
-                try:
-                    request = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    self._write({"ok": False, "error": {"code": "invalid_json"}})
-                    return
-                self.request.settimeout(OPERATION_TIMEOUT_S)
+            self._serve(bridge)
+        except OSError:  # the peer went away, or stop() closed the connection
+            pass
+        finally:
+            bridge.untrack_connection(self.request)
+
+    def _serve(self, bridge: "Bridge") -> None:
+        # The first request gets the login bound; later ones arrive on a
+        # connection whose previous request authenticated.
+        bridge.track_connection(self.request, "login")
+        patience = bridge.login_timeout
+        while True:
+            line = self._read_line(patience)
+            if not line:
+                return
+            if len(line) > MAX_REQUEST_BYTES:
+                self._write({"ok": False, "error": {"code": "request_too_large"}}, bridge.login_timeout)
+                return
+            try:
+                request = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                self._write({"ok": False, "error": {"code": "invalid_json"}}, bridge.login_timeout)
+                return
+            refusal = bridge.authenticate(request)
+            if refusal is not None:
+                # Still on the login slot and its short write deadline.
+                self._write(refusal, bridge.login_timeout)
+                return
+            if not bridge.acquire_slot():
+                self._write({"id": _echoed_id(request), **_refusal(
+                    "too_many_connections", "the bridge is serving too many requests; this one did not run")}, bridge.login_timeout)
+                return
+            try:
+                if not bridge.move_connection(self.request, "busy"):
+                    return  # closed to make room; this request has not run
                 with bridge.serving():
-                    reply = bridge.process(request)
+                    reply = dict(bridge.perform(request, peer_gone=self._peer_gone))
                     error_code = (reply.get("error") or {}).get("code")
                     keep = error_code not in _CLOSE_AFTER_CODES and bridge.stop_mode is None
                     if keep:
                         reply["keep_alive"] = True
-                    self._write(reply)
-                if not keep:
-                    return
-                read_timeout = KEEPALIVE_IDLE_S
-        finally:
-            bridge.untrack_connection(self.request)
-            bridge.release_slot()
+                    self._write(reply, OPERATION_TIMEOUT_S)
+            finally:
+                bridge.release_slot()
+            if not keep:
+                return
+            bridge.track_connection(self.request, "idle")
+            patience = KEEPALIVE_IDLE_S
 
-    def _write(self, payload: Dict[str, Any]) -> None:
-        self.wfile.write((json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
+    def _read_line(self, seconds: float) -> Optional[bytes]:
+        """One request line within `seconds` in total, however slowly it arrives.
+
+        None when it did not arrive, or the peer closed. A socket timeout alone is
+        not a limit: it starts again with every byte received.
+        """
+        deadline = time.monotonic() + seconds
+        pieces, size = [], 0
+        data = self._unread
+        while True:
+            end = data.find(b"\n") + 1
+            if end:
+                pieces.append(data[:end])
+                self._unread = data[end:]
+                return b"".join(pieces)
+            pieces.append(data)
+            size += len(data)
+            if size > MAX_REQUEST_BYTES:
+                return b"".join(pieces)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self.request.settimeout(remaining)
+            data = self.request.recv(65536)
+            if not data:
+                return None
+
+    def _peer_gone(self) -> bool:
+        """Has the client hung up? Asked after a request had to wait for its turn."""
+        try:
+            self.request.settimeout(0)
+            return not self.request.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    def _write(self, payload: Dict[str, Any], seconds: float) -> None:
+        data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(data) >= MAX_REPLY_BYTES:
+            data = json.dumps({"id": payload.get("id"), "memory": payload.get("memory"), **_refusal(
+                "reply_too_large", "the call ran, but its answer is too large to send over the bridge")},
+            ).encode("utf-8")
+        self.request.settimeout(seconds)
+        self.request.sendall(data + b"\n")
+
+
+def _queue_limit(request: Dict[str, Any]) -> float:
+    """Seconds this request may wait for its turn."""
+    limit = request.get("queue_limit")
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not 0 <= limit <= MAX_QUEUE_LIMIT_S:
+        return QUEUE_LIMIT_S
+    return float(limit)
 
 
 class _Server(socketserver.ThreadingTCPServer):
@@ -592,6 +869,8 @@ class _Server(socketserver.ThreadingTCPServer):
     # (#278). There the port is claimed exclusively instead.
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
+    #: Room for a burst of connections; the default of 5 turns a client away.
+    request_queue_size = 64
     address_family = socket.AF_INET
 
     def __init__(self, address: Tuple[str, int], bridge: "Bridge") -> None:
@@ -602,6 +881,20 @@ class _Server(socketserver.ThreadingTCPServer):
         if os.name == "nt":  # pragma: no cover - exercised on Windows
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+
+def _hang_up(sock: Any) -> None:
+    """Wake the handler that reads this connection; it closes the socket itself."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _echoed_id(request: Any) -> Optional[str]:
+    """The request's id for the reply, unless it is not an id: anybody may have sent it."""
+    request_id = request.get("id") if isinstance(request, dict) else None
+    return request_id if isinstance(request_id, str) and len(request_id) <= 128 else None
 
 
 class _InFlight:
@@ -630,6 +923,12 @@ class Bridge:
         # native call is serialised behind this, matching the server-side
         # bridge-lock discipline.
         self._operation_lock = threading.RLock()
+        self.login_timeout = PREAUTH_READ_TIMEOUT_S
+        self._memory = RequestMemory()
+        #: (what Resolve is working on, since when), for `health`.
+        self._running: Optional[Tuple[str, float]] = None
+        #: Set by the launcher when a reload could not load the new runtime.
+        self.reload_error: Optional[str] = None
         self._slots = threading.Semaphore(MAX_CONCURRENT_CONNECTIONS)
         self._server: Optional[_Server] = None
         self._thread: Optional[threading.Thread] = None
@@ -639,29 +938,46 @@ class Bridge:
         # answer that: a kept-alive connection holds its slot while idle.
         self._in_flight = 0
         self._in_flight_cond = threading.Condition()
-        self._connections: set = set()
+        #: Every open connection, oldest first, by what it is doing.
+        self._connections: Dict[str, "OrderedDict[Any, None]"] = {
+            "login": OrderedDict(), "idle": OrderedDict(), "busy": OrderedDict()}
         self._connections_lock = threading.Lock()
 
     def acquire_slot(self) -> bool:
         return self._slots.acquire(blocking=False)
 
-    def track_connection(self, sock: Any) -> None:
+    def track_connection(self, sock: Any, group: str) -> None:
+        """Put a connection in `group`, and close the oldest one when that is full."""
+        limit = {"login": MAX_LOGIN_CONNECTIONS, "idle": MAX_IDLE_CONNECTIONS}.get(group)
         with self._connections_lock:
-            self._connections.add(sock)
+            for members in self._connections.values():
+                members.pop(sock, None)
+            members = self._connections[group]
+            members[sock] = None
+            if limit is not None and len(members) > limit:
+                _hang_up(members.popitem(last=False)[0])
+
+    def move_connection(self, sock: Any, group: str) -> bool:
+        """Like `track_connection`, but False for a connection closed to make room."""
+        with self._connections_lock:
+            if not any(sock in members for members in self._connections.values()):
+                return False
+            for members in self._connections.values():
+                members.pop(sock, None)
+            self._connections[group][sock] = None
+            return True
 
     def untrack_connection(self, sock: Any) -> None:
         with self._connections_lock:
-            self._connections.discard(sock)
+            for members in self._connections.values():
+                members.pop(sock, None)
 
     def _close_connections(self) -> None:
         """Wake idle kept-alive handlers so their threads end and the port frees."""
         with self._connections_lock:
-            connections = list(self._connections)
+            connections = [sock for members in self._connections.values() for sock in members]
         for sock in connections:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            _hang_up(sock)
 
     def serving(self) -> "_InFlight":
         """Count one request (processing and reply write) as in flight."""
@@ -679,22 +995,97 @@ class Bridge:
             pass
 
     def process(self, request: Any) -> Dict[str, Any]:
-        request_id = request.get("id") if isinstance(request, dict) else None
+        return self.authenticate(request) or self.perform(request)
+
+    def authenticate(self, request: Any) -> Optional[Dict[str, Any]]:
+        """None when the request is authentic, otherwise the refusal to send back."""
         error = authenticate(
             request,
             token=self.config["token"],
             skew_seconds=self.config["auth_clock_skew_seconds"],
             nonces=self._nonces,
         )
-        if error:
-            return {"id": request_id, "ok": False, "error": {"code": error}}
+        return {"id": _echoed_id(request), "ok": False, "error": {"code": error}} if error else None
+
+    def perform(self, request: Dict[str, Any], peer_gone: Callable[[], bool] = lambda: False) -> Dict[str, Any]:
+        """Run one authentic request and return its reply."""
+        request_id = _echoed_id(request)
         operation = request.get("operation")
         arguments = request.get("arguments") or {}
-        if not isinstance(operation, str) or not isinstance(arguments, dict):
+        remember = request.get("remember") is True
+        if not isinstance(operation, str) or not isinstance(arguments, dict) \
+                or (remember and not (request_id and _REQUEST_ID_RE.match(request_id))):
             return {"id": request_id, "ok": False, "error": {"code": "invalid_request"}}
+        if not remember:
+            reply, _ran = self._take_turn(operation, arguments, request, peer_gone, None)
+        else:
+            reply = self._memory.claim(request_id, request.get("resend_to"))
+            if reply is None:
+                reply, ran = {}, True
+                try:
+                    reply, ran = self._take_turn(operation, arguments, request, peer_gone, request_id)
+                finally:
+                    self._memory.finished(request_id, reply, ran=ran)
+        return {"id": request_id, "memory": self._memory.id, **reply}
+
+    def _take_turn(self, operation: str, arguments: Dict[str, Any], request: Dict[str, Any],
+                   peer_gone: Callable[[], bool], remembered_id: Optional[str]) -> Tuple[Dict[str, Any], bool]:
+        """(reply without its id, did the operation run). One native call at a time."""
+        if operation == "shutdown":
+            # It only raises a flag, and it is the way out when a call never returns.
+            return self._run(operation, arguments), True
+        waited = not self._operation_lock.acquire(blocking=False)
+        if waited:
+            busy_health = getattr(self._dispatch, "busy_health", None) if operation == "health" else None
+            limit = HEALTH_WAIT_S if busy_health else _queue_limit(request)
+            if not self._operation_lock.acquire(timeout=limit):
+                activity = self._activity()
+                if busy_health:
+                    return {"ok": True, "result": self._bridge_facts(operation, {**busy_health(), **activity})}, True
+                running = activity.get("running") or {}
+                return _refusal("bridge_busy", (
+                    f"Resolve is still working on {running.get('call', 'another call')} "
+                    f"({running.get('seconds', 0)}s so far); this call waited {limit:g}s and did not run")), False
         try:
-            with self._operation_lock:
-                result = self._dispatch(operation, arguments)
+            if self._stop_mode is not None and operation != "health":
+                # After a reload the next runtime has its own lock, so nothing may
+                # start here any more.
+                return _refusal("bridge_stopping", "the bridge is stopping; this call did not run"), False
+            if waited and peer_gone():
+                return _refusal("client_gone", "the client stopped waiting; this call did not run"), False
+            if remembered_id:
+                self._memory.started(remembered_id)
+            name = arguments.get("method") if operation == "call" else None
+            self._running = (str(name or operation)[:80], time.monotonic())
+            try:
+                return self._run(operation, arguments), True
+            finally:
+                self._running = None
+        finally:
+            self._operation_lock.release()
+
+    def _activity(self) -> Dict[str, Any]:
+        running = self._running
+        if running is None:
+            return {"busy": True}
+        return {"busy": True, "running": {"call": running[0], "seconds": round(time.monotonic() - running[1], 1)}}
+
+    def _bridge_facts(self, operation: str, result: Any) -> Any:
+        """Add what only the transport knows: which version of the runtime this is."""
+        if not isinstance(result, dict):
+            return result
+        if operation == "health":
+            result = {**result, "runtime": LOADED_RUNTIME}
+            if self.reload_error:
+                result["reload_error"] = self.reload_error
+        elif operation == "reload":
+            # What the next session has to report for the reload to have worked.
+            result = {**result, "runtime": runtime_fingerprint(_RUNTIME_ROOT)}
+        return result
+
+    def _run(self, operation: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            result = self._bridge_facts(operation, self._dispatch(operation, arguments))
         except Exception as exc:
             # The surface chooses stable codes — `stale_handle` tells a client to
             # re-fetch, `ambiguous_locator` tells it to disambiguate, and so on.
@@ -716,8 +1107,8 @@ class Bridge:
                     pass  # a detail we cannot send must not cost the whole reply
                 else:
                     error["details"] = details
-            return {"id": request_id, "ok": False, "error": error}
-        return {"id": request_id, "ok": True, "result": result}
+            return {"ok": False, "error": error}
+        return {"ok": True, "result": result}
 
     def request_stop(self, mode: str = "exit") -> str:
         """Ask `serve()` to come back. Returns without waiting, on purpose.
@@ -741,7 +1132,7 @@ class Bridge:
         """Wait until no request is in flight, so replies are already on the wire.
 
         A request counts as in flight from processing through its reply write
-        (`wbufsize = 0`, so the write is a `sendall`, not a buffer). Zero in
+        (a `sendall`, not a buffer). Zero in
         flight therefore means every reply has been sent — deterministic, where
         a fixed grace period would only be probable. Connection slots used to
         answer this, but a kept-alive connection holds its slot while idle.
@@ -768,11 +1159,13 @@ class Bridge:
             raise BridgeConfigError(
                 f"cannot listen on {host}:{port} — {exc}. Another bridge is probably still "
                 "running from an earlier Resolve session. Ask it to stop (send the `shutdown` "
-                "operation, or `resolve_bridge_client.BridgeClient(...).bridge_shutdown()`), or "
+                "operation, or `resolve_bridge_client.connect(require_enabled=False).bridge_shutdown()`), or "
                 "end the stale process: Windows `Get-NetTCPConnection -LocalPort "
                 f"{port} | Select-Object OwningProcess` then `Stop-Process -Id <pid>`; "
                 f"macOS/Linux `lsof -ti tcp:{port} | xargs kill`."
             ) from exc
+        # Only now: the port is ours, so no other bridge is writing this file.
+        self._memory = RequestMemory(str(self.config.get("request_log") or ""))
         self._thread = threading.Thread(target=self._server.serve_forever, name="ResolveBridge", daemon=True)
         self._thread.start()
         return self
@@ -783,6 +1176,7 @@ class Bridge:
             self._server.server_close()
             self._server = None
         self._close_connections()
+        self._memory.close()
         self._thread = None
 
     @property
@@ -828,7 +1222,7 @@ class Bridge:
         expected_name = model.get("parent_name") or ""
         # Injectable so the Windows branch is testable off Windows — the bug
         # this replaced was invisible on the maintainer's platform.
-        host_exited = parent_exited or parent_has_exited
+        host_exited = parent_exited or (parent_has_exited if os.name == "nt" else _parent_changed)
         reason = "resolve_exited"
         try:
             while True:

@@ -2207,7 +2207,7 @@ class LauncherTemplateTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 imported.add(node.module.split(".")[0])
         # `resolve_bridge*` come from the installed runtime directory, not a package.
-        allowed = {"base64", "importlib", "os", "sys", "traceback",
+        allowed = {"base64", "importlib", "os", "sys", "threading", "traceback",
                    "DaVinciResolveScript", "resolve_bridge", "resolve_bridge_ops"}
         self.assertFalse(imported - allowed, f"launcher imports {imported - allowed}")
 

@@ -3931,6 +3931,15 @@ def _call_under_gate(label: str, call, on_busy=None):
     except resolve_gate.ResolveGateBusy as exc:
         answer = _gate_busy_error(exc)
         return on_busy(answer) if on_busy else answer
+    except Exception as exc:
+        # Raised by the in-app bridge's client (BridgeOutcomeUnknown).
+        if not getattr(exc, "outcome_unknown", False):
+            raise
+        answer = _err(
+            str(exc), code="OUTCOME_UNKNOWN", category="timeout", retryable=False,
+            remediation="Read the project to see whether the change is there before doing it again.",
+        )
+        return on_busy(answer) if on_busy else answer
 
 
 async def _run_gated_off_loop(label: str, fn, *args, connection_free: bool = False):

@@ -44,10 +44,33 @@ class CountingProxy:
         if callable(attr):
             def wrapped(*args: Any, **kwargs: Any) -> Any:
                 counter["calls"] += 1
-                result = attr(*args, **kwargs)
+                result = attr(*[_unwrap(a) for a in args], **{k: _unwrap(v) for k, v in kwargs.items()})
                 return _maybe_wrap(result, counter)
             return wrapped
         return _maybe_wrap(attr, counter)
+
+    # Fusion hands out its Inputs by subscript (`tool["Blend"]`).
+    def __getitem__(self, key: Any) -> Any:
+        self._counter["calls"] += 1
+        return _maybe_wrap(self._target[key], self._counter)
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._counter["calls"] += 1
+        self._target[key] = _unwrap(value)
+
+    #: Without this `__getitem__` alone would make every proxy iterable.
+    __iter__ = None
+
+
+def _unwrap(value: Any) -> Any:
+    """A wrapped object handed back to Resolve has to arrive as the object itself."""
+    if isinstance(value, CountingProxy):
+        return value._target
+    if isinstance(value, (list, tuple)):
+        return type(value)(_unwrap(v) for v in value)
+    if isinstance(value, dict):
+        return {k: _unwrap(v) for k, v in value.items()}
+    return value
 
 
 _PRIMITIVE = (str, int, float, bool, bytes, type(None))

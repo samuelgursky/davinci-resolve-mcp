@@ -23,13 +23,19 @@ disk — new code live, no UI interaction.
 
 Re-importing is done into a **throwaway module object** rather than with
 `importlib.reload`, so a module that fails halfway cannot leave the running one
-half-overwritten. The old modules keep serving and the failure is reported.
+half-overwritten. The old modules keep serving and the failure is reported, here
+and to the client through `health`, so a reload that did not happen never reads
+as one that did.
+
+If this interpreter turns out to be Resolve's own, blocking would wedge it, so
+the same loop runs on a thread and the script returns.
 """
 
 import base64
 import importlib.util
 import os
 import sys
+import threading
 import traceback
 
 RUNTIME_ROOT = base64.urlsafe_b64decode("@@RUNTIME_ROOT_B64@@".encode("ascii")).decode("utf-8")
@@ -121,7 +127,26 @@ def main():
     except Exception:
         product, version = "DaVinci Resolve", "?"
 
+    names = (product, version)
+    model = resolve_bridge._host_model()
+    if model["blocking_required"]:
+        supervise(resolve_object, resolve_bridge, resolve_bridge_ops, names, model)
+    else:
+        # The thread has to block where the script may not, and Resolve leaving
+        # ends this process, so there is no parent to watch.
+        threading.Thread(
+            target=supervise,
+            args=(resolve_object, resolve_bridge, resolve_bridge_ops, names, model),
+            name="ResolveBridgeSupervisor", daemon=True,
+        ).start()
+
+
+def supervise(resolve_object, resolve_bridge, resolve_bridge_ops, names, model):
+    """Serve until asked to stop, loading the runtime again for every reload."""
+    product, version = names
+    in_process = not model["blocking_required"]
     generation = 0
+    reload_error = None
     while True:
         try:
             config = resolve_bridge.load_config(CONFIG_PATH)
@@ -158,9 +183,9 @@ def main():
         bridge = resolve_bridge.Bridge(
             resolve_object, config, resolve_bridge_ops.make_dispatch(operations)
         )
+        bridge.reload_error = reload_error
         bridge_holder["bridge"] = bridge
 
-        model = resolve_bridge._host_model()
         print("  product     : %s %s" % (product, version))
         print("  listening   : 127.0.0.1:%s" % config["port"])
         print("  config      : %s" % CONFIG_PATH)
@@ -176,7 +201,10 @@ def main():
         print("=" * 70)
 
         try:
-            outcome = bridge.serve(host_model=model)
+            outcome = bridge.serve(
+                host_model=dict(model, blocking_required=True),
+                parent_exited=(lambda *_: False) if in_process else None,
+            )
         except KeyboardInterrupt:
             bridge.stop()
             print("  bridge stopped (interrupted).")
@@ -192,7 +220,9 @@ def main():
         print("  reload requested — re-importing the runtime from disk...")
         try:
             resolve_bridge, resolve_bridge_ops = load_runtime()
-        except Exception:
+            reload_error = None
+        except Exception as exc:
+            reload_error = "%s: %s" % (type(exc).__name__, str(exc)[:300])
             # The old module objects are untouched, so serving again with them
             # is a real fallback rather than a hope.
             print("  RELOAD FAILED — continuing on the previously loaded runtime:")

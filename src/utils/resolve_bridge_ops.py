@@ -37,6 +37,8 @@ What `call` genuinely constrains:
   never name an arbitrary Python object, reach a module, or touch `__globals__`.
 - **Dunder and private names are refused**, so `__class__`/`__globals__`
   traversal is closed.
+- **Fusion's methods that run code are refused** (`Execute`, `RunScript`): the
+  server never runs code it was handed, and no tool of it needs them.
 - **The handle table is bounded and session-scoped.** An unbounded table is a
   slow memory leak inside Resolve — every enumerated timeline item pinning a
   live proxy object forever.
@@ -172,7 +174,7 @@ class ResolveOperations:
     #: unbounded table is a memory leak inside Resolve that grows with every
     #: timeline item anyone enumerates. Oldest entries are evicted; a caller that
     #: loses a handle gets a clear `stale_handle` error and can re-fetch.
-    MAX_HANDLES = 4096
+    MAX_HANDLES = 16384
 
     #: Elements carried out of one encoded return value. A timeline-scale
     #: enumeration has to fit: the old 500 silently halved an 864-item
@@ -180,8 +182,10 @@ class ResolveOperations:
     #: whole truth (a 432+432 variant read back as 250+250, issue: silence-ripple
     #: audio_accounting). Whatever the ceiling is, exceeding it is now REPORTED
     #: — see `_encode` — because a short list that looks complete is the failure
-    #: mode, not the bound itself.
-    DEFAULT_MAX_ITEMS = 2000
+    #: mode, not the bound itself. The client refuses a read that did not fit, so
+    #: this has to clear a long timeline's track; half the handle table is left for
+    #: what the caller already holds.
+    DEFAULT_MAX_ITEMS = 8192
 
     def __init__(
         self,
@@ -210,6 +214,10 @@ class ResolveOperations:
         #: that encode. Not a counter across calls — it answers "was THIS reply
         #: complete", which is the only question a caller can act on.
         self._encode_truncation: List[Dict[str, Any]] = []
+        #: Does the client of this reply read `__pairs__` in one? See `_encode`.
+        self._client_reads_pairs = False
+        #: What `health` last learned from Resolve, for `busy_health`.
+        self._identity: Dict[str, Any] = {"product": None, "version": None, "edition": None}
         self._routes: Dict[str, Callable[[Dict[str, Any]], Any]] = {
             name: getattr(self, f"op_{name}") for name in self.OPERATIONS
         }
@@ -285,13 +293,29 @@ class ResolveOperations:
         manager = self._project_manager()
         project = self._call(manager, "GetCurrentProject")
         product = str(self._call(self.resolve, "GetProductName") or "")
-        return {
-            "connected": True,
+        self._identity = {
             "product": product,
             "version": self._call(self.resolve, "GetVersionString"),
             "edition": "studio" if "studio" in product.lower() else "free",
+        }
+        return {
+            "connected": True,
+            **self._identity,
             "current_page": self._call(self.resolve, "GetCurrentPage"),
             "current_project": self._call(project, "GetName") if project is not None else None,
+            **self._surface(),
+        }
+
+    def busy_health(self) -> Dict[str, Any]:
+        """`health` while another call occupies Resolve: nothing here asks it anything.
+
+        `connected` is None because nobody can tell until that call returns.
+        """
+        return {"connected": None, **self._identity, "current_page": None, "current_project": None,
+                **self._surface()}
+
+    def _surface(self) -> Dict[str, Any]:
+        return {
             "surface_version": PROTOCOL_SURFACE_VERSION,
             # Handles are scoped to this id. A client that sees it change knows
             # its handles are gone — which is how `reload` is waited on, since
@@ -432,8 +456,16 @@ class ResolveOperations:
         if not isinstance(name, str) or not name.strip():
             raise OperationError("invalid_arguments", "timeline_name is required")
         timeline = self._timeline({"timeline_name": name})
-        self._call(self._project(), "SetCurrentTimeline", timeline, false_is_error=True)
-        return {"current_timeline": self._call(timeline, "GetName")}
+        project = self._project()
+        self._call(project, "SetCurrentTimeline", timeline, false_is_error=True)
+        active = self._call(project, "GetCurrentTimeline")
+        active_name = self._call(active, "GetName") if active is not None else None
+        if active_name != name:
+            raise OperationError(
+                "operation_failed",
+                f"Resolve accepted the change to timeline {name!r}, but {active_name!r} is the current one",
+            )
+        return {"current_timeline": active_name}
 
 
 # ── the transparent proxy ────────────────────────────────────────────────────
@@ -519,6 +551,9 @@ class ResolveOperations:
             f"target must be one of {list(self.ROOT_NAMES)} or a bridge-issued handle",
         )
 
+    #: The keys that mean something on the wire, in both directions.
+    _MARKER_KEYS = ("__handle__", "__pairs__")
+
     def _encode(self, value: Any, depth: int = 0, shape: str = "?") -> Any:
         """Resolve return value -> JSON-safe, minting handles for live objects.
 
@@ -546,7 +581,15 @@ class ResolveOperations:
         if isinstance(value, dict):
             pairs = list(value.items())
             self._note_truncation(len(pairs), "dict", depth, shape)
-            return {str(k): self._encode(v, depth + 1, shape) for k, v in pairs[: self.max_items]}
+            encoded = [(k if isinstance(k, (int, float, str)) else str(k), self._encode(v, depth + 1, shape))
+                       for k, v in pairs[: self.max_items]]
+            # JSON keys are strings, and markers are keyed by frame number. The
+            # same form keeps a project's own "__handle__" key (metadata is free
+            # text) from reading as one of this bridge's objects.
+            if self._client_reads_pairs and any(
+                    not isinstance(k, str) or k in self._MARKER_KEYS for k, _ in encoded):
+                return {"__pairs__": [[k, v] for k, v in encoded]}
+            return {str(k): v for k, v in encoded}
         return {
             "__handle__": self._mint(value, shape),
             "__type__": type(value).__name__,
@@ -562,7 +605,7 @@ class ResolveOperations:
             "dropped": total - self.max_items,
         })
 
-    def _encoded(self, value: Any, shape: str) -> Dict[str, Any]:
+    def _encoded(self, value: Any, shape: str, pairs: Any = False) -> Dict[str, Any]:
         """Encode one return value into a reply, carrying any truncation with it.
 
         The `truncated` block is the whole point: a caller that reads `value` as
@@ -570,6 +613,7 @@ class ResolveOperations:
         cannot know that from the value alone.
         """
         self._encode_truncation = []
+        self._client_reads_pairs = pairs is True
         encoded = self._encode(value, shape=shape)
         reply: Dict[str, Any] = {"value": encoded}
         if self._encode_truncation:
@@ -592,6 +636,8 @@ class ResolveOperations:
         if isinstance(value, dict):
             handle = value.get("__handle__")
             if handle is not None:
+                if len(value) != 1:
+                    raise OperationError("invalid_arguments", "__handle__ must be the only key")
                 return self._resolve_target(handle)
             if "__pairs__" in value:
                 # A dict with non-string keys (see the client's _encode_argument).
@@ -613,6 +659,9 @@ class ResolveOperations:
         if not (key is None or isinstance(key, (bool, int, float, str))):
             raise OperationError("invalid_arguments", "a __pairs__ key must be a number, string, bool or null")
         return key
+
+    #: Fusion's ways to run a script, as methods and as the actions `DoAction` takes.
+    _CODE_METHODS = ("execute", "runscript")
 
     def op_call(self, arguments: Dict[str, Any]) -> Any:
         """Invoke one method on a live Resolve object. See the module docstring.
@@ -643,6 +692,9 @@ class ResolveOperations:
             raise OperationError("invalid_arguments", "args must be a list")
         if len(raw_args) > 64:
             raise OperationError("invalid_arguments", "too many arguments")
+        action = raw_args[0] if method in ("DoAction", "QueueAction") and raw_args else method
+        if str(action).lower() in self._CODE_METHODS:
+            raise OperationError("method_not_allowed", f"{action} runs code, which this bridge never does")
         try:
             result = fn(*[self._decode(a) for a in raw_args])
         except OperationError:
@@ -652,7 +704,7 @@ class ResolveOperations:
                 "resolve_raised",
                 f"Resolve raised while running {method}: {str(exc)[:200]}",
             )
-        return self._encoded(result, shape=f"{self._shape_of(target_key)}.{method}")
+        return self._encoded(result, shape=f"{self._shape_of(target_key)}.{method}", pairs=arguments.get("pairs"))
 
     def op_list_methods(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """The public attribute names on a target — what `hasattr` should answer.
@@ -771,7 +823,8 @@ class ResolveOperations:
             return {"kind": "none",
                     "note": "present-but-None; on Resolve objects this is indistinguishable "
                             "from absent, because getattr never raises"}
-        encoded = self._encoded(value, shape=f"{self._shape_of(arguments.get('target', 'resolve'))}.{name}")
+        encoded = self._encoded(value, shape=f"{self._shape_of(arguments.get('target', 'resolve'))}.{name}",
+                                pairs=arguments.get("pairs"))
         return {"kind": "value", **encoded}
 
     @staticmethod
@@ -803,7 +856,7 @@ class ResolveOperations:
             value = target[key]
         except Exception as exc:  # noqa: BLE001 - reported, as `call` does
             raise OperationError("resolve_raised", f"reading [{key!r}] raised: {str(exc)[:200]}")
-        return self._encoded(value, shape=f"{self._shape_of(target_key)}[]")
+        return self._encoded(value, shape=f"{self._shape_of(target_key)}[]", pairs=arguments.get("pairs"))
 
     def op_set_item(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """`target[key] = value` on a live object: how Fusion sets a keyframe.
@@ -843,4 +896,6 @@ def make_dispatch(operations: ResolveOperations) -> Callable[[str, Dict[str, Any
     def dispatch(operation: str, arguments: Dict[str, Any]) -> Any:
         return operations.dispatch(operation, arguments)
 
+    # For `health` while a call is running, which must not wait for Resolve.
+    dispatch.busy_health = operations.busy_health
     return dispatch

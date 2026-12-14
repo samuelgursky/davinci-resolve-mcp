@@ -47,6 +47,38 @@ class CountingProxyTest(unittest.TestCase):
         counts = measure(lambda px: px.GetInner().Val(), Outer())
         self.assertEqual(counts["calls"], 2)
 
+    def test_a_proxy_passed_back_arrives_as_the_object(self):
+        class Pool:
+            def GetItem(self): return Inner()
+            def Use(self, *args):
+                self.used = args
+                return True
+
+        pool = Pool()
+        p = CountingProxy(pool, {})
+        item = p.GetItem()
+        self.assertTrue(p.Use([item], {"clip": item}, item, "name"))
+        clips, info, alone, name = pool.used
+        for value in (clips[0], info["clip"], alone):
+            self.assertIs(type(value), Inner)
+        self.assertEqual(name, "name")
+
+    def test_subscripts_reach_the_object(self):
+        class Tool(dict):
+            pass
+
+        inner = Inner()
+        tool = Tool(Blend=inner)
+        holder = type("Holder", (), {"GetTool": lambda self: tool, "__getitem__": lambda self, key: inner,
+                                     "__setitem__": lambda self, key, value: tool.update({key: value})})()
+        counts = {}
+        p = CountingProxy(holder, counts)
+        self.assertEqual(p["Blend"].Val(), 7)
+        p["Other"] = p["Blend"]
+        self.assertIs(tool["Other"], inner)
+        with self.assertRaises(TypeError):
+            iter(p)
+
 
 if __name__ == "__main__":
     unittest.main()

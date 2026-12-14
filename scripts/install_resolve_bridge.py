@@ -587,12 +587,17 @@ def ensure_config(port: int, rotate: bool) -> dict:
         "allowed_output_roots": existing_output or [str(Path.home() / "Movies")],
     }
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_private(path, json.dumps(config, indent=2, sort_keys=True))
+    return config
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write a file that holds the token, readable only by this user from the start."""
     # Run as a script, so the repository is not on the import path yet.
     if str(REPO) not in sys.path:
         sys.path.insert(0, str(REPO))
     from src.utils.private_state import write_private_file
-    write_private_file(str(path), json.dumps(config, indent=2, sort_keys=True))
-    return config
+    write_private_file(str(path), text)
 
 
 def install(*, probe_only: bool, port: int, rotate: bool) -> dict:
@@ -679,8 +684,9 @@ def _install_to(target: Path, *, probe_only: bool, installed: list[str]) -> None
     # authenticates against the selected config path.
     runtime_config = runtime / "bridge.json"
     path = config_path()
-    shutil.copy2(path, runtime_config)
-    os.chmod(runtime_config, 0o600)
+    # Not a copy and a chmod: that does nothing on Windows, where the all-users
+    # tree under %PROGRAMDATA% is readable by every account.
+    _write_private(runtime_config, path.read_text(encoding="utf-8"))
     installed.append(str(runtime_config))
     # The launcher IS the menu entry. Without it the modules sit in the
     # runtime dir with nothing able to start them.

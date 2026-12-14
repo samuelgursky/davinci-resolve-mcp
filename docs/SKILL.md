@@ -62,14 +62,30 @@ Existing tool call sites work unchanged. Two things to know when diagnosing it:
   detect Resolve exiting (`os.getppid()` does not change there), so it outlived
   Resolve holding the port and answering with a dead handle — and the
   `bridge_timeout` message blamed a modal dialog. On any build, the way out is
-  the `shutdown` operation (`BridgeClient.bridge_shutdown()`); killing the
+  the `shutdown` operation (`resolve_bridge_client.connect(require_enabled=False)
+  .bridge_shutdown()`), which is answered even while a call is stuck; killing the
   process is the fallback, not the first move.
+- **`OUTCOME_UNKNOWN` means: look before you repeat.** Over the bridge a read may
+  take 30 seconds, a change 5 minutes, and speech or image analysis, project
+  archives and blocking renders an hour. When a change has no answer by then, or
+  the bridge went away before answering, it may still have been made: read the
+  project first. `bridge_busy`, `bridge_stopping` and `client_gone` are the
+  opposite: that call did not run. A dropped connection alone is harmless; the
+  same request is sent again under the same id and runs once.
+- **`incomplete_reply`**: one answer carries at most 8192 items. A read that needs
+  more is refused rather than cut short, so no edit is planned on part of a track.
+- `bridge_health()` answers while Resolve is working: `busy` and `running` name the
+  call and how long it has been going on.
 - The **control panel connects over the bridge too** (fixed in v2.70.2). It runs
   as a separate process with its own connector, so a panel that reports "Resolve
   unavailable" while tool calls work is a panel-side bug, not a broken bridge.
 - The in-Resolve runtime is a **copy taken at install time**. After changing the
   repository, re-run the installer and then ask the running bridge to reload —
   it re-imports from disk in place, so Resolve does not need restarting.
+  `bridge_reload()` fails with `reload_failed` when the new files did not load and
+  the old version is still serving; on success `runtime_changed` and
+  `matches_this_server` say whether anything is new and whether it is this
+  server's version.
 
 The bridge is a documented in-app path rather than a licence circumvention, but
 Blackmagic could close it; treat it as a supported-until-it-is-not tier.

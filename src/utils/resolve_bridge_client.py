@@ -42,11 +42,14 @@ proxy deliberately does not.
   answer. The surface now reports every drop and `_BoundMethod` surfaces it
   (`transport.truncations`, plus a warning naming the method).
 
-  It warns rather than raising, deliberately: the native call has already *run*
-  by the time the reply is encoded, so raising would turn completed Resolve work
-  — a placed 864-item assembly — into an error and orphan the result. The honest
-  handling is for the caller to stop treating a returned list as a count, which
+  For a call that changes something it warns rather than raising, deliberately:
+  the native call has already *run* by the time the reply is encoded, so raising
+  would turn completed Resolve work — a placed 864-item assembly — into an error
+  and orphan the result. The honest handling is for the caller to stop treating a returned list as a count, which
   is why the tools that report item counts re-read them from the timeline.
+
+  A *read* that comes back short is refused (`incomplete_reply`): nothing has
+  happened yet, and an edit planned from part of a timeline is wrong.
 """
 
 from __future__ import annotations
@@ -60,8 +63,9 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from src.utils import bridge_deadlines
 from src.utils import resolve_bridge as _bridge
 
 logger = logging.getLogger("resolve-mcp.bridge-client")
@@ -79,10 +83,18 @@ ENV_ENABLE = "DAVINCI_RESOLVE_BRIDGE"
 #: taken at install time, so it can be older than the client — and a stale bridge
 #: must fail at connect with an actionable message, not mid-session on every
 #: attribute access. `list_methods` is required because without it the proxy
-#: cannot answer `hasattr` truthfully, which silently breaks capability detection.
-REQUIRED_BRIDGE_OPERATIONS = ("call", "list_methods", "release_handles", "health")
+#: cannot answer `hasattr` truthfully, which silently breaks capability detection,
+#: and `get_attribute` because every absent name is looked up through it.
+REQUIRED_BRIDGE_OPERATIONS = ("call", "list_methods", "get_attribute", "release_handles", "health")
 
-DEFAULT_TIMEOUT_SECONDS = 30.0
+#: The most a connect may take, whatever the call itself is allowed.
+CONNECT_SECONDS = 30.0
+#: After a lost reply to a change: how long to look for the bridge (a reload takes
+#: it away for a moment), and how often.
+RECONNECT_WINDOW_S = 5.0
+RECONNECT_POLL_S = 0.1
+#: One reply. An enumeration of a long timeline is over a megabyte.
+MAX_REPLY_BYTES = 2 * _bridge.MAX_REPLY_BYTES
 
 #: Reuse a kept-alive connection only if it has been idle less than this. It is
 #: below the bridge's KEEPALIVE_IDLE_S, so the bridge never closes a connection
@@ -104,6 +116,16 @@ class BridgeCallError(RuntimeError):
         self.details = details or {}
 
 
+class BridgeOutcomeUnknown(BridgeCallError):
+    """A change was sent and nobody can say whether it ran. Never repeat it blindly."""
+
+    #: Read by attribute, so that a caller need not import this optional module.
+    outcome_unknown = True
+
+    def __init__(self, message: str) -> None:
+        super().__init__("outcome_unknown", message)
+
+
 def config_path() -> Path:
     override = os.environ.get(ENV_CONFIG_PATH)
     return Path(override).expanduser() if override else DEFAULT_CONFIG_PATH
@@ -114,6 +136,10 @@ def bridge_enabled() -> bool:
     return str(os.environ.get(ENV_ENABLE, "")).strip().lower() in {"1", "true", "yes", "on"}
 
 
+class _ReplyTimeout(Exception):
+    """The request was sent and no reply came in time."""
+
+
 class BridgeTransport:
     """An authenticated loopback connection, kept open between requests (#327).
 
@@ -121,13 +147,21 @@ class BridgeTransport:
     TCP connection is reused. A bridge that predates keep-alive never says
     `keep_alive: true`, and the client then closes after each reply, exactly as
     it did before.
+
+    Each call waits as long as `bridge_deadlines.policy` allows it; `timeout`
+    replaces that with one limit for every call.
+
+    A reply can be lost although Resolve did the work. A read is then asked
+    again. A change is repeated only under the same request id and only to a
+    bridge that remembers ids, which runs it at most once; anything else is
+    `BridgeOutcomeUnknown`.
     """
 
-    def __init__(self, config: Dict[str, Any], *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> None:
+    def __init__(self, config: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
         self.host = config["host"]
         self.port = int(config["port"])
         self._token = config["token"]
-        self.timeout = float(timeout)
+        self.timeout = None if timeout is None else float(timeout)
         #: Propagated to proxies decoded from this transport's replies.
         self.strict_attributes = True
         #: type name -> frozenset of method names, scoped to **this** transport.
@@ -150,6 +184,8 @@ class BridgeTransport:
         self._sock: Optional[socket.socket] = None
         self._reader = None
         self._idle_since = 0.0
+        #: Names the bridge's record of request ids; None for a bridge without one.
+        self._memory: Optional[str] = None
 
     def close(self) -> None:
         """Close the kept-alive connection, if any."""
@@ -165,42 +201,55 @@ class BridgeTransport:
                     pass
         self._sock = self._reader = None
 
-    def _exchange(self, line: bytes, reuse: bool) -> bytes:
-        """Send one request line and read the reply line.
+    def _reusable(self) -> bool:
+        """Is the kept-alive connection still good? Closed ones are found here, before
+        a request is sent on one and its fate is in doubt."""
+        if self._sock is None or time.monotonic() - self._idle_since >= KEEPALIVE_REUSE_S:
+            return False
+        try:
+            self._sock.settimeout(0)
+            self._sock.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return True
+        except OSError:
+            pass
+        return False
 
-        On a reused connection an empty reply or a send/read error means the
-        bridge closed the connection while it sat idle (a restart or reload),
-        before reading the request, so b"" is returned for a fresh retry.
-        """
-        if not reuse:
+    def _exchange(self, line: bytes, seconds: float) -> Tuple[bool, bytes]:
+        """(was the whole request sent, reply line or b"" when the connection ended first)."""
+        if not self._reusable():
+            self._drop()
             try:
                 # A connect that times out means no bridge, never a dialog: the
                 # kernel completes the handshake even while a modal dialog blocks
                 # Resolve. Windows retries a refused loopback SYN for ~2 s, so a
                 # short timeout fires here before the refusal does (#278).
-                sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+                sock = socket.create_connection((self.host, self.port), timeout=min(seconds, CONNECT_SECONDS))
             except OSError as exc:
                 raise self._unavailable(exc) from exc
             self._sock, self._reader = sock, sock.makefile("rb")
         try:
-            self._sock.settimeout(self.timeout)
+            self._sock.settimeout(seconds)
             self._sock.sendall(line)
-            raw = self._reader.readline(_bridge.MAX_REQUEST_BYTES + 1)
+        except OSError:
+            # The line ends in the newline the bridge waits for, so a request that
+            # was not sent to the end is never run.
+            self._drop()
+            return False, b""
+        try:
+            raw = self._reader.readline(MAX_REPLY_BYTES + 1)
         except (TimeoutError, socket.timeout) as exc:
             self._drop()
-            raise BridgeCallError(
-                "bridge_timeout",
-                "Resolve did not answer in time — check for an open modal dialog, "
-                "which blocks its scripting API entirely",
-            ) from exc
-        except OSError as exc:
+            raise _ReplyTimeout from exc
+        except OSError:
+            raw = b""
+        if len(raw) > MAX_REPLY_BYTES:
             self._drop()
-            if reuse:
-                return b""
-            raise self._unavailable(exc) from exc
-        if not raw:
+            raise BridgeCallError("reply_too_large", "the call ran, but its answer is too large to read")
+        if not raw.endswith(b"\n"):
             self._drop()
-        return raw
+            return True, b""
+        return True, raw
 
     def note_truncation(self, method: str, truncated: Any) -> None:
         """Record and announce a reply the surface could not carry in full."""
@@ -229,40 +278,141 @@ class BridgeTransport:
             "Workspace > Scripts > resolve_bridge."
         )
 
-    def request(self, operation: str, arguments: Dict[str, Any]) -> Any:
+    def _aside(self, seconds: Optional[float]) -> "BridgeTransport":
+        """A second connection, for what must not wait behind the call this one is in."""
+        return BridgeTransport({"host": self.host, "port": self.port, "token": self._token}, timeout=seconds)
+
+    def control(self, operation: str) -> Any:
+        """`health` or `shutdown`, also while another thread waits for a long call."""
+        if self._lock.acquire(blocking=False):
+            try:
+                return self.request(operation, {})
+            finally:
+                self._lock.release()
+        aside = self._aside(self.timeout)
+        try:
+            return aside.request(operation, {})
+        finally:
+            aside.close()
+
+    def _activity(self) -> str:
+        """What the bridge says Resolve is doing, for an error message; "" when it does not say."""
+        probe = self._aside(2.0)
+        try:
+            running = (probe._deliver("health", {}, 2.0, False).get("result") or {}).get("running")
+            if isinstance(running, dict):
+                return f" The bridge is up and Resolve has been on {running.get('call')} for {running.get('seconds')}s."
+        except (BridgeUnavailable, BridgeCallError, _ReplyTimeout):
+            pass
+        finally:
+            probe.close()
+        return ""
+
+    def _line(self, operation: str, arguments: Dict[str, Any], request_id: str, **extra: Any) -> bytes:
         payload = {
             "protocol": _bridge.PROTOCOL_VERSION,
-            "id": str(uuid.uuid4()),
+            "id": request_id,
             "timestamp": int(time.time()),
             "nonce": secrets.token_urlsafe(24),
             "operation": operation,
             "arguments": arguments,
+            **extra,
         }
         payload["signature"] = _bridge.sign_request(self._token, payload)
         line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         if len(line) > _bridge.MAX_REQUEST_BYTES:
             raise BridgeCallError("request_too_large", "request exceeds the bridge limit")
+        return line
 
+    def request(self, operation: str, arguments: Dict[str, Any]) -> Any:
+        seconds, changes = bridge_deadlines.policy(operation, arguments)
+        if self.timeout is not None:
+            seconds = self.timeout
+        name = arguments.get("method") if operation == "call" else operation
         with self._lock:
-            reuse = self._sock is not None and time.monotonic() - self._idle_since < KEEPALIVE_REUSE_S
-            if self._sock is not None and not reuse:
-                self._drop()
-            raw = self._exchange(line, reuse)
-            if not raw and reuse:
-                raw = self._exchange(line, False)
-            response = self._parse_reply(raw, payload["id"])
+            try:
+                response = self._deliver(operation, arguments, seconds, changes)
+            except _ReplyTimeout as exc:
+                if changes:
+                    raise BridgeOutcomeUnknown(
+                        f"{name} was sent to Resolve and had not answered after {seconds:g}s. It may still "
+                        f"finish, so do not repeat it before reading the project.{self._activity()}") from exc
+                raise BridgeCallError(
+                    "bridge_timeout",
+                    "Resolve did not answer in time — check for an open modal dialog, "
+                    f"which blocks its scripting API entirely.{self._activity()}",
+                ) from exc
             if response.get("keep_alive") is True and self._sock is not None:
                 self._idle_since = time.monotonic()
             else:
                 self._drop()
         if response.get("ok") is not True:
             error = response.get("error") or {}
-            raise BridgeCallError(
-                str(error.get("code", "bridge_error")),
-                str(error.get("message", "the bridge refused the call")),
-                error.get("details") if isinstance(error.get("details"), dict) else {},
-            )
+            code = str(error.get("code", "bridge_error"))
+            message = str(error.get("message", "the bridge refused the call"))
+            if code == "outcome_unknown":
+                raise BridgeOutcomeUnknown(f"{name}: {message}. Read the project before doing it again.")
+            raise BridgeCallError(code, message, error.get("details") if isinstance(error.get("details"), dict) else {})
         return response.get("result")
+
+    def _deliver(self, operation: str, arguments: Dict[str, Any], seconds: float, changes: bool) -> Dict[str, Any]:
+        """Send one request until it has an answer, and run a change at most once."""
+        name = arguments.get("method") if operation == "call" else operation
+        request_id = str(uuid.uuid4())
+        deadline = time.monotonic() + seconds
+        repeatable = changes and operation not in bridge_deadlines.LIFECYCLE_OPERATIONS
+        extra: Dict[str, Any] = {"remember": True} if repeatable else {}
+        attempts = 0
+        give_up = None  # set once a change was sent and its reply lost
+        while True:
+            remaining = max(0.05, deadline - time.monotonic())
+            # Less than this client waits, so that a request that never got its
+            # turn is reported as that, not as a timeout.
+            extra["queue_limit"] = round(min(remaining * 0.8, _bridge.MAX_QUEUE_LIMIT_S), 3)
+            line = self._line(operation, arguments, request_id, **extra)
+            unreachable: Optional[BridgeUnavailable] = None
+            sent, raw = False, b""
+            try:
+                sent, raw = self._exchange(line, remaining)
+            except BridgeUnavailable as exc:
+                if give_up is None:
+                    raise
+                unreachable = exc
+            if raw:
+                try:
+                    response = self._parse_reply(raw, request_id)
+                except BridgeCallError as exc:
+                    if changes:
+                        raise BridgeOutcomeUnknown(
+                            f"The answer to {name} could not be read ({exc.message}). It may have run, so do "
+                            "not repeat it before reading the project.") from exc
+                    raise
+                self._note_memory(response)
+                running = (response.get("error") or {}).get("code") == "request_in_progress"
+                if not running:
+                    return response
+                if time.monotonic() >= deadline:
+                    raise _ReplyTimeout
+                time.sleep(RECONNECT_POLL_S)
+                continue
+            attempts += 1
+            if give_up is None and (not sent or not changes):
+                if attempts > 1:
+                    raise BridgeCallError("bridge_protocol_error", "bridge closed without replying")
+                continue
+            if give_up is None and repeatable and self._memory:
+                give_up = time.monotonic() + RECONNECT_WINDOW_S
+                extra["resend_to"] = self._memory
+                continue
+            if give_up is None or time.monotonic() >= give_up:
+                raise BridgeOutcomeUnknown(
+                    f"The bridge went away before answering {name}. It may have run, so do not repeat it "
+                    "before reading the project.") from unreachable
+            time.sleep(RECONNECT_POLL_S)
+
+    def _note_memory(self, response: Dict[str, Any]) -> None:
+        memory = response.get("memory")
+        self._memory = memory if isinstance(memory, str) else None
 
     def _parse_reply(self, raw: bytes, request_id: str) -> Dict[str, Any]:
         """Decode one reply line; any malformed reply also retires the connection."""
@@ -274,14 +424,14 @@ class BridgeTransport:
 
     @staticmethod
     def _decode_reply(raw: bytes, request_id: str) -> Dict[str, Any]:
-        if not raw:
-            raise BridgeCallError("bridge_protocol_error", "bridge closed without replying")
         try:
             response = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             raise BridgeCallError("bridge_protocol_error", "bridge returned invalid JSON") from exc
         if not isinstance(response, dict):
             raise BridgeCallError("bridge_protocol_error", "bridge returned a non-object")
+        if response.get("id") is None and response.get("ok") is False:
+            return response  # refused before it was read: no free slot, or not a request
         if response.get("id") != request_id:
             # Mismatched ids mean interleaved responses; failing loudly beats
             # handing a caller another request's answer.
@@ -297,13 +447,13 @@ def _encode_argument(value: Any) -> Any:
     would otherwise reach Resolve keyed by ``"1.0"`` instead of the constant, and
     Resolve ignores keys it does not recognise (AutoSyncAudio returned False on
     21.0.4.5 for exactly this reason). The bridge rebuilds the dict with the
-    original keys. A dict that itself has a ``"__pairs__"`` key goes the same way,
-    so the marker is never ambiguous on the wire.
+    original keys. A dict that itself has a ``"__pairs__"`` or ``"__handle__"`` key
+    goes the same way, so the markers are never ambiguous on the wire.
     """
     if isinstance(value, BridgeProxy):
         return {"__handle__": value._handle}
     if isinstance(value, dict):
-        if "__pairs__" not in value and all(isinstance(k, str) for k in value):
+        if all(isinstance(k, str) and k not in ("__pairs__", "__handle__") for k in value):
             return {k: _encode_argument(v) for k, v in value.items()}
         return {"__pairs__": [[k, _encode_argument(v)] for k, v in value.items()]}
     if isinstance(value, (list, tuple)):
@@ -311,14 +461,20 @@ def _encode_argument(value: Any) -> Any:
     return value
 
 
+_HANDLE_KEYS = {"__handle__", "__type__", "__shape__"}
+
+
 def _decode_value(transport: BridgeTransport, value: Any) -> Any:
     """Rehydrate a reply: handles become proxies, recursively."""
     if isinstance(value, dict):
         handle = value.get("__handle__")
-        if handle is not None:
+        if isinstance(handle, str) and handle.startswith("h:") and value.keys() <= _HANDLE_KEYS:
             return BridgeProxy(transport, handle, type_name=value.get("__type__"),
                                shape=value.get("__shape__"),
                                strict_attributes=getattr(transport, "strict_attributes", True))
+        pairs = value.get("__pairs__")
+        if len(value) == 1 and isinstance(pairs, list) and all(isinstance(p, list) and len(p) == 2 for p in pairs):
+            return {k: _decode_value(transport, v) for k, v in pairs}
         return {k: _decode_value(transport, v) for k, v in value.items()}
     if isinstance(value, list):
         return [_decode_value(transport, v) for v in value]
@@ -355,6 +511,17 @@ _FUSION_OBJECT_MARKERS = frozenset({
 })
 
 
+def _refuse_incomplete(name: str, truncated: Any) -> None:
+    """Raise when a read came back short: see "Incomplete replies" in the module docstring."""
+    if isinstance(truncated, dict):
+        raise BridgeCallError(
+            "incomplete_reply",
+            f"{name} returned more than the bridge carries in one reply (limit {truncated.get('limit')}, "
+            f"{truncated.get('dropped')} left out), so the answer is not used. Read it in smaller pieces.",
+            truncated,
+        )
+
+
 class _BoundMethod:
     """One callable method on a proxied object."""
 
@@ -378,9 +545,12 @@ class _BoundMethod:
         result = self._transport.request(
             "call",
             {"target": self._handle, "method": self._name,
-             "args": [_encode_argument(a) for a in args]},
+             "args": [_encode_argument(a) for a in args], "pairs": True},
         )
-        self._transport.note_truncation(self._name, (result or {}).get("truncated"))
+        truncated = (result or {}).get("truncated")
+        if bridge_deadlines.is_read(self._name):
+            _refuse_incomplete(self._name, truncated)
+        self._transport.note_truncation(self._name, truncated)
         return _decode_value(self._transport, (result or {}).get("value"))
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
@@ -458,8 +628,9 @@ class BridgeProxy:
         return names
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("__") and name.endswith("__"):
-            # Let normal dunder lookup fail rather than sending it over the wire.
+        if name.startswith("_"):
+            # Not a Resolve name, and the bridge refuses them. Interpreter and
+            # library probes (dunders, `_repr_html_`) must simply find nothing.
             raise AttributeError(name)
         if self._strict and name not in self._methods():
             # Only now pay for a fresh look. Absence is the answer that has to be
@@ -473,9 +644,9 @@ class BridgeProxy:
                 # working conform export and one that silently posts the string
                 # "EXPORT_AAF" to Resolve.
                 probe = self._transport.request("get_attribute",
-                                                {"target": self._handle, "name": name}) or {}
+                                                {"target": self._handle, "name": name, "pairs": True}) or {}
                 if probe.get("kind") == "value":
-                    self._transport.note_truncation(name, probe.get("truncated"))
+                    _refuse_incomplete(name, probe.get("truncated"))
                     return _decode_value(self._transport, probe.get("value"))
                 if (name in _FUSION_UNENUMERATED_METHODS
                         and self._methods() & _FUSION_OBJECT_MARKERS):
@@ -501,8 +672,8 @@ class BridgeProxy:
     # working against a native object (issue #451).
 
     def __getitem__(self, key: Any) -> Any:
-        result = self._item_request("get_item", {"target": self._handle, "key": key}) or {}
-        self._transport.note_truncation(f"[{key!r}]", result.get("truncated"))
+        result = self._item_request("get_item", {"target": self._handle, "key": key, "pairs": True}) or {}
+        _refuse_incomplete(f"[{key!r}]", result.get("truncated"))
         return _decode_value(self._transport, result.get("value"))
 
     def __setitem__(self, key: Any, value: Any) -> None:
@@ -539,7 +710,7 @@ class BridgeProxy:
 
     def bridge_health(self) -> Dict[str, Any]:
         """The bridge's own health payload — not a Resolve method."""
-        return self._transport.request("health", {})
+        return self._transport.control("health")
 
     def bridge_release_handles(self, handles: Optional[List[str]] = None) -> Dict[str, Any]:
         """Drop handles the bridge is holding. Long sessions should call this."""
@@ -553,7 +724,7 @@ class BridgeProxy:
         Does not wait: the reply is written before the listener goes away, and
         there is nothing to come back to.
         """
-        return self._transport.request("shutdown", {})
+        return self._transport.control("shutdown")
 
     def bridge_reload(self, *, wait: bool = True, timeout: float = 30.0,
                       poll_seconds: float = 0.1) -> Dict[str, Any]:
@@ -569,9 +740,21 @@ class BridgeProxy:
 
         **Every handle from before is dead.** The new session mints new ids, so
         existing proxies raise `stale_handle` and must be re-fetched from a root.
+
+        A new session alone does not prove new code: when the new files cannot be
+        loaded the bridge comes back on the old ones. So the runtime that answers
+        has to be the one that was on disk (`reload_failed` otherwise). In the
+        result, `runtime_changed` says whether the files differed from what ran
+        before, and `matches_this_server` whether they are this repository's; both
+        are None for a bridge too old to report its runtime.
         """
-        before = (self.bridge_health() or {}).get("session")
-        result = dict(self._transport.request("reload", {}) or {})
+        before = self.bridge_health() or {}
+        try:
+            result = dict(self._transport.request("reload", {}) or {})
+        except BridgeOutcomeUnknown:
+            if not wait:
+                raise
+            result = {}  # the new session, if one appears, settles it
         if not wait:
             return result
         deadline = time.monotonic() + timeout
@@ -584,9 +767,20 @@ class BridgeProxy:
                 last_error = exc  # expected while the listener is down
                 continue
             session = health.get("session")
-            if session and session != before:
+            if session and session != before.get("session"):
                 self._transport.method_cache.clear()
+                runtime, wanted = health.get("runtime"), result.pop("runtime", None)
+                if health.get("reload_error") or (wanted and runtime != wanted):
+                    raise BridgeCallError(
+                        "reload_failed",
+                        "the new runtime could not be loaded, so the bridge is serving the previous version"
+                        + (f" ({health['reload_error']})" if health.get("reload_error") else "")
+                        + ". Re-run `python scripts/install_resolve_bridge.py`, then reload again.",
+                    )
+                ours = _bridge.runtime_fingerprint(os.path.dirname(os.path.abspath(_bridge.__file__)))
                 return {**result, "session": session, "reloaded": True,
+                        "runtime_changed": None if runtime is None else runtime != before.get("runtime"),
+                        "matches_this_server": None if runtime is None else runtime == ours,
                         "operations": health.get("operations")}
         raise BridgeCallError(
             "reload_timeout",
@@ -597,7 +791,7 @@ class BridgeProxy:
         )
 
 
-def connect(*, timeout: float = DEFAULT_TIMEOUT_SECONDS, require_enabled: bool = True) -> BridgeProxy:
+def connect(*, timeout: Optional[float] = None, require_enabled: bool = True) -> BridgeProxy:
     """Return a Resolve-shaped proxy backed by the in-app bridge.
 
     Raises `BridgeUnavailable` rather than returning None so a caller cannot
