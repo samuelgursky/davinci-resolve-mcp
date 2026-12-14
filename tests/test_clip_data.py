@@ -56,6 +56,25 @@ class _Folder:
         return self.subs
 
 
+class _Project:
+    """Timelines given as {name: [clips]}, each clip one video item."""
+
+    def __init__(self, **timelines):
+        self.walks = 0
+        self.timelines = [SimpleNamespace(
+            GetName=lambda n=name: n, GetUniqueId=lambda n=name: f"tl-{n}",
+            GetTrackCount=lambda kind: 1 if kind == "video" else 0,
+            GetItemListInTrack=lambda kind, track, c=clips: [SimpleNamespace(GetMediaPoolItem=lambda x=x: x) for x in c])
+            for name, clips in timelines.items()]
+
+    def GetTimelineCount(self):
+        self.walks += 1
+        return len(self.timelines)
+
+    def GetTimelineByIndex(self, index):
+        return self.timelines[index - 1]
+
+
 ENTRY = {"start_tc": "14:30:07:00", "metadata": {"Scene": "199A", "Take": "1"}}
 
 
@@ -63,11 +82,12 @@ class ApplyClipDataTest(unittest.TestCase):
     def setUp(self):
         self.a, self.b = _Clip("id-a", "A.mp4"), _Clip("id-b", "B.mp4")
         self.root = _Folder([self.a], [_Folder([self.b])])
+        self.project, self.tokens = _Project(), True
 
     def call(self, clips, **params):
         mp = SimpleNamespace(GetRootFolder=lambda: self.root)
-        with mock.patch.object(server, "_get_mp", return_value=(None, mock.Mock(), mp, None)), \
-                mock.patch.object(server, "_confirm_token_required", return_value=True):
+        with mock.patch.object(server, "_get_mp", return_value=(None, self.project, mp, None)), \
+                mock.patch.object(server, "_confirm_token_required", return_value=self.tokens):
             return server.media_pool("apply_clip_data", {"clips": clips, **params})
 
     def test_writes_by_name_and_id_and_a_second_run_skips(self):
@@ -117,6 +137,40 @@ class ApplyClipDataTest(unittest.TestCase):
             result = self.call({"A.mp4": ENTRY, "B.mp4": ENTRY}, **{name: True})
             self.assertEqual(result["counts"].get("would_write"), 2, result)
         self.assertEqual(self.a.writes + self.b.writes, [])
+
+    def test_dry_run_names_the_clips_in_use_and_their_timelines(self):
+        self.a.props["Usage"] = "2"
+        self.b.props["Usage"] = "6"
+        self.root.clips.append(_Clip("id-c", "C.mp4"))
+        self.project = _Project(Day15=[self.a, self.b, self.b], Scene=[self.b])
+        clips = {"A.mp4": ENTRY, "B.mp4": ENTRY, "C.mp4": ENTRY}
+        result = self.call(clips, dry_run=True)
+        rows = {row["clip"]: row for row in result["results"]}
+        self.assertEqual((rows["B.mp4"]["in_use"], rows["B.mp4"]["usage"]), (True, 6))
+        self.assertEqual(rows["B.mp4"]["used_in"], {"scanned": 2, "total": 2, "complete": True, "timelines": [
+            {"name": "Day15", "id": "tl-Day15", "items": 2}, {"name": "Scene", "id": "tl-Scene", "items": 1}]})
+        self.assertEqual([t["name"] for t in rows["A.mp4"]["used_in"]["timelines"]], ["Day15"])
+        self.assertNotIn("in_use", rows["C.mp4"])
+        self.assertIn("Setting the old Start TC again", result["warning"])
+        self.assertIs(result["needs_confirmation"], True)
+        self.assertEqual(self.project.walks, 1)
+        asked = self.call(clips)["preview"]["clips_in_use"]
+        self.assertEqual(asked[1]["used_in"], rows["B.mp4"]["used_in"])
+        self.tokens = False
+        self.assertIs(self.call(clips, dry_run=True)["needs_confirmation"], False)
+
+    def test_dry_run_is_quiet_when_no_used_clip_changes(self):
+        self.b.props.update({"Usage": "6", "Start TC": "14:30:07:00"})
+        result = self.call({"A.mp4": ENTRY, "B.mp4": ENTRY}, dry_run=True)
+        self.assertNotIn("warning", result)
+        self.assertNotIn("needs_confirmation", result)
+        self.assertEqual(self.project.walks, 0)
+
+    def test_dry_run_says_when_usage_is_not_reported(self):
+        self.b.props["Usage"] = None
+        row = self.call({"B.mp4": ENTRY}, dry_run=True)["results"][0]
+        self.assertIsNone(row["in_use"])
+        self.assertIn("did not report", row["notes"][0])
 
     def test_a_value_that_does_not_stick_and_a_raise_are_reported_per_clip(self):
         self.a.accept = False

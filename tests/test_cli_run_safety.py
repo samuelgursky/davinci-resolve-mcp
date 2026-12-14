@@ -149,7 +149,8 @@ class TargetSwitchTest(_Case):
         # A new action named like a switch has to be listed as one, or here as not one.
         not_a_switch = {
             # Adds to the open project or only reads; what later steps act on stays.
-            ("media_pool", "create_multicam_clip"), ("media_pool", "create_stereo_clip"),
+            ("media_pool", "create_multicam_clip"), ("media_pool", "create_multicam_clips"),
+            ("media_pool", "create_stereo_clip"),
             ("media_pool", "import_media"), ("media_pool", "import_bounded_media"),
             ("media_pool", "import_folder"), ("media_pool", "safe_import_media"),
             ("media_pool", "safe_import_folder"), ("media_pool", "safe_import_sequence"),

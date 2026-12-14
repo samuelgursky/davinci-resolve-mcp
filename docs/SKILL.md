@@ -1468,7 +1468,15 @@ For a day's worth of clips use `media_pool(action="apply_clip_data")` with
 keyed by clip name or id (a name shared by several clips is refused; narrow it with
 `folder_path` or use the id). It reports every clip, skips those already right, so it
 can be sent again after a disconnect, and asks once for all clips in use before
-writing anything.
+writing anything. With `dry_run=true` each clip that is in use and would get a new
+Start TC carries `in_use`, `usage` and `used_in` (its timelines).
+
+For many multicams at once (Resolve 21.1+) use
+`media_pool(action="create_multicam_clips")` with
+`multicams=[{"name": "199A-143-1", "clip_ids": ["<id>", "<id>"]}]` and shared
+`options`. It reports every entry and skips names that are already a multicam clip,
+so it can be sent again after a disconnect. That match is by name only. It has not
+been run in a live Resolve yet, so start with `dry_run=true` and then one entry.
 
 Long AI jobs: since Resolve 21.1.1 `transcribe_audio`, `analyze_for_slate`,
 `create_subtitles` and `detect_scene_cuts` were reported to return as soon as the job

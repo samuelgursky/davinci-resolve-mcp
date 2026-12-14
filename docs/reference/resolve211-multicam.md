@@ -18,6 +18,24 @@ frame rates are refused. Omitted options stay omitted. Resolve controls native
 defaults, including createBinForSourceClips=true, which can reorganize source
 clips in the media pool. No source files are modified by this wrapper.
 
+## Many at once
+
+Compound `media_pool create_multicam_clips` takes `multicams`, a list of
+`{name, clip_ids, options?}`, plus optional shared `options` (an entry's own
+options win) and `dry_run`. Every entry is checked before anything is created,
+and a bad one fails alone. Each entry needs its own name and at least two clips.
+
+The same call can be sent again after a disconnect: a name that already belongs to
+a clip whose `Type` is `Multicam` is reported as `exists` and not created again.
+That match is by name only, because scripting cannot list a multicam's angles. A
+name held by a clip of any other type, or one whose type cannot be read, is refused.
+If Resolve gives a new clip another name, the result carries a `warning`.
+
+Bulk creation is tested against stand-in objects only. It has not been run in a live
+Resolve, and neither has the assumption that the `name` option becomes the clip's name.
+
+## Flattening
+
 Compound `timeline_item flatten_multicam` and granular
 `flatten_timeline_item_multicam` use the normal 1-based track/0-based item
 locators and optional `grade_option`, default FLATTEN_MULTICAM_COPY_GRADE.

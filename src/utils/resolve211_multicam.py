@@ -30,34 +30,42 @@ def resolve_constant(r, value, names):
     return None,'Use a documented constant name or integral native constant value'
 
 
-def create_multicam(r, mp, clip_ids, options, find_clip):
-    if not isinstance(clip_ids,list) or not clip_ids or any(not isinstance(i,str) or not i for i in clip_ids):
-        return {'error':'clip_ids must be a non-empty list of media-pool unique IDs'}
-    if len(set(clip_ids))!=len(clip_ids):
-        return {'error':'clip_ids must not contain duplicates'}
+def normalize_options(r, options):
+    """The options with named constants resolved, or (None, what is wrong)."""
     if not isinstance(options,dict):
-        return {'error':'options must be a dictionary'}
+        return None, 'options must be a dictionary'
     if set(options)-(set(ENUMS)|BOOLS|STRINGS|{'frameRate'}):
-        return {'error':'Unknown multicam option'}
+        return None, 'Unknown multicam option'
     normalized=dict(options)
     for key,value in options.items():
         if key in BOOLS:
             if type(value) is not bool:
-                return {'error':key+' must be a boolean'}
+                return None, key+' must be a boolean'
         elif key in STRINGS:
             if not isinstance(value,str) or not value.strip():
-                return {'error':key+' must be a non-empty string'}
+                return None, key+' must be a non-empty string'
         elif key=='frameRate':
             try:
                 valid=type(value) in (int,float) and math.isfinite(value) and value>0
             except OverflowError:
                 valid=False
             if not valid:
-                return {'error':'frameRate must be a positive finite number'}
+                return None, 'frameRate must be a positive finite number'
         elif key in ENUMS:
             normalized[key],error=resolve_constant(r,value,ENUMS[key])
             if error:
-                return {'error':key+': '+error}
+                return None, key+': '+error
+    return normalized, None
+
+
+def create_multicam(r, mp, clip_ids, options, find_clip):
+    if not isinstance(clip_ids,list) or not clip_ids or any(not isinstance(i,str) or not i for i in clip_ids):
+        return {'error':'clip_ids must be a non-empty list of media-pool unique IDs'}
+    if len(set(clip_ids))!=len(clip_ids):
+        return {'error':'clip_ids must not contain duplicates'}
+    normalized,error=normalize_options(r,options)
+    if error:
+        return {'error':error}
     root=mp.GetRootFolder()
     clips=[find_clip(root,i) for i in clip_ids]
     if any(c is None for c in clips):

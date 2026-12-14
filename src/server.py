@@ -58,6 +58,7 @@ from src.utils import project_cleanup
 from src.utils.project_cleanup import UNSAVED_DEFAULT_PROJECT, save_project_if_safe
 from src.utils import project_switch
 from src.utils import clip_data as _clip_data
+from src.utils import multicam_batch as _multicam_batch
 from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
 from src.utils.resolve211_blanking import validate_blanking
@@ -16849,7 +16850,7 @@ def _normalize_metadata(root, mp, p: Dict[str, Any]):
     return {"success": all(row.get("success") for row in results), "count": len(results), "missing": missing, "results": results}
 
 
-def _apply_clip_data(mp, p: Dict[str, Any]):
+def _apply_clip_data(proj, mp, p: Dict[str, Any]):
     clips = p.get("clips")
     if not isinstance(clips, dict) or not clips:
         return _err('clips must be an object keyed by clip name or id, such as '
@@ -16859,17 +16860,37 @@ def _apply_clip_data(mp, p: Dict[str, Any]):
     if folder_err:
         return folder_err
     rows = _clip_data.plan(folder, clips)
+    used = _clip_data.rows_in_use(rows)
     if _coerce_bool(p.get("dry_run", p.get("dryRun"))):
-        return _clip_data.apply(rows, _verify_writeback, dry_run=True)
+        _clip_data.describe_uses(proj, used)
+        result = _clip_data.apply(rows, _verify_writeback, dry_run=True)
+        if used:
+            result["warning"] = _start_tc_guard.WARNING
+            result["needs_confirmation"] = _confirm_token_required()
+        return result
     action_key = "media_pool.apply_clip_data"
-    preview = _clip_data.confirmation_preview(action_key, rows)
-    if preview:
+    if used:
         if not _token_supplied(p) and _confirm_token_required():
+            _clip_data.describe_uses(proj, used)
+            preview = _clip_data.confirmation_preview(action_key, rows, used)
             return _issue_confirm_token(action=action_key, params=p, preview=preview)
         blocked = _consume_confirm_token(action=action_key, params=p)
         if blocked:
             return blocked
     return _clip_data.apply(rows, _verify_writeback)
+
+
+def _create_multicam_clips(mp, p: Dict[str, Any]):
+    multicams = p.get("multicams")
+    if not isinstance(multicams, list) or not multicams:
+        return _err('multicams must be a list such as [{"name": "199A-143-1", "clip_ids": ["<id>", "<id>"]}]',
+                    category="invalid_input")
+    options = p.get("options")
+    if options is not None and (not isinstance(options, dict) or "name" in options):
+        return _err("options must be an object, without a name: each multicam has its own",
+                    category="invalid_input")
+    rows = _multicam_batch.plan(get_resolve(), mp.GetRootFolder(), multicams, options or {})
+    return _multicam_batch.apply(mp, rows, dry_run=_coerce_bool(p.get("dry_run", p.get("dryRun"))))
 
 
 def _probe_clip_properties(root, mp, p: Dict[str, Any]):
@@ -26409,6 +26430,10 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
 
     Actions:
       create_multicam_clip(clip_ids, options?) -> {success, clips} — native 21.1 multicam creation.
+      create_multicam_clips(multicams, options?, dry_run?) -> {success, counts, results}
+        Many at once (21.1+). multicams is [{"name": "199A-143-1", "clip_ids": ["<id>", "<id>"]}, ...];
+        an entry's own options win over the shared ones. Reports every entry. A name that is already a
+        multicam clip is skipped, so the same call can be sent again after a disconnect.
       get_root_folder() -> {name, id}
       get_current_folder() -> {name, id}
       set_current_folder(path) -> {success}  — path like "Master/SubFolder"
@@ -26515,7 +26540,8 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         {"A001.mp4": {"start_tc": "14:30:07:00", "metadata": {"Scene": "12", "Take": "1"}}}
         Reports every clip. Clips that already have their values are skipped, so the
         same call can be sent again after a disconnect. Asks once, before writing
-        anything, if a clip in use would get a new Start TC.
+        anything, if a clip in use would get a new Start TC; dry_run names those
+        clips and the timelines that use them.
       probe_clip_properties(clip_ids|selected) -> {items, count}
       metadata_field_inventory(clip_ids|selected, include_values?) -> {items, ui_group_names}
       safe_relink(clip_ids|selected, folder_path, dry_run?) -> {success}
@@ -26702,6 +26728,11 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         if missing:
             return missing
         return create_multicam(get_resolve(), mp, p.get("clip_ids"), {} if p.get("options") is None else p["options"], _find_clip)
+    elif action == "create_multicam_clips":
+        missing = _requires_method(mp, "CreateMulticamClip", "21.1")
+        if missing:
+            return missing
+        return _create_multicam_clips(mp, p)
     elif action == "setup_multicam_timeline":
         return _setup_multicam_timeline(proj, mp, p)
     elif action == "import_timeline":
@@ -26993,7 +27024,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
     elif action == "normalize_metadata":
         return _normalize_metadata(root, mp, p)
     elif action == "apply_clip_data":
-        return _apply_clip_data(mp, p)
+        return _apply_clip_data(proj, mp, p)
     elif action == "probe_clip_properties":
         return _probe_clip_properties(root, mp, p)
     elif action == "metadata_field_inventory":
@@ -27020,7 +27051,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         return _copy_clip_annotations(root, p)
     elif action == "media_pool_boundary_report":
         return _media_pool_boundary_report(mp, p)
-    return _unknown(action, ["create_multicam_clip","get_root_folder","get_current_folder","set_current_folder","add_subfolder","delete_folders","move_folders","refresh","create_timeline","create_timeline_from_clips","import_timeline","delete_timelines","append_to_timeline","import_media","import_bounded_media","delete_clips","move_clips","relink","unlink","export_metadata","get_unique_id","create_stereo_clip","auto_sync_audio","get_selected","set_selected","get_clip_mattes","get_timeline_mattes","delete_clip_mattes","import_folder",*_MEDIA_POOL_KERNEL_ACTIONS])
+    return _unknown(action, ["create_multicam_clip","create_multicam_clips","get_root_folder","get_current_folder","set_current_folder","add_subfolder","delete_folders","move_folders","refresh","create_timeline","create_timeline_from_clips","import_timeline","delete_timelines","append_to_timeline","import_media","import_bounded_media","delete_clips","move_clips","relink","unlink","export_metadata","get_unique_id","create_stereo_clip","auto_sync_audio","get_selected","set_selected","get_clip_mattes","get_timeline_mattes","delete_clip_mattes","import_folder",*_MEDIA_POOL_KERNEL_ACTIONS])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

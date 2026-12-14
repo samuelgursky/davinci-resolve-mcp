@@ -34,7 +34,7 @@ def _frame_error(clip: Any, tc: str) -> Optional[str]:
     return None
 
 
-def _index(folder: Any) -> Tuple[Dict[str, Any], Dict[str, List[Any]]]:
+def index_pool(folder: Any) -> Tuple[Dict[str, Any], Dict[str, List[Any]]]:
     by_id: Dict[str, Any] = {}
     by_name: Dict[str, List[Any]] = {}
     stack = [folder]
@@ -71,7 +71,7 @@ def _entry_error(entry: Any) -> Optional[str]:
 
 def plan(folder: Any, clips: Dict[str, Any]) -> List[Dict[str, Any]]:
     """One row per entry: either an `error`, or the clip and only what would change."""
-    by_id, by_name = _index(folder)
+    by_id, by_name = index_pool(folder)
     rows, claimed = [], {}
     for key, entry in clips.items():
         row: Dict[str, Any] = {"clip": key}
@@ -111,20 +111,29 @@ def plan(folder: Any, clips: Dict[str, Any]) -> List[Dict[str, Any]]:
     return rows
 
 
-def confirmation_preview(operation: str, rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """What to ask about, or None when no clip in use would get a new Start TC."""
-    used = []
-    for row in rows:
-        if row.get("_tc") and start_tc_guard.needs_confirmation(row["_clip"], row["_tc"]["new"]):
-            used.append({"clip": row["clip"], "clip_id": row["clip_id"],
-                         "usage": start_tc_guard.usage_count(row["_clip"]),
-                         "current": row["_tc"]["before"], "new": row["_tc"]["new"]})
-    if not used:
-        return None
+def rows_in_use(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The rows that would change the Start TC of a clip that is, or may be, in use."""
+    return [row for row in rows
+            if row.get("_tc") and start_tc_guard.needs_confirmation(row["_clip"], row["_tc"]["new"])]
+
+
+def describe_uses(project: Any, used: List[Dict[str, Any]]) -> None:
+    """Say on each row where its clip is used. All of them share one walk of the timelines."""
+    found = start_tc_guard.find_uses_of_clips(project, [row["clip_id"] for row in used]) if used else {}
+    for row in used:
+        usage, uses = start_tc_guard.usage_count(row["_clip"]), found[row["clip_id"]]
+        row["_use"] = {"in_use": None if usage is None else True, "usage": usage, "used_in": uses}
+        notes = start_tc_guard.use_notes(usage, uses)
+        if notes:
+            row["_use"]["notes"] = notes
+
+
+def confirmation_preview(operation: str, rows: List[Dict[str, Any]], used: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {
         "operation": operation,
         "warning": start_tc_guard.WARNING,
-        "clips_in_use": used,
+        "clips_in_use": [{"clip": row["clip"], "clip_id": row["clip_id"], "current": row["_tc"]["before"],
+                          "new": row["_tc"]["new"], **row["_use"]} for row in used],
         "clips_total": len(rows),
         "clips_with_errors": sum(1 for row in rows if "error" in row),
         "note": "Nothing has been written yet, for any clip.",
@@ -170,6 +179,7 @@ def apply(rows: List[Dict[str, Any]], verify, *, dry_run: bool = False) -> Dict[
                 row["status"] = "would_write"
                 if row.get("_tc"):
                     row["start_tc"] = dict(row["_tc"])
+                    row.update(row.get("_use") or {})
                 if row.get("_metadata"):
                     row["metadata_keys"] = sorted(row["_metadata"])
             else:

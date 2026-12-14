@@ -12,7 +12,8 @@ scan only fills in the preview. It is slow on a large project, so it has a time 
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional
+from collections import Counter
+from typing import Any, Dict, Iterable, List, Optional
 
 START_TC_KEY = "Start TC"
 SCAN_SECONDS = 10.0
@@ -58,32 +59,57 @@ def needs_confirmation(clip: Any, value: Any) -> bool:
 def find_timeline_uses(project: Any, clip_id: Any, *, seconds: float = SCAN_SECONDS) -> Dict[str, Any]:
     """Timelines whose items point straight at the clip. `complete` is False when the
     time limit ran out or a timeline could not be read."""
+    return find_uses_of_clips(project, [clip_id], seconds=seconds)[clip_id]
+
+
+def find_uses_of_clips(project: Any, clip_ids: Iterable[Any], *,
+                       seconds: float = SCAN_SECONDS) -> Dict[Any, Dict[str, Any]]:
+    """`find_timeline_uses` for several clips, with one walk and one time limit for all."""
     deadline = time.monotonic() + seconds
-    found: List[Dict[str, Any]] = []
+    found: Dict[Any, List[Dict[str, Any]]] = {clip_id: [] for clip_id in clip_ids}
     scanned, complete = 0, True
+
+    def report(total: Optional[int]) -> Dict[Any, Dict[str, Any]]:
+        return {clip_id: {"timelines": timelines, "scanned": scanned, "total": total, "complete": complete}
+                for clip_id, timelines in found.items()}
+
     try:
         total = int(project.GetTimelineCount() or 0)
     except Exception:
-        return {"timelines": [], "scanned": 0, "total": None, "complete": False}
+        complete = False
+        return report(None)
     for index in range(1, total + 1):
         if time.monotonic() > deadline:
             complete = False
             break
         try:
             timeline = project.GetTimelineByIndex(index)
-            items = 0
+            items: Counter = Counter()
             for kind in ("video", "audio"):
                 for track in range(1, int(timeline.GetTrackCount(kind) or 0) + 1):
                     for item in timeline.GetItemListInTrack(kind, track) or []:
                         pool_item = item.GetMediaPoolItem()
-                        if pool_item and pool_item.GetUniqueId() == clip_id:
-                            items += 1
+                        if pool_item:
+                            items[pool_item.GetUniqueId()] += 1
             scanned += 1
-            if items:
-                found.append({"name": timeline.GetName(), "id": timeline.GetUniqueId(), "items": items})
+            for clip_id in found:
+                if items[clip_id]:
+                    found[clip_id].append(
+                        {"name": timeline.GetName(), "id": timeline.GetUniqueId(), "items": items[clip_id]})
         except Exception:
             complete = False
-    return {"timelines": found, "scanned": scanned, "total": total, "complete": complete}
+    return report(total)
+
+
+def use_notes(usage: Optional[int], uses: Dict[str, Any]) -> List[str]:
+    notes = []
+    if usage is None:
+        notes.append("Resolve did not report whether the clip is in use, so it is treated as used.")
+    if not uses["complete"]:
+        notes.append("Not every timeline was checked, so the list may be incomplete.")
+    if usage and not uses["timelines"]:
+        notes.append("No checked timeline uses the clip directly. It may be used inside a compound or multicam clip.")
+    return notes
 
 
 def build_preview(operation: str, project: Any, clip: Any, value: Any) -> Dict[str, Any]:
@@ -98,13 +124,7 @@ def build_preview(operation: str, project: Any, clip: Any, value: Any) -> Dict[s
         "usage": usage,
         "used_in": uses,
     }
-    notes = []
-    if usage is None:
-        notes.append("Resolve did not report whether the clip is in use, so it is treated as used.")
-    if not uses["complete"]:
-        notes.append("Not every timeline was checked, so the list may be incomplete.")
-    if usage and not uses["timelines"]:
-        notes.append("No checked timeline uses the clip directly. It may be used inside a compound or multicam clip.")
+    notes = use_notes(usage, uses)
     if notes:
         preview["notes"] = notes
     return preview
