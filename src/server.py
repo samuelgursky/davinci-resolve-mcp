@@ -19825,6 +19825,8 @@ def _setup_set_media_analysis_defaults(media_defaults: Dict[str, Any], dry_run: 
         "writetoresolve": "metadata_writeback_default",
         "ask_before_metadata_publish": "ask_before_metadata_publish",
         "askbeforemetadatapublish": "ask_before_metadata_publish",
+        "timeline_versioning_auto_save_after_archive": "timeline_versioning_auto_save_after_archive",
+        "timelineversioningautosaveafterarchive": "timeline_versioning_auto_save_after_archive",
         "dry_run_first_default": "dry_run_first_default",
         "dryrunfirstdefault": "dry_run_first_default",
         "dry_run_first": "dry_run_first_default",
@@ -19946,7 +19948,8 @@ def _setup_set_media_analysis_defaults(media_defaults: Dict[str, Any], dry_run: 
             set_or_clear(key, raw_value, colors)
         elif key == "max_timed_markers_per_clip":
             set_or_clear(key, raw_value, _setup_marker_limit(raw_value, 12))
-        elif key in {"include_confidence_scores", "include_source_time_notes", "metadata_writeback_default", "ask_before_metadata_publish", "dry_run_first_default"}:
+        elif key in {"include_confidence_scores", "include_source_time_notes", "metadata_writeback_default", "ask_before_metadata_publish", "dry_run_first_default",
+                     "timeline_versioning_auto_save_after_archive"}:
             set_or_clear(key, raw_value, _media_analysis_bool(raw_value, _MEDIA_ANALYSIS_DEFAULT_PREFS[key]))
         elif key == "analysis_summary_style":
             normalized = _normalize_setup_choice(
@@ -27261,7 +27264,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
 
     <returns>
     capabilities         -> {tools, transcription, vision}
-    get_caps             -> {preset, caps, presets_available, usage?}
+    get_caps             -> {preset, caps, overrides, presets_available, usage?}
     set_caps_preset      -> {success, preset, overrides}
     plan                 -> {clips, artifacts, estimated_seconds}
     analyze_clip|file    -> {clips, manifest: {success, clip_count, successful_clip_count, failed_clip_count, partial_success?, caps_refusal_clip_count?, clips: [...], error?}}
@@ -27279,8 +27282,8 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
     Actions:
       capabilities() -> {tools, transcription, vision}
       install_guidance() -> {missing}  — guidance only; never installs anything
-      get_caps(clip_id?, job_id?) -> {preset, caps, presets_available, usage?} — effective caps + usage rollup (vision tokens consumed per scope, percent of budget).
-      set_caps_preset(preset, overrides?) -> {success, preset, overrides} — preset is minimal | standard | generous | unlimited. Overrides is a dict of {field: int|"unlimited"} that wins over the preset.
+      get_caps(clip_id?, job_id?) -> {preset, caps, overrides, presets_available, usage?} — effective caps + usage rollup (vision tokens consumed per scope, percent of budget).
+      set_caps_preset(preset?, overrides?, set_overrides?) -> {success, preset, overrides} — preset is minimal | standard | generous | unlimited. Overrides is a dict of {field: int|"unlimited"} that wins over the preset and replaces every saved override; set_overrides changes only the fields it names ("" goes back to the preset) and needs no preset.
       get_usage(scope?, scope_key?, clip_id?, job_id?) -> {scope, usage} — raw usage rollup for one scope (clip | job | day).
       get_resolve_ai_usage(session_only?, op?, limit?) -> {summary, recent} — ledger of Resolve 21 local AI ops (audio classification, IntelliSearch, slate, motion-deblur, speech). Tracks invocations, wall-clock, and files/bytes created by the two media-creating ops. Separate from get_caps/get_usage (those meter Claude-side tokens; these ops don't spend them).
       get_ai_governance() -> {tier, mode, thresholds, usage, tiers_available} — governance tier (off|lenient|standard|strict) for the media-creating AI ops vs this session's render usage. mode is advisory (default; preview warnings only) or enforce (over-tier runs are blocked).
@@ -27613,6 +27616,7 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
             "success": True,
             "preset": active.preset,
             "caps": active.to_dict(),
+            "overrides": _caps_overrides_provider() or {},
             "presets_available": _ac.list_presets(),
         }
         # Usage rollup is per-project; if no project context, skip silently.
@@ -27691,18 +27695,24 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
     if action == "set_caps_preset":
         preset = (p.get("preset") or "").strip().lower()
         from src.utils import analysis_caps as _ac
-        if preset not in _ac.VALID_PRESETS:
+        if preset not in _ac.VALID_PRESETS and (preset or "set_overrides" not in p):
             return _err(f"unknown preset '{preset}'. Valid: {sorted(_ac.VALID_PRESETS)}")
         # Update preference file directly (same pattern as set_defaults).
         try:
             prefs = _read_media_analysis_preferences_strict()
         except ConfigParseError as exc:
             return _err(f"Refusing to save caps preset: {exc}. The preferences file exists but is unparseable; fix or delete it to avoid wiping saved settings.")
-        prefs["analysis_caps_preset"] = preset
+        if preset:
+            prefs["analysis_caps_preset"] = preset
         if isinstance(p.get("overrides"), dict):
             prefs["analysis_caps_overrides"] = p["overrides"]
+        if "set_overrides" in p:
+            try:
+                prefs["analysis_caps_overrides"] = _ac.merge_overrides(prefs.get("analysis_caps_overrides"), p["set_overrides"])
+            except ValueError as exc:
+                return _err(f"Nothing was saved: {exc}")
         _write_media_analysis_preferences(prefs)
-        return {"success": True, "preset": preset, "overrides": prefs.get("analysis_caps_overrides") or {}}
+        return {"success": True, "preset": prefs.get("analysis_caps_preset") or _ac.DEFAULT_PRESET, "overrides": prefs.get("analysis_caps_overrides") or {}}
     if action == "get_usage":
         from src.utils import analysis_caps as _ac
         try:
@@ -28654,8 +28664,9 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
       list_runs(limit?) -> {success, runs}
         Recent runs with their summaries, newest first.
       archive_current(reason?, analysis_run_id?) -> {success, timeline_name, archived_timeline_name, version, archive_bin, row_id}
-        Manually checkpoint the current timeline. Always makes a new version;
-        analysis_run_id only records which run it belongs to.
+        Manually checkpoint the current timeline; saves the project afterwards
+        when timeline_versioning_auto_save_after_archive is on. Always makes a new
+        version; analysis_run_id only records which run it belongs to.
       list_versions(timeline_name) -> [{version, archived_timeline_name, created_at, ...}]
         Version chain for `timeline_name`, oldest first. Includes any retention-
         collapsed versions (drt_export_path populated). Versions are numbered by
@@ -28718,6 +28729,7 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
             project_root=project_root,
             reason=p.get("reason"),
             analysis_run_id=p.get("analysis_run_id"),
+            auto_save=bool(_destructive_preference_provider("timeline_versioning_auto_save_after_archive")),
         )
     if action == "list_versions":
         if not p.get("timeline_name"):

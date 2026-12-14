@@ -325,7 +325,6 @@ class PanelTest(_Base):
                 ("GET", "/api/boot", None),
                 ("GET", "/api/projects/all", None),
                 ("GET", "/api/resolve/media", None),
-                ("GET", "/api/caps", None),
                 ("POST", "/api/resolve/open_clip", {"clip_id": "c"}),
                 ("POST", "/api/timeline_versions/action", {"action": "archive"}),
                 ("POST", "/api/resolve_ai/run", {"op": "transcribe_audio"}),
@@ -338,8 +337,10 @@ class PanelTest(_Base):
                     self.assertIn("timeline.export", payload["error"])
                     self.assertEqual(payload["code"], "RESOLVE_BUSY")
             # Control: a route that needs no Resolve is not held up by it.
-            status, _, payload = panel.request("GET", "/api/setup/defaults", headers=auth)
-            self.assertEqual((status, payload["success"]), (200, True))
+            for path in ("/api/setup/defaults", "/api/caps", "/api/resolve_ai/governance"):
+                with self.subTest(path=path):
+                    status, _, payload = panel.request("GET", path, headers=auth)
+                    self.assertEqual((status, payload["success"]), (200, True))
 
 
 class CommandLineTest(_Base):

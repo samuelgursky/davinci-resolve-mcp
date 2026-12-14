@@ -2037,8 +2037,9 @@ free-text metadata isn't worth archiving. See `NO_ARCHIVE_ON_KEYS` in
 `src/utils/destructive_hook.py` to add more.
 
 **Preferences** — `timeline_versioning_auto_save_after_archive` (default false)
-triggers `ProjectManager.SaveProject()` after every archive so Resolve crashes don't
-lose history. Configure via the `setup` tool's preferences.
+triggers `ProjectManager.SaveProject()` after every archive, `archive_current`
+included, so Resolve crashes don't lose history. Configure via `setup`
+(`set_defaults`, under `media_analysis`) or the control panel's Preferences.
 
 ### Analysis Caps
 
@@ -2059,7 +2060,9 @@ image dimension before upload. Four named presets, plus per-field overrides.
 
 Default preset: `standard`. Set via `media_analysis(action="set_caps_preset",
 preset=…, overrides={...})` or the dashboard's **Preferences → Analysis Caps**
-panel. Inspect via `media_analysis(action="get_caps")` which returns the
+panel. `overrides` replaces every saved override; to change one limit and keep
+the rest, pass `set_overrides={field: value}` (`"unlimited"` lifts it, `""` goes
+back to the preset). Inspect via `media_analysis(action="get_caps")` which returns the
 effective values + a usage rollup (clip / job / day) with percent-consumed.
 `media_analysis(action="get_usage", scope="day"|"job"|"clip")` returns raw
 counts for one scope. Usage is tracked in

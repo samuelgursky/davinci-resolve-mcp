@@ -640,8 +640,7 @@ _LOCALIZATION_SCRIPT = r"""
     })();
 
     function translateControlPanelValue(value) {
-      const exact = CONTROL_PANEL_TRANSLATIONS[value];
-      if (exact) return exact;
+      if (Object.hasOwn(CONTROL_PANEL_TRANSLATIONS, value)) return CONTROL_PANEL_TRANSLATIONS[value];
       const patterns = [
         [/^(\d+) selected$/, '已选择 $1 项'],
         [/^(\d+) clips?$/, '$1 个片段'],
@@ -676,7 +675,12 @@ _LOCALIZATION_SCRIPT = r"""
       return match ? { leading: match[1], core: match[2], trailing: match[3] } : null;
     }
 
+    // Names, transcripts and typed text are the user's, even when one of them
+    // happens to read like a label.
+    const CONTROL_PANEL_USER_TEXT = '[translate="no"], [contenteditable], textarea, pre, code, .media-path';
+
     function localizeControlPanelTextNode(node) {
+      if (node.parentElement?.closest(CONTROL_PANEL_USER_TEXT)) return;
       const current = node.data;
       const previous = CONTROL_PANEL_TEXT_ORIGINALS.get(node);
       if (controlPanelLocale === 'en') {
@@ -694,6 +698,7 @@ _LOCALIZATION_SCRIPT = r"""
     }
 
     function localizeControlPanelAttribute(element, attribute) {
+      if (element.closest('[translate="no"]')) return;
       const current = element.getAttribute(attribute);
       if (!current) return;
       const originals = CONTROL_PANEL_ATTRIBUTE_ORIGINALS.get(element) || {};

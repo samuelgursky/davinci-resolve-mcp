@@ -984,6 +984,58 @@ def merge_codex_toml(existing_text, entry):
     return "\n".join(out) + "\n"
 
 
+def has_codex_entry(text):
+    """Is davinci-resolve set up in this Codex config, however it is written?"""
+    for table, names, statement in _toml_statements(text.split("\n")):
+        if names is None:
+            continue
+        if names[:2] == _CODEX_SERVER:
+            return True
+        if names == _CODEX_SERVER[:1] and names != table and re.search(
+                r'[{,]\s*["\']?davinci-resolve["\']?\s*[=.]', _toml_value(statement)):
+            return True
+    return False
+
+
+def drop_codex_entry(text):
+    """``text`` without the davinci-resolve server; everything else stays as written.
+
+    Raises :class:`ConfigParseError` when the entry sits inside an inline table.
+    """
+    out, held = [], []
+    for table, names, statement in _toml_statements(text.split("\n")):
+        if names is None and table[:2] == _CODEX_SERVER:
+            held += statement    # a comment here may introduce the next table
+            continue
+        if names is not None and names[:2] == _CODEX_SERVER:
+            held = []
+            continue
+        out += held + statement
+        held = []
+    left = "\n".join(out + held)
+    if has_codex_entry(left):
+        raise ConfigParseError("davinci-resolve is part of an inline mcp_servers table")
+    return left
+
+
+def remove_codex_config(config_path):
+    """Take our entry out of the Codex config. Returns (success, message)."""
+    config_path = Path(config_path)
+    parse_toml = getattr(_toml_loader(), "loads", None)
+    try:
+        text = config_path.read_text(encoding="utf-8")
+        if not has_codex_entry(text):
+            return True, "Nothing to remove (entry not present)."
+        left = drop_codex_entry(text)
+        if parse_toml:
+            parse_toml(text)
+            parse_toml(left)
+        _write_config_text(config_path, left)
+    except (OSError, ValueError, ConfigParseError) as exc:
+        return False, f"{config_path} was left as it is ({exc}). Remove the davinci-resolve entry by hand."
+    return True, f"Removed davinci-resolve from {config_path}"
+
+
 def write_codex_config(config_path, entry, dry_run=False):
     """Write/merge the Codex TOML config. Returns (success, message)."""
     config_path = Path(config_path)

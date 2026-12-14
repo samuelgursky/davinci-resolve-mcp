@@ -181,6 +181,7 @@ class BridgeTransport:
         #: enumeration can prove it instead of inferring it from a count that
         #: looks plausible. Bounded — this is a diagnostic, not a log.
         self.truncations: List[Dict[str, Any]] = []
+        self.truncation_count = 0    # the list above keeps only the latest ones
         self._sock: Optional[socket.socket] = None
         self._reader = None
         self._idle_since = 0.0
@@ -258,6 +259,7 @@ class BridgeTransport:
         row = {"method": method, **truncated}
         with self._lock:
             self.truncations.append(row)
+            self.truncation_count += 1
             del self.truncations[:-32]
         # Shapes here come off the wire from a bridge that may be older than
         # this client, so nothing is indexed or assumed present.

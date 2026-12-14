@@ -25,6 +25,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+if not __package__:    # run as a file: only src/ is on the path
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from src.utils.media_analysis import (
     _write_json as _atomic_write_json,
     analysis_index_status,
@@ -37,9 +40,11 @@ from src.utils.media_analysis import (
     load_clip_index,
     stable_clip_directory,
     stable_clip_match_hashes,
+    vision_is_pending_host_analysis,
 )
 from src.utils.media_analysis_jobs import (
     MEDIA_EXTENSIONS,
+    active_batch_jobs,
     batch_job_status,
     cancel_batch_job,
     create_batch_job_from_paths,
@@ -55,6 +60,8 @@ from src.utils.resolve_connection import configured_remote_host, connect_resolve
 from src.utils.resolve_probe import has_method
 from src.utils.analysis_memory import read_panel_state, write_panel_state
 from src.utils import brain_edits as _brain_edits
+from src.utils import panel_scope
+from src.utils import panel_transcripts
 from src.utils import project_switch
 from src.utils import timeline_versioning as _timeline_versioning
 from src.utils import timeline_brain_db as _timeline_brain_db
@@ -78,14 +85,22 @@ HTML = r"""<!doctype html>
       --bg-elevated-3: #333333;
       --bg-hover: #3a3a3a;
       --bg-active: #404040;
+      --bg-subtle: var(--bg-elevated-1);
+      --bg-muted: var(--bg-elevated-2);
       --text-primary: #e8e8e8;
       --text-secondary: #a0a0a0;
       --text-tertiary: #666666;
+      --text-muted: var(--text-secondary);
+      --text-xs: 12px;
+      --text-sm: 13px;
+      --text-base: 14px;
+      --text-md: 16px;
       --accent-brand: #1E90FF;
       --accent-brand-hover: #4A9EFF;
       --accent-brand-pressed: #0066CC;
       --accent-brand-muted: rgba(30, 144, 255, 0.15);
       --accent-brand-subtle: rgba(30, 144, 255, 0.08);
+      --accent-primary: var(--accent-brand);
       --accent-success: #22c55e;
       --accent-success-muted: rgba(34, 197, 94, 0.15);
       --accent-warning: #f59e0b;
@@ -864,7 +879,7 @@ HTML = r"""<!doctype html>
       padding: var(--space-2) var(--space-3);
       transition: border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
     }
-    input, textarea {
+    input, textarea, [contenteditable="true"], pre, code, .diag-value, .media-path {
       -webkit-user-select: text;
       user-select: text;
     }
@@ -1560,7 +1575,7 @@ HTML = r"""<!doctype html>
     }
     .context-menu {
       position: absolute;
-      z-index: 200;
+      z-index: 1100;
       min-width: 220px;
       padding: 6px;
       background: var(--lab-panel-elevated);
@@ -3930,7 +3945,7 @@ HTML = r"""<!doctype html>
       .control-tabs {
         order: 3;
         flex: 1 0 100%;
-        overflow-x: auto;
+        flex-wrap: wrap;
         justify-content: flex-start;
         padding-bottom: 2px;
       }
@@ -4014,7 +4029,7 @@ HTML = r"""<!doctype html>
         <button class="control-tab has-menu" data-panel-target="analysis">Media <span class="tab-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"></path></svg></span></button>
         <div class="nav-dropdown" role="menu" aria-label="Analysis pages">
           <button class="nav-dropdown-item" data-panel-target="analysis" data-subpage-target="media" role="menuitem"><span class="nav-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="m7 15 3-3 2 2 4-5 1 2"></path></svg></span>Inventory</button>
-          <button class="nav-dropdown-item" data-panel-target="analysis" data-subpage-target="review" role="menuitem"><span class="nav-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="14" rx="2"></rect><circle cx="9" cy="10" r="2"></circle><path d="m21 17-5-5-9 9"></path></svg></span>Review</button>
+          <button class="nav-dropdown-item" data-panel-target="analysis" data-subpage-target="review" data-review-view="bin" role="menuitem"><span class="nav-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="14" rx="2"></rect><circle cx="9" cy="10" r="2"></circle><path d="m21 17-5-5-9 9"></path></svg></span>Review</button>
           <button class="nav-dropdown-item" id="navHistoryItem" data-panel-target="analysis" data-subpage-target="review" data-review-view="history" role="menuitem"><span class="nav-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M12 7v5l4 2"></path></svg></span>History</button>
           <button class="nav-dropdown-item" id="navPlansItem" data-panel-target="analysis" data-subpage-target="review" data-review-view="plans" role="menuitem"><span class="nav-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="8" y="2" width="8" height="4" rx="1"></rect><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path><path d="M9 12h6"></path><path d="M9 16h6"></path></svg></span>Edit Plans</button>
         </div>
@@ -4290,7 +4305,7 @@ HTML = r"""<!doctype html>
       <div id="reviewClipView" style="display:none">
         <div id="reviewClipHeader" class="review-clip-header"></div>
         <div id="reviewClipRating"></div>
-        <div id="reviewClipSummary" class="review-clip-summary"></div>
+        <div id="reviewClipSummary" class="review-clip-summary" translate="no"></div>
         <div id="reviewClipTags" class="review-clip-tags"></div>
         <div id="reviewClipNotes"></div>
         <div class="review-shot-strip-wrap">
@@ -5281,22 +5296,79 @@ HTML = r"""<!doctype html>
       prefSourceTrust: 'Default trust level for non-frame context (filename, cultural recognition). Auto keeps conservative-by-default hedging.',
     };
 
+    // ─── Which answer still counts ──────────────────────────────────────
+    // Answers arrive in any order. `claim(view)` is taken before a request and
+    // returns a check to run when its answer is in: false once the same view
+    // asked for something newer, or the person moved to another project.
+    const viewClaims = {};
+    let projectGeneration = 0;
+    function claim(view) {
+      const mine = viewClaims[view] = (viewClaims[view] || 0) + 1;
+      const project = projectGeneration;
+      return () => viewClaims[view] === mine && projectGeneration === project;
+    }
+    // Every request names the project on screen, so the server can refuse one
+    // meant for a project it has since left. These routes belong to no project.
+    const PROJECT_FREE_ROUTE = /^\/api\/(session|boot|projects|context|update|restart_needed|mcp|launch|docs|setup|browse)\b/;
+    function projectHeaders(path) {
+      const root = state.activeContext?.project_root;
+      return root && !PROJECT_FREE_ROUTE.test(path) ? { 'X-Panel-Project': encodeURIComponent(root) } : {};
+    }
+    function staleAnswer() {
+      const error = new Error('This answer belongs to a project that is no longer open here.');
+      error.stale = true;
+      return error;
+    }
+
+    // What went wrong, in words: errors come as text, as {message, remediation},
+    // or as a reason with a message beside it.
+    function errorText(payload, fallback = 'The request failed.') {
+      const raw = payload?.error;
+      if (raw && typeof raw === 'object') {
+        return [raw.message || raw.error || raw.code, raw.remediation].filter(Boolean).map(String).join(' ') || fallback;
+      }
+      if (raw) return String(raw);
+      if (payload?.message) return String(payload.message);
+      return payload?.reason ? String(payload.reason).replace(/_/g, ' ') : fallback;
+    }
+    // The tools behind some routes answer 200 with only an error in it.
+    function answerFailed(payload) {
+      if (payload?.success === false) return true;
+      return payload?.success === undefined && Boolean(payload?.error) && typeof payload.error === 'object';
+    }
+
     async function api(path, options = {}) {
+      const scoped = projectHeaders(path);
+      const project = projectGeneration;
       const res = await fetch(path, {
         ...options,
-        headers: authHeaders({ 'Content-Type': 'application/json', ...(options.headers || {}) }),
+        headers: authHeaders({ 'Content-Type': 'application/json', ...scoped, ...(options.headers || {}) }),
       });
       if (res.status === 401) {
         showPanelLocked();
         throw new Error('Control panel is not authorized — reopen it from your MCP client.');
       }
       const payload = await res.json();
-      if (!res.ok || payload.success === false) {
-        const error = new Error(payload.error || res.statusText);
-        if (payload.loading === true) error.loading = true;
+      if (scoped['X-Panel-Project'] && project !== projectGeneration) throw staleAnswer();
+      if (payload?.code === 'PROJECT_CHANGED') {
+        followProjectChange(payload);
+        throw staleAnswer();
+      }
+      if (!res.ok || answerFailed(payload)) {
+        const error = new Error(errorText(payload, res.statusText || 'The request failed.'));
+        if (payload && payload.loading === true) error.loading = true;
         throw error;
       }
       return payload;
+    }
+
+    // Another tab, or the chat, moved the panel to another project.
+    let followingProject = false;
+    function followProjectChange(payload) {
+      if (followingProject) return;
+      followingProject = true;
+      alertError(new Error(errorText(payload)));
+      refreshProjectContexts().then(showActiveProject).catch(alertError).finally(() => { followingProject = false; });
     }
 
     // The panel listens before it has read the active Resolve project; until
@@ -5486,7 +5558,7 @@ HTML = r"""<!doctype html>
         if (route[4] === 'shot' && route[5] != null) {
           const shotIndex = Number(route[5]);
           openClipDetail(clipId, { writePanelState: false, pushHash: false })
-            .then(() => openShotDetail(shotIndex, { writePanelState: false, pushHash: false }))
+            .then(shown => shown && openShotDetail(shotIndex, { writePanelState: false, pushHash: false }))
             .catch(alertError);
         } else if (route[4] === 'transcript') {
           openTranscript(clipId, { writePanelState: false, pushHash: false }).catch(alertError);
@@ -5665,7 +5737,9 @@ HTML = r"""<!doctype html>
       const warnings = media?.warnings || [];
       // The boot handshake establishes the connection; media inventory loads after.
       const handshake = resolveInfo.available === true;
-      const resolveOnline = !!media?.resolve_available || handshake;
+      // The latest inventory answer outranks the handshake, which is never repeated.
+      const answered = media && !state.resolveMediaStale;
+      const resolveOnline = answered ? !!(media.resolve_available || media.open_project) : handshake || !!media?.resolve_available;
       const inventoryPending = handshake && !media;
       const offline = (media || resolveInfo.error) && !resolveOnline;
       const resolveTone = resolveOnline ? 'pill-ok' : (offline ? 'pill-err' : 'pill-mute');
@@ -6077,9 +6151,6 @@ HTML = r"""<!doctype html>
       }
       body.className = '';
       const rows = clips.map((clip, index) => {
-        // The server normalizes 'succeeded'/'skipped' → 'analyzed' whenever the
-        // report exists on disk. If we still see 'succeeded' or 'skipped' here,
-        // the report path didn't resolve, so render the raw value verbatim.
         const analysisStatus = clip.analysis_status || 'not analyzed';
         const jobStatus = clip.job_status || '';
         const analysisTitle = jobStatus && jobStatus !== analysisStatus
@@ -6093,7 +6164,7 @@ HTML = r"""<!doctype html>
           <td>${index + 1}</td>
           <td><input class="clip-select" type="checkbox" data-clip-id="${escapeHtml(clipId)}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}></td>
           <td>
-            <b>${escapeHtml(clip.clip_name || 'Untitled')}</b>
+            <b translate="no">${escapeHtml(clip.clip_name || 'Untitled')}</b>
             <div class="media-path">${escapeHtml(clip.bin_path || '')}</div>
           </td>
           <td>
@@ -6121,6 +6192,10 @@ HTML = r"""<!doctype html>
         </div>`;
       body.querySelectorAll('[data-clip-id]').forEach(input => {
         input.addEventListener('change', () => {
+          if (!state.clipSelectionTouched) {
+            // Until now "all of them" was implied; write that down before changing it.
+            body.querySelectorAll('[data-clip-id]').forEach(box => { if (box.checked) state.selectedClipIds.add(box.dataset.clipId); });
+          }
           if (input.checked) {
             state.selectedClipIds.add(input.dataset.clipId);
           } else {
@@ -6170,8 +6245,8 @@ HTML = r"""<!doctype html>
 
         const analysisStatus = String(clip.analysis_status || 'not analyzed');
         if (filters.analysisStatus === 'not_analyzed' && analysisStatus !== 'not analyzed') return false;
-        if (filters.analysisStatus === 'analyzed' && !['analyzed', 'succeeded', 'skipped'].includes(analysisStatus)) return false;
-        if (filters.analysisStatus === 'active' && !['queued', 'running', 'pending'].includes(analysisStatus)) return false;
+        if (filters.analysisStatus === 'analyzed' && analysisStatus !== 'analyzed') return false;
+        if (filters.analysisStatus === 'active' && !['queued', 'running', 'pending', 'vision pending'].includes(analysisStatus)) return false;
         if (filters.analysisStatus === 'failed' && analysisStatus !== 'failed') return false;
         return true;
       });
@@ -6227,7 +6302,7 @@ HTML = r"""<!doctype html>
         const analysisStatus = String(clip.analysis_status || 'not analyzed');
         if (mediaStatus === 'online') acc.online += 1;
         if (['missing_file', 'offline'].includes(mediaStatus)) acc.missing += 1;
-        if (['analyzed', 'succeeded', 'skipped'].includes(analysisStatus)) acc.analyzed += 1;
+        if (analysisStatus === 'analyzed') acc.analyzed += 1;
         return acc;
       }, { clips: 0, online: 0, missing: 0, analyzed: 0 });
     }
@@ -6236,10 +6311,55 @@ HTML = r"""<!doctype html>
       return `${count} ${count === 1 ? 'clip' : 'clips'}`;
     }
 
+    // Nothing shown or picked in one project may be used in the next.
+    function setActiveProject(active, projects) {
+      const before = state.activeContext?.project_root;
+      state.activeContext = active || state.activeContext;
+      if (projects) state.projects = projects;
+      const now = state.activeContext?.project_root;
+      if (!before || before === now) return;
+      projectGeneration += 1;
+      state.selectedClipIds.clear();
+      state.clipSelectionTouched = false;
+      Object.assign(state, { resolveMedia: null, resolveMediaStale: false, mediaETag: null, mediaRefreshing: false, indexStatus: null });
+      state.review.selectedBinClipIds.clear();
+      Object.assign(state.review, {
+        clipList: null, currentClipId: null, currentClipData: null, currentShotIndex: null, currentShotData: null,
+        currentTranscriptData: null, currentTranscriptSegmentIndex: null, transcriptFilter: '', transcriptRegenerating: null,
+        editingSegmentDraftIndex: null, editingShot: false, lastPanelStateAt: null, searchQuery: '', searchResults: null,
+        binFilter: '', selectionAnchor: null, combinedClipIds: null, combinedData: null,
+      });
+      if (state.review.searchTimer) clearTimeout(state.review.searchTimer);
+      if ($('reviewSearchInput')) $('reviewSearchInput').value = '';
+      Object.assign(state.history, { timelines: [], selectedTimeline: null, payload: null });
+      Object.assign(state.plans, { list: null, currentPlanId: null, payload: null });
+      closeBinContextMenu();
+      const diff = $('historyDiffView');
+      if (diff) diff.hidden = true;
+      const reviewing = state.activePanel === 'analysis' && state.activeSubpages.analysis === 'review';
+      reviewSetView('bin', { writePanelState: false, pushHash: reviewing });
+    }
+
+    // Load the active project's data into the views a project change emptied.
+    async function showActiveProject() {
+      renderProjectContextSelect();
+      const cached = loadInventorySnapshot();
+      state.resolveMediaStale = Boolean(cached);
+      renderResolveMedia(cached);
+      [refreshCapsWidget, refreshCapsHistory, refreshCapsRefusals, refreshResolveAiOps, refreshRunScope, refreshMpcTable]
+        .forEach(load => load().catch(() => {}));
+      if (state.activePanel === 'analysis' && state.activeSubpages.analysis === 'review') {
+        refreshReviewBin().catch(alertError);
+      }
+      await refreshIndex();
+      await refreshResolveMedia();
+      updatePromptSummary();
+      renderControlPanels();
+    }
+
     async function refreshProjectContexts() {
       const payload = await api('/api/projects');
-      state.projects = payload;
-      state.activeContext = payload.active || state.activeContext;
+      setActiveProject(payload.active, payload);
       renderProjectContextSelect();
       renderProjects();
       updatePromptSummary();
@@ -6324,7 +6444,7 @@ HTML = r"""<!doctype html>
           const folderPath = JSON.stringify(project.folder_path || []);
           const disabled = project.active ? ' disabled' : '';
           return `<tr>
-            <td><b>${escapeHtml(project.project_name || 'Untitled')}</b><div class="media-path">${escapeHtml(project.project_directory || '')}</div></td>
+            <td><b translate="no">${escapeHtml(project.project_name || 'Untitled')}</b><div class="media-path">${escapeHtml(project.project_directory || '')}</div></td>
             <td>${escapeHtml(project.folder_label || 'Root')}</td>
             <td>${active || '<span class="badge">available</span>'}</td>
             <td><button class="secondary" data-load-db-project="${escapeHtml(project.project_name || '')}" data-project-folder="${escapeHtml(folderPath)}"${disabled}>Load</button></td>
@@ -6403,10 +6523,10 @@ HTML = r"""<!doctype html>
         const onKeydown = (event) => {
           if (event.key === 'Escape') { event.preventDefault(); finish(false); }
           else if (event.key === 'Enter' && !event.shiftKey) {
-            // Don't swallow Enter when focus is inside a textarea or contenteditable.
-            const tag = document.activeElement?.tagName;
-            const editable = tag === 'TEXTAREA' || document.activeElement?.isContentEditable;
-            if (editable) return;
+            // Enter belongs to the focused button (Cancel included) and to text being typed.
+            const focused = document.activeElement;
+            if (focused?.tagName === 'BUTTON' && modal.contains(focused)) return;
+            if (focused?.tagName === 'TEXTAREA' || focused?.isContentEditable) return;
             event.preventDefault();
             finish(true);
           }
@@ -6499,15 +6619,8 @@ HTML = r"""<!doctype html>
       } finally {
         if (select) select.disabled = false;
       }
-      state.activeContext = payload.active;
-      state.projects = payload.projects;
-      state.selectedClipIds.clear();
-      state.clipSelectionTouched = false;
-      renderProjectContextSelect();
-      await refreshIndex();
-      await refreshResolveMedia();
-      updatePromptSummary();
-      renderControlPanels();
+      setActiveProject(payload.active, payload.projects);
+      await showActiveProject();
     }
 
     async function loadProjectFromDatabase(projectName, folderPath = []) {
@@ -6525,16 +6638,9 @@ HTML = r"""<!doctype html>
           load_resolve_project: true,
         }),
       });
-      state.activeContext = payload.active;
-      state.projects = payload.projects;
-      state.selectedClipIds.clear();
-      state.clipSelectionTouched = false;
-      renderProjectContextSelect();
-      await refreshIndex();
-      await refreshResolveMedia();
+      setActiveProject(payload.active, payload.projects);
+      await showActiveProject();
       if (state.allProjects) await refreshAllProjects();
-      updatePromptSummary();
-      renderControlPanels();
     }
 
     async function boot() {
@@ -6566,6 +6672,7 @@ HTML = r"""<!doctype html>
       // Paint the previous inventory immediately (stale) so a slow first
       // /api/resolve/media — common with network source media — doesn't leave the
       // panel blank. The live fetch below replaces it and clears the stale flag.
+      refreshSetupDefaults().catch(() => {});
       const cachedInventory = loadInventorySnapshot();
       if (cachedInventory) {
         state.resolveMediaStale = true;
@@ -6595,13 +6702,49 @@ HTML = r"""<!doctype html>
     }
 
     async function refreshUpdateStatus({ force = false } = {}) {
+      const current = claim('updateStatus');
+      const data = await api(`/api/update/status${force ? '?force=1' : ''}`)
+        .catch(error => { console.warn('Update check failed', error); return null; });
+      if (!current()) return;
+      if (data) state.updateStatus = data;
+      renderVersionBadge();
+      const el = $('updateStatusBadge');
+      if (!el) return;
+      const status = data?.success === false ? '' : data?.status || '';
+      const now = data?.current_version || '?';
+      el.dataset.status = status;
+      el.textContent = !status ? 'status unknown'
+        : status === 'update_available' ? `update available: ${now} → ${data.latest_version || '?'}`
+        : status === 'up_to_date' ? `up to date (${now})` : `${status} — ${now}`;
+    }
+
+    // One update at a time, always confirmed, whichever button asked for it.
+    async function confirmAndApplyUpdate(options = {}) {
+      if (state.updates.applying) return null;
+      state.updates.applying = true;
       try {
-        const payload = await api(`/api/update/status${force ? '?force=1' : ''}`);
-        state.updateStatus = payload || null;
-        renderVersionBadge();
-      } catch (error) {
-        console.warn('Update check failed', error);
+        const proceed = await brandedConfirm({
+          kicker: 'MCP Update',
+          title: 'Apply the update now?',
+          body: 'Runs git pull --ff-only against the MCP repository.',
+          detail: 'You’ll need to restart the MCP server (and DaVinci Resolve) for the new code to take effect.',
+          confirmLabel: 'Update Now',
+        });
+        if (!proceed) return null;
+        options.onStart?.();
+        return await api('/api/update/apply', { method: 'POST', body: JSON.stringify(options.body || {}) })
+          .catch(error => ({ success: false, error: error?.message || String(error) }));
+      } finally {
+        state.updates.applying = false;
       }
+    }
+
+    function updateOutcome(result, what = 'Update') {
+      if (!result?.success) return `${what} not applied: ${errorText(result) || 'unknown error'}`;
+      const said = [result.changed === false ? 'Already up to date.' : `${what} applied.`];
+      if (result.message) said.push(result.message);
+      if (result.restart_required) said.push('Restart the MCP server (and Resolve) to use the new code.');
+      return said.join(' ');
     }
 
     function shellQuote(path) {
@@ -6661,39 +6804,15 @@ HTML = r"""<!doctype html>
         catch { window.prompt('Copy this command', command); }
       };
       applyBtn.onclick = async () => {
-        const proceed = await brandedConfirm({
-          kicker: 'MCP Update',
-          title: 'Apply the update now?',
-          body: 'Runs git pull --ff-only against the MCP repository.',
-          detail: 'You’ll need to restart the MCP server (and DaVinci Resolve) for the new code to take effect.',
-          confirmLabel: 'Update Now',
-        });
-        if (!proceed) return;
-        applyBtn.disabled = true;
-        applyBtn.textContent = 'Updating…';
-        try {
-          const result = await api('/api/update/apply', { method: 'POST' });
-          if (result.success) {
-            const detail = [];
-            if (result.changed) detail.push('Update applied.');
-            else detail.push('Already up to date.');
-            if (result.message) detail.push(result.message);
-            if (result.restart_required) detail.push('Restart the MCP server (and Resolve) to use the new code.');
-            setText('updateModalDetail', detail.join(' '));
-            applyBtn.textContent = result.changed ? 'Restart Required' : 'Up to Date';
-            applyBtn.disabled = true;
-            await refreshUpdateStatus({ force: true });
-          } else {
-            const reason = result.reason ? ` (${result.reason})` : '';
-            setText('updateModalDetail', `Update failed${reason}: ${result.message || result.error || 'unknown error'}`);
-            applyBtn.disabled = false;
-            applyBtn.textContent = 'Update Now';
-          }
-        } catch (error) {
-          setText('updateModalDetail', `Update failed: ${error?.message || error}`);
-          applyBtn.disabled = false;
-          applyBtn.textContent = 'Update Now';
-        }
+        const result = await confirmAndApplyUpdate({ onStart: () => {
+          applyBtn.disabled = true;
+          applyBtn.textContent = 'Updating…';
+        } });
+        if (!result) return;
+        setText('updateModalDetail', updateOutcome(result));
+        applyBtn.disabled = !!result.success;
+        applyBtn.textContent = !result.success ? 'Update Now' : result.changed ? 'Restart Required' : 'Up to Date';
+        if (result.success) await refreshUpdateStatus({ force: true });
       };
       modal.classList.add('open');
     }
@@ -6704,6 +6823,7 @@ HTML = r"""<!doctype html>
 
     async function refreshResolveMedia(options = {}) {
       if (state.mediaRefreshing) return;
+      const current = claim('inventory');
       state.mediaRefreshing = true;
       updateMediaPollStatus('refreshing');
       try {
@@ -6714,24 +6834,29 @@ HTML = r"""<!doctype html>
         // No `limit` param: the server applies the media_analysis.inventory_limit
         // preference, and sending one here would override what the user configured.
         const query = options.silent ? '?probe=0&reuse=1' : '';
-        const headers = authHeaders();
+        const headers = authHeaders(projectHeaders('/api/resolve/media'));
         if (state.mediaETag) headers['If-None-Match'] = state.mediaETag;
         const res = await fetch(`/api/resolve/media${query}`, { headers, cache: 'no-store' });
         if (res.status === 401) { showPanelLocked(); return; }
+        if (!current()) return;
         state.mediaLastRefresh = new Date();
         state.resolveMediaStale = false;
         if (res.status === 304) return;
         const payload = await res.json();
+        if (!current()) return;
         if (payload && payload.unchanged) return;
+        if (payload?.code === 'PROJECT_CHANGED') { followProjectChange(payload); return; }
         if (!res.ok || payload.success === false) {
-          throw new Error(payload.error || res.statusText);
+          throw new Error(errorText(payload, res.statusText));
         }
         state.mediaETag = res.headers.get('ETag') || state.mediaETag;
         renderResolveMedia(payload);
         saveInventorySnapshot(payload);
       } finally {
-        state.mediaRefreshing = false;
-        updateMediaPollStatus();
+        if (current()) {
+          state.mediaRefreshing = false;
+          updateMediaPollStatus();
+        }
       }
     }
 
@@ -6832,14 +6957,27 @@ HTML = r"""<!doctype html>
       updateSelectedMediaCounter();
     }
 
+    // What the saved settings say about the two layers that cost something.
+    // undefined means "ask": the prompt then leaves the choice open.
+    function savedAnalysisChoices() {
+      const media = state.setupDefaults?.media_analysis || {};
+      const vision = { on: { enabled: true, provider: 'host_chat_paths' }, off: { enabled: false }, technical_only: { enabled: false } };
+      const transcription = { yes: { enabled: true, allow_model_download: true }, no: { enabled: false } };
+      return { vision: vision[media.vision_default], transcription: transcription[media.transcription_default] };
+    }
+
+    async function currentMcpPrompt() {
+      if (!state.setupDefaults?.media_analysis) await refreshSetupDefaults();
+      return buildMcpPrompt();
+    }
+
     function promptPayload() {
       const clips = selectedPromptClips();
       if (!clips.length) {
         throw new Error('No analyzable Resolve clips are selected or visible.');
       }
       const media = state.setupDefaults?.media_analysis || {};
-      const transcriptionDefault = String(media.transcription_default || 'yes').toLowerCase();
-      const transcriptionEnabled = transcriptionDefault !== 'no';
+      const { vision, transcription } = savedAnalysisChoices();
       const params = {
         name: 'Editorial analysis pass',
         target: {
@@ -6850,10 +6988,8 @@ HTML = r"""<!doctype html>
         analysis_root: state.activeContext?.base_root || state.boot?.output_root?.base_root,
         project_name: state.activeContext?.project_name,
         project_id: state.activeContext?.project_id,
-        vision: { enabled: true, provider: 'host_chat_paths' },
-        transcription: transcriptionEnabled
-          ? { enabled: true, allow_model_download: true }
-          : { enabled: false },
+        vision,
+        transcription,
         reuse_project_roots: state.projects?.related_project_roots || state.boot?.related_project_roots || [],
       };
       const frames = Number(media.default_sample_frames);
@@ -6881,9 +7017,13 @@ HTML = r"""<!doctype html>
         project_name: params.project_name,
         project_id: params.project_id,
       };
+      const ask = [!params.vision && 'vision analysis (reads sampled frames)', !params.transcription && 'transcription'].filter(Boolean);
+      const visionNote = params.vision?.enabled === false ? ''
+        : ' After each clip completes, read its deferred vision payload and call media_analysis(action="commit_vision", ...): the batch is not finished while any clip still has pending vision.';
       return [
         'Please start a source-safe DaVinci Resolve MCP analysis batch for these Resolve Media Pool clips, then run one bounded slice at a time until complete.',
         '',
+        ...(ask.length ? [`Ask me first whether to include ${ask.join(' and ')}, then add my answer to the call below as "vision" / "transcription": {"enabled": true or false}.`, ''] : []),
         'Use this tool call first:',
         `media_analysis(action="start_batch_job", params=${JSON.stringify(params, null, 2)})`,
         '',
@@ -6893,7 +7033,7 @@ HTML = r"""<!doctype html>
         'Check progress with:',
         `media_analysis(action="batch_job_status", params=${JSON.stringify(statusParams, null, 2)})`,
         '',
-        'Keep running slices until batch_job_status reports completed or completed_with_errors. After each clip completes, the host chat reads the deferred vision payload and calls media_analysis(action="commit_vision", ...) to finalize. Keep source media read-only.',
+        `Keep running slices until batch_job_status reports completed or completed_with_errors.${visionNote} Keep source media read-only.`,
       ].join('\n');
     }
 
@@ -6925,7 +7065,7 @@ HTML = r"""<!doctype html>
     });
 
     async function copyMcpPrompt() {
-      const prompt = buildMcpPrompt();
+      const prompt = await currentMcpPrompt();
       await writePromptToClipboard(prompt);
       setText('copyPromptStatus', 'Copied. Paste in your MCP session to begin.');
     }
@@ -6936,6 +7076,12 @@ HTML = r"""<!doctype html>
     //   launch   → URL scheme opens the app at the project path; user pastes prompt
     //   backend  → server shells out to launch the app (e.g. Terminal for claude CLI)
     //   extension→ host editor opens (VS Code); user pastes into the extension panel
+    function editorFileUrl(scheme, path) {
+      if (!path) return null;
+      const parts = path.replace(/^([A-Za-z]:|\\\\)(.*)$/, all => all.replace(/\\/g, '/')).replace(/^\/(?!\/)/, '').split('/');
+      return `${scheme}://file/${parts.map((part, i) => (i === 0 && /^[A-Za-z]:$/.test(part)) ? part : encodeURIComponent(part)).join('/')}`;
+    }
+
     const CLIENT_LAUNCHERS = {
       'claude-desktop': {
         label: 'Claude Desktop',
@@ -6967,40 +7113,35 @@ HTML = r"""<!doctype html>
         label: 'Cursor',
         tier: 'launch',
         url(_, boot) {
-          const p = boot?.repo_root;
-          return p ? `cursor://file/${encodeURI(p)}` : null;
+          return editorFileUrl('cursor', boot?.repo_root);
         },
       },
       'vscode': {
         label: 'VS Code',
         tier: 'launch',
         url(_, boot) {
-          const p = boot?.repo_root;
-          return p ? `vscode://file/${encodeURI(p)}` : null;
+          return editorFileUrl('vscode', boot?.repo_root);
         },
       },
       'windsurf': {
         label: 'Windsurf',
         tier: 'launch',
         url(_, boot) {
-          const p = boot?.repo_root;
-          return p ? `windsurf://file/${encodeURI(p)}` : null;
+          return editorFileUrl('windsurf', boot?.repo_root);
         },
       },
       'zed': {
         label: 'Zed',
         tier: 'launch',
         url(_, boot) {
-          const p = boot?.repo_root;
-          return p ? `zed://file/${encodeURI(p)}` : null;
+          return editorFileUrl('zed', boot?.repo_root);
         },
       },
       'antigravity': {
         label: 'Antigravity',
         tier: 'launch',
         url(_, boot) {
-          const p = boot?.repo_root;
-          return p ? `antigravity://file/${encodeURI(p)}` : null;
+          return editorFileUrl('antigravity', boot?.repo_root);
         },
       },
       'cline': {
@@ -7008,8 +7149,7 @@ HTML = r"""<!doctype html>
         tier: 'extension',
         host: 'VS Code',
         url(_, boot) {
-          const p = boot?.repo_root;
-          return p ? `vscode://file/${encodeURI(p)}` : null;
+          return editorFileUrl('vscode', boot?.repo_root);
         },
       },
       'roo-code': {
@@ -7017,8 +7157,7 @@ HTML = r"""<!doctype html>
         tier: 'extension',
         host: 'VS Code',
         url(_, boot) {
-          const p = boot?.repo_root;
-          return p ? `vscode://file/${encodeURI(p)}` : null;
+          return editorFileUrl('vscode', boot?.repo_root);
         },
       },
       'continue': {
@@ -7026,8 +7165,7 @@ HTML = r"""<!doctype html>
         tier: 'extension',
         host: 'VS Code',
         url(_, boot) {
-          const p = boot?.repo_root;
-          return p ? `vscode://file/${encodeURI(p)}` : null;
+          return editorFileUrl('vscode', boot?.repo_root);
         },
       },
     };
@@ -7104,7 +7242,7 @@ HTML = r"""<!doctype html>
     async function analyzeInClient(clientId) {
       const cfg = CLIENT_LAUNCHERS[clientId];
       if (!cfg) return;
-      const prompt = buildMcpPrompt();
+      const prompt = await currentMcpPrompt();
       const copyPromise = writePromptToClipboard(prompt, { showFallback: false });
       let launched = false;
       let backendErr = '';
@@ -7190,6 +7328,12 @@ HTML = r"""<!doctype html>
     // The page's Content-Security-Policy runs no inline handlers, so markup
     // built from templates carries data attributes and is handled here.
     document.addEventListener('click', event => {
+      const client = event.target.closest('[data-analyze-client]');
+      if (client) {
+        closeActionMenus();
+        analyzeInClient(client.dataset.analyzeClient).catch(alertError);
+        return;
+      }
       const button = event.target.closest('[data-tool-action]');
       if (!button) return;
       const { toolAction, toolName, clientId } = button.dataset;
@@ -7396,9 +7540,11 @@ HTML = r"""<!doctype html>
     }
 
     async function refreshHistoryTimelines() {
+      const current = claim('historyList');
       const list = $('historyTimelineList');
       if (list) list.innerHTML = '<div class="empty">Loading…</div>';
       const data = await api('/api/timeline_versions').catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       if (!data || !data.success) {
         if (list) list.innerHTML = `<div class="empty">Error: ${escapeHtml(data?.error || 'unknown')}</div>`;
         return;
@@ -7426,7 +7572,7 @@ HTML = r"""<!doctype html>
         const selected = tl.timeline_name === state.history.selectedTimeline ? ' is-selected' : '';
         return `
           <div class="history-timeline-row${selected}" data-tl-name="${escapeHtml(tl.timeline_name)}">
-            <span class="name" title="${escapeHtml(tl.timeline_name)}">${escapeHtml(tl.timeline_name)}</span>
+            <span class="name" translate="no" title="${escapeHtml(tl.timeline_name)}">${escapeHtml(tl.timeline_name)}</span>
             <span class="count">v${escapeHtml(tl.latest_version)} · ${escapeHtml(tl.version_count)}×</span>
           </div>`;
       }).join('');
@@ -7444,12 +7590,14 @@ HTML = r"""<!doctype html>
     }
 
     async function loadHistoryDetail(timelineName) {
+      const current = claim('historyDetail');
       const body = $('historyDetailBody');
       const header = $('historyDetailHeader');
       if (body) body.innerHTML = '<div class="empty">Loading…</div>';
       if (header) header.innerHTML = `<span class="timeline-name">${escapeHtml(timelineName)}</span>`;
       const data = await api(`/api/timeline_versions/${encodeURIComponent(timelineName)}`)
         .catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       if (!data || !data.success) {
         if (body) body.innerHTML = `<div class="empty">Error: ${escapeHtml(data?.error || 'unknown')}</div>`;
         return;
@@ -7471,18 +7619,17 @@ HTML = r"""<!doctype html>
       const versions = (data.versions || []).slice().reverse(); // newest first
       const edits = data.edits || [];
 
-      // Bucket edits by archived_timeline_name (timeline_after for the version
-      // they produced). Edits with no matching archive are shown in an "Unbucketed
-      // edits" section at the bottom.
+      // A version is saved just before the edit it protects, so an edit belongs to
+      // the newest version that is not younger than it. Edits older than every
+      // saved version are listed at the bottom.
       const editsByArchive = {};
       const unbucketed = [];
       edits.forEach(edit => {
-        const key = edit.timeline_after || edit.timeline_before;
-        if (key && versions.some(v => v.archived_timeline_name === key)) {
-          (editsByArchive[key] = editsByArchive[key] || []).push(edit);
-        } else {
-          unbucketed.push(edit);
-        }
+        const at = Date.parse(edit.created_at);
+        const version = versions.find(v => [edit.timeline_after, edit.timeline_before].includes(v.archived_timeline_name))
+          || versions.find(v => Date.parse(v.created_at) <= at);
+        if (version) (editsByArchive[version.archived_timeline_name] = editsByArchive[version.archived_timeline_name] || []).push(edit);
+        else unbucketed.push(edit);
       });
 
       const sections = [];
@@ -7641,9 +7788,11 @@ HTML = r"""<!doctype html>
     }
 
     async function refreshEditPlans() {
+      const current = claim('planList');
       const body = $('plansListBody');
       if (body) body.innerHTML = '<div class="empty">Loading…</div>';
       const data = await api('/api/edit_plans').catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       if (!data || !data.success) {
         if (body) body.innerHTML = `<div class="empty">Error: ${escapeHtml(data?.error || 'unknown')}</div>`;
         return;
@@ -7686,12 +7835,14 @@ HTML = r"""<!doctype html>
     async function openEditPlan(planId, opts = {}) {
       state.plans.currentPlanId = planId;
       reviewSetView('plan', opts);
+      const current = claim('plan');
       const body = $('planDetailBody');
       const header = $('planDetailHeader');
       if (body) body.innerHTML = '<div class="empty">Loading…</div>';
       if (header) header.innerHTML = '';
       const data = await api(`/api/edit_plans/${encodeURIComponent(planId)}`)
         .catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       if (!data || !data.success) {
         if (body) body.innerHTML = `<div class="empty">Error: ${escapeHtml(data?.error || 'unknown')}</div>`;
         return;
@@ -7751,7 +7902,7 @@ HTML = r"""<!doctype html>
           const clipId = btn.dataset.openShotClip;
           const shotIndex = Number(btn.dataset.openShotIndex);
           openClipDetail(clipId)
-            .then(() => Number.isFinite(shotIndex) ? openShotDetail(shotIndex) : null)
+            .then(shown => shown && Number.isFinite(shotIndex) ? openShotDetail(shotIndex) : null)
             .catch(alertError);
         });
       });
@@ -7904,13 +8055,10 @@ HTML = r"""<!doctype html>
       if (!view || !body) return;
       view.hidden = false;
       body.innerHTML = 'loading…';
-      const data = await api('/api/timeline_versions/action', {
-        method: 'POST',
-        body: JSON.stringify({
-          action: 'diff_versions', timeline_name: timelineName,
-          from_version: fromVersion, to_version: toVersion,
-        }),
-      }).catch(err => ({ success: false, error: String(err) }));
+      const current = claim('historyDiff');
+      const query = new URLSearchParams({ timeline_name: timelineName, from_version: fromVersion, to_version: toVersion });
+      const data = await api(`/api/timeline_versions/diff?${query}`).catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       if (!data || !data.success) {
         body.innerHTML = `<div class="empty">diff failed: ${escapeHtml(data?.error || 'unknown')}</div>`;
         return;
@@ -7919,7 +8067,7 @@ HTML = r"""<!doctype html>
         <div class="history-diff-section ${escapeHtml(kind)}">
           <h4>${escapeHtml(kind)} (${escapeHtml(rows.length)})</h4>
           ${rows.length
-            ? `<ul>${rows.slice(0, 30).map(r => `<li>${escapeHtml(r.media_pool_item_id)} @ ${escapeHtml(r.track_type)}:${escapeHtml(r.track_index)} [${escapeHtml(r.in_frame)}–${escapeHtml(r.out_frame)}]</li>`).join('')}</ul>`
+            ? `<ul>${rows.slice(0, 30).map(r => `<li>${escapeHtml(r.media_pool_item_id)} @ ${escapeHtml(r.track_type)}:${escapeHtml(r.track_index)} [${escapeHtml(r.in_frame)}–${escapeHtml(r.out_frame)}]${r.out_frame_before == null ? '' : escapeHtml(` (was ${r.in_frame}–${r.out_frame_before})`)}</li>`).join('')}</ul>`
             : '<div class="empty">none</div>'}
         </div>`;
       body.innerHTML = `
@@ -7927,6 +8075,7 @@ HTML = r"""<!doctype html>
         ${section('added', data.added || [])}
         ${section('removed', data.removed || [])}
         ${section('moved', data.moved || [])}
+        ${section('trimmed', data.trimmed || [])}
       `;
     }
 
@@ -8208,7 +8357,7 @@ HTML = r"""<!doctype html>
           if (!proceed) { aiShowResult(op, { cancelled: true }, false); return; }
           const params2 = { ...params, confirm_token: res.confirm_token };
           res = await api('/api/resolve_ai/run', {
-            method: 'POST', body: JSON.stringify({ op, target, params: params2 }),
+            method: 'POST', body: JSON.stringify({ op, target, params: params2, confirmed_for: res.confirmed_for }),
           }).catch(err => ({ success: false, error: String(err && err.message || err) }));
         }
         aiShowResult(op, res, !(res && res.success));
@@ -8354,7 +8503,9 @@ HTML = r"""<!doctype html>
       const qs = new URLSearchParams();
       if (clipId) qs.set('clip_id', clipId);
       if (jobId) qs.set('job_id', jobId);
+      const current = claim('capsInspect');
       const data = await api(`/api/caps?${qs}`).catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       if (!data || !data.success) {
         out.textContent = `lookup failed: ${data?.error || 'unknown'}`;
         return;
@@ -8398,19 +8549,6 @@ HTML = r"""<!doctype html>
 
     // ─── Updates page wiring ──────────────────────────────────────────
     state.updates = state.updates || { restartTimer: null };
-
-    async function refreshUpdateStatus() {
-      const el = $('updateStatusBadge');
-      if (!el) return;
-      const data = await api('/api/update/status').catch(() => ({ success: false }));
-      if (!data || !data.success) { el.textContent = 'status unknown'; el.dataset.status = ''; return; }
-      el.dataset.status = data.status || '';
-      const cur = data.current_version || '?';
-      const latest = data.latest_version || '?';
-      el.textContent = data.status === 'update_available'
-        ? `update available: ${cur} → ${latest}`
-        : (data.status === 'up_to_date' ? `up to date (${cur})` : `${data.status || 'unknown'} — ${cur}`);
-    }
 
     async function refreshUpdateHistory() {
       const el = $('updateHistoryTable');
@@ -8467,15 +8605,12 @@ HTML = r"""<!doctype html>
       const stash = !!$('updateStashCheckbox')?.checked;
       const force = !!$('updateForceJobsCheckbox')?.checked;
       const result = $('updateActionResult');
-      if (result) result.textContent = 'applying…';
-      const data = await api('/api/update/apply', {
-        method: 'POST',
-        body: JSON.stringify({
-          strategy: stash ? 'stash_if_needed' : 'refuse_on_dirty',
-          force_active_jobs: force,
-        }),
-      }).catch(err => ({ success: false, error: String(err) }));
-      if (result) result.textContent = JSON.stringify(data, null, 2);
+      const data = await confirmAndApplyUpdate({
+        body: { strategy: stash ? 'stash_if_needed' : 'refuse_on_dirty', force_active_jobs: force },
+        onStart: () => { if (result) result.textContent = 'applying…'; },
+      });
+      if (!data) return;
+      if (result) result.textContent = updateOutcome(data);
       await refreshUpdateStatus();
       await refreshUpdateHistory();
       await refreshRestartBanner();
@@ -8488,7 +8623,7 @@ HTML = r"""<!doctype html>
       const data = await api('/api/update/rollback', {
         method: 'POST', body: JSON.stringify({}),
       }).catch(err => ({ success: false, error: String(err) }));
-      if (result) result.textContent = JSON.stringify(data, null, 2);
+      if (result) result.textContent = updateOutcome(data, 'Rollback');
       await refreshUpdateHistory();
       await refreshUpdateStatus();
     }
@@ -8611,7 +8746,7 @@ HTML = r"""<!doctype html>
     }
 
     // ─── Analysis caps widget ────────────────────────────────────────────
-    state.caps = state.caps || { preset: 'standard', usage: null, debounce: null, presetsAvailable: null };
+    state.caps = state.caps || { preset: 'standard', usage: null, presetsAvailable: null };
 
     const CAPS_OVERRIDE_FIELDS = [
       ['capsOvResponseChars', 'response_chars'],
@@ -8686,8 +8821,9 @@ HTML = r"""<!doctype html>
     }
 
     async function refreshCapsWidget() {
+      const current = claim('caps');
       const data = await api('/api/caps').catch(err => ({ success: false, error: String(err) }));
-      if (!data || !data.success) return;
+      if (!current() || !data || !data.success) return;
       state.caps.preset = data.preset;
       state.caps.usage = data.usage || null;
       state.caps.presetsAvailable = data.presets_available || state.caps.presetsAvailable;
@@ -8695,6 +8831,12 @@ HTML = r"""<!doctype html>
       if (presetEl) presetEl.value = data.preset;
       renderCapsPresetCards();
       applyCapsOverridePlaceholders(data.preset);
+      for (const [domId, key] of CAPS_OVERRIDE_FIELDS) {
+        const el = $(domId);
+        if (!el || el === document.activeElement) continue;
+        const own = data.overrides || {};
+        el.value = Object.hasOwn(own, key) ? (own[key] === null ? 'unlimited' : String(own[key])) : '';
+      }
       // Render usage gauges (only if a project is open, otherwise the usage
       // block stays at its placeholder).
       const usage = data.usage;
@@ -8723,31 +8865,18 @@ HTML = r"""<!doctype html>
       gauge.dataset.state = p >= 90 ? 'over' : (p >= 70 ? 'warn' : '');
     }
 
-    function persistCapsFromUI() {
-      const presetEl = $('prefCapsPreset');
-      const preset = (presetEl && presetEl.value) || 'standard';
-      const overrides = {};
-      for (const [domId, key] of CAPS_OVERRIDE_FIELDS) {
-        const el = $(domId);
-        if (!el) continue;
-        const raw = (el.value || '').trim();
-        if (!raw) continue;
-        overrides[key] = raw === 'unlimited' ? null : (Number.isFinite(+raw) ? +raw : raw);
+    // Sends the one thing that changed; the server keeps the rest as it is.
+    async function saveCaps(change) {
+      try {
+        await api('/api/caps', { method: 'POST', body: JSON.stringify(change) });
+      } catch (error) {
+        alertError(error);
       }
-      clearTimeout(state.caps.debounce);
-      state.caps.debounce = setTimeout(async () => {
-        const result = await api('/api/caps', {
-          method: 'POST',
-          body: JSON.stringify({ preset, overrides }),
-        }).catch(err => ({ success: false, error: String(err) }));
-        if (!result || !result.success) {
-          console.warn('caps save failed:', result?.error);
-        }
-        await refreshCapsWidget();
-      }, 300);
+      await refreshCapsWidget();
     }
 
     function reviewSetView(view, opts = {}) {
+      claim('review');   // whatever was still loading for the last view is no longer wanted
       state.review.view = view;
       $('reviewBinView').style.display = view === 'bin' ? '' : 'none';
       $('reviewClipView').style.display = view === 'clip' ? '' : 'none';
@@ -8788,7 +8917,9 @@ HTML = r"""<!doctype html>
     async function refreshReviewBin() {
       const summary = $('reviewBinSummary');
       if (summary) summary.textContent = 'Loading analyzed clips…';
+      const current = claim('bin');
       const data = await api('/api/clips').catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       state.review.clipList = data;
       populateBinFilter();
       renderReviewBin();
@@ -8802,7 +8933,9 @@ HTML = r"""<!doctype html>
     async function refreshEntitiesCard() {
       const card = $('reviewEntitiesCard');
       if (!card) return;
+      const current = claim('entities');
       const data = await api('/api/entities').catch(() => null);
+      if (!current()) return;
       const labeled = (data?.entities || []).filter(e => e.label);
       if (!labeled.length) { card.style.display = 'none'; return; }
       card.style.display = '';
@@ -8815,7 +8948,9 @@ HTML = r"""<!doctype html>
     async function refreshReadinessCard() {
       const card = $('reviewReadinessCard');
       if (!card) return;
+      const current = claim('coverage');
       const data = await api('/api/coverage').catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       if (!data || !data.success) {
         card.hidden = true;
         return;
@@ -9106,9 +9241,9 @@ HTML = r"""<!doctype html>
             </button>
             ${thumb}
             <button type="button" class="secondary" data-source-preview="${escapeHtml(clip.clip_id || '')}">Enlarge / review</button>
-            <div class="review-clip-card-name">${escapeHtml(clip.clip_name || '')}</div>
+            <div class="review-clip-card-name" translate="no">${escapeHtml(clip.clip_name || '')}</div>
             <div class="review-clip-card-meta"><span>${escapeHtml(dur)}</span><span>${escapeHtml(shots)}</span>${primaryUse}${chip}<span class="review-chip">${escapeHtml(clip.user_selection || 'Unreviewed')}</span></div>
-            ${clip.clip_summary_oneliner ? `<div class="review-clip-card-oneliner">${escapeHtml(clip.clip_summary_oneliner)}</div>` : ''}
+            ${clip.clip_summary_oneliner ? `<div class="review-clip-card-oneliner" translate="no">${escapeHtml(clip.clip_summary_oneliner)}</div>` : ''}
           </div>`;
         }).join('');
       }
@@ -9128,6 +9263,7 @@ HTML = r"""<!doctype html>
     }
 
     async function runReviewSearch(query) {
+      const current = claim('search');
       state.review.searchQuery = query;
       if (!query) {
         state.review.searchResults = null;
@@ -9140,6 +9276,7 @@ HTML = r"""<!doctype html>
         : `/api/index/query?q=${encodeURIComponent(query)}&limit=40`;
       const payload = await api(endpoint)
         .catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       state.review.searchResults = payload;
       renderReviewBin();
     }
@@ -9191,7 +9328,7 @@ HTML = r"""<!doctype html>
           ${thumb}
           <div>
             <div class="meta-row"><span class="type">${escapeHtml(row.result_type || '')}</span>${tc ? `<span class="tc">${escapeHtml(tc)}</span>` : ''}${shotIndex != null ? `<span class="review-chip">shot ${escapeHtml(shotIndex)}</span>` : ''}</div>
-            <div class="clip-name">${escapeHtml(row.clip_name || row.clip_key || '')}</div>
+            <div class="clip-name" translate="no">${escapeHtml(row.clip_name || row.clip_key || '')}</div>
             <div class="summary">${snippetHtml}</div>
           </div>
           <div></div>
@@ -9241,14 +9378,19 @@ HTML = r"""<!doctype html>
       return markMatches(raw.split(new RegExp(`(${tokens.join('|')})`, 'gi')));
     }
 
+    // The clip on screen and the clip ratings, notes and edits go to are set
+    // together, once its data is here. Resolves to whether it was shown.
     async function openClipDetail(clipId, opts = {}) {
-      if (!clipId) return;
-      state.review.currentClipId = clipId;
-      state.review.currentShotIndex = null;
+      if (!clipId) return false;
+      const current = claim('review');
       const data = await api(`/api/clips/${encodeURIComponent(clipId)}`).catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return false;
+      state.review.currentClipId = data.card?.clip_id || clipId;
+      state.review.currentShotIndex = null;
       state.review.currentClipData = data;
       reviewSetView('clip', opts);
       renderClipDetail();
+      return true;
     }
 
     function renderClipDetail() {
@@ -9257,6 +9399,8 @@ HTML = r"""<!doctype html>
         $('reviewClipHeader').innerHTML = `<div class="empty">${escapeHtml((data && data.error) || 'Clip not found.')}</div>`;
         $('reviewClipSummary').innerHTML = '';
         $('reviewClipTags').innerHTML = '';
+        $('reviewClipRating').innerHTML = '';
+        $('reviewClipNotes').innerHTML = '';
         setHtml('reviewClipAnalysisBlocks', '');
         $('reviewShotStrip').innerHTML = '';
         $('reviewClipCrossShot').innerHTML = '';
@@ -9267,7 +9411,7 @@ HTML = r"""<!doctype html>
       const shots = data.shots || [];
       const tags = (data.editing_notes && data.editing_notes.search_tags) || [];
       $('reviewClipHeader').innerHTML = `
-        <span class="name">${escapeHtml(card.clip_name || '')}</span>
+        <span class="name" translate="no">${escapeHtml(card.clip_name || '')}</span>
         <span class="meta">${escapeHtml(formatDuration(card.duration_seconds))} · ${escapeHtml(shots.length)} shots</span>
         ${cls.primary_use ? `<span class="review-chip">${escapeHtml(cls.primary_use)}</span>` : ''}
         ${cls.select_potential ? `<span class="review-chip ${selectChipClass(cls.select_potential)}">${escapeHtml(cls.select_potential)}</span>` : ''}
@@ -9512,42 +9656,38 @@ HTML = r"""<!doctype html>
 
     async function openShotDetail(shotIndex, opts = {}) {
       const clipId = state.review.currentClipId;
-      if (!clipId) return;
-      state.review.currentShotIndex = shotIndex;
+      if (!clipId) return false;
+      const current = claim('review');
       const data = await api(`/api/clips/${encodeURIComponent(clipId)}/shots/${shotIndex}`).catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return false;
+      state.review.currentShotIndex = shotIndex;
       state.review.currentShotData = data;
-      state.review.editingShot = false;
+      state.review.editingShot = Boolean(opts.keepEditing);
       reviewSetView('shot', opts);
       renderShotDetail();
+      return true;
     }
 
     async function openTranscript(clipId, opts = {}) {
       const target = clipId || state.review.currentClipId;
       if (!target) return;
-      // Preserve focus segment across renders so deep links scroll correctly.
-      if (opts.focusSegmentIndex != null) {
-        state.review.currentTranscriptSegmentIndex = opts.focusSegmentIndex;
-      } else if (opts.focusSeconds != null) {
-        state.review.currentTranscriptSegmentIndex = null;
-        state.review._focusSeconds = opts.focusSeconds;
-      } else {
-        state.review.currentTranscriptSegmentIndex = null;
-      }
-      // Ensure clip context is loaded so the header label resolves.
-      if (state.review.currentClipId !== target || !state.review.currentClipData) {
-        state.review.currentClipId = target;
-        const clipData = await api(`/api/clips/${encodeURIComponent(target)}`).catch(err => ({ success: false, error: String(err) }));
-        state.review.currentClipData = clipData;
-      }
+      const current = claim('review');
+      const known = state.review.currentClipId === target && state.review.currentClipData;
+      const clipData = known || await api(`/api/clips/${encodeURIComponent(target)}`).catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return false;
       const data = await api(`/api/clips/${encodeURIComponent(target)}/transcript`).catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return false;
+      state.review.currentClipId = clipData.card?.clip_id || target;
+      state.review.currentClipData = clipData;
+      state.review.currentShotIndex = null;
       state.review.currentTranscriptData = data;
-      // Reset per-segment edit state on (re-)open unless caller is preserving
-      // it across a successful save round-trip.
-      if (!opts.preserveDraft) {
-        state.review.editingSegmentDraftIndex = null;
-      }
+      state.review.editingSegmentDraftIndex = null;
+      // Where to scroll: a segment, or the moment a search result named.
+      state.review.currentTranscriptSegmentIndex = opts.focusSegmentIndex ?? null;
+      if (opts.focusSegmentIndex == null && opts.focusSeconds != null) state.review._focusSeconds = opts.focusSeconds;
       reviewSetView('transcript', opts);
       renderTranscriptView();
+      return true;
     }
 
     function cloneSegmentForDraft(seg) {
@@ -9556,6 +9696,7 @@ HTML = r"""<!doctype html>
         start_seconds: seg.start_seconds,
         end_seconds: seg.end_seconds,
         text: seg.text || '',
+        speaker: seg.speaker,
         words: Array.isArray(seg.words)
           ? seg.words.map(w => ({ index: w.index, word: w.word, start_seconds: w.start_seconds, end_seconds: w.end_seconds }))
           : undefined,
@@ -9563,6 +9704,7 @@ HTML = r"""<!doctype html>
     }
 
     function enterSegmentEdit(draftIndex) {
+      if (state.review.transcriptSaving) return;
       state.review.editingSegmentDraftIndex = draftIndex;
       renderTranscriptView();
     }
@@ -9574,9 +9716,8 @@ HTML = r"""<!doctype html>
 
     /**
      * Rebuild a segment's words[] array from the contenteditable text content.
-     * Preserves per-word timings where the text matches; for new/split words
-     * it distributes the parent word's time range proportionally to character
-     * count. Falls back to evenly-spaced timing inside the segment's start/end
+     * Keeps the time of every word that is still there, in the same order; new
+     * words share the gap between their neighbours by character count. Falls back to evenly-spaced timing inside the segment's start/end
      * window if there are no parent words to inherit from.
      */
     function rebuildWordsFromEditedText(newText, originalWords, segmentStart, segmentEnd) {
@@ -9589,30 +9730,23 @@ HTML = r"""<!doctype html>
       const orig = (originalWords || []).map(w => ({ ...w }));
       const segStart = Number(segmentStart);
       const segEnd = Number(segmentEnd);
-      // Build a fast lookup of original-token positions to preserve timings when text matches.
-      const origByLower = new Map();
-      orig.forEach((w, i) => {
-        const key = String(w.word || '').toLowerCase();
-        if (!origByLower.has(key)) origByLower.set(key, []);
-        origByLower.get(key).push(i);
-      });
-      const usedOriginal = new Set();
-      const placeholders = tokens.map(t => {
-        const key = String(t).toLowerCase();
-        const candidates = origByLower.get(key) || [];
-        const idx = candidates.find(i => !usedOriginal.has(i));
-        if (idx != null) {
-          usedOriginal.add(idx);
-          const src = orig[idx];
-          return {
-            word: t,
-            start_seconds: src.start_seconds,
-            end_seconds: src.end_seconds,
-            preserved: true,
-          };
+      // Longest run of words in common, in order, so times never run backwards.
+      const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+      const common = Array.from({ length: tokens.length + 1 }, () => new Array(orig.length + 1).fill(0));
+      for (let t = tokens.length - 1; t >= 0; t--) {
+        for (let o = orig.length - 1; o >= 0; o--) {
+          common[t][o] = same(tokens[t], orig[o].word) ? common[t + 1][o + 1] + 1 : Math.max(common[t + 1][o], common[t][o + 1]);
         }
-        return { word: t, preserved: false };
-      });
+      }
+      const placeholders = [];
+      for (let t = 0, o = 0; t < tokens.length; t++) {
+        while (o < orig.length && common[t][o] === common[t][o + 1]) o += 1;
+        const kept = o < orig.length && same(tokens[t], orig[o].word) && common[t][o] === common[t + 1][o + 1] + 1;
+        placeholders.push(kept
+          ? { word: tokens[t], start_seconds: orig[o].start_seconds, end_seconds: orig[o].end_seconds, preserved: true }
+          : { word: tokens[t], preserved: false });
+        if (kept) o += 1;
+      }
       // Fill in timings for un-preserved tokens by interpolating between known anchors.
       let i = 0;
       while (i < placeholders.length) {
@@ -9622,7 +9756,7 @@ HTML = r"""<!doctype html>
         // Range [i, j) has no preserved timings. Anchor on neighbors or segment bounds.
         const leftAnchor = i > 0 ? placeholders[i - 1].end_seconds : (Number.isFinite(segStart) ? segStart : 0);
         const rightAnchor = j < placeholders.length ? placeholders[j].start_seconds : (Number.isFinite(segEnd) ? segEnd : leftAnchor + 0.1);
-        const span = Math.max(0.001, Number(rightAnchor) - Number(leftAnchor));
+        const span = Math.max(0, Number(rightAnchor) - Number(leftAnchor));
         const totalChars = placeholders.slice(i, j).reduce((acc, p) => acc + p.word.length, 0) || 1;
         let cursor = Number(leftAnchor);
         for (let k = i; k < j; k++) {
@@ -9641,43 +9775,40 @@ HTML = r"""<!doctype html>
       }));
     }
 
-    /**
-     * Read the editable words container's current text content for a segment
-     * being edited. Treats each word span as a token and joins with spaces.
-     */
-    function readEditedWordsText(segmentEl) {
-      const container = segmentEl?.querySelector('[data-words-edit]');
-      if (!container) return null;
-      // Innertext respects whitespace from contenteditable spans + spaces between them.
-      const raw = container.innerText || container.textContent || '';
-      return raw.replace(/\s+/g, ' ').trim();
-    }
-
-    async function commitSegmentEdit(draftIndex) {
-      const clipId = state.review.currentClipId;
+    // The transcript as it stands, with whatever is typed in the open editor.
+    function transcriptDraft() {
       const data = state.review.currentTranscriptData;
-      if (!clipId || !data || !data.success || !Array.isArray(data.segments)) return;
+      if (!data?.success || !Array.isArray(data.segments)) return null;
       const segments = data.segments.map(cloneSegmentForDraft);
-      const target = segments[draftIndex];
-      if (!target) return;
-      const segmentEl = document.querySelector(`.review-transcript-segment[data-draft-index="${draftIndex}"]`);
-      // Word-level edit path: rebuild words[] from contenteditable.
-      const hadWords = Array.isArray(target.words) && target.words.length > 0;
-      if (hadWords) {
-        const editedText = readEditedWordsText(segmentEl);
-        if (editedText == null) return;
-        target.words = rebuildWordsFromEditedText(editedText, target.words, target.start_seconds, target.end_seconds);
-        target.text = target.words.map(w => w.word).join(' ');
-      } else {
-        // Fallback: plain text edit via textarea.
-        const ta = segmentEl?.querySelector('textarea.segment-text-edit');
-        if (!ta) return;
-        target.text = (ta.value || '').replace(/\s+/g, ' ').trim();
+      const target = segments[state.review.editingSegmentDraftIndex];
+      const box = target && document.querySelector('.review-transcript-segment.editing')?.querySelector('[data-words-edit], textarea.segment-text-edit');
+      if (box) {
+        const typed = (box.tagName === 'TEXTAREA' ? box.value : box.innerText || box.textContent || '').replace(/\s+/g, ' ').trim();
+        if (target.words?.length) target.words = rebuildWordsFromEditedText(typed, target.words, target.start_seconds, target.end_seconds);
+        target.text = typed;
       }
-      await persistTranscriptSegments(clipId, segments, /* exitEdit */ true);
+      return segments;
     }
 
-    async function persistTranscriptSegments(clipId, segments, exitEdit) {
+    async function commitSegmentEdit() {
+      const segments = transcriptDraft();
+      if (segments) await persistTranscriptSegments(state.review.currentClipId, segments);
+    }
+
+    // The text left of the caret in the open editor, or null when there is no caret in it.
+    function textBeforeCaret(box) {
+      if (!box) return null;
+      if (box.tagName === 'TEXTAREA') return typeof box.selectionStart === 'number' ? box.value.slice(0, box.selectionStart) : null;
+      const selection = window.getSelection?.();
+      if (!selection?.rangeCount || !box.contains(selection.focusNode)) return null;
+      const range = document.createRange();
+      range.selectNodeContents(box);
+      range.setEnd(selection.focusNode, selection.focusOffset);
+      return range.toString();
+    }
+
+    async function persistTranscriptSegments(clipId, segments) {
+      if (state.review.transcriptSaving) return;
       const original = state.review.currentTranscriptData?.segments || [];
       const body = {
         segments: segments.map((seg, idx) => ({
@@ -9685,110 +9816,120 @@ HTML = r"""<!doctype html>
           start_seconds: seg.start_seconds,
           end_seconds: seg.end_seconds,
           text: seg.text,
+          speaker: seg.speaker,
           words: Array.isArray(seg.words) ? seg.words : undefined,
         })),
+        base_revision: state.review.currentTranscriptData?.revision,
         edited_count: segments.length, // upper bound; UI just shows the count
         deleted_indices: original.length > segments.length
           ? Array.from({ length: original.length - segments.length }, (_, i) => segments.length + i)
           : [],
       };
-      const result = await api(`/api/clips/${encodeURIComponent(clipId)}/transcript/corrections`, {
-        method: 'POST',
-        body: JSON.stringify(body),
-      }).catch(err => ({ success: false, error: String(err) }));
-      if (!result.success) {
-        alertError(result.error || 'Saving transcript edit failed');
+      const viewing = viewClaims.review;
+      state.review.transcriptSaving = true;
+      let result;
+      try {
+        result = await api(`/api/clips/${encodeURIComponent(clipId)}/transcript/corrections`, { method: 'POST', body: JSON.stringify(body) });
+      } catch (error) {
+        alertError(error);   // what was typed stays on screen
         return;
+      } finally {
+        state.review.transcriptSaving = false;
       }
-      if (exitEdit) state.review.editingSegmentDraftIndex = null;
+      if (result.db?.success === false) {
+        alertError(`The transcript was saved, but searches and edit plans still use the old text: ${errorText(result.db)}`);
+      }
+      if (viewClaims.review !== viewing) return;   // the person has moved on
+      state.review.editingSegmentDraftIndex = null;
       // Re-fetch so the view shows the merged corrections from disk and any
       // word-array changes show up consistently.
-      await openTranscript(clipId, { preserveDraft: false });
+      await openTranscript(clipId);
     }
 
     /**
      * Apply a structural op (split/merge/delete) at draftIndex and persist.
      */
     async function applyStructuralOp(action, draftIndex, opts = {}) {
-      const data = state.review.currentTranscriptData;
-      if (!data || !data.success || !Array.isArray(data.segments)) return;
-      const segments = data.segments.map(cloneSegmentForDraft);
-      if (draftIndex < 0 || draftIndex >= segments.length) return;
-      const seg = segments[draftIndex];
+      const segments = transcriptDraft();
+      const seg = segments?.[draftIndex];
+      if (!seg) return;
       if (action === 'delete') {
         segments.splice(draftIndex, 1);
       } else if (action === 'merge') {
         const next = segments[draftIndex + 1];
         if (!next) return;
+        if (seg.words?.length || next.words?.length) {
+          const wordsOf = part => part.words?.length ? part.words : rebuildWordsFromEditedText(part.text, [], part.start_seconds, part.end_seconds);
+          seg.words = wordsOf(seg).concat(wordsOf(next));
+        }
         seg.text = `${(seg.text || '').trim()} ${(next.text || '').trim()}`.trim();
         seg.end_seconds = next.end_seconds != null ? next.end_seconds : seg.end_seconds;
-        if (Array.isArray(seg.words) && Array.isArray(next.words)) seg.words = seg.words.concat(next.words);
-        else if (Array.isArray(next.words)) seg.words = next.words;
         segments.splice(draftIndex + 1, 1);
       } else if (action === 'split') {
-        const text = seg.text || '';
-        const cursor = Number.isFinite(opts.cursor) ? opts.cursor : Math.floor(text.length / 2);
-        const firstHalf = text.slice(0, cursor).trim();
-        const secondHalf = text.slice(cursor).trim();
-        const totalDur = (Number(seg.end_seconds) || 0) - (Number(seg.start_seconds) || 0);
-        const ratio = text.length ? cursor / text.length : 0.5;
-        const splitTime = (Number(seg.start_seconds) || 0) + totalDur * ratio;
-        const oldEnd = seg.end_seconds;
-        seg.text = firstHalf || text;
-        seg.end_seconds = splitTime;
-        const newSeg = {
-          index: -1,
-          start_seconds: splitTime,
-          end_seconds: oldEnd,
-          text: secondHalf,
-        };
-        if (Array.isArray(seg.words) && seg.words.length) {
-          const left = [];
-          const right = [];
-          for (const w of seg.words) {
-            if (Number(w.start_seconds) < splitTime) left.push(w);
-            else right.push(w);
-          }
-          seg.words = left;
-          if (right.length) newSeg.words = right;
+        const timed = seg.words?.length ? seg.words : null;
+        const tokens = timed ? timed.map(w => w.word) : (seg.text || '').split(/\s+/).filter(Boolean);
+        if (tokens.length < 2) {
+          alertError('A segment of one word cannot be split.');
+          return;
         }
+        // Split where the caret is, between two words. At either end of the
+        // text, or with no caret, split in the middle.
+        const before = opts.before;
+        let at = before == null ? 0 : before.split(/\s+/).filter(Boolean).length;
+        if (at <= 0 || at > tokens.length || (at === tokens.length && before.trim().length >= tokens.join(' ').length)) at = Math.floor(tokens.length / 2);
+        at = Math.min(at, tokens.length - 1);
+        const left = tokens.slice(0, at).join(' ');
+        const right = tokens.slice(at).join(' ');
+        const start = Number(seg.start_seconds) || 0;
+        const spread = start + ((Number(seg.end_seconds) || 0) - start) * left.length / (left.length + right.length);
+        const splitTime = Number.isFinite(timed?.[at].start_seconds) ? timed[at].start_seconds : spread;
+        const newSeg = { index: -1, start_seconds: splitTime, end_seconds: seg.end_seconds, text: right, speaker: seg.speaker };
+        if (timed) {
+          seg.words = timed.slice(0, at);
+          newSeg.words = timed.slice(at);
+        }
+        seg.text = left;
+        seg.end_seconds = splitTime;
         segments.splice(draftIndex + 1, 0, newSeg);
       } else {
         return;
       }
-      await persistTranscriptSegments(clipId(), segments, /* exitEdit */ true);
+      await persistTranscriptSegments(state.review.currentClipId, segments);
     }
-
-    function clipId() { return state.review.currentClipId; }
 
     async function regenerateTranscript() {
       const clipId = state.review.currentClipId;
       if (!clipId) return;
-      // Per-segment edits auto-save on commit, so there are never "unsaved
-      // edits" lingering at this point. Re-transcribing replaces the on-disk
-      // transcript.json; existing transcript-corrections.json stays in place
-      // and is re-applied on read — same as before.
+      if (state.review.editingSegmentDraftIndex != null) {
+        alertError('Save or cancel the segment you are editing first.');
+        return;
+      }
+      const edited = !!state.review.currentTranscriptData?.has_corrections;
       const proceed = await brandedConfirm({
         kicker: 'Transcript',
         title: 'Re-transcribe this clip with word timestamps?',
-        body: 'Calls the local whisper backend and may take a few seconds. The new transcript replaces the existing one.',
-        detail: 'Word-level timestamps enable per-word scrubbing and word-snap Open-in-Resolve.',
+        body: `Calls the local whisper backend and may take a few seconds. The new transcript replaces the existing one${edited ? ', including the edits made to it by hand' : ''}.`,
+        detail: edited ? 'The edits are kept beside it in a dated file.' : 'Word-level timestamps enable per-word scrubbing and word-snap Open-in-Resolve.',
         confirmLabel: 'Re-transcribe',
+        tone: edited ? 'danger' : 'default',
       });
-      if (!proceed) return;
-      state.review.transcriptRegenerating = true;
+      if (!proceed || state.review.transcriptRegenerating) return;
+      const viewing = viewClaims.review;
+      const project = projectGeneration;
+      state.review.transcriptRegenerating = clipId;
       renderTranscriptView();
       const result = await api(`/api/clips/${encodeURIComponent(clipId)}/transcript/regenerate`, {
         method: 'POST',
-        body: JSON.stringify({ with_words: true }),
-      }).catch(err => ({ success: false, error: String(err) }));
-      state.review.transcriptRegenerating = false;
-      if (!result.success) {
-        alertError(result.error || 'Regenerate failed');
-        renderTranscriptView();
-        return;
-      }
-      await openTranscript(clipId, {});
+        body: JSON.stringify({ with_words: true, ...(edited ? { replace_edits: true } : {}) }),
+      }).catch(err => ({ success: false, error: err?.message || String(err), stale: err?.stale }));
+      if (project !== projectGeneration) return;
+      state.review.transcriptRegenerating = null;
+      if (!result.success) alertError(result.stale ? result : `Re-transcribing failed: ${errorText(result) || 'unknown error'}`);
+      else if (result.edits_kept) alertError('The transcript was edited while it was being re-transcribed, so the edits were kept and still show.');
+      // Only redraw what the person is still looking at, and never over an open edit.
+      if (viewClaims.review !== viewing || state.review.editingSegmentDraftIndex != null) return;
+      if (result.success) await openTranscript(clipId, {});
+      else renderTranscriptView();
     }
 
     function renderTranscriptView() {
@@ -9802,7 +9943,7 @@ HTML = r"""<!doctype html>
       if (!header || !meta || !body) return;
       const regenerating = !!state.review.transcriptRegenerating;
       header.innerHTML = `
-        <span class="name">${escapeHtml(clipName)}</span>
+        <span class="name" translate="no">${escapeHtml(clipName)}</span>
         <span class="meta">Transcript</span>
         <div class="actions">
           <button class="secondary" id="reviewTranscriptBackToClipBtn">← Clip detail</button>
@@ -9868,13 +10009,13 @@ HTML = r"""<!doctype html>
           // Read mode: plain text (with filter highlighting) + read-only words row when present.
           const textInner = filter ? highlightQueryInText(seg.text, filter) : escapeHtml(seg.text || '');
           const wordsHtml = hasWords
-            ? `<div class="transcript-words" data-words-for="${escapeHtml(draftIndex)}">${seg.words.map((w, wi) => {
+            ? `<div class="transcript-words" translate="no" data-words-for="${escapeHtml(draftIndex)}">${seg.words.map((w, wi) => {
                 const ws = w.start_seconds;
                 const we = w.end_seconds;
                 return `<span class="transcript-word" data-word-index="${wi}" data-word-start="${escapeHtml(ws ?? '')}" data-word-end="${escapeHtml(we ?? '')}" title="${escapeHtml(formatDuration(ws || 0))} → ${escapeHtml(formatDuration(we || 0))}">${escapeHtml(w.word)}</span>`;
               }).join(' ')}</div>`
             : '';
-          bodyHtml = `<div class="text">${textInner}</div>${wordsHtml}`;
+          bodyHtml = `<div class="text" translate="no">${textInner}</div>${wordsHtml}`;
         }
         const actions = isEditing
           ? `<span class="actions transcript-edit-actions">
@@ -9912,6 +10053,7 @@ HTML = r"""<!doctype html>
       body.querySelectorAll('.transcript-word').forEach(el => {
         el.addEventListener('click', (event) => {
           event.stopPropagation();
+          if (el.closest('[data-words-edit]')) return;   // placing the caret, not playing the word
           if (event.shiftKey) {
             toggleWordSelection(el, /* extend */ true);
             return;
@@ -9955,7 +10097,7 @@ HTML = r"""<!doctype html>
         btn.addEventListener('click', (event) => {
           event.stopPropagation();
           const idx = Number(btn.dataset.segmentSave);
-          if (Number.isFinite(idx)) commitSegmentEdit(idx).catch(alertError);
+          if (Number.isFinite(idx)) commitSegmentEdit().catch(alertError);
         });
       });
       body.querySelectorAll('[data-segment-cancel]').forEach(btn => {
@@ -9972,18 +10114,9 @@ HTML = r"""<!doctype html>
           const idx = Number(btn.dataset.draftIndex);
           const op = btn.dataset.structuralOp;
           if (!Number.isFinite(idx)) return;
-          if (op === 'split') {
-            // For word-level segments, infer the split point from where the
-            // browser selection currently is inside the contenteditable.
-            // For textarea-only segments, use the textarea's selectionStart.
-            const segmentEl = body.querySelector(`.review-transcript-segment[data-draft-index="${idx}"]`);
-            const ta = segmentEl?.querySelector('textarea.segment-text-edit');
-            let cursor = null;
-            if (ta && typeof ta.selectionStart === 'number') cursor = ta.selectionStart;
-            applyStructuralOp(op, idx, { cursor }).catch(alertError);
-          } else {
-            applyStructuralOp(op, idx).catch(alertError);
-          }
+          const box = op === 'split'
+            ? body.querySelector('.review-transcript-segment.editing')?.querySelector('[data-words-edit], textarea.segment-text-edit') : null;
+          applyStructuralOp(op, idx, { before: textBeforeCaret(box) }).catch(alertError);
         });
       });
       // Keyboard: Enter to save, Esc to cancel — only when editing this segment.
@@ -9995,7 +10128,7 @@ HTML = r"""<!doctype html>
           } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             const idx = Number(row.dataset.draftIndex);
-            if (Number.isFinite(idx)) commitSegmentEdit(idx).catch(alertError);
+            if (Number.isFinite(idx)) commitSegmentEdit().catch(alertError);
           }
         });
       });
@@ -10069,6 +10202,16 @@ HTML = r"""<!doctype html>
     const TRANSCRIPT_PREROLL_SECONDS = 0.5;
     const TRANSCRIPT_POSTROLL_SECONDS = 0.5;
 
+    async function openInResolve(body) {
+      const result = await api('/api/resolve/open_clip', { method: 'POST', body: JSON.stringify(body) })
+        .catch(err => ({ success: false, error: err?.message || String(err), stale: err?.stale }));
+      if (!result.success) {
+        alertError(result.stale ? result : result.error || 'Open in Resolve failed');
+      } else if (result.mark_set && (result.mark_set.applied === false || result.mark_set.cleared === false)) {
+        alertError(`The clip is open in Resolve, but its marks did not change${result.mark_set.error ? `: ${result.mark_set.error}` : '.'}`);
+      }
+    }
+
     async function openClipInResolveAt(clipId, startSeconds, endSeconds) {
       if (!clipId) return;
       const start = Number(startSeconds);
@@ -10088,9 +10231,7 @@ HTML = r"""<!doctype html>
           body.mark_out_seconds = end + TRANSCRIPT_POSTROLL_SECONDS;
         }
       }
-      const result = await api('/api/resolve/open_clip', { method: 'POST', body: JSON.stringify(body) })
-        .catch(err => ({ success: false, error: String(err) }));
-      if (!result.success) alertError(result.error || 'Open in Resolve failed');
+      await openInResolve(body);
     }
 
     const SHOT_FIELD_GROUPS = [
@@ -10133,7 +10274,7 @@ HTML = r"""<!doctype html>
         return `<span class="star" data-star-index="${escapeHtml(i)}">
           <svg class="bg" viewBox="0 0 24 24"><path d="${STAR_PATH}"/></svg>
           <svg class="fg" viewBox="0 0 24 24" style="clip-path: inset(0 ${inset}% 0 0)"><path d="${STAR_PATH}"/></svg>
-          <span class="hit left" data-rating-scope="${escapeHtml(scope)}" data-rating-value="${escapeHtml(i + 0.5)}"></span>
+          <span class="hit left" data-rating-scope="${escapeHtml(scope)}" data-rating-value="${escapeHtml(i + 1)}"></span>
           <span class="hit right" data-rating-scope="${escapeHtml(scope)}" data-rating-value="${escapeHtml(i + 1)}"></span>
         </span>`;
       }).join('');
@@ -10199,85 +10340,57 @@ HTML = r"""<!doctype html>
       return entry ? entry.value : undefined;
     }
 
-    async function saveCorrection(entityType, entityUuid, fieldPath, newValue) {
-      const clipId = state.review.currentClipId;
-      if (!clipId) return { success: false, error: 'no current clip' };
+    // The clip or shot a rating or notes control was drawn for. Null when the
+    // screen has moved on since, so the value cannot land on something else.
+    function correctionTarget(scopeKey) {
+      const { currentClipId: clipId, currentClipData, currentShotData, view } = state.review;
+      if (!clipId) return null;
+      if (view === 'clip' && currentClipData?.success && scopeKey === `clip-${clipId}`) {
+        return { clipId, entityType: 'clip', entityUuid: clipId, data: currentClipData };
+      }
+      const shot = currentShotData?.success && currentShotData.shot;
+      if (view !== 'shot' || !shot) return null;
+      const entityUuid = shot.shot_uuid || state.review.currentShotIndex;
+      return scopeKey === `shot-${entityUuid}`
+        ? { clipId, entityType: 'shot', entityUuid, shotIndex: state.review.currentShotIndex, data: currentShotData }
+        : null;
+    }
+
+    async function saveCorrection(target, fieldPath, newValue, reason = 'panel rating/notes edit') {
       const body = {
-        entity_type: entityType,
-        entity_uuid: entityUuid,
+        entity_type: target.entityType,
+        entity_uuid: target.entityUuid,
         field_path: fieldPath,
         new_value: newValue,
         author: 'control_panel',
-        reason: 'panel rating/notes edit',
+        reason,
       };
-      if (entityType === 'shot') {
-        body.shot_index = state.review.currentShotIndex;
-      }
-      return api(`/api/clips/${encodeURIComponent(clipId)}/corrections`, { method: 'POST', body: JSON.stringify(body) })
-        .catch(err => ({ success: false, error: String(err) }));
-    }
-
-    function getClipRatingScope() {
-      const clipId = state.review.currentClipId;
-      return { entityType: 'clip', entityUuid: clipId, key: 'clip-' + clipId };
-    }
-
-    function getShotRatingScope() {
-      const data = state.review.currentShotData;
-      const shot = data && data.shot;
-      const entityUuid = (shot && shot.shot_uuid) || state.review.currentShotIndex;
-      return { entityType: 'shot', entityUuid: entityUuid, key: 'shot-' + entityUuid };
+      if (target.entityType === 'shot') body.shot_index = target.shotIndex;
+      const result = await api(`/api/clips/${encodeURIComponent(target.clipId)}/corrections`, { method: 'POST', body: JSON.stringify(body) });
+      // Keep the copy on screen in step, without redrawing over notes being typed.
+      const corrections = target.data.corrections = target.data.corrections || {};
+      corrections.current = corrections.current || {};
+      corrections.current[`${target.entityType}:${target.entityUuid}:${fieldPath}`] = { value: newValue, source: 'human' };
+      return result;
     }
 
     async function onRatingClick(scopeKey, value) {
-      let scope;
-      if (scopeKey.startsWith('clip-')) scope = getClipRatingScope();
-      else scope = getShotRatingScope();
-      const result = await saveCorrection(scope.entityType, scope.entityUuid, 'user.rating', value);
-      if (!result.success) {
-        alertError(result.error || 'Save rating failed');
-        return;
-      }
-      if (scope.entityType === 'clip') {
-        // Refresh clip-level corrections in current data without full reload.
-        const clip = await api(`/api/clips/${encodeURIComponent(state.review.currentClipId)}`).catch(() => null);
-        if (clip && clip.success) {
-          state.review.currentClipData = clip;
-          if (state.review.view === 'clip') renderClipDetail();
-        }
-      } else {
-        await openShotDetail(state.review.currentShotIndex, { writePanelState: false, pushHash: false });
-      }
+      const target = correctionTarget(scopeKey);
+      if (!target) return;
+      await saveCorrection(target, 'user.rating', value);
+      const row = document.querySelector(`.review-rating-row[data-rating-scope="${cssEscape(scopeKey)}"]`);
+      if (row) row.parentElement.innerHTML = renderStarsWidget(value, scopeKey);
     }
 
     async function onNotesSave(scopeKey) {
-      let scope;
-      if (scopeKey.startsWith('clip-')) scope = getClipRatingScope();
-      else scope = getShotRatingScope();
-      const root = document.querySelector(`[data-notes-input="${scopeKey}"]`);
-      if (!root) return;
-      const newValue = root.value;
-      const result = await saveCorrection(scope.entityType, scope.entityUuid, 'user.notes', newValue);
-      if (!result.success) {
-        alertError(result.error || 'Save notes failed');
-        return;
-      }
-      const tag = document.querySelector(`[data-notes-saved="${scopeKey}"]`);
+      const target = correctionTarget(scopeKey);
+      const input = document.querySelector(`[data-notes-input="${cssEscape(scopeKey)}"]`);
+      if (!target || !input) return;
+      await saveCorrection(target, 'user.notes', input.value);
+      const tag = document.querySelector(`[data-notes-saved="${cssEscape(scopeKey)}"]`);
       if (tag) {
         tag.style.opacity = '1';
         setTimeout(() => { tag.style.opacity = '0'; }, 1200);
-      }
-      // Update local state so a re-render still shows the value.
-      if (scope.entityType === 'clip' && state.review.currentClipData) {
-        const corr = state.review.currentClipData.corrections || {};
-        corr.current = corr.current || {};
-        corr.current[`clip:${scope.entityUuid}:user.notes`] = { value: newValue, source: 'human' };
-        state.review.currentClipData.corrections = corr;
-      } else if (scope.entityType === 'shot' && state.review.currentShotData) {
-        const corr = state.review.currentShotData.corrections || {};
-        corr.current = corr.current || {};
-        corr.current[`shot:${scope.entityUuid}:user.notes`] = { value: newValue, source: 'human' };
-        state.review.currentShotData.corrections = corr;
       }
     }
 
@@ -10304,6 +10417,8 @@ HTML = r"""<!doctype html>
       const shotIndex = state.review.currentShotIndex;
       if (!data || !data.success) {
         $('reviewShotHeader').innerHTML = `<div class="empty">${escapeHtml((data && data.error) || 'Shot not found.')}</div>`;
+        $('reviewShotRating').innerHTML = '';
+        $('reviewShotNotes').innerHTML = '';
         $('reviewShotFields').innerHTML = '';
         $('reviewShotFrames').innerHTML = '';
         return;
@@ -10344,7 +10459,7 @@ HTML = r"""<!doctype html>
           // View mode: skip empty fields. Edit mode: show all so the user can fill in.
           if (!editing && isEmptyValue(effective)) continue;
           const valueHtml = editing
-            ? renderShotFieldEditor(field, value, fieldPath, entityUuid)
+            ? renderShotFieldEditor(field, effective, fieldPath, entityUuid)
             : renderShotFieldValue(effective);
           rows.push(`<div class="field ${edited ? 'edited' : ''}" data-field-path="${escapeHtml(fieldPath)}">
             <div class="label">${escapeHtml(field)}</div>
@@ -10400,54 +10515,58 @@ HTML = r"""<!doctype html>
       }).join('');
     }
 
+    const SHOT_LIST_FIELDS = ['secondary_subjects', 'visible_text', 'objects_of_note', 'composite_panels', 'cut_compatibility_hints'];
+
     function renderShotFieldEditor(field, value, fieldPath, entityUuid) {
-      const enums = ENUM_OPTIONS[field];
-      const safeValue = value == null ? '' : String(value);
+      const kind = Array.isArray(value) || (value == null && SHOT_LIST_FIELDS.includes(field)) ? 'list'
+        : value && typeof value === 'object' ? 'object' : typeof value === 'number' ? 'number' : 'text';
+      const safeValue = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+      const attributes = `data-field-input="${escapeHtml(fieldPath)}" data-entity-uuid="${escapeHtml(String(entityUuid))}" data-kind="${kind}"`;
+      const save = `<div class="field-actions"><button class="secondary" data-save-field="${escapeHtml(fieldPath)}">Save</button></div>`;
+      const enums = kind === 'text' && ENUM_OPTIONS[field];
       if (enums) {
-        const options = ['', ...enums].map(opt => `<option value="${escapeHtml(opt)}" ${opt === safeValue ? 'selected' : ''}>${escapeHtml(opt || '—')}</option>`).join('');
-        return `<select data-field-input="${escapeHtml(fieldPath)}" data-entity-uuid="${escapeHtml(String(entityUuid))}">${options}</select>
-          <div class="field-actions"><button class="secondary" data-save-field="${escapeHtml(fieldPath)}">Save</button></div>`;
+        const choices = ['', ...enums, ...(safeValue && !enums.includes(safeValue) ? [safeValue] : [])];
+        const options = choices.map(opt => `<option value="${escapeHtml(opt)}" ${opt === safeValue ? 'selected' : ''}>${escapeHtml(opt || '—')}</option>`).join('');
+        return `<select ${attributes}>${options}</select>${save}`;
       }
       if (typeof value === 'boolean') {
-        return `<label><input type="checkbox" data-field-input="${escapeHtml(fieldPath)}" data-entity-uuid="${escapeHtml(String(entityUuid))}" ${value ? 'checked' : ''}> ${escapeHtml(String(value))}</label>
-          <div class="field-actions"><button class="secondary" data-save-field="${escapeHtml(fieldPath)}">Save</button></div>`;
+        return `<label><input type="checkbox" ${attributes} ${value ? 'checked' : ''}> ${escapeHtml(String(value))}</label>${save}`;
       }
-      const tagName = safeValue.length > 60 ? 'textarea' : 'input';
-      return `<${tagName} data-field-input="${escapeHtml(fieldPath)}" data-entity-uuid="${escapeHtml(String(entityUuid))}" value="${escapeHtml(safeValue)}">${tagName === 'textarea' ? escapeHtml(safeValue) : ''}</${tagName}>
-        <div class="field-actions"><button class="secondary" data-save-field="${escapeHtml(fieldPath)}">Save</button></div>`;
+      return kind !== 'text' && kind !== 'number' || safeValue.length > 60
+        ? `<textarea ${attributes}>${escapeHtml(safeValue)}</textarea>${save}`
+        : `<input ${attributes} value="${escapeHtml(safeValue)}">${save}`;
+    }
+
+    // Give back the same kind of value the field held.
+    function readShotField(input) {
+      const { kind, fieldInput } = input.dataset;
+      if (input.tagName === 'SELECT') return input.value || null;
+      if (input.type === 'checkbox') return input.checked;
+      const typed = input.value;
+      if (kind === 'text') return typed;
+      const text = typed.trim();
+      if (!text) return kind === 'list' ? [] : null;
+      if (kind === 'list' && !text.startsWith('[')) return text.split(/[\n,]/).map(part => part.trim()).filter(Boolean);
+      let value;
+      try { value = JSON.parse(text); } catch { value = undefined; }
+      const fits = kind === 'list' ? Array.isArray(value) : kind === 'number' ? typeof value === 'number'
+        : value && typeof value === 'object' && !Array.isArray(value);
+      if (!fits) throw new Error(`${fieldInput} was not saved: it needs ${kind === 'number' ? 'a number' : `a valid JSON ${kind}`}.`);
+      return value;
     }
 
     async function saveShotField(fieldPath, entityUuid) {
-      const root = $('reviewShotFields');
-      const input = root && root.querySelector(`[data-field-input="${cssEscape(fieldPath)}"]`);
-      if (!input) return;
-      let newValue;
-      if (input.tagName === 'SELECT') newValue = input.value || null;
-      else if (input.type === 'checkbox') newValue = input.checked;
-      else newValue = input.value;
-      const clipId = state.review.currentClipId;
-      const body = {
-        entity_type: 'shot',
-        entity_uuid: entityUuid,
-        shot_index: state.review.currentShotIndex,
-        field_path: fieldPath,
-        new_value: newValue,
-        author: 'control_panel',
-        reason: 'panel inline edit',
-      };
-      const result = await api(`/api/clips/${encodeURIComponent(clipId)}/corrections`, { method: 'POST', body: JSON.stringify(body) })
-        .catch(err => ({ success: false, error: String(err) }));
-      if (!result.success) {
-        alertError(result.error || 'Save failed');
-        return;
-      }
-      // Reload shot so it reflects the new correction.
-      await openShotDetail(state.review.currentShotIndex, { writePanelState: false });
+      const input = $('reviewShotFields')?.querySelector(`[data-field-input="${cssEscape(fieldPath)}"]`);
+      const target = input && correctionTarget(`shot-${entityUuid}`);
+      if (!target) return;
+      await saveCorrection(target, fieldPath, readShotField(input), 'panel inline edit');
+      // Mark the row only: other rows may hold text that is not saved yet.
+      input.closest('.field')?.classList.add('edited');
     }
 
     function cssEscape(value) {
       if (window.CSS && CSS.escape) return CSS.escape(value);
-      return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\\\$&');
+      return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
     }
 
     async function openShotInResolve() {
@@ -10461,11 +10580,7 @@ HTML = r"""<!doctype html>
         mark_out_seconds: shot.time_seconds_end,
         page: 'media',
       };
-      const result = await api('/api/resolve/open_clip', { method: 'POST', body: JSON.stringify(body) })
-        .catch(err => ({ success: false, error: String(err) }));
-      if (!result.success) {
-        alertError(result.error || 'Open in Resolve failed');
-      }
+      await openInResolve(body);
     }
 
     async function openClipInResolve() {
@@ -10479,11 +10594,7 @@ HTML = r"""<!doctype html>
         clear_marks: true,
         page: 'media',
       };
-      const result = await api('/api/resolve/open_clip', { method: 'POST', body: JSON.stringify(body) })
-        .catch(err => ({ success: false, error: String(err) }));
-      if (!result.success) {
-        alertError(result.error || 'Open in Resolve failed');
-      }
+      await openInResolve(body);
     }
 
     function renderReviewView() {
@@ -10505,10 +10616,16 @@ HTML = r"""<!doctype html>
     }
 
     async function pollPanelStateOnce() {
+      const before = viewClaims.review;
       const data = await api('/api/panel_state').catch(() => null);
-      if (!data || !data.success) return;
+      if (!data || !data.success || before !== viewClaims.review) return;   // the person moved meanwhile
       const incoming = data.state || {};
-      state.review.lastPanelStateAt = incoming.updated_at || null;
+      // Follow each change once. What was written before this page opened does
+      // not override a link, or a clip, the person has already gone to.
+      const seen = state.review.lastPanelStateAt;
+      state.review.lastPanelStateAt = incoming.updated_at || 'none';
+      if (seen === state.review.lastPanelStateAt) return;
+      if (seen === null && (state.review.view !== 'bin' || buildReviewRouteExtra() || /\/review\/./.test(window.location.hash))) return;
       // Only react if the chat (or some other writer) updated the state and we
       // are not the most recent writer. Treat 'control_panel' as our own writes.
       if (incoming.last_written_by === 'control_panel') return;
@@ -10517,10 +10634,8 @@ HTML = r"""<!doctype html>
       const targetShot = incoming.current_shot_index;
       if (!(state.activePanel === 'analysis' && state.activeSubpages.analysis === 'review')) return;
       if (targetView === 'shot' && targetClip && targetShot != null) {
-        if (state.review.currentClipId !== targetClip) {
-          await openClipDetail(targetClip, { writePanelState: false });
-        }
-        if (state.review.currentShotIndex !== Number(targetShot)) {
+        if (state.review.currentClipId !== targetClip && !await openClipDetail(targetClip, { writePanelState: false })) return;
+        if (state.review.view !== 'shot' || state.review.currentShotIndex !== Number(targetShot)) {
           await openShotDetail(Number(targetShot), { writePanelState: false });
         }
         return;
@@ -10530,6 +10645,7 @@ HTML = r"""<!doctype html>
           await openClipDetail(targetClip, { writePanelState: false });
         } else if (state.review.view !== 'clip') {
           reviewSetView('clip', { writePanelState: false });
+          renderClipDetail();
         }
         return;
       }
@@ -10722,6 +10838,7 @@ HTML = r"""<!doctype html>
       setControlChecked('prefIncludeSourceTimeNotes', media.include_source_time_notes);
       setControlChecked('prefAskBeforeMetadataPublish', media.ask_before_metadata_publish);
       setControlChecked('prefDryRunFirstDefault', media.dry_run_first_default);
+      setControlChecked('prefAutoSaveAfterArchive', media.timeline_versioning_auto_save_after_archive);
       setControlValue('prefPreferredAnalysisRoot', media.preferred_analysis_root || '');
       setControlValue('prefPreferredGeneratedMediaFolder', media.preferred_generated_media_folder || '');
       setControlValue('prefInventoryLimit', media.inventory_limit || 500);
@@ -10772,6 +10889,7 @@ HTML = r"""<!doctype html>
         </div>`,
       ];
       setHtml('preferencesStorage', storageCards.join(''));
+      state.setupDefaultsShown = setupPreferencePayload();
     }
 
     function applyPreferencesToControls(prefs, reschedule = false) {
@@ -10870,14 +10988,30 @@ HTML = r"""<!doctype html>
       };
     }
 
+    // Only what was changed here, so a setting changed elsewhere meanwhile is kept.
+    function changedPreferences() {
+      const now = setupPreferencePayload();
+      const changed = {};
+      Object.entries(now).forEach(([group, values]) => {
+        const before = state.setupDefaultsShown?.[group] || {};
+        const entries = Object.entries(values).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(before[key]));
+        if (entries.length) changed[group] = Object.fromEntries(entries);
+      });
+      return changed;
+    }
+
     async function savePreferences() {
       const prefs = {
         ...dashboardPreferencePayload(),
       };
       writePreferences(prefs);
       applyPreferencesToControls(prefs, true);
+      const payload = changedPreferences();
+      if (!Object.keys(payload).length) {
+        setText('prefSaveStatus', 'Server defaults already saved');
+        return;
+      }
       setText('prefSaveStatus', 'Saving defaults');
-      const payload = setupPreferencePayload();
       const saved = await api('/api/setup/defaults', { method: 'POST', body: JSON.stringify(payload) });
       state.setupDefaults = saved.defaults || state.setupDefaults;
       syncPreferencesPanel();
@@ -10907,24 +11041,6 @@ HTML = r"""<!doctype html>
       setText('prefSaveStatus', `Reset · ${new Date().toLocaleTimeString()}`);
     }
 
-    async function _legacySearchIndexUnused() {
-      // Legacy search index endpoint preserved for callers; the UI moved to Review.
-      const q = '';
-      const payload = await api(`/api/index/query?q=${encodeURIComponent(q)}`);
-      const wrap = { innerHTML: '' };
-      if (!payload.results?.length) {
-        wrap.innerHTML = '<div class="empty">No indexed matches.</div>';
-        return;
-      }
-      wrap.innerHTML = payload.results.map(row => `
-        <div class="result">
-          <b>${escapeHtml(row.clip_name || row.clip_key || 'Result')}</b>
-          <small>${escapeHtml(row.result_type || '')}${escapeHtml(row.start_seconds != null ? ` · ${row.start_seconds}s` : '')}</small>
-          <div>${escapeHtml(row.summary || row.file_path || '')}</div>
-        </div>
-      `).join('');
-    }
-
     function renderDocsOverview() {
       $('panel-docs').classList.remove('doc-detail');
       document.querySelectorAll('[data-doc]').forEach(button => {
@@ -10950,7 +11066,9 @@ HTML = r"""<!doctype html>
       setText('docMeta', 'Loading document');
       setHtml('docReader', '<div class="empty">Loading document.</div>');
       setText('docSource', '');
+      const current = claim('doc');
       const payload = await api(`/api/docs?doc=${encodeURIComponent(state.activeDoc)}`);
+      if (!current()) return;
       $('docReader').dataset.loaded = state.activeDoc;
       setText('docMeta', `${payload.title} · ${payload.path}`);
       if (options.updateHash !== false) {
@@ -11309,6 +11427,8 @@ HTML = r"""<!doctype html>
           if (window.location.hash !== '#analysis/review/plans') {
             window.history.replaceState(null, '', '#analysis/review/plans');
           }
+        } else if (control.dataset.reviewView === 'bin') {
+          reviewSetView('bin', { pushHash: true });
         }
       });
     });
@@ -11338,12 +11458,6 @@ HTML = r"""<!doctype html>
       closeActionMenus();
       copyMcpPrompt().catch(alertError);
     };
-    document.querySelectorAll('[data-analyze-client]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        closeActionMenus();
-        analyzeInClient(btn.dataset.analyzeClient).catch(alertError);
-      });
-    });
     $('mediaFilterText').addEventListener('input', rerenderResolveMedia);
     $('mediaStatusFilter').addEventListener('change', rerenderResolveMedia);
     $('analysisStatusFilter').addEventListener('change', rerenderResolveMedia);
@@ -11452,12 +11566,13 @@ HTML = r"""<!doctype html>
         // Optimistic UI: re-render cards + override placeholders immediately.
         renderCapsPresetCards();
         applyCapsOverridePlaceholders(preset);
-        persistCapsFromUI();
+        saveCaps({ preset }).catch(alertError);
       });
     }
-    for (const [domId] of CAPS_OVERRIDE_FIELDS) {
-      const el = $(domId);
-      if (el) el.addEventListener('input', persistCapsFromUI);
+    for (const [domId, key] of CAPS_OVERRIDE_FIELDS) {
+      $(domId)?.addEventListener('change', event => {
+        saveCaps({ set_overrides: { [key]: event.target.value.trim() } }).catch(alertError);
+      });
     }
     refreshCapsWidget().catch(() => {});
     refreshCapsHistory().catch(() => {});
@@ -11494,12 +11609,18 @@ HTML = r"""<!doctype html>
 
     // Auto-save preference (server-side preference; reads via /api/setup/defaults)
     $('prefAutoSaveAfterArchive')?.addEventListener('change', async e => {
-      const data = await api('/api/setup/defaults', {
-        method: 'POST',
-        body: JSON.stringify({ timeline_versioning_auto_save_after_archive: !!e.target.checked }),
-      }).catch(err => ({ success: false, error: String(err) }));
-      if (!data || !data.success) {
-        alert(`Save failed: ${data?.error || 'unknown'}`);
+      const box = e.target, wanted = box.checked;
+      box.disabled = true;
+      try {
+        await api('/api/setup/defaults', {
+          method: 'POST',
+          body: JSON.stringify({ media_analysis: { timeline_versioning_auto_save_after_archive: wanted } }),
+        });
+      } catch (error) {
+        box.checked = !wanted;
+        alertError(error);
+      } finally {
+        box.disabled = false;
       }
     });
 
@@ -11553,7 +11674,10 @@ HTML = r"""<!doctype html>
       localStorage.setItem('cq_lineage_db', db);
       setHtml('cqMeta', 'loading…');
       setHtml('cqDetail', '');
+      claim('cqDetail');
+      const current = claim('cqSnapshots');
       const payload = await api(`/api/advanced/lineage?op=list&db=${encodeURIComponent(db)}`);
+      if (!current()) return;
       if (!payload.success) { setHtml('cqMeta', ''); setHtml('cqSnapshots', `<div class="empty">${escapeHtml(payload.error || 'Could not read lineage db.')}</div>`); return; }
       const snaps = (payload.result || {}).snapshots || [];
       setText('cqMeta', `${snaps.length} snapshot${snaps.length === 1 ? '' : 's'}`);
@@ -11578,7 +11702,9 @@ HTML = r"""<!doctype html>
 
     async function cqShowVerdicts(snapshotId) {
       const db = ($('cqDbPath')?.value || '').trim();
+      const current = claim('cqDetail');
       const payload = await api(`/api/advanced/lineage?op=verdicts&db=${encodeURIComponent(db)}&snapshot=${encodeURIComponent(snapshotId)}`);
+      if (!current()) return;
       if (!payload.success) { setHtml('cqDetail', `<div class="empty">${escapeHtml(payload.error || 'verdicts unavailable')}</div>`); return; }
       const verdicts = (payload.result || {}).verdicts || [];
       const tallies = payload.tallies || {};
@@ -11597,7 +11723,9 @@ HTML = r"""<!doctype html>
 
     async function cqShowDiff(aId, bId) {
       const db = ($('cqDbPath')?.value || '').trim();
+      const current = claim('cqDetail');
       const payload = await api(`/api/advanced/lineage?op=diff&db=${encodeURIComponent(db)}&a=${encodeURIComponent(aId)}&b=${encodeURIComponent(bId)}`);
+      if (!current()) return;
       if (!payload.success) { setHtml('cqDetail', `<div class="empty">${escapeHtml(payload.error || 'diff unavailable')}</div>`); return; }
       setHtml('cqDetail', `<div class="mpc-table"><pre style="margin:0;white-space:pre-wrap">${escapeHtml(JSON.stringify(payload.result, null, 2))}</pre></div>`);
     }
@@ -11630,6 +11758,7 @@ HTML = r"""<!doctype html>
       if (state.review.view === 'shot') {
         state.review.currentShotIndex = null;
         reviewSetView('clip');
+        renderClipDetail();
       } else if (state.review.view === 'transcript') {
         // Step back to clip detail if we have one loaded; otherwise to the bin.
         state.review.currentTranscriptData = null;
@@ -11637,6 +11766,7 @@ HTML = r"""<!doctype html>
         state.review.editingSegmentDraftIndex = null;
         if (state.review.currentClipId && state.review.currentClipData) {
           reviewSetView('clip');
+          renderClipDetail();   // it may never have been drawn: a search opens the transcript directly
         } else {
           state.review.currentClipId = null;
           state.review.currentClipData = null;
@@ -11693,6 +11823,8 @@ HTML = r"""<!doctype html>
       if (event.target.closest('[data-source-preview]')) return;
       if (event.key !== 'Enter' && event.key !== ' ') return;
       const card = event.target.closest('.review-clip-card');
+      const control = event.target.closest('button, a, input, select');
+      if (control && control !== card) return;   // the key is for that control, not the card around it
       if (card && card.dataset.clipId) {
         event.preventDefault();
         // Space toggles selection; Enter opens.
@@ -11740,12 +11872,14 @@ HTML = r"""<!doctype html>
       if (!Array.isArray(clipIds) || !clipIds.length) return;
       state.review.combinedClipIds = clipIds.slice();
       reviewSetView('combined', opts);
+      const current = claim('review');
       const body = $('reviewCombinedBody');
       if (body) body.innerHTML = '<div class="empty">Loading combined review…</div>';
       const data = await api('/api/clips/combined', {
         method: 'POST',
         body: JSON.stringify({ clip_ids: clipIds }),
       }).catch(err => ({ success: false, error: String(err) }));
+      if (!current()) return;
       state.review.combinedData = data;
       renderCombinedReview();
     }
@@ -11769,14 +11903,14 @@ HTML = r"""<!doctype html>
         body.innerHTML = `<div class="empty">${escapeHtml((data && data.error) || 'Combined review unavailable.')}</div>`;
         return;
       }
-      if (meta) meta.textContent = `${data.clip_count} clips · ${data.shots?.length || 0} shots total · ${data.transcript_segments?.length || 0} transcript segments`;
+      if (meta) meta.textContent = `${data.clip_count} clips · ${data.shots?.length || 0} shots total · ${data.transcript_segments?.length || 0} transcript segments${data.missing_clip_ids?.length ? ` · ${clipLabel(data.missing_clip_ids.length)} left out: no analysis found` : ''}${data.unknown_duration_clip_ids?.length ? ` · ${clipLabel(data.unknown_duration_clip_ids.length)} of unknown length: times after ${data.unknown_duration_clip_ids.length === 1 ? 'it' : 'them'} are not known` : ''}`;
       const sourcesHtml = (data.sources || []).map(src => {
         const thumb = src.thumbnail_frame_index && src.clip_id
           ? `<img class="review-thumb" loading="lazy" src="/api/clips/${encodeURIComponent(src.clip_id)}/frames/${encodeURIComponent(src.thumbnail_frame_index)}" alt="${escapeHtml(src.clip_name || '')}" data-missing="no thumbnail">`
           : `<div class="review-thumb placeholder">no thumbnail</div>`;
         return `<a class="review-clip-card" href="#analysis/review/clip/${encodeURIComponent(src.clip_id)}" style="text-decoration:none">
           ${thumb}
-          <div class="review-clip-card-name">${escapeHtml(src.clip_name || '')}</div>
+          <div class="review-clip-card-name" translate="no">${escapeHtml(src.clip_name || '')}</div>
           <div class="review-clip-card-meta"><span>${escapeHtml(formatDuration(src.duration_seconds))}</span><span>${escapeHtml(src.shot_count != null ? src.shot_count + ' shots' : '—')}</span></div>
         </a>`;
       }).join('');
@@ -11843,8 +11977,8 @@ HTML = r"""<!doctype html>
       }
       await brandedConfirm({
         kicker: 'Resolve',
-        title: `Timeline "${timelineName}" created`,
-        body: `${clipIds.length} clips appended in order. Switch to Resolve to scrub it.`,
+        title: `Timeline "${result.name || result.timeline_name || timelineName}" created`,
+        body: `${clipLabel(clipIds.length)} sent. Switch to Resolve to check the order and scrub it.`,
         confirmLabel: 'OK',
         cancelLabel: '',
       });
@@ -11854,7 +11988,7 @@ HTML = r"""<!doctype html>
       if (!Array.isArray(clipIds) || !clipIds.length) return;
       const result = await fetch('/api/clips/export', {
         method: 'POST',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        headers: authHeaders({ 'Content-Type': 'application/json', ...projectHeaders('/api/clips/export') }),
         body: JSON.stringify({ clip_ids: clipIds, format }),
       });
       if (!result.ok) {
@@ -11901,7 +12035,8 @@ HTML = r"""<!doctype html>
       const tasks = clipIds.map(async (id) => {
         try {
           const clipData = await api(`/api/clips/${encodeURIComponent(id)}`);
-          const current = Array.isArray(clipData?.editing_notes?.search_tags) ? clipData.editing_notes.search_tags : [];
+          const corrected = readCorrectionValue(clipData?.corrections, 'clip', id, 'editing_notes.search_tags');
+          const current = [corrected, clipData?.editing_notes?.search_tags].find(Array.isArray) || [];
           if (current.map(t => String(t).toLowerCase()).includes(tag.toLowerCase())) {
             return { success: true, skipped: true };
           }
@@ -12137,7 +12272,7 @@ HTML = r"""<!doctype html>
         reviewSetView('bin');
       }
       if (event.target.closest('#combinedSendToResolveBtn')) {
-        const ids = state.review.combinedClipIds || [];
+        const ids = (state.review.combinedData?.sources || []).map(source => source.clip_id).filter(Boolean);
         sendSelectionToResolveTimeline(ids).catch(alertError);
       }
     });
@@ -12223,7 +12358,10 @@ HTML = r"""<!doctype html>
       // Re-apply route from URL so back/forward and pasted deep links work.
       applyInitialRoute();
     });
-    function alertError(error) { alert(error.message || String(error)); }
+    function alertError(error) {
+      if (error?.stale) return;   // an answer nobody is waiting for any more
+      alert(error?.message || String(error));
+    }
     hydratePreferenceHelp();
     applyInitialRoute();
     boot().catch(alertError);
@@ -12367,7 +12505,10 @@ def _connect_resolve_read_only() -> Tuple[Any, Optional[str]]:
         # "Resolve unavailable". `connect_resolve` accepts None in bridge mode,
         # and this returned before ever calling it (server.py:_try_connect
         # carries the same guard for the same reason).
+        # Without the bridge setting it still has to be called with None:
+        # connect_resolve then tries a running bridge before giving up.
         bridge_on = _bridge_requested()
+        module_error: Optional[Exception] = None
         # Environment + sys.path setup is pure overhead and never goes stale, so
         # run it once per process rather than on every connection.
         if not _RESOLVE_ENV_READY:
@@ -12380,21 +12521,21 @@ def _connect_resolve_read_only() -> Tuple[Any, Optional[str]]:
                         sys.path.append(candidate)
                 _RESOLVE_ENV_READY = True
             except Exception as exc:
-                if not bridge_on:
-                    return None, f"Resolve scripting API unavailable: {exc}"
+                module_error = exc
         dvr_script = None
         try:
             import DaVinciResolveScript as _dvr_script  # type: ignore
 
             dvr_script = _dvr_script
         except Exception as exc:
-            if not bridge_on:
-                return None, f"Resolve scripting API unavailable: {exc}"
+            module_error = exc
         try:
             resolve = connect_resolve(dvr_script)
         except Exception as exc:
             return None, f"Resolve connection failed: {exc}"
         if resolve is None:
+            if dvr_script is None and not bridge_on:
+                return None, f"Resolve scripting API unavailable: {module_error}"
             return None, _not_connected_message(bridge_on)
         return resolve, None
 
@@ -12499,6 +12640,38 @@ def _resolve_identity() -> Dict[str, Any]:
     }
 
 
+def _open_project_root(shown: Dict[str, Any], name: Any, project_id: Optional[str]) -> Optional[str]:
+    root = resolve_output_root(
+        project_name=name, project_id=project_id, analysis_root=shown.get("base_root"), create=False)
+    return root.get("project_root") if root.get("success") else None
+
+
+@_serialize_resolve
+def _other_project_open(shown: Optional[Dict[str, Any]], project: Any) -> Optional[Dict[str, Any]]:
+    """A refusal naming both projects when `project` is not the one the panel shows."""
+    if shown is None:
+        return None
+    name, project_id = _safe_name(project, "Resolve Project"), _safe_id(project)
+    if panel_scope.is_shown_project(shown, project_id, lambda: _open_project_root(shown, name, project_id)):
+        return None
+    return {"success": False, "code": "OTHER_PROJECT_OPEN", "open_project": {"name": name, "id": project_id},
+            "error": panel_scope.other_project_message(shown.get("project_name"), name)}
+
+
+@_serialize_resolve
+def _refuse_unless_shown_project_open(shown: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Call with the Resolve gate held, just before acting on the open project."""
+    if shown is None:
+        return None
+    resolve, error = _connect_resolve_read_only()
+    pm, pm_error = _safe_call(resolve, "GetProjectManager") if resolve else (None, error)
+    project, project_error = _safe_call(pm, "GetCurrentProject") if pm else (None, pm_error)
+    if not project:
+        return {"success": False, "code": "PROJECT_UNKNOWN",
+                "error": f"Nothing was done: {project_error or 'no project is open in Resolve.'}"}
+    return _other_project_open(shown, project)
+
+
 # ── Resolve 21 AI Console: op dispatch ──────────────────────────────────────
 # Folder/clip-level ops are routed to the consolidated `folder` /
 # `media_pool_item` tools; project/resolve-level ops to their tools. The
@@ -12512,8 +12685,33 @@ _AI_CONSOLE_FOLDER_OPS = frozenset({
 })
 
 
+@_serialize_resolve
+def _ai_op_place(op: str, target: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The folder or timeline an op lands on, when Resolve's current one decides it.
+
+    Returned with the question and compared when it is answered: the person may
+    have clicked somewhere else in Resolve in between.
+    """
+    if op == "generate_speech":
+        settings = params.get("speech_generation_settings") or {}
+        if not (isinstance(settings, dict) and settings.get("AddToTimeline")):
+            return None
+        method = "GetCurrentTimeline"
+    elif target == "folder":
+        method = "GetCurrentFolder"
+    else:
+        return None
+    resolve, _ = _connect_resolve_read_only()
+    pm = _safe_call(resolve, "GetProjectManager")[0] if resolve else None
+    owner = _safe_call(pm, "GetCurrentProject")[0] if pm else None
+    if owner and method == "GetCurrentFolder":
+        owner = _safe_call(owner, "GetMediaPool")[0]
+    place = _safe_call(owner, method)[0] if owner else None
+    return {"name": _safe_name(place, ""), "id": _safe_id(place)} if place else None
+
+
 @_gated_tool_proxy
-def _run_resolve_ai_op(body: Dict[str, Any]) -> Dict[str, Any]:
+def _run_resolve_ai_op(body: Dict[str, Any], shown: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Dispatch one AI Console op to the right consolidated server tool.
 
     body = {op, target?, params?}. target is 'folder' (current Media Pool
@@ -12526,6 +12724,12 @@ def _run_resolve_ai_op(body: Dict[str, Any]) -> Dict[str, Any]:
     params = dict(body.get("params") or {})
     if not op:
         return {"success": False, "error": "op is required"}
+    if target not in {"folder", "clip"}:
+        return {"success": False, "error": f"unknown target {target!r}: use 'folder' or 'clip'"}
+    if op != "disable_background_tasks":
+        refused = _refuse_unless_shown_project_open(shown)
+        if refused:
+            return refused
     try:
         from src.server import (
             folder as _folder_tool,
@@ -12536,10 +12740,21 @@ def _run_resolve_ai_op(body: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as exc:  # pragma: no cover - import guard
         return {"success": False, "error": f"server tools unavailable: {exc}"}
 
+    def confirmed(tool: Any) -> Dict[str, Any]:
+        if params.get("confirm_token"):
+            if body.get("confirmed_for") != _ai_op_place(op, target, params):
+                return {"success": False, "code": "PLACE_CHANGED",
+                        "error": "The current folder or timeline in Resolve changed after you were asked, so nothing was run. Start it again."}
+            return tool(op, params)
+        result = tool(op, params)
+        if isinstance(result, dict) and result.get("status") == "confirmation_required":
+            return {**result, "confirmed_for": _ai_op_place(op, target, params)}
+        return result
+
     if op == "disable_background_tasks":
         return _rc_tool("disable_background_tasks_for_current_session", {})
     if op == "generate_speech":
-        return _ps_tool("generate_speech", params)
+        return confirmed(_ps_tool)
     if op not in _AI_CONSOLE_FOLDER_OPS:
         return {"success": False, "error": f"unknown op {op!r}"}
     if target == "clip":
@@ -12547,9 +12762,9 @@ def _run_resolve_ai_op(body: Dict[str, Any]) -> Dict[str, Any]:
         if not clip_id:
             return {"success": False, "error": "clip target requires a clip_id"}
         params["clip_id"] = clip_id
-        return _mpi_tool(op, params)
+        return confirmed(_mpi_tool)
     # default: operate on the current Media Pool folder
-    return _folder_tool(op, params)
+    return confirmed(_folder_tool)
 
 
 def _clip_props(clip: Any) -> Dict[str, Any]:
@@ -12795,6 +13010,33 @@ def _empty_media_counts() -> Dict[str, int]:
     }
 
 
+_REPORT_STATUS: Dict[str, Tuple[Tuple[int, int], str]] = {}
+
+
+def _report_status(path: str) -> str:
+    """'analyzed', or what a report on disk still lacks.
+
+    Inventory polls ask this for every clip, so each report is read once and
+    again only when it changes.
+    """
+    try:
+        info = os.stat(path)
+        stamp = (info.st_mtime_ns, info.st_size)
+        known = _REPORT_STATUS.get(path)
+        if known and known[0] == stamp:
+            return known[1]
+        with open(path, "r", encoding="utf-8") as handle:
+            report = json.load(handle)
+    except (OSError, ValueError):
+        return "report unreadable"
+    visual = report.get("visual") if isinstance(report, dict) else None
+    pending = isinstance(report, dict) and (
+        report.get("vision_status") == "pending_host_analysis" or vision_is_pending_host_analysis(visual))
+    status = "vision pending" if pending else "analyzed"
+    _REPORT_STATUS[path] = (stamp, status)
+    return status
+
+
 def _analysis_status_by_clip(project_root: str, records: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     keys = [record.get("clip_key") for record in records if record.get("clip_key")]
     status_by_key: Dict[str, Dict[str, Any]] = {}
@@ -12828,7 +13070,7 @@ def _analysis_status_by_clip(project_root: str, records: List[Dict[str, Any]]) -
                     break
         if os.path.isfile(report_path):
             status_by_key[str(clip_key)] = {
-                "analysis_status": "analyzed",
+                "analysis_status": _report_status(report_path),
                 "analysis_report_path": report_path,
             }
 
@@ -12851,7 +13093,8 @@ def _analysis_status_by_clip(project_root: str, records: List[Dict[str, Any]]) -
             pending_hash_to_key.setdefault(folder_hash, str(clip_key))
 
     def _apply_row(row: sqlite3.Row, target_key: str) -> None:
-        if status_by_key.get(target_key, {}).get("analysis_status") == "analyzed":
+        # A report on disk decides; among job rows the newest does, and they come newest first.
+        if target_key in status_by_key:
             return
         db_status = row["status"]
         report_path = row["report_path"]
@@ -12868,8 +13111,8 @@ def _analysis_status_by_clip(project_root: str, records: List[Dict[str, Any]]) -
             except Exception:
                 report_resolves = False
         normalized = db_status
-        if db_status in ("succeeded", "skipped") and report_resolves:
-            normalized = "analyzed"
+        if db_status in ("succeeded", "skipped"):
+            normalized = _report_status(resolved) if report_resolves else "report missing"
         status_by_key[target_key] = {
             "analysis_status": normalized,
             "job_status": db_status,
@@ -12967,7 +13210,7 @@ def _assemble_inventory_payload(project_root: str, entry: Dict[str, Any]) -> Dic
         analysis = status_by_key.get(str(record.get("clip_key") or ""), {})
         record.update(analysis)
         record.setdefault("analysis_status", "not analyzed")
-        if record["analysis_status"] in {"analyzed", "succeeded", "skipped"}:
+        if record["analysis_status"] == "analyzed":
             counts["analyzed"] += 1
 
     return {
@@ -12984,6 +13227,16 @@ def _assemble_inventory_payload(project_root: str, entry: Dict[str, Any]) -> Dic
     }
 
 
+def _bridge_lists_cut(resolve: Any) -> int:
+    """How many lists the in-app bridge has cut short so far; 0 for a direct connection."""
+    try:
+        from src.utils.resolve_bridge_client import BridgeProxy
+
+        return resolve._transport.truncation_count if isinstance(resolve, BridgeProxy) else 0
+    except Exception:  # noqa: BLE001 - the bridge client is optional
+        return 0
+
+
 def resolve_media_inventory(
     project_root: str,
     *,
@@ -12992,7 +13245,13 @@ def resolve_media_inventory(
     recursive: bool = True,
     probe_paths: bool = True,
     reuse_cached: bool = False,
+    shown: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """The open project's Media Pool with the panel's analysis status laid over it.
+
+    `shown` is the panel's project context; with it, another open project is
+    named instead of being listed over this one's analysis.
+    """
     try:
         max_items = max(1, min(int(limit), 10000))
     except (TypeError, ValueError):
@@ -13018,6 +13277,7 @@ def resolve_media_inventory(
             if not project_changed:
                 return _assemble_inventory_payload(project_root, cached)
 
+    cut_short = False
     # Everything that touches the Resolve scripting API stays under the lock; the
     # parallel path probe and the disk overlay run outside it.
     with _RESOLVE_API_LOCK:
@@ -13041,6 +13301,17 @@ def resolve_media_inventory(
                 "resolve_available": False,
                 "status": "No Resolve project",
                 "error": "DaVinci Resolve is connected, but no project is open.",
+                "clips": [],
+                "counts": _empty_media_counts(),
+            }
+        other = _other_project_open(shown, project)
+        if other:
+            return {
+                "success": True,
+                "resolve_available": False,
+                "status": "Another project is open",
+                "error": other["error"],
+                "open_project": other["open_project"],
                 "clips": [],
                 "counts": _empty_media_counts(),
             }
@@ -13074,6 +13345,7 @@ def resolve_media_inventory(
 
         warnings: List[str] = []
         records: List[Dict[str, Any]] = []
+        lists_cut = _bridge_lists_cut(resolve)
         truncated = _append_folder_media(
             root_folder,
             bin_path="Master",
@@ -13084,6 +13356,9 @@ def resolve_media_inventory(
             limit=max_items,
             exclude_bins=exclude_bins,
         )
+        if _bridge_lists_cut(resolve) != lists_cut:
+            cut_short = True
+            warnings.append("The in-app bridge passed on only part of a long clip or folder list, so clips are missing here.")
         project_info = {
             "name": _safe_name(project, "Resolve Project"),
             "id": _safe_id(project),
@@ -13104,7 +13379,7 @@ def resolve_media_inventory(
         "base_records": records,
         "project": project_info,
         "selected_count": selected_count,
-        "truncated": bool(truncated),
+        "truncated": bool(truncated) or cut_short,
         "limit": max_items,
         "warnings": warnings,
     }
@@ -13267,7 +13542,6 @@ def _resolve_all_project_contexts(base_root: str, *, max_depth: int = 12, max_pr
         }
 
     def visit(folder_path: List[str], depth: int = 0) -> None:
-        nonlocal active_folder_path
         if depth > max_depth or len(projects) >= max_projects:
             return
         names, names_error = _safe_call(pm, "GetProjectListInCurrentFolder")
@@ -13284,25 +13558,11 @@ def _resolve_all_project_contexts(base_root: str, *, max_depth: int = 12, max_pr
             if location_key in seen_locations:
                 continue
             seen_locations.add(location_key)
-            project_id = current_id if current_name and project_name == current_name else None
-            root = resolve_output_root(
-                project_name=project_name,
-                project_id=project_id,
-                analysis_root=base_root,
-                create=False,
-            )
-            project_directory = root.get("project_directory") if root.get("success") else ""
-            is_active = bool(current_name and project_name == current_name)
-            if is_active:
-                active_folder_path = list(folder_path)
             projects.append({
                 "project_name": project_name,
-                "project_id": project_id,
-                "project_directory": project_directory,
                 "folder_path": list(folder_path),
                 "folder_label": _project_folder_label(folder_path),
                 "database_label": (database or {}).get("DbName") if isinstance(database, dict) else None,
-                "active": is_active,
                 "can_load_resolve": True,
             })
 
@@ -13331,6 +13591,23 @@ def _resolve_all_project_contexts(base_root: str, *, max_depth: int = 12, max_pr
                     return
 
     visit([])
+    # Resolve names the open project but not its folder. Where the name is used
+    # more than once, only the folder that was open can tell them apart.
+    same_name = [row for row in projects if current_name and row["project_name"] == current_name]
+    if len(same_name) > 1:
+        was_open = _normalize_project_folder_path([_project_folder_name(current_folder)])
+        same_name = [row for row in same_name if row["folder_path"][-1:] == was_open]
+        if len(same_name) != 1:
+            errors.append(f"Several projects are called {current_name}; which of them is open is not known.")
+    active_row = same_name[0] if len(same_name) == 1 else None
+    if active_row:
+        active_folder_path = list(active_row["folder_path"])
+    for row in projects:
+        row["active"] = row is active_row
+        row["project_id"] = current_id if row["active"] else None
+        root = resolve_output_root(
+            project_name=row["project_name"], project_id=row["project_id"], analysis_root=base_root, create=False)
+        row["project_directory"] = root.get("project_directory") if root.get("success") else ""
     restore_path = active_folder_path if active_folder_path is not None else []
     _goto_project_folder(pm, restore_path)
     projects.sort(key=lambda row: (str(row.get("folder_label") or "").lower(), str(row.get("project_name") or "").lower()))
@@ -13437,13 +13714,14 @@ def _load_resolve_project_context(base_root: str, project_name: Any, folder_path
     current_project, _ = _safe_call(pm, "GetCurrentProject")
     current_name = _safe_name(current_project, "") if current_project else None
     loaded_project = current_project
+    folder_given = folder_path not in (None, "")    # an empty list is the top folder
     target_folder = _normalize_project_folder_path(folder_path)
-    if target_folder:
+    if folder_given:
         ok, folder_error = _goto_project_folder(pm, target_folder)
         if not ok:
             return {"success": False, "error": folder_error or "Failed to open Resolve project folder"}
-    if current_name != target_name or target_folder:
-        folder_label = _project_folder_label(target_folder) if target_folder else "current project folder"
+    if current_name != target_name or folder_given:
+        folder_label = _project_folder_label(target_folder) if folder_given else "current project folder"
         loaded = project_switch.switch_project(
             pm, lambda: pm.LoadProject(target_name), f"load {target_name!r} from {folder_label}", name=target_name)
         if not loaded.ok:
@@ -13929,14 +14207,29 @@ def regenerate_clip_transcript(
     backend: Optional[str] = None,
     language: Optional[str] = None,
     model: Optional[str] = None,
+    replace_edits: bool = False,
 ) -> Dict[str, Any]:
     """Re-run transcription for a single clip, writing transcript.json (with
     word_timestamps when supported) and merging the result into analysis.json.
     Does not touch the rest of the analysis layers (visual, motion, etc.).
+
+    Hand edits would go on hiding the new transcript, so a clip that has them is
+    refused unless `replace_edits`, which sets them aside in a dated file. Edits
+    saved while the transcription runs are kept and win.
     """
     clip_dir = _v2_find_clip_dir(project_root, clip_id)
     if not clip_dir:
         return {"success": False, "error": f"No analyzed clip found for id={clip_id}"}
+    elsewhere = panel_transcripts.belongs_elsewhere(project_root, clip_dir)
+    if elsewhere:
+        return {"success": False, "error": elsewhere}
+    corrections_path = _transcript_corrections_path(clip_dir)
+    with panel_transcripts.WRITES:
+        edits_before = _file_bytes(corrections_path)
+    if edits_before is not None and not replace_edits:
+        return {"success": False, "code": "TRANSCRIPT_EDITED",
+                "error": "This transcript has been edited by hand. Transcribing again would replace the edits; "
+                         "repeat with replace_edits to set them aside."}
     report = _v2_load_analysis(clip_dir)
     if report is None:
         return {"success": False, "error": "analysis.json unreadable"}
@@ -13995,7 +14288,20 @@ def regenerate_clip_transcript(
     except Exception as exc:
         return {"success": False, "error": f"transcript written but analysis.json patch failed: {exc}"}
     word_segment_count = sum(1 for seg in (payload.get("segments") or []) if isinstance(seg, dict) and seg.get("words"))
-    db = _transcript_to_db(project_root, clip_id, clip_dir, payload.get("segments") or [], source="machine")
+    edits: Dict[str, Any] = {}
+    with panel_transcripts.WRITES:
+        edits_now = _file_bytes(corrections_path)
+        if edits_now is not None and edits_now == edits_before:
+            try:
+                edits["edits_set_aside"] = panel_transcripts.set_aside(corrections_path)
+                edits_now = None
+            except OSError as exc:
+                edits["edits_error"] = f"the edits could not be set aside: {exc}"
+        if edits_now is None:
+            db = _transcript_to_db(project_root, clip_id, clip_dir, payload.get("segments") or [], source="machine")
+        else:
+            edits["edits_kept"] = True    # the panel shows them, so the planners keep reading them too
+            db = {"success": True, "source": "human", "unchanged": True}
     return {
         "success": True,
         "db": db,
@@ -14005,7 +14311,16 @@ def regenerate_clip_transcript(
         "segment_count": len(payload.get("segments") or []),
         "word_segment_count": word_segment_count,
         "wrote_words": bool(payload.get("words") or word_segment_count),
+        **edits,
     }
+
+
+def _file_bytes(path: str) -> Optional[bytes]:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
 
 
 _TRANSCRIPT_CORRECTIONS_FILENAME = "transcript-corrections.json"
@@ -14061,6 +14376,8 @@ def _normalize_transcript_segments(raw_segments: Any) -> List[Dict[str, Any]]:
             "end_seconds": _to_float(end),
             "text": str(text).strip(),
         }
+        if isinstance(seg.get("speaker"), str) and seg["speaker"]:
+            normalized["speaker"] = seg["speaker"]
         words = seg.get("words")
         if isinstance(words, list) and words:
             word_rows: List[Dict[str, Any]] = []
@@ -14117,6 +14434,7 @@ def get_analyzed_clip_transcript(project_root: str, clip_id: str) -> Dict[str, A
         "segment_count": len(segments),
         "available": bool(segments or transcription.get("text")),
         "has_corrections": corrections is not None,
+        "revision": panel_transcripts.revision(corrections, transcription),
         "corrections_meta": (corrections or {}).get("metadata") or {
             "edited_count": edited_count,
             "deleted_count": len(deleted_indices),
@@ -14149,13 +14467,31 @@ def save_clip_transcript_corrections(project_root: str, clip_id: str, body: Dict
         "segments": [ { "index": n, "start_seconds": s, "end_seconds": e,
                         "text": "...", "words": [...] }, ... ],
         "edited_count": N,
-        "deleted_indices": [int, ...]
+        "deleted_indices": [int, ...],
+        "base_revision": "..."   the `revision` the edited transcript was read with
       }
-    Or "clear": true to remove the corrections file entirely.
+    Or "clear": true to remove the corrections file entirely. A save whose
+    `base_revision` is no longer the current one is refused, so it cannot undo
+    an edit it never saw.
     """
     clip_dir = _v2_find_clip_dir(project_root, clip_id)
     if not clip_dir:
         return {"success": False, "error": f"No analyzed clip found for id={clip_id}"}
+    elsewhere = panel_transcripts.belongs_elsewhere(project_root, clip_dir)
+    if elsewhere:
+        return {"success": False, "error": elsewhere}
+    with panel_transcripts.WRITES:
+        base = body.get("base_revision")
+        if base:
+            transcription = (_v2_load_analysis(clip_dir) or {}).get("transcription")
+            if base != panel_transcripts.revision(_read_transcript_corrections(clip_dir), transcription):
+                return {"success": False, "code": "TRANSCRIPT_CHANGED",
+                        "error": "This transcript was changed somewhere else since you opened it, so nothing was saved. "
+                                 "Copy your text, then open the transcript again."}
+        return _write_transcript_corrections(project_root, clip_id, clip_dir, body)
+
+
+def _write_transcript_corrections(project_root: str, clip_id: str, clip_dir: str, body: Dict[str, Any]) -> Dict[str, Any]:
     path = _transcript_corrections_path(clip_dir)
     if bool(body.get("clear")):
         try:
@@ -14270,7 +14606,8 @@ def apply_clip_correction(project_root: str, clip_id: str, body: Dict[str, Any])
     params: Dict[str, Any] = dict(body)
     params["clip_id"] = clip_id
     params["clip_dir"] = clip_dir
-    return _v2_update_field(project_root, params, entity_type=entity_type)
+    with panel_transcripts.WRITES:    # it reads corrections.json, adds one field and writes it back
+        return _v2_update_field(project_root, params, entity_type=entity_type)
 
 
 def _csv_cell(value: Any) -> Any:
@@ -14346,14 +14683,25 @@ def combined_clip_analysis(project_root: str, body: Dict[str, Any]) -> Dict[str,
     union_qc: List[str] = []
     classifications: List[Dict[str, Any]] = []
     shot_and_style_blocks: List[Dict[str, Any]] = []
-    cursor = 0.0
+    # Where the next clip starts; unknown after a clip of unknown length.
+    cursor: Optional[float] = 0.0
     total_duration = 0.0
+    missing: List[str] = []
+    unknown_duration: List[str] = []
+
+    def shifted(seconds: Any) -> Optional[float]:
+        return None if seconds is None or cursor is None else float(seconds) + cursor
+
     for clip_id in clip_ids:
         data = get_analyzed_clip(project_root, clip_id)
         if not data.get("success"):
+            missing.append(clip_id)
             continue
         card = data.get("card") or {}
-        duration = float(card.get("duration_seconds") or 0.0)
+        duration = card.get("duration_seconds")
+        duration = float(duration) if duration else None
+        if duration is None:
+            unknown_duration.append(card.get("clip_id") or clip_id)
         sources.append({
             "clip_id": card.get("clip_id") or clip_id,
             "clip_name": card.get("clip_name"),
@@ -14382,8 +14730,8 @@ def combined_clip_analysis(project_root: str, body: Dict[str, Any]) -> Dict[str,
                 "source_clip_name": card.get("clip_name"),
                 "source_offset_seconds": cursor,
                 "shot_index": shot.get("shot_index"),
-                "time_seconds_start": (float(shot.get("time_seconds_start") or 0.0) + cursor) if shot.get("time_seconds_start") is not None else None,
-                "time_seconds_end": (float(shot.get("time_seconds_end") or 0.0) + cursor) if shot.get("time_seconds_end") is not None else None,
+                "time_seconds_start": shifted(shot.get("time_seconds_start")),
+                "time_seconds_end": shifted(shot.get("time_seconds_end")),
                 "frame_indices_used": shot.get("frame_indices_used") or [],
                 "description": shot.get("description"),
                 "qc_flags": shot.get("qc_flags") or [],
@@ -14400,8 +14748,8 @@ def combined_clip_analysis(project_root: str, body: Dict[str, Any]) -> Dict[str,
                         "source_clip_id": card.get("clip_id") or clip_id,
                         "source_clip_name": card.get("clip_name"),
                         "source_offset_seconds": cursor,
-                        "start_seconds": (float(seg.get("start_seconds") or 0.0) + cursor) if seg.get("start_seconds") is not None else None,
-                        "end_seconds": (float(seg.get("end_seconds") or 0.0) + cursor) if seg.get("end_seconds") is not None else None,
+                        "start_seconds": shifted(seg.get("start_seconds")),
+                        "end_seconds": shifted(seg.get("end_seconds")),
                         "text": seg.get("text"),
                     })
         for tag in ((data.get("editing_notes") or {}).get("search_tags") or []):
@@ -14412,14 +14760,16 @@ def combined_clip_analysis(project_root: str, body: Dict[str, Any]) -> Dict[str,
             text = str(warn).strip()
             if text and text not in union_qc:
                 union_qc.append(text)
-        cursor += duration
-        total_duration += duration
+        cursor = None if cursor is None or duration is None else cursor + duration
+        total_duration += duration or 0.0
     if not sources:
         return {"success": False, "error": "none of the requested clip_ids resolved to an analyzed clip"}
     return {
         "success": True,
         "clip_count": len(sources),
         "total_duration_seconds": total_duration,
+        "missing_clip_ids": missing,
+        "unknown_duration_clip_ids": unknown_duration,
         "sources": sources,
         "clip_summaries": clip_summaries,
         "editorial_classifications": classifications,
@@ -14432,7 +14782,7 @@ def combined_clip_analysis(project_root: str, body: Dict[str, Any]) -> Dict[str,
 
 
 @_gated_tool_proxy
-def _v2_create_timeline_from_clips(body: Dict[str, Any]) -> Dict[str, Any]:
+def _v2_create_timeline_from_clips(body: Dict[str, Any], shown: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """POST /api/resolve/create_timeline_from_clips → proxies media_pool
     action="create_timeline_from_clips". Body: {name?, clip_ids: [str, ...]}.
     """
@@ -14440,6 +14790,9 @@ def _v2_create_timeline_from_clips(body: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(clip_ids, list) or not clip_ids:
         return {"success": False, "error": "clip_ids must be a non-empty list"}
     name = str(body.get("name") or "Review Selection").strip() or "Review Selection"
+    refused = _refuse_unless_shown_project_open(shown)
+    if refused:
+        return refused
     try:
         from src.server import media_pool
         return media_pool("create_timeline_from_clips", params={"name": name, "clip_ids": list(clip_ids)})
@@ -14448,7 +14801,7 @@ def _v2_create_timeline_from_clips(body: Dict[str, Any]) -> Dict[str, Any]:
 
 
 @_gated_tool_proxy
-def _v2_open_clip_in_resolve(body: Dict[str, Any]) -> Dict[str, Any]:
+def _v2_open_clip_in_resolve(body: Dict[str, Any], shown: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Proxy POST /api/resolve/open_clip → media_pool_item(open_in_viewer) /
     resolve_control(save_state|restore_state). Used by the shot-detail
     'Open in Resolve' button and the save-before-preview workflow.
@@ -14465,6 +14818,9 @@ def _v2_open_clip_in_resolve(body: Dict[str, Any]) -> Dict[str, Any]:
             from src.server import resolve_control
             return resolve_control(requested_action, params=body)
         if requested_action == "open_in_viewer":
+            refused = _refuse_unless_shown_project_open(shown)
+            if refused:
+                return refused
             from src.server import media_pool_item
             params = dict(body)
             params.pop("action", None)
@@ -14585,7 +14941,7 @@ def get_edit_plan_payload(project_root: str, plan_id: str) -> Dict[str, Any]:
 
 
 @_gated_tool_proxy
-def proxy_timeline_versioning_action(body: Dict[str, Any]) -> Dict[str, Any]:
+def proxy_timeline_versioning_action(body: Dict[str, Any], shown: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Bridge dashboard → MCP server timeline_versioning tool.
 
     Body shape: {action, ...params}. Used for write actions (archive, rollback,
@@ -14594,6 +14950,9 @@ def proxy_timeline_versioning_action(body: Dict[str, Any]) -> Dict[str, Any]:
     action = (body.get("action") or "").strip()
     if not action:
         return {"success": False, "error": "action required"}
+    refused = _refuse_unless_shown_project_open(shown)
+    if refused:
+        return refused
     try:
         from src.server import timeline_versioning as _tv_tool
         params = {k: v for k, v in body.items() if k != "action"}
@@ -14708,6 +15067,21 @@ class DashboardState:
         self.output_root = root
         self.project_root = root["project_root"]
         self.lock = threading.Lock()
+        # Nobody has chosen a project yet; the next one found open is taken up.
+        self.unclaimed = self.loading
+
+    def take_up_open_project(self) -> bool:
+        """For a panel opened before Resolve: adopt the project once one is open."""
+        if getattr(self, "unclaimed", False) is not True:
+            return False
+        if not self.lock.acquire(blocking=False):
+            return False    # something long is running; the next poll asks again
+        try:
+            if self.unclaimed:
+                self._adopt_open_project()
+            return not self.unclaimed
+        finally:
+            self.lock.release()
 
     def load_resolve_context(self) -> None:
         """Adopt the active Resolve project, if any. Never raises; always ends loading.
@@ -14716,6 +15090,12 @@ class DashboardState:
         """
         if not self.loading:
             return
+        try:
+            self._adopt_open_project()
+        finally:
+            self.loading = False
+
+    def _adopt_open_project(self) -> None:
         try:
             current = _current_resolve_project_context(self.base_analysis_root)
             if current:
@@ -14729,10 +15109,9 @@ class DashboardState:
                     self.project_id = current.get("project_id")
                     self.output_root = root
                     self.project_root = root["project_root"]
+                    self.unclaimed = False
         except Exception:  # noqa: BLE001 - a failed read keeps the default context
             pass
-        finally:
-            self.loading = False
 
     def context(self) -> Dict[str, Any]:
         return _context_payload(self.project_name, self.project_id, self.output_root, source="active")
@@ -14750,7 +15129,7 @@ class DashboardState:
         load_resolve_project = bool(payload.get("load_resolve_project") or payload.get("loadResolveProject"))
         if load_resolve_project:
             resolve_project_name = payload.get("resolve_project_name") or payload.get("resolveProjectName") or project_name
-            resolve_project_folder_path = payload.get("resolve_project_folder_path") or payload.get("resolveProjectFolderPath")
+            resolve_project_folder_path = payload.get("resolve_project_folder_path", payload.get("resolveProjectFolderPath"))
             loaded = _load_resolve_project_context(self.base_analysis_root, resolve_project_name, resolve_project_folder_path)
             if not loaded.get("success"):
                 return loaded
@@ -14759,6 +15138,7 @@ class DashboardState:
             self.project_id = active.get("project_id")
             self.output_root = loaded["output_root"]
             self.project_root = active["project_root"]
+            self.unclaimed = False
             return {"success": True, "active": self.context(), "projects": self.projects()}
         if project_root:
             context = _context_from_project_root(self.base_analysis_root, str(project_root), source="selected")
@@ -14803,6 +15183,7 @@ class DashboardState:
         self.project_id = str(project_id) if project_id not in (None, "") else None
         self.output_root = output_root
         self.project_root = output_root["project_root"]
+        self.unclaimed = False
         return {"success": True, "active": self.context(), "projects": self.projects()}
 
 
@@ -15019,6 +15400,18 @@ def _launch_claude_code_terminal() -> Dict[str, Any]:
         return {"success": False, "error": str(exc)}
 
 
+# The start folder is an argument, never part of the code. JSON keeps the answer
+# plain ASCII whatever the console's encoding is.
+_TK_PICKER = """
+import json, sys, tkinter
+from tkinter import filedialog
+root = tkinter.Tk()
+root.withdraw()
+root.attributes("-topmost", True)
+print(json.dumps({"path": filedialog.askdirectory(initialdir=sys.argv[1], title="Select a folder") or ""}))
+"""
+
+
 def _native_directory_picker(initial: Optional[str] = None) -> Dict[str, Any]:
     """Open a native OS folder picker on the *server* machine and return the
     absolute path. The dashboard runs on localhost so the picker pops on the
@@ -15065,23 +15458,28 @@ def _native_directory_picker(initial: Optional[str] = None) -> Dict[str, Any]:
             return {"success": True, "path": path}
         except Exception as exc:
             return {"success": False, "error": str(exc)}
-    # Fallback: tkinter on Linux/Windows. Requires a display.
+    # Linux and Windows: tkinter, in its own process. It must run on a main
+    # thread, this is a request thread, and a window left open must not hold it.
     try:
-        import tkinter
-        from tkinter import filedialog
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _TK_PICKER, initial_dir],
+            stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return {"success": False, "error": "The folder window was open for two minutes without an answer. Type the path instead."}
     except Exception as exc:
         return {"success": False, "error": f"native picker unavailable: {exc}"}
+    if proc.returncode != 0:
+        reason = (proc.stderr or "").strip().splitlines()
+        return {"success": False, "error": f"native picker unavailable: {reason[-1] if reason else 'it did not start'}"}
     try:
-        root = tkinter.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        path = filedialog.askdirectory(initialdir=initial_dir, title="Select a folder")
-        root.destroy()
-    except Exception as exc:
-        return {"success": False, "error": str(exc)}
-    if not path:
-        return {"success": True, "canceled": True}
-    return {"success": True, "path": path}
+        path = json.loads(proc.stdout)["path"]
+    except (ValueError, KeyError, TypeError):
+        return {"success": False, "error": "native picker gave no answer"}
+    return {"success": True, "path": path} if path else {"success": True, "canceled": True}
 
 
 def _load_installer_module():
@@ -15158,9 +15556,13 @@ def _mcp_status_payload() -> Dict[str, Any]:
         entry: Any = None
         if available and config_path and os.path.isfile(str(config_path)):
             try:
-                existing = installer.read_json(str(config_path))
-                entry = (existing.get(config_key) or {}).get("davinci-resolve")
-                installed = bool(entry)
+                if client.get("format") == "toml":
+                    with open(config_path, "r", encoding="utf-8") as handle:
+                        installed = installer.has_codex_entry(handle.read())
+                else:
+                    existing = installer.read_json(str(config_path))
+                    entry = (existing.get(config_key) or {}).get("davinci-resolve")
+                    installed = bool(entry)
             except Exception:
                 installed = False
         clients_out.append({
@@ -15313,6 +15715,9 @@ def _mcp_uninstall_payload(client_id: str) -> Dict[str, Any]:
         return {"success": False, "error": str(exc)}
     if not config_path or not os.path.isfile(str(config_path)):
         return {"success": True, "message": "Nothing to remove (config file does not exist).", "client_id": client_id}
+    if target.get("format") == "toml":
+        removed, message = installer.remove_codex_config(config_path)
+        return {"success": removed, "message" if removed else "error": message, "client_id": client_id}
     config_key = target.get("config_key", "mcpServers")
     try:
         existing = installer.read_json(str(config_path))
@@ -15331,7 +15736,7 @@ def _mcp_uninstall_payload(client_id: str) -> Dict[str, Any]:
 
 
 def _list_active_batch_jobs(project_root: str) -> List[Dict[str, Any]]:
-    """Across the analysis base root, find batch jobs with status='running'.
+    """Across the analysis base root, find batch jobs that are in work.
 
     Used by the update apply path: refuse to update mid-job because it would
     corrupt in-flight clip analysis state (the new build's schema may not match
@@ -15348,17 +15753,9 @@ def _list_active_batch_jobs(project_root: str) -> List[Dict[str, Any]]:
         if not os.path.isdir(candidate):
             continue
         try:
-            payload = list_batch_jobs(candidate, limit=200)
+            out.extend({"project_root": candidate, **job} for job in active_batch_jobs(candidate))
         except Exception:
             continue
-        for job in payload.get("jobs") or []:
-            if (job.get("status") or "").lower() == "running":
-                out.append({
-                    "project_root": candidate,
-                    "job_id": job.get("job_id"),
-                    "status": job.get("status"),
-                    "started_at": job.get("started_at"),
-                })
     return out
 
 
@@ -15401,9 +15798,7 @@ def _update_apply_payload(*, strategy: str = "refuse_on_dirty", force_active_job
     }
     if result.get("success") and result.get("changed"):
         out["restart_required"] = True
-        # Eagerly migrate per-project DBs so schema bumps in the new build
-        # surface immediately instead of waiting for the next analysis call.
-        out["db_migrations"] = _eager_migrate_after_update(project_root)
+        out["db_migrations"] = _migrations_after_update()
         # Drop a restart-needed marker the host / dashboard can poll for.
         _write_restart_marker(_repo_root(), result)
     # Surface stash status on the result.
@@ -15465,27 +15860,12 @@ def _clear_restart_marker(repo_root: str) -> Dict[str, Any]:
     return {"success": True}
 
 
-def _eager_migrate_after_update(project_root: Optional[str] = None) -> Dict[str, Any]:
-    """Walk every project under the analysis base root and open + migrate its
-    timeline_brain.sqlite. Surfaces schema bumps from the new build right after
-    `git pull` instead of on next per-project work."""
-    if project_root:
-        base = os.path.dirname(os.path.normpath(project_root))
-    else:
-        base = os.path.expanduser("~/Documents/davinci-resolve-mcp-analysis")
-    migrated: List[Dict[str, Any]] = []
-    if not os.path.isdir(base):
-        return {"success": True, "migrated": migrated, "note": "no base root found"}
-    for entry in sorted(os.listdir(base)):
-        candidate = os.path.join(base, entry)
-        if not os.path.isdir(os.path.join(candidate, "_soul")):
-            continue
-        try:
-            _timeline_brain_db.connect(candidate)
-            migrated.append({"project_root": candidate, "ok": True})
-        except Exception as exc:
-            migrated.append({"project_root": candidate, "ok": False, "error": str(exc)})
-    return {"success": True, "migrated": migrated}
+def _migrations_after_update() -> Dict[str, Any]:
+    """This process still runs the old version, so it must not migrate anything.
+
+    Each project's database is brought up to date when the new version opens it.
+    """
+    return {"deferred": True, "note": "Project databases are brought up to date as the new version opens them, after the restart."}
 
 
 def _update_rollback_payload() -> Dict[str, Any]:
@@ -15769,6 +16149,43 @@ def _setup_defaults(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         return server_setup(action, params or {})
 
 
+# Saving a setting reads the file, changes one value and writes it back.
+_PREFS_LOCK = threading.Lock()
+
+
+def _caps_payload(project_root: str, *, clip_id: Optional[str] = None, job_id: Optional[str] = None) -> Dict[str, Any]:
+    """The limits in force and what the shown project has used of them. Asks Resolve nothing."""
+    try:
+        from src.server import _caps_overrides_provider, _caps_preset_provider
+        from src.utils import analysis_caps as _ac
+
+        overrides = _caps_overrides_provider() or {}
+        active = _ac.resolve_caps(_caps_preset_provider(), overrides)
+        return {
+            "success": True,
+            "preset": active.preset,
+            "caps": active.to_dict(),
+            "overrides": overrides,
+            "presets_available": _ac.list_presets(),
+            "usage": _ac.get_usage_rollup(project_root=project_root, caps=active, clip_id=clip_id, job_id=job_id),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _governance_payload(project_root: str) -> Dict[str, Any]:
+    """The AI-op tier in force and the shown project's use of it. Asks Resolve nothing."""
+    try:
+        from src import server as _server
+
+        return {"success": True, "session_id": _server._AI_LEDGER_SESSION_ID, "mode": _server._ai_governance_mode(),
+                **_server._resolve_ai_governance.status(
+                    project_root=project_root, session_id=_server._AI_LEDGER_SESSION_ID,
+                    preset=_server._ai_governance_preset(), overrides=_server._ai_governance_overrides())}
+    except Exception as exc:  # noqa: BLE001
+        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _inventory_prefs() -> Tuple[int, Optional[set]]:
     """Return (limit, exclude_bins) for the inventory walk from media-analysis
     preferences. ``exclude_bins`` is None when nothing is configured, so the walk
@@ -15984,9 +16401,25 @@ class Handler(BaseHTTPRequestHandler):
         )
         return True
 
+    def _answered_other_project(self) -> bool:
+        """Refuse a request made for a project this panel no longer shows."""
+        named = unquote(self.headers.get("X-Panel-Project") or "")
+        if not panel_scope.names_another_project(urlparse(self.path).path, named, self.state.project_root):
+            return False
+        self._json(
+            {
+                "success": False,
+                "code": "PROJECT_CHANGED",
+                "error": f"The panel now shows {self.state.project_name}. Nothing was changed.",
+                "active_project_root": self.state.project_root,
+            },
+            HTTPStatus.CONFLICT,
+        )
+        return True
+
     def do_GET(self) -> None:
         try:
-            if not self._gate() or self._answered_loading():
+            if not self._gate() or self._answered_loading() or self._answered_other_project():
                 return
             self._route_get()
         except _resolve_gate.ResolveGateBusy as exc:
@@ -15996,7 +16429,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
-            if not self._gate() or self._answered_loading():
+            if not self._gate() or self._answered_loading() or self._answered_other_project():
                 self._discard_body()
                 return
             if urlparse(self.path).path == "/api/session":
@@ -16098,6 +16531,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(_setup_defaults("get_defaults"))
             return
         if path == "/api/resolve/media":
+            if self.state.take_up_open_project() and self._answered_other_project():
+                return
             pref_limit, exclude_bins = _inventory_prefs()
             self._json_etag(
                 resolve_media_inventory(
@@ -16107,6 +16542,7 @@ class Handler(BaseHTTPRequestHandler):
                     recursive=(query.get("recursive") or ["true"])[0].lower() not in {"0", "false", "no"},
                     probe_paths=(query.get("probe") or ["1"])[0].lower() not in {"0", "false", "no"},
                     reuse_cached=(query.get("reuse") or ["0"])[0].lower() in {"1", "true", "yes"},
+                    shown=self.state.context(),
                 )
             )
             return
@@ -16246,16 +16682,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"success": False, "error": f"{type(exc).__name__}: {exc}"})
             return
         if path == "/api/caps":
-            # Effective caps + per-project usage rollup. Proxies into the
-            # media_analysis tool's get_caps action which already does the
-            # preference lookup + DB rollup.
-            try:
-                from src.server import media_analysis as _ma_tool
-                import asyncio
-                result = asyncio.run(_ma_tool("get_caps", params={}))
-                self._json(result)
-            except Exception as exc:
-                self._json({"success": False, "error": f"{type(exc).__name__}: {exc}"})
+            self._json(_caps_payload(
+                self.state.project_root,
+                clip_id=(query.get("clip_id") or [None])[0],
+                job_id=(query.get("job_id") or [None])[0],
+            ))
             return
         if path == "/api/resolve_ai_usage":
             # Ledger of Resolve-local 21.0 AI ops (read straight from this
@@ -16272,14 +16703,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"success": False, "error": f"{type(exc).__name__}: {exc}"})
             return
         if path == "/api/resolve_ai/governance":
-            # Effective governance tier + this project's render usage. Proxies
-            # into the media_analysis get_ai_governance action.
-            try:
-                from src.server import media_analysis as _ma_tool
-                import asyncio
-                self._json(asyncio.run(_ma_tool("get_ai_governance", params={})))
-            except Exception as exc:
-                self._json({"success": False, "error": f"{type(exc).__name__}: {exc}"})
+            self._json(_governance_payload(self.state.project_root))
             return
         if path.startswith("/api/timeline_thumbnail/"):
             rel = unquote(path[len("/api/timeline_thumbnail/"):])
@@ -16399,18 +16823,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"success": False, "error": "Transcript regeneration is loopback-only."}, HTTPStatus.FORBIDDEN)
                 return
             clip_id = path.split("/")[3]
+            project_root = self.state.project_root    # the wait below can outlast a project switch
             # Serialize the analysis.json read-modify-write: this server is
             # threaded, so concurrent regenerations (or a regen racing a batch
             # job's report write) would interleave and the last writer would drop
             # the other's updates (PS9).
             with self.state.lock:
                 result = regenerate_clip_transcript(
-                    self.state.project_root,
+                    project_root,
                     clip_id,
                     with_words=bool(body.get("with_words", True)),
                     backend=body.get("backend") or None,
                     language=body.get("language") or None,
                     model=body.get("model") or None,
+                    replace_edits=body.get("replace_edits") is True,
                 )
             self._json(result)
             return
@@ -16486,12 +16912,13 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 # Best-effort; the engine still applies its own defaults.
                 pass
+            shown = self.state.context()
             with self.state.lock:
                 created = create_batch_job_from_paths(
-                    project_name=self.state.project_name,
-                    project_id=self.state.project_id,
+                    project_name=shown["project_name"],
+                    project_id=shown["project_id"],
                     paths=paths,
-                    analysis_root=self.state.output_root["base_root"],
+                    analysis_root=shown["base_root"],
                     recursive=bool(body.get("recursive", True)),
                     params=params,
                     name=body.get("name"),
@@ -16500,9 +16927,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/jobs/") and path.endswith("/run"):
             job_id = path.split("/")[3]
+            project_root = self.state.project_root
             with self.state.lock:
                 result = run_batch_job_slice(
-                    self.state.project_root,
+                    project_root,
                     job_id,
                     max_clips=body.get("max_clips", 1),
                     max_seconds=body.get("max_seconds"),
@@ -16518,15 +16946,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json(resume_batch_job(self.state.project_root, job_id))
             return
         if path == "/api/index/build":
+            project_root = self.state.project_root
             with self.state.lock:
-                self._json(build_analysis_index(self.state.project_root))
+                built = build_analysis_index(project_root)
+            self._json(built)
             return
         if path == "/api/setup/defaults":
-            payload = _setup_defaults("set_defaults", body)
+            with _PREFS_LOCK:
+                payload = _setup_defaults("set_defaults", body)
             self._json(payload, 200 if payload.get("success") else 400)
             return
         if path == "/api/setup/clear":
-            payload = _setup_defaults("clear_defaults", body)
+            with _PREFS_LOCK:
+                payload = _setup_defaults("clear_defaults", body)
             self._json(payload, 200 if payload.get("success") else 400)
             return
         if path == "/api/context":
@@ -16539,7 +16971,7 @@ class Handler(BaseHTTPRequestHandler):
             if not _request_is_loopback(self):
                 self._json({"success": False, "error": "Timeline versioning writes are loopback-only."}, HTTPStatus.FORBIDDEN)
                 return
-            self._json(proxy_timeline_versioning_action(body))
+            self._json(proxy_timeline_versioning_action(body, self.state.context()))
             return
         if path == "/api/caps":
             if not _request_is_loopback(self):
@@ -16548,7 +16980,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 from src.server import media_analysis as _ma_tool
                 import asyncio
-                result = asyncio.run(_ma_tool("set_caps_preset", params=body))
+                with _PREFS_LOCK:
+                    result = asyncio.run(_ma_tool("set_caps_preset", params=body))
                 self._json(result, 200 if result.get("success") else 400)
             except Exception as exc:
                 self._json({"success": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -16562,7 +16995,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"success": False, "error": "Loopback only."}, HTTPStatus.FORBIDDEN)
                 return
             try:
-                result = _run_resolve_ai_op(body)
+                result = _run_resolve_ai_op(body, self.state.context())
                 ok = bool(result.get("success")) or result.get("status") == "confirmation_required"
                 self._json(result, 200 if ok else 400)
             except Exception as exc:
@@ -16575,7 +17008,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 from src.server import media_analysis as _ma_tool
                 import asyncio
-                result = asyncio.run(_ma_tool("set_ai_governance", params=body))
+                with _PREFS_LOCK:
+                    result = asyncio.run(_ma_tool("set_ai_governance", params=body))
                 self._json(result, 200 if result.get("success") else 400)
             except Exception as exc:
                 self._json({"success": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -16648,14 +17082,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(result, 200 if result.get("success") else 400)
             return
         if path == "/api/resolve/open_clip":
-            result = _v2_open_clip_in_resolve(body)
+            result = _v2_open_clip_in_resolve(body, self.state.context())
             self._json(result, 200 if result.get("success") else 400)
             return
         if path == "/api/resolve/create_timeline_from_clips":
             if not _request_is_loopback(self):
                 self._json({"success": False, "error": "Timeline creation is loopback-only."}, HTTPStatus.FORBIDDEN)
                 return
-            result = _v2_create_timeline_from_clips(body)
+            result = _v2_create_timeline_from_clips(body, self.state.context())
             self._json(result, 200 if result.get("success") else 400)
             return
         if path == "/api/clips/combined":
@@ -16744,7 +17178,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _warm_inventory_cache(project_root: str) -> None:
+def _warm_inventory_cache(project_root: str, shown: Optional[Dict[str, Any]] = None) -> None:
     """Build the first Resolve inventory in the background at startup.
 
     Populates the inventory + path-existence caches before the browser connects so
@@ -16754,7 +17188,7 @@ def _warm_inventory_cache(project_root: str) -> None:
     """
     try:
         pref_limit, exclude_bins = _inventory_prefs()
-        resolve_media_inventory(project_root, limit=pref_limit, exclude_bins=exclude_bins)
+        resolve_media_inventory(project_root, limit=pref_limit, exclude_bins=exclude_bins, shown=shown)
     except Exception:  # noqa: BLE001 — warm-up must never crash startup
         pass
 
@@ -16784,7 +17218,7 @@ def main() -> None:
 
     def load_then_warm() -> None:
         state.load_resolve_context()
-        _warm_inventory_cache(state.project_root)
+        _warm_inventory_cache(state.project_root, state.context())
 
     threading.Thread(target=load_then_warm, daemon=True).start()
     if args.open:

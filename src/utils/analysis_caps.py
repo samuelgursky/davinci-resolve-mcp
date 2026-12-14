@@ -174,6 +174,32 @@ def resolve_caps(
     return replace(base, **patch) if patch else base
 
 
+def merge_overrides(current: Optional[Dict[str, Any]], changes: Any) -> Dict[str, Any]:
+    """`current` with only the named limits changed. Raises ValueError on a bad one.
+
+    A whole number sets a limit, None or "unlimited" lifts it, and "" goes back
+    to the preset's.
+    """
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("name at least one limit to change")
+    merged = dict(current or {})
+    for key, raw in changes.items():
+        if key not in _OVERRIDE_KEYS:
+            raise ValueError(f"unknown limit {key!r}. Valid: {sorted(_OVERRIDE_KEYS)}")
+        text = raw.strip().lower() if isinstance(raw, str) else raw
+        if text == "":
+            merged.pop(key, None)
+        elif text is None or text == "unlimited":
+            merged[key] = None
+        else:
+            number = int(text) if isinstance(text, int) and not isinstance(text, bool) or (
+                isinstance(text, str) and text.isascii() and text.isdigit()) else -1
+            if number < 0:
+                raise ValueError(f"{key} needs a whole number or 'unlimited', not {raw!r}")
+            merged[key] = number
+    return merged
+
+
 def list_presets() -> Dict[str, Dict[str, Any]]:
     """Render every preset as a plain dict (for dashboard + MCP introspection)."""
     return {key: caps.to_dict() for key, caps in CAP_PRESETS.items()}

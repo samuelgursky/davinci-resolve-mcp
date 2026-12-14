@@ -54,11 +54,12 @@ class DashboardBridgeConnectTest(unittest.TestCase):
 
     def test_without_the_bridge_the_missing_module_is_still_an_error(self):
         with mock.patch.dict("os.environ", {"DAVINCI_RESOLVE_BRIDGE": "0"}), \
-             mock.patch.object(dash, "connect_resolve") as connect:
+             mock.patch.object(dash, "connect_resolve", return_value=None) as connect:
             resolve, error = dash._connect_resolve_read_only()
         self.assertIsNone(resolve)
         self.assertIn("Resolve scripting API unavailable", error)
-        connect.assert_not_called()
+        # A running bridge needs neither the module nor the setting, so it was tried.
+        connect.assert_called_once_with(None)
 
     def test_bridge_enabled_but_not_answering_names_the_bridge(self):
         with mock.patch.dict("os.environ", {"DAVINCI_RESOLVE_BRIDGE": "1"}), \
