@@ -3677,6 +3677,30 @@ def _add_marker(target, marker: Dict[str, Any]):
     return out
 
 
+def _replace_marker(target, marker: Dict[str, Any], custom_data: str) -> Dict[str, Any]:
+    """Put `marker` in place of the one with the same custom data; if it cannot be added, the old one goes back."""
+    try:
+        old = next(({"frame": frame, **found} for frame, found in (target.GetMarkers() or {}).items()
+                    if found.get("customData") == custom_data), None)
+        # A refused delete leaves the old marker, and AddMarker would then be blamed for the taken frame.
+        deleted = target.DeleteMarkerByCustomData(custom_data)
+    except Exception as exc:
+        return {"success": False, "reason": f"The existing marker could not be replaced: {exc}"}
+    if not deleted:
+        return {"success": False, "reason": "replace_existing was requested but DeleteMarkerByCustomData refused; "
+                                            "the existing marker is still there and nothing was replaced"}
+    result = _add_marker(target, marker)
+    if result.get("success"):
+        return result
+    restored = bool(old) and _add_marker(target, {
+        "frame": old["frame"], "color": old.get("color"), "name": old.get("name", ""), "note": old.get("note", ""),
+        "duration": old.get("duration", 1), "custom_data": custom_data}).get("success") is True
+    return {"success": False, "old_marker_restored": restored, "add_result": result,
+            "reason": "The new marker could not be added. " + (
+                "The old one was put back." if restored else "The old one was deleted and could not be put back."),
+            **({} if restored else {"old_marker": _ser(old)})}
+
+
 _ANNOTATION_KERNEL_ACTIONS = [
     "annotation_capabilities",
     "probe_annotations",
@@ -14416,6 +14440,7 @@ def _apply_sync_event_markers(proj, detection: Dict[str, Any], p: Dict[str, Any]
         marker["frame"] = int(marker["frame"])
         marker["duration"] = max(1, int(marker.get("duration") or 1))
         custom_data = marker.get("custom_data") or marker.get("customData") or ""
+        existing = None
         if custom_data and _has_method(clip, "GetMarkerByCustomData"):
             try:
                 existing = clip.GetMarkerByCustomData(custom_data)
@@ -14424,20 +14449,7 @@ def _apply_sync_event_markers(proj, detection: Dict[str, Any], p: Dict[str, Any]
             if existing and not replace_existing:
                 skipped.append({"clip_id": clip_id, "frame": marker["frame"], "reason": "Marker already exists", "custom_data": custom_data})
                 continue
-            if existing and replace_existing and _has_method(clip, "DeleteMarkerByCustomData"):
-                # A discarded False leaves the old marker in place, and AddMarker
-                # then refuses the occupied frame -- reported as "add failed"
-                # when the real failure was the delete.
-                if not clip.DeleteMarkerByCustomData(custom_data):
-                    failed.append({
-                        "clip_id": clip_id, "frame": marker["frame"],
-                        "custom_data": custom_data,
-                        "reason": "replace_existing was requested but "
-                                  "DeleteMarkerByCustomData refused; the existing "
-                                  "marker is still there and nothing was replaced",
-                    })
-                    continue
-        result = _add_marker(clip, marker)
+        result = _replace_marker(clip, marker, custom_data) if existing else _add_marker(clip, marker)
         if result.get("success"):
             added.append({
                 "clip_id": clip_id,
@@ -14811,6 +14823,7 @@ def _apply_media_analysis_clip_markers(clip, markers: List[Dict[str, Any]], p: D
     failed = []
     for marker in markers:
         custom_data = marker.get("custom_data") or ""
+        existing = None
         if custom_data and _has_method(clip, "GetMarkerByCustomData"):
             try:
                 existing = clip.GetMarkerByCustomData(custom_data)
@@ -14819,22 +14832,7 @@ def _apply_media_analysis_clip_markers(clip, markers: List[Dict[str, Any]], p: D
             if existing and not replace_existing:
                 skipped.append({"frame": marker.get("frame"), "name": marker.get("name"), "reason": "Marker already exists", "custom_data": custom_data})
                 continue
-            if existing and replace_existing and _has_method(clip, "DeleteMarkerByCustomData"):
-                # A discarded False leaves the old marker in place, and AddMarker
-                # then refuses the occupied frame -- reported as "add failed"
-                # when the real failure was the delete.
-                if not clip.DeleteMarkerByCustomData(custom_data):
-                    failed.append({
-                        "marker": marker,
-                        "result": {
-                            "success": False,
-                            "reason": "replace_existing was requested but "
-                                      "DeleteMarkerByCustomData refused; the existing "
-                                      "marker is still there and nothing was replaced",
-                        },
-                    })
-                    continue
-        result = _add_marker(clip, marker)
+        result = _replace_marker(clip, marker, custom_data) if existing else _add_marker(clip, marker)
         if result.get("success"):
             added.append({"frame": result.get("frame"), "name": marker.get("name"), "custom_data": custom_data})
         elif result.get("reason") and "already exists" in str(result.get("reason")).lower():

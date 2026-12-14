@@ -86,6 +86,30 @@ class CustomDataHasToBeSaid(unittest.TestCase):
             self.assertIn("error", answer)
             self.assertEqual(len(marked.markers), 2)
 
+    def test_a_replacement_that_cannot_be_added_puts_the_old_marker_back(self):
+        class Picky(Marked):
+            def AddMarker(self, frame, color, name, note, duration, custom=""):
+                if frame in self.markers or name == "refused":
+                    return False
+                self.markers[frame] = {"color": color, "name": name, "note": note, "duration": duration,
+                                       "customData": custom}
+                return True
+
+        new = {"frame": 9, "color": "Green", "name": "new", "note": "", "duration": 1, "custom_data": "mine"}
+        for change, landed in (({}, True), ({"name": "refused"}, False), ({"frame": 0}, False)):
+            with self.subTest(change=change):
+                marked = Picky()
+                marked.markers[5].update(name="old", note="keep", duration=3)
+                answer = server._apply_media_analysis_clip_markers(
+                    marked, [{**new, **change}], {"replace_existing": True})
+                self.assertIs(answer["success"], landed, answer)
+                if landed:
+                    self.assertEqual(sorted(marked.markers), [0, 9])
+                else:
+                    self.assertTrue(answer["failed"][0]["result"]["old_marker_restored"])
+                    self.assertEqual(marked.markers[5]["note"], "keep")
+                    self.assertEqual(marked.markers[5]["duration"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
