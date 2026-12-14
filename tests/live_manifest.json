@@ -229,6 +229,10 @@
       "touches": "unreviewed",
       "why": "Not yet read with this question in mind. Read it, then classify it here."
     },
+    "safety_round": {
+      "touches": "interactive",
+      "why": "Run by hand with its own --run flag, see docs/process/release-process.md. Saves the open project, works in its own disposable project, deletes that one and puts project, timeline, page and playhead back."
+    },
     "script_smoke": {
       "touches": "interactive",
       "why": "Calls input(): waits for a person."

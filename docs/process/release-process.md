@@ -271,6 +271,36 @@ trace logs pointed at that run's directory under `logs/live-runs/`, which is not
 tracked. Script output goes there too and stays out of the ledger, because it
 carries paths and project names.
 
+**The safety round** is one script that asks a real Resolve whether the calls
+people depend on do what they say: exports to files, read-back of the common
+setters, answers on empty things, mixed frame rates and drop-frame, marks and
+timecode, move-then-delete, grade calls per page, import of files we write, and
+the isolated connection. The ledger never starts it. Save your work, stop
+playback, open the Edit page, then:
+
+```bash
+venv/bin/python tests/live_safety_round.py --list            # the sections
+venv/bin/python tests/live_safety_round.py --run             # all of them, safest first
+venv/bin/python tests/live_safety_round.py --run --only marks,append
+```
+
+It needs a running Resolve, which it never starts, and ffmpeg for its test
+clips (node too, for the EDL and OTIO imports). It saves the open project, works in one
+disposable project, and puts project, timeline, page and playhead back, also
+after a failure. Results go to `logs/live-runs/live-safety-<time>.jsonl`, one
+line per check as it finishes, with the server's log beside it. Exit code 0 is
+a pass, 1 a failed check, 2 refused to begin, and 3 a call that did not return,
+an interrupted run, or something that could not be put back: then look at
+Resolve first, because a dialog may be open, and for a leftover `_mcp_round_…`
+project. A stuck call is never sent again.
+
+Three things to know when reading the results. A check whose expected value is
+"a measurement" passes with any answer: the answer is the result. If no
+drop-frame timeline can be made inside a 24 fps project those lines are
+skipped; run `--only append,marks --project-rate "29.97 DF"` for them. And
+`--only restart` quits Resolve and starts it again, so it runs only when named,
+after the user's project is back.
+
 One-off live harnesses are acceptable during review, but reusable coverage
 should live under `tests/`. Do not commit generated media or disposable project
 artifacts.
