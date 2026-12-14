@@ -186,8 +186,11 @@ Each dispatches on an `action`. Highlights:
   imports, from events or a parsed source — **the .prproj→Resolve conform bridge**, no Premiere needed;
   editorial timing/cuts/transitions carry, per-clip effects/color do not; speed/reverse carry on
   the `otio` and `edl` targets only — this flat `drt` target has no per-clip speed field and reports
-  every retime it flattens in `flattened`; for a `.drt` that AUTHORS retimes (plus dissolves,
-  multi-track, audio) use `drt.assemble_from_interchange` instead),
+  every retime it flattens in `flattened`; an EDL gets unique 8-character reel names, mapped back to the
+  sources in `reels`; for a `.drt` that AUTHORS retimes (plus dissolves,
+  multi-track, audio) use `drt.assemble_from_interchange` instead). A file with several sequences that hold
+  events is never merged: name one with `sequenceName` or `sequenceIndex`. What a reader or writer cannot
+  carry is named in `dropped` and counted in `droppedCount`. FCPXML is not read. Also
   `turnover_changelist` (moved/retimed/trimmed/replaced/new/gone PLUS the junction diff —
   `transition_added`/`transition_dropped`/`transition_changed` with fade in/out, outgoing/incoming, span and
   duration/type/pre-roll deltas; CMX carrier lines and BL fade legs fold into the junctions instead of

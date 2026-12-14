@@ -700,8 +700,8 @@ test('verifyRoundtrip is fade-aware: black legs merge out, reshaped edges excuse
   ];
   const exported = [
     { track: 'V', source: 'Solid Color', recIn: 0, recOut: 12, srcIn: 0 },
-    { track: 'V', source: 'cut_src.mp4', recIn: 12, recOut: 108, srcIn: 12 },
-    { track: 'V', source: 'Solid Color', recIn: 108, recOut: 144, srcIn: 0 },
+    { track: 'V', source: 'cut_src.mp4', recIn: 12, recOut: 108, srcIn: 12, transition: { type: 'Cross Dissolve', duration: 24, inOffset: 12 } },
+    { track: 'V', source: 'Solid Color', recIn: 108, recOut: 144, srcIn: 0, transition: { type: 'Cross Dissolve', duration: 24, inOffset: 12 } },
   ];
   const res = verifyRoundtrip(input, exported, { sourceAliases: { TAPE1: 'cut_src' } });
   assert.equal(res.pass, true, JSON.stringify(res.mismatches));

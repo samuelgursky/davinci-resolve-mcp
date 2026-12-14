@@ -12,6 +12,9 @@ create fully offline):
    "Universal Counting Leader" or "Black Video", which carry a ``<file>`` element
    with no ``<pathurl>``. The API bails on these too.
 
+A clipitem that holds a ``<sequence>`` is a nested sequence, not a generator: it is
+kept and named in the report, and the clips inside it are checked the same way.
+
 This module rewrites the XML, removing those offending clipitems while leaving
 everything else (cuts, transitions, retimes, filters, every track) byte-for-byte
 intact. Because clipitem positions in xmeml are explicit (``<start>``/``<end>``),
@@ -52,10 +55,13 @@ def _pathurl_to_disk(pathurl: Optional[str]) -> Optional[str]:
     if not pathurl:
         return None
     p = pathurl.strip()
-    for prefix in ("file://localhost", "file://"):
-        if p.startswith(prefix):
-            p = p[len(prefix):]
-            break
+    if p[:7].lower() == "file://":
+        host, slash, rest = p[7:].partition("/")
+        # A host other than this machine is a server share (//server/share); dropping
+        # it leaves a path to nowhere. A bare drive letter is not a host.
+        remote = host and host.lower() != "localhost" and host[1:2] not in (":", "%")
+        local = slash + rest if host.lower() == "localhost" else p[7:]
+        p = f"//{host}{slash}{rest}" if remote else local
     p = urllib.parse.unquote(p)
     # Premiere on Windows writes file://localhost/C%3a/dir/clip.mov. After the
     # prefix is gone that is "/C:/dir/clip.mov", which Windows does not resolve.
@@ -71,6 +77,12 @@ def _media_exists(pathurl: Optional[str]) -> bool:
 
 def _disk_to_pathurl(disk_path: str) -> str:
     """Build a Premiere-style file URL from a local path (matches xmeml convention)."""
+    if _IS_WINDOWS:
+        disk_path = disk_path.replace("\\", "/")
+        if disk_path.startswith("//"):
+            return "file:" + urllib.parse.quote(disk_path)
+        if not disk_path.startswith("/"):
+            disk_path = "/" + disk_path
     return "file://localhost" + urllib.parse.quote(disk_path)
 
 
@@ -248,6 +260,14 @@ def _clip_pathurl(clipitem: ET.Element, file_map: Dict[str, str]) -> Optional[st
     return file_map.get(fid) if fid else None
 
 
+def _clip_tracks(seq: ET.Element):
+    """Yield ``(track_type, track)`` for a sequence and every sequence nested in it."""
+    for media in seq.iter("media"):
+        for av in list(media):
+            for track in av.findall("track"):
+                yield av.tag, track
+
+
 def analyze_timeline_xml(path: str) -> Dict[str, Any]:
     """Inspect a timeline XML without modifying it.
 
@@ -265,27 +285,29 @@ def analyze_timeline_xml(path: str) -> Dict[str, Any]:
     missing: List[Dict[str, str]] = []
     generators: List[Dict[str, str]] = []
     total = 0
-    for media in seq.findall("media"):
-        for av in list(media):  # <video> / <audio>
-            track_type = av.tag
-            for track in av.findall("track"):
-                for ci in track.findall("clipitem"):
-                    total += 1
-                    fref = ci.find("file")
-                    name = ci.findtext("name") or "(unnamed)"
-                    if fref is None:
-                        generators.append({"name": name, "track_type": track_type,
-                                           "reason": "no-file"})
-                        continue
-                    pathurl = _clip_pathurl(ci, file_map)
-                    if pathurl is None:
-                        generators.append({"name": name, "track_type": track_type,
-                                           "reason": "no-pathurl"})
-                    elif not _media_exists(pathurl):
-                        missing.append({"name": name, "track_type": track_type,
-                                        "path": _pathurl_to_disk(pathurl)})
-                    else:
-                        kept += 1
+    nested: List[Dict[str, str]] = []
+    for track_type, track in list(_clip_tracks(seq)):
+        for ci in track.findall("clipitem"):
+            total += 1
+            fref = ci.find("file")
+            name = ci.findtext("name") or "(unnamed)"
+            if fref is None and ci.find("sequence") is not None:
+                nested.append({"name": name, "track_type": track_type})
+                kept += 1
+                continue
+            if fref is None:
+                generators.append({"name": name, "track_type": track_type,
+                                   "reason": "no-file"})
+                continue
+            pathurl = _clip_pathurl(ci, file_map)
+            if pathurl is None:
+                generators.append({"name": name, "track_type": track_type,
+                                   "reason": "no-pathurl"})
+            elif not _media_exists(pathurl):
+                missing.append({"name": name, "track_type": track_type,
+                                "path": _pathurl_to_disk(pathurl)})
+            else:
+                kept += 1
 
     seq_name = seq.findtext("name") or os.path.splitext(os.path.basename(path))[0]
     return {
@@ -296,6 +318,7 @@ def analyze_timeline_xml(path: str) -> Dict[str, Any]:
         "missing_media_count": len(missing),
         "generators": generators,
         "generator_count": len(generators),
+        "nested_sequences": nested,
         "needs_sanitize": bool(missing or generators),
     }
 
@@ -351,30 +374,32 @@ def sanitize_timeline_xml(path: str, out_dir: Optional[str] = None,
     missing: List[Dict[str, str]] = []
     generators: List[Dict[str, str]] = []
     total = 0
-    for media in seq.findall("media"):
-        for av in list(media):
-            track_type = av.tag
-            for track in av.findall("track"):
-                for ci in list(track.findall("clipitem")):
-                    total += 1
-                    name = ci.findtext("name") or "(unnamed)"
-                    fref = ci.find("file")
-                    if fref is None:
-                        generators.append({"name": name, "track_type": track_type,
-                                           "reason": "no-file"})
-                        track.remove(ci)
-                        continue
-                    pathurl = _clip_pathurl(ci, file_map)
-                    if pathurl is None:
-                        generators.append({"name": name, "track_type": track_type,
-                                           "reason": "no-pathurl"})
-                        track.remove(ci)
-                    elif not _media_exists(pathurl):
-                        missing.append({"name": name, "track_type": track_type,
-                                        "path": _pathurl_to_disk(pathurl)})
-                        track.remove(ci)
-                    else:
-                        kept += 1
+    nested: List[Dict[str, str]] = []
+    for track_type, track in list(_clip_tracks(seq)):
+        for ci in list(track.findall("clipitem")):
+            total += 1
+            name = ci.findtext("name") or "(unnamed)"
+            fref = ci.find("file")
+            if fref is None and ci.find("sequence") is not None:
+                nested.append({"name": name, "track_type": track_type})
+                kept += 1
+                continue
+            if fref is None:
+                generators.append({"name": name, "track_type": track_type,
+                                   "reason": "no-file"})
+                track.remove(ci)
+                continue
+            pathurl = _clip_pathurl(ci, file_map)
+            if pathurl is None:
+                generators.append({"name": name, "track_type": track_type,
+                                   "reason": "no-pathurl"})
+                track.remove(ci)
+            elif not _media_exists(pathurl):
+                missing.append({"name": name, "track_type": track_type,
+                                "path": _pathurl_to_disk(pathurl)})
+                track.remove(ci)
+            else:
+                kept += 1
 
     if out_dir is None:
         out_dir = tempfile.mkdtemp(prefix="mcp_xml_import_")
@@ -399,6 +424,7 @@ def sanitize_timeline_xml(path: str, out_dir: Optional[str] = None,
         "missing_media_count": len(missing),
         "generators": generators,
         "generator_count": len(generators),
+        "nested_sequences": nested,
         "relinked": _clean(relink["relinked"]),
         "relinked_count": len(relink["relinked"]),
         "ambiguous": relink["ambiguous"],

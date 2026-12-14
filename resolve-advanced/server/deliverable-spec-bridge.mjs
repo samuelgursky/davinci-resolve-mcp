@@ -32,6 +32,8 @@
  * for both and cannot discriminate them. `video.codec` is the discriminator.
  */
 
+import { own } from './interchange-common.mjs';
+
 /** Authored codec display name → ffprobe codec_name. Matched case-insensitively by prefix family. */
 const CODEC_FAMILIES = [
   { test: /prores/i, codec: 'prores' },
@@ -44,6 +46,16 @@ const CODEC_FAMILIES = [
   { test: /^dv|dvcpro/i, codec: 'dvvideo' },
   { test: /mpeg.?2|xdcam/i, codec: 'mpeg2video' },
   { test: /uncompressed|v210/i, codec: 'v210' },
+];
+
+/** ProRes display names → the profile names ffprobe prints. First match wins: "4444 XQ" is XQ. */
+const PRORES_PROFILES = [
+  [/\bxq\b/i, 'XQ'],
+  [/4444/, '4444'],
+  [/\bhq\b/i, 'HQ'],
+  [/\blt\b/i, 'LT'],
+  [/proxy/i, 'Proxy'],
+  [/\b422\b/, 'Standard'],
 ];
 
 /** Named rasters that appear in authored specs instead of an explicit WxH. */
@@ -105,6 +117,18 @@ export function codecToFfprobe(name) {
   return null;
 }
 
+/** The ffprobe profile an authored codec name asks for: { profile } or { unmapped } or {}. */
+export function codecProfile(name) {
+  const codec = codecToFfprobe(name);
+  if (codec === 'prores') {
+    const hit = PRORES_PROFILES.find(([test]) => test.test(name));
+    return hit ? { profile: hit[1] } : {};
+  }
+  // A DNx name carries its flavour or bitrate, and ffprobe does not print it in the same words.
+  const rest = codec === 'dnxhd' ? name.replace(/avid|dnx(hr|hd)|[^A-Za-z0-9]/gi, '') : '';
+  return rest ? { unmapped: `video.codec '${name}': the codec is checked, its '${rest}' flavour is not checked` } : {};
+}
+
 /** Parse "1920x1080" / "1920 X 1080" / "UHD" / "HD" → {width, height}, or null. */
 export function parseRaster(res) {
   if (res == null) return null;
@@ -114,7 +138,7 @@ export function parseRaster(res) {
   if (typeof res !== 'string') return null;
   const explicit = res.trim().match(/^(\d{2,5})\s*[x×]\s*(\d{2,5})$/i);
   if (explicit) return { width: Number(explicit[1]), height: Number(explicit[2]) };
-  const named = NAMED_RASTERS[res.trim().toLowerCase().replace(/[\s_]/g, '')];
+  const named = own(NAMED_RASTERS, res.trim().toLowerCase().replace(/[\s_]/g, ''));
   return named ? { width: named[0], height: named[1] } : null;
 }
 
@@ -133,6 +157,12 @@ export function parseLoudness(value) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value !== 'string') return null;
   const m = value.trim().match(/^(-?\d+(?:\.\d+)?)\s*(?:lufs)?$/i);
+  return m ? Number(m[1]) : null;
+}
+
+/** A loudness limit with or without its unit ("-1 dBTP", "18 LU", -1) → number, or null. */
+function parseLevel(value) {
+  const m = /^(-?\d+(?:\.\d+)?)\s*(?:db(?:tp|fs)?|lu(?:fs)?)?$/i.exec(String(value).trim());
   return m ? Number(m[1]) : null;
 }
 
@@ -196,7 +226,7 @@ export function namingToRegex(naming) {
     }
     out += escapeRegex(rest.slice(0, m.index));
     const key = m[1].trim().toUpperCase().replace(/[\s]/g, '');
-    out += TOKEN_PATTERNS[key] ?? DEFAULT_TOKEN;
+    out += own(TOKEN_PATTERNS, key) ?? DEFAULT_TOKEN;
     rest = rest.slice(m.index + m[0].length);
   }
   return `^${out}$`;
@@ -210,12 +240,12 @@ function escapeRegex(s) {
 export function inferContainer(explicit, naming) {
   if (typeof explicit === 'string' && explicit.trim()) {
     const key = explicit.trim().toLowerCase().replace(/^\./, '');
-    return EXT_CONTAINERS[key] ?? key;
+    return own(EXT_CONTAINERS, key) ?? key;
   }
   if (typeof naming !== 'string') return null;
   const m = naming.trim().match(/\.([A-Za-z0-9]+)\s*$/);
   if (!m) return null;
-  return EXT_CONTAINERS[m[1].toLowerCase()] ?? m[1].toLowerCase();
+  return own(EXT_CONTAINERS, m[1].toLowerCase()) ?? m[1].toLowerCase();
 }
 
 /**
@@ -236,6 +266,9 @@ export function deliverableSpecFromAuthored(deliverable) {
   const ffCodec = codecToFfprobe(v.codec);
   if (ffCodec) video.codec = ffCodec;
   else if (v.codec) unmapped.push(`video.codec '${v.codec}': no known ffprobe codec_name`);
+  const { profile, unmapped: flavour } = codecProfile(v.codec);
+  if (profile) video.profile = profile;
+  if (flavour) unmapped.push(flavour);
 
   const raster = parseRaster(v.res ?? v.resolution);
   if (raster) {
@@ -259,7 +292,7 @@ export function deliverableSpecFromAuthored(deliverable) {
   const audio = {};
   if (a.channels != null) audio.channels = Number(a.channels);
   else if (typeof a.config === 'string') {
-    const channels = AUDIO_LAYOUTS[a.config.trim().toLowerCase()];
+    const channels = own(AUDIO_LAYOUTS, a.config.trim().toLowerCase());
     if (channels) audio.channels = channels;
     else unmapped.push(`audio.config '${a.config}': unknown layout`);
   }
@@ -281,13 +314,19 @@ export function deliverableSpecFromAuthored(deliverable) {
   if (d.durationTolSeconds != null) spec.durationTolSeconds = Number(d.durationTolSeconds);
 
   const integrated = parseLoudness(a.loudness);
-  const loudnessTarget = integrated == null ? null : { integrated };
   if (a.loudness != null && integrated == null) {
     unmapped.push(`audio.loudness '${a.loudness}': unparseable target`);
   }
-  if (a.truePeakMax != null && loudnessTarget) loudnessTarget.truePeakMax = Number(a.truePeakMax);
-  if (a.lraMax != null && loudnessTarget) loudnessTarget.lraMax = Number(a.lraMax);
-  if (a.loudnessTol != null && loudnessTarget) loudnessTarget.integratedTol = Number(a.loudnessTol);
+  // Each limit stands on its own: a spec may cap the true peak and leave the level open.
+  const limits = integrated == null ? {} : { integrated };
+  for (const [field, key] of [['truePeakMax', 'truePeakMax'], ['lraMax', 'lraMax'], ['loudnessTol', 'integratedTol']]) {
+    if (a[field] == null) continue;
+    const value = parseLevel(a[field]);
+    if (value == null) unmapped.push(`audio.${field} '${a[field]}': unparseable limit`);
+    else if (key === 'integratedTol' && integrated == null) unmapped.push(`audio.loudnessTol '${a[field]}': no audio.loudness to apply it to`);
+    else limits[key] = value;
+  }
+  const loudnessTarget = Object.keys(limits).length ? limits : null;
 
   return {
     id: d.id ?? null,

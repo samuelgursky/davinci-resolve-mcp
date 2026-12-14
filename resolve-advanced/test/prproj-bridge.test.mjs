@@ -104,8 +104,8 @@ test('readPrproj: also reads an uncompressed (CS6) .prproj', () => {
 });
 
 test('parsePrproj: normalized events with derived speed + resolved media names', () => {
-  const events = parsePrproj(PRPROJ);
-  assert.equal(events.length, 4);
+  const events = parsePrproj(PRPROJ, { sequenceName: 'EP01 CUT' });
+  assert.equal(events.length, 3);
   const b = events.find((e) => e.source === 'B002.mov');
   assert.ok(b, 'B002 present');
   assert.equal(b.recOut - b.recIn, 24); // timeline span
@@ -207,7 +207,7 @@ test('bridge: eventsToOTIO round-trips through parseOTIO (speed-100 exact)', () 
 });
 
 test('bridge: OTIO carries speed via LinearTimeWarp; EDL emits M2', () => {
-  const events = parsePrproj(PRPROJ);
+  const events = parsePrproj(PRPROJ, { sequenceName: 'EP01 CUT' });
   const otio = eventsToOTIO(events);
   const warp = JSON.stringify(otio).match(/LinearTimeWarp/g) || [];
   assert.ok(warp.length >= 1, 'a retimed clip yields a LinearTimeWarp');
@@ -216,7 +216,7 @@ test('bridge: OTIO carries speed via LinearTimeWarp; EDL emits M2', () => {
 });
 
 test('bridge: authorInterchange drt builds a Resolve-native timeline', async () => {
-  const events = parsePrproj(PRPROJ);
+  const events = parsePrproj(PRPROJ, { sequenceName: 'EP01 CUT' });
   const out = await authorInterchange(events, 'drt', { name: 'FromPrproj' });
   assert.ok(out.bytes > 0);
   const drtPath = path.join(TMP, 'out.drt');
@@ -279,18 +279,18 @@ test('convert_to_interchange action: DRT target surfaces flattened retimes to th
 test('convert_to_interchange action: prproj source → OTIO content the parser accepts', async () => {
   const r = await editorialTool.handler({
     action: 'convert_to_interchange',
-    args: { sourcePath: PRPROJ, target: 'otio', name: 'Bridged' },
+    args: { sourcePath: PRPROJ, sequenceName: 'EP01 CUT', target: 'otio', name: 'Bridged' },
   });
   assert.equal(r.target, 'otio');
-  assert.equal(r.eventCount, 4);
+  assert.equal(r.eventCount, 3);
   const back = parseOTIO(JSON.parse(r.content));
   assert.ok(back.length >= 3);
 });
 
 test('parse_interchange prproj → events + projectVersion (no more refuse)', async () => {
-  const r = await editorialTool.handler({ action: 'parse_interchange', args: { format: 'prproj', content: PRPROJ } });
+  const r = await editorialTool.handler({ action: 'parse_interchange', args: { format: 'prproj', content: PRPROJ, sequenceName: 'EP01 CUT' } });
   assert.equal(r.format, 'prproj');
-  assert.equal(r.count, 4);
+  assert.equal(r.count, 3);
   assert.equal(r.projectVersion, 40);
 });
 
@@ -398,9 +398,13 @@ test('otio: a transition and a retime stay with their clip on an upper lane', ()
   assert.equal(back.filter((e) => e.transition).length, 2);
 });
 
-test('edl: no audio lane is written as a picture event', () => {
-  const lines = eventsToEDL(LANE_EVENTS).split('\n').filter((l) => /^\d{3}/.test(l));
-  assert.deepEqual(lines.map((l) => l.split(/\s+/)[1]), ['INTERVIE', 'CUTAWAY', 'STREET']);
+test('edl: no audio lane is written as a picture event, and neither is a clip over another', async () => {
+  const r = await authorInterchange(LANE_EVENTS, 'edl');
+  const lines = r.content.split('\n').filter((l) => /^\d{3}/.test(l));
+  assert.deepEqual(lines.map((l) => l.split(/\s+/)[1]), ['INTERVIE', 'STREET']);
+  assert.deepEqual(r.dropped.map((d) => [d.kind, d.name]), [
+    ['audio', 'interview.mov'], ['audio', 'street.mov'], ['audio', 'music.wav'], ['event', 'cutaway.mov'],
+  ]);
 });
 
 test('drt: every track keeps its own lane in the built file', async () => {

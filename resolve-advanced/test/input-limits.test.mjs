@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
@@ -51,8 +52,12 @@ const measure = async (run) => {
 const load = (file) => `await import(${JSON.stringify(new URL(`../${file}`, import.meta.url).href)})`;
 
 const HANG_MS = 60000;
-/** Run `code` (which calls measure) apart from this process; it must fail with `pattern` in under two seconds of work. */
-function refuses(code, pattern) {
+/**
+ * Run `code` (which calls measure) apart from this process; it must fail with `pattern` in under two
+ * seconds of work. A case that counts its own work passes `cpuMs: Infinity`, so it answers the same
+ * on a slow machine.
+ */
+function refuses(code, pattern, { cpuMs = 2000 } = {}) {
   const r = spawnSync(process.execPath, ['--max-old-space-size=300', '--input-type=module', '-e', PRELUDE + code], {
     encoding: 'utf8', timeout: HANG_MS, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024,
   });
@@ -60,7 +65,7 @@ function refuses(code, pattern) {
   assert.equal(r.status, 0, r.stderr.slice(-600));
   const out = JSON.parse(r.stdout.trim().split('\n').pop());
   assert.match(out.error ?? `no error, returned ${out.returned}`, pattern);
-  assert.ok(out.ms < 2000, `took ${Math.round(out.ms)} ms`);
+  assert.ok(out.ms < cpuMs, `took ${Math.round(out.ms)} ms`);
 }
 
 // ── archives ────────────────────────────────────────────────────────────────
@@ -187,8 +192,14 @@ const prproj = (levels, fan) => {
 test('Premiere sequences nested ten at a time are refused at the item limit', () => {
   const file = path.join(TMP, 'fan.prproj');
   fs.writeFileSync(file, prproj(9, 10));
-  refuses(`lower({ timelineEvents: 100000 }); const m = ${load('server/prproj.mjs')}; await measure(() => m.parsePrprojDoc(${JSON.stringify(file)}));`,
-    /timelineEvents/);
+  // Work is counted in object lookups, not time: the walk makes a few for each item it visits, and
+  // the whole file unrolls to a thousand million items.
+  refuses(`lower({ timelineEvents: 20000 }); const m = ${load('server/prproj.mjs')};
+    const get = Map.prototype.get; let lookups = 0;
+    Map.prototype.get = function (key) { lookups += 1; return get.call(this, key); };
+    await measure(() => { try { m.parsePrprojDoc(${JSON.stringify(file)}); } catch (e) {
+      throw new Error(e.message + (lookups > 20000 && lookups < 20000 * 50 ? ' [stopped at the limit]' : ' [' + lookups + ' lookups]')); } });`,
+  /timelineEvents.*\[stopped at the limit\]/, { cpuMs: Infinity });
 });
 
 test('control: three levels of nesting flatten to every clip', async () => {
@@ -209,15 +220,21 @@ test('a caller\'s regular expression that never finishes is stopped, wherever on
   }
 });
 
-test('control: ordinary patterns keep their meaning, over thousands of names', async () => {
+test('control: ordinary patterns keep their meaning, over thousands of names', async (t) => {
   const { callerRegex } = await import('../server/caller-regex.mjs');
   const { renamePlan } = await import('../server/media-ops.mjs');
   assert.equal(callerRegex('(\\d+)_(\\w+)', 'g').replace('12_ab 3_c', '$2-$1'), 'ab-12 c-3');
   const g = callerRegex('a', 'g');
   assert.deepEqual([g.test('a'), g.test('a'), g.test('b')], [true, true, false]);
   assert.throws(() => renamePlan(['a'], { find: '(' }), /invalid find regex/);
-  const names = Array.from({ length: 100000 }, (_, i) => `plate ${i} beauty_v1`);
-  assert.equal(renamePlan(names, { find: '_v(\\d+)$', replace: '_take$1' }).renameCount, 100000);
+  // A clock the test moves itself: 0.01 ms for a match and 0.05 ms for starting the engine around it.
+  // Charging only the matches comes to 500 ms of the 1000 allowed; charging the starts too, to 3000.
+  let clock = 0;
+  const start = vm.Script.prototype.runInContext;
+  t.mock.method(performance, 'now', () => { clock += 0.01; return clock; });
+  t.mock.method(vm.Script.prototype, 'runInContext', function (...args) { clock += 0.05; return start.apply(this, args); });
+  const names = Array.from({ length: 50000 }, (_, i) => `plate ${i} beauty_v1`);
+  assert.equal(renamePlan(names, { find: '_v(\\d+)$', replace: '_take$1' }).renameCount, 50000);
 });
 
 test('a wildcard selector with many stars answers at once', async () => {

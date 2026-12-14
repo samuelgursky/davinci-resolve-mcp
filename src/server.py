@@ -9983,7 +9983,7 @@ def _import_timeline_checked(proj, mp, p: Dict[str, Any]):
             k: sres[k] for k in (
                 "output_path", "timeline_name", "clip_total", "kept",
                 "removed_total", "missing_media_count", "generator_count",
-                "missing_media", "generators", "relinked_count", "relinked",
+                "missing_media", "generators", "nested_sequences", "relinked_count", "relinked",
                 "ambiguous_count", "ambiguous", "scan",
                 "verified_count", "flagged_count", "flagged", "unverified_count",
             ) if k in sres
@@ -28624,7 +28624,9 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
                              "rollback", "prune", "registry", "media_pool_changes"])
 
 
-def _edit_engine_collect_items(tl, *, track_index: Optional[int] = None) -> List[Dict[str, Any]]:
+def _edit_engine_collect_items(
+    tl, *, track_index: Optional[int] = None, for_lint: bool = False
+) -> List[Dict[str, Any]]:
     """Serialize video timeline items with the source mapping the planner needs."""
     rows: List[Dict[str, Any]] = []
     track_count = int(tl.GetTrackCount("video") or 0)
@@ -28676,6 +28678,9 @@ def _edit_engine_collect_items(tl, *, track_index: Optional[int] = None) -> List
             except Exception:
                 row["audio_track_indices"] = []
             _edit_engine_add_conform_fields(item, row)
+            if for_lint:
+                # Only a layer with something under it can hide anything.
+                row.update(_conform_lint_mod.read_item_state(item, covers=index > indices[0]))
             rows.append(row)
     return rows
 
@@ -29583,7 +29588,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tl = (_find_timeline_by_name(proj, p.get("timeline_name") or p.get("timelineName"))[0] if (p.get("timeline_name") or p.get("timelineName")) else proj.GetCurrentTimeline())
         if not tl:
             return _err("Timeline not found")
-        items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"))
+        items = _edit_engine_collect_items(tl, track_index=p.get("track_index") or p.get("trackIndex"), for_lint=True)
         return _attach_audit_report(_conform_lint_mod.lint_timeline({
             "timeline_name": tl.GetName(),
             "timeline_fps": _edit_engine_timeline_fps(tl),

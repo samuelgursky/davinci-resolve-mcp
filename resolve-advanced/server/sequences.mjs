@@ -1,17 +1,17 @@
 /**
  * list_sequences — ONE offline enumeration entry point for the app's "which sequence?" picker.
  *
- * Works across xml/fcpxml/edl/otio/drt/drp/aaf and returns a uniform
+ * Works across xml/edl/otio/drt/drp/aaf/prproj and returns a uniform
  *   [{ id, name, eventCount, index }]
  * so the Conform surface can drive a single selector regardless of the turnover format.
- * .prproj is an honest refuse. AAF goes through pyaaf2 (aaf.mjs); drt/drp reuse the DRT parser.
+ * FCPXML (Final Cut Pro X) is refused by name. AAF goes through pyaaf2 (aaf.mjs); drt/drp reuse the DRT parser.
  *
  * Detection is by file extension unless an explicit `format` is passed.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { parseInterchange } from './editorial.mjs';
+import { parseInterchangeSequences } from './editorial.mjs';
 import { listAafSequences } from './aaf.mjs';
 import { listPrprojSequences } from './prproj.mjs';
 import { drt } from './libs.mjs';
@@ -94,9 +94,11 @@ export async function listSequences(filePath, opts = {}) {
     return summarizeDrtTimelines(parsed);
   }
 
-  // Text interchange (edl/otio/xml/xmeml/fcp7) — a single sequence per file.
-  const content = await fs.readFile(filePath, 'utf8');
-  const events = parseInterchange(fmt, content, { fps: opts.fps });
-  const name = path.basename(filePath);
-  return [{ id: name, name, eventCount: events.length, index: 0 }];
+  // Text interchange. One sequence keeps the file's name, as it always had; several need their own.
+  const sequences = parseInterchangeSequences(fmt, await fs.readFile(filePath, 'utf8'), { fps: opts.fps });
+  if (sequences.length === 1) {
+    const name = path.basename(filePath);
+    return [{ id: name, name, eventCount: sequences[0].events.length, index: 0 }];
+  }
+  return sequences.map((s, index) => ({ id: `${index}`, name: s.name, eventCount: s.events.length, index }));
 }

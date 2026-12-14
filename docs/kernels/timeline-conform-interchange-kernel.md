@@ -156,7 +156,9 @@ files and the project DB.
 - **`offline_ref`** — offline-reference clips have **no scripting API** but live
   inside `.drp`/`.drt` as `<OfflineClip>` entries; patch them here.
 - **`editorial`** — `parse_interchange` (EDL/OTIO/XMEML natively; **AAF via pyaaf2**,
-  multi-layer Avid turnovers included — honest refuse only when pyaaf2 is absent),
+  multi-layer Avid turnovers included — honest refuse only when pyaaf2 is absent;
+  a file with several sequences needs `sequenceName` or `sequenceIndex`, and what
+  could not be read is named in `dropped`),
   `turnover_changelist` (moved/retimed/trimmed/replaced/new/gone plus transitions
   added/dropped/changed with fade in/out, with timing guards),
   `conform_manifest`, `marker_roundtrip`.
@@ -166,7 +168,8 @@ Gotchas the live path shares:
 
 - **XML import via the scripting API goes _offline_** (missing-media/generators
   abort). Use `import_timeline_checked` with media **sanitize** (FCP7/FCPXML) so
-  the API imports with links intact, then exact-path relink. Restart a running MCP
+  the API imports with links intact, then exact-path relink. Nested
+  sequences are kept and listed in `sanitize.nested_sequences`. Restart a running MCP
   server to pick up the sanitize fix.
 - **`.drt` version.** For DaVinci Resolve 19.1.3, set `DbPrjVer` 17 → 16 when
   authoring a `.drt`.

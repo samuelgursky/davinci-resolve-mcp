@@ -90,6 +90,16 @@ def burn_in_spec(*, version: str, extra_fields: Optional[Sequence[str]] = None) 
     }
 
 
+def _handle_length(value: Any) -> Optional[int]:
+    """The length in `contents["handles"]`, when it is one: 8 or "8". True is not."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def validate_package(
     destination: str,
     contents: Mapping[str, Any],
@@ -99,7 +109,9 @@ def validate_package(
     """Check a proposed turnover against its specification.
 
     `contents` maps a spec item to whatever represents it — a path, True, a
-    count. A falsy or absent value counts as missing.
+    count. A falsy or absent value counts as missing. `handles` may be True or a
+    length in frames; a length is compared with the destination's requirement,
+    as `handle_frames` is, and `handle_frames` alone says there are handles.
     """
     key = str(destination or "").strip().lower()
     if key not in PACKAGE_SPECS:
@@ -111,7 +123,11 @@ def validate_package(
     spec = PACKAGE_SPECS[key]
     required_handles = HANDLE_REQUIREMENTS[key]
 
-    missing = [item for item in spec["required"] if not contents.get(item)]
+    lengths = [n for n in (handle_frames, _handle_length(contents.get("handles"))) if n is not None]
+    handle_frames = min(lengths) if lengths else None
+    present = dict(contents, handles=contents.get("handles") or bool(handle_frames))
+
+    missing = [item for item in spec["required"] if not present.get(item)]
     absent_recommended = [item for item in spec["recommended"] if not contents.get(item)]
 
     handle_finding = None
@@ -131,6 +147,7 @@ def validate_package(
         "missing_required": missing,
         "missing_recommended": absent_recommended,
         "handle_requirement": required_handles,
+        "handle_frames": handle_frames,
         "handle_finding": handle_finding,
         "audio_spec": spec.get("audio"),
         "burn_in_required": True,

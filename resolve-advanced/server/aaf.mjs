@@ -10,9 +10,11 @@
  * timeline.import_timeline_checked. This is only for the offline picker+preview.
  */
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+
+import { pickSequence } from './interchange-common.mjs';
 
 const PROBE = fileURLToPath(new URL('./aaf_probe.py', import.meta.url));
 
@@ -127,6 +129,7 @@ export function resolveAafPath(contentOrPath) {
   if (!existsSync(p)) {
     throw new Error(`AAF path does not exist: ${p}`);
   }
+  if (!statSync(p).isFile()) throw new Error(`AAF path is not a file: ${p}`);
   return path.resolve(p);
 }
 
@@ -152,39 +155,44 @@ function sequenceSummary(s) {
     // E126: a composition another composition uses as a clip is NESTED — a
     // picker should not offer it as a turnover of its own.
     nestedIn: Array.isArray(s.nestedIn) ? s.nestedIn : [],
+    nests: Array.isArray(s.nests) ? s.nests : [],
   };
   if (s.unhandled && Object.keys(s.unhandled).length) out.unhandled = s.unhandled;
+  if (s.effectsWithoutEvents && Object.keys(s.effectsWithoutEvents).length) out.effectsWithoutEvents = s.effectsWithoutEvents;
+  if (s.sourcePositionCoverage) out.sourcePositionCoverage = s.sourcePositionCoverage;
   return out;
 }
 
-/**
- * Parse an AAF into a FLAT normalized-event list (mirrors parseEDL/parseOTIO/parseXMEML output),
- * concatenating every top-level sequence. Use listAafSequences() when you need per-sequence split,
- * or parseAafDocument() when you also need the sequence-level start timecode.
- * @param {string} contentOrPath absolute .aaf path
- * @returns {Promise<Array>} normalized events
- */
-export async function parseAAF(contentOrPath) {
-  return (await parseAafDocument(contentOrPath)).events;
+/** What the probe counted and could not turn into events, in the shape every reader reports. */
+function droppedOf(s) {
+  const rows = (counts, kind, reason) => Object.entries(counts || {}).map(([name, count]) => ({ kind, name, count, reason }));
+  return [
+    ...rows(s.unhandled, 'component', 'an AAF component the reader does not know; its time is kept, its content is not'),
+    ...rows(s.effectsWithoutEvents, 'effect', 'an AAF effect with no clip under it; its time is kept, its content is not'),
+  ];
 }
 
 /**
- * Parse an AAF into flat events PLUS the per-sequence summaries they came from.
- *
- * parseAAF() flattens every sequence into one event list, which drops the sequence-level
- * start timecode with it — so a caller that needs to know where the timeline starts had
- * to re-run the probe. This returns both from a single probe run.
+ * Parse one AAF sequence into normalized events (mirrors parseEDL/parseOTIO/parseXMEML output);
+ * `pick` chooses when several hold events. Use parseAafDocument() for every sequence and its start.
  * @param {string} contentOrPath absolute .aaf path
- * @returns {Promise<{events: Array, sequences: Array}>}
+ * @param {{sequenceName?:string, sequenceIndex?:number}} [pick]
+ * @returns {Promise<Array>} normalized events
+ */
+export async function parseAAF(contentOrPath, pick = {}) {
+  return pickSequence((await parseAafDocument(contentOrPath)).sequences, pick)?.events ?? [];
+}
+
+/**
+ * Parse an AAF into its sequences: each one's summary (with its start timecode), its events, and
+ * what the probe could not turn into events. One probe run.
+ * @param {string} contentOrPath absolute .aaf path
+ * @returns {Promise<{sequences: Array}>}
  */
 export async function parseAafDocument(contentOrPath) {
   const aafPath = resolveAafPath(contentOrPath);
   const { sequences } = await runProbe(aafPath);
-  const events = [];
-  for (const seq of sequences || []) for (const ev of seq.events || []) events.push(ev);
-  // Summaries PLUS each sequence's own events — the assemble picker needs
-  // per-sequence events without a second probe run.
-  return { events, sequences: (sequences || []).map((sq) => ({ ...sequenceSummary(sq), events: sq.events || [] })) };
+  return { sequences: (sequences || []).map((sq) => ({ ...sequenceSummary(sq), events: sq.events || [], dropped: droppedOf(sq) })) };
 }
 
 /**

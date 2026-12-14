@@ -124,5 +124,37 @@ class PlanTests(unittest.TestCase):
         self.assertFalse(tv.plan_turnover(["sound", "nope"], FULL_SOUND)["success"])
 
 
+
+class HandleCountTests(unittest.TestCase):
+    def check(self, handles=None, handle_frames=None, destination="sound"):
+        contents = {k: v for k, v in FULL_SOUND.items() if k != "handles"}
+        if handles is not None:
+            contents["handles"] = handles
+        return tv.validate_package(destination, contents, handle_frames=handle_frames)
+
+    def test_a_handle_length_in_the_contents_is_compared(self) -> None:
+        for short in (8, "8", 0):
+            with self.subTest(handles=short):
+                out = self.check(handles=short)
+                self.assertFalse(out["complete"])
+                self.assertIn("48", out["handle_finding"])
+        self.assertTrue(self.check(handles=48)["complete"])
+        self.assertTrue(self.check(handles="60")["complete"])
+
+    def test_handle_frames_alone_says_there_are_handles(self) -> None:
+        self.assertTrue(self.check(handle_frames=48)["complete"])
+        self.assertFalse(self.check(handle_frames=8)["complete"])
+        self.assertIn("handles", self.check()["missing_required"])
+
+    def test_two_lengths_that_disagree_use_the_shorter(self) -> None:
+        self.assertFalse(self.check(handles=8, handle_frames=48)["complete"])
+        self.assertFalse(self.check(handles=48, handle_frames=8)["complete"])
+
+    def test_handles_without_a_length_still_pass(self) -> None:
+        out = self.check(handles=True)
+        self.assertTrue(out["complete"])
+        self.assertIsNone(out["handle_frames"])
+
+
 if __name__ == "__main__":
     unittest.main()

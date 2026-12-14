@@ -184,7 +184,7 @@ class HonestyTests(unittest.TestCase):
     def test_a_fully_populated_clean_timeline_reports_clean(self) -> None:
         out = cl.lint_timeline(snapshot([
             item(source_start_timecode="01:00:00:00", reel_name="A001",
-                 clip_fps=24.0, effects=["Transform"], source_start_frame=50),
+                 clip_fps=24.0, effects=["Transform"], source_start_frame=50, online_status="Online"),
         ]))
         self.assertTrue(out["clean"], out["findings"])
         self.assertEqual(out["not_checked"], [])
@@ -203,6 +203,80 @@ class HonestyTests(unittest.TestCase):
         ]))
         for finding in out["findings"]:
             self.assertGreater(len(finding["detail"]), 60, finding["code"])
+
+
+
+def finding(result, code):
+    return next(f for f in result["findings"] if f["code"] == code)
+
+
+class OfflineStatusTests(unittest.TestCase):
+    def test_media_resolve_calls_offline_is_a_blocker_though_it_has_a_path(self) -> None:
+        out = cl.lint_timeline(snapshot([item(online_status="Offline"), item(online_status="Online")]))
+        self.assertEqual(len(finding(out, "OFFLINE_MEDIA")["items"]), 1)
+
+    def test_online_media_is_not_flagged(self) -> None:
+        out = cl.lint_timeline(snapshot([item(online_status="Online")]))
+        self.assertNotIn("OFFLINE_MEDIA", codes(out))
+        self.assertNotIn("offline", " ".join(out["not_checked"]).lower())
+
+    def test_a_snapshot_without_the_status_says_so(self) -> None:
+        out = cl.lint_timeline(snapshot([item(), item(online_status="Online")]))
+        self.assertIn("offline media (1 of 2 items", " ".join(out["not_checked"]))
+
+
+class CoveringLayerTests(unittest.TestCase):
+    def stack(self, **cover):
+        return cl.lint_timeline(snapshot([
+            item(item_name="under", timeline_start_frame=10, timeline_end_frame=50),
+            item(item_name="cover", track_index=2, **cover),
+        ]))
+
+    def test_an_unread_opacity_is_not_called_opaque(self) -> None:
+        out = self.stack()
+        buried = finding(out, "BURIED_ITEM")
+        self.assertEqual(buried["severity"], cl.SEVERITY_INFO)
+        self.assertNotIn("opaque layer", buried["summary"])
+        self.assertIsNone(buried["items"][0]["covering_opacity"])
+        self.assertIn("opacity", " ".join(out["not_checked"]))
+
+    def test_a_layer_known_to_be_opaque_is_still_a_warning(self) -> None:
+        out = self.stack(opacity=100.0)
+        self.assertEqual(finding(out, "BURIED_ITEM")["severity"], cl.SEVERITY_WARNING)
+        self.assertNotIn("opacity", " ".join(out["not_checked"]))
+
+
+class CleanTests(unittest.TestCase):
+    def test_nothing_checked_is_not_clean(self) -> None:
+        for items in ([], [{"item_name": "bare"}]):
+            with self.subTest(items=items):
+                self.assertFalse(cl.lint_timeline({"items": items})["clean"])
+
+
+class SpanTests(unittest.TestCase):
+    def test_every_item_under_one_long_item_is_an_overlap(self) -> None:
+        out = cl.lint_timeline(snapshot([
+            item(item_name="long", timeline_start_frame=0, timeline_end_frame=1000),
+            item(item_name="b", timeline_start_frame=100, timeline_end_frame=200),
+            item(item_name="c", timeline_start_frame=300, timeline_end_frame=350),
+            item(item_name="after", timeline_start_frame=1000, timeline_end_frame=1100),
+        ]))
+        rows = finding(out, "TRACK_OVERLAP")["items"]
+        self.assertEqual([(r["first"], r["second"], r["overlap_frames"]) for r in rows], [("long", "b", 100), ("long", "c", 50)])
+
+    def test_source_reuse_is_measured_at_the_clip_rate(self) -> None:
+        def reuse(clip_fps, second_start):
+            out = cl.lint_timeline(snapshot([
+                item(item_name="a", source_start_frame=0, clip_fps=clip_fps),
+                item(item_name="b", source_start_frame=second_start, clip_fps=clip_fps,
+                     timeline_start_frame=100, timeline_end_frame=200),
+            ]))
+            return "DUPLICATE_USAGE" in codes(out)
+
+        self.assertTrue(reuse(48.0, 150), "100 frames at 24 use 200 frames of a 48 fps clip")
+        self.assertFalse(reuse(12.0, 60), "and 50 frames of a 12 fps one")
+        self.assertTrue(reuse(24.0, 99))
+        self.assertFalse(reuse(24.0, 100))
 
 
 if __name__ == "__main__":

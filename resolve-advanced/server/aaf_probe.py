@@ -93,13 +93,22 @@ effect carry `"geometry"` (see _geometry_fields).
 
 import json
 import os
+import math
 import re
 import sys
 
 
+def _finite(value):
+    """`value` as a float. NaN and infinity are unreadable: JSON has no way to write them."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"not a finite number: {number}")
+    return number
+
+
 def _fps_from_edit_rate(edit_rate):
     try:
-        return round(float(edit_rate), 6)
+        return round(_finite(edit_rate), 6)
     except Exception:
         return None
 
@@ -147,11 +156,26 @@ def _find_source_clip(segment, depth=0):
     return None
 
 
-def _hop_referenced_clip(mob, ref_clip):
+def _rescale(position, from_rate, to_rate):
+    """A position counted at `from_rate`, counted at `to_rate`.
+
+    A SourceClip's `start` is in the edit units of the slot that HOLDS the clip, so every hop
+    down a chain can change the unit: picture at 24, its sound in samples at 48000. Frame rates
+    compare by timecode base, so 23.976 and 24 count the same frames.
+    """
+    if not from_rate or not to_rate or round(from_rate) == round(to_rate):
+        return position
+    if from_rate < 1000 and to_rate < 1000:
+        return position * round(to_rate) / round(from_rate)
+    return position * to_rate / from_rate
+
+
+def _hop_referenced_clip(mob, ref_clip, rate=None):
     """The next SourceClip down the mob chain — through the slot the REFERENCE
-    names, resolved AT the reference's offset. Returns (clip, position_adjust)
-    or None; callers accumulating physical position must add `position_adjust`
-    after adding the reference's own `start`.
+    names, resolved AT the reference's offset. Returns (clip, position_adjust, rate)
+    or None; callers accumulating physical position must convert it from `rate` (the
+    unit of the reference's own `start`) to the returned rate, then add
+    `position_adjust`.
 
     🚨 A SourceClip carries `slot_id`: which slot of the referenced mob it
     means. A GROUP CLIP (Avid multicam) is an unnamed CompositionMob with one
@@ -177,18 +201,22 @@ def _hop_referenced_clip(mob, ref_clip):
 
     Falls back to the first-slot scan only when slot_id is absent or names a
     slot the mob does not have — the pre-fix behavior, kept for tape-style
-    single-slot mobs where it was always right.
+    single-slot mobs where it was always right. A named slot that is there and
+    has nothing at the offset is an answer: that camera is dark, and another
+    camera's clip is the wrong picture.
     """
     slots = getattr(mob, "slots", None) or []
     sid = getattr(ref_clip, "slot_id", None)
 
-    def resolve_at_offset(segment):
-        """(clip, adjust) for this slot's content at the reference's offset."""
+    def resolve_at_offset(slot):
+        """(clip, adjust, rate) for this slot's content at the reference's offset."""
+        segment = getattr(slot, "segment", None)
+        slot_rate = _fps_from_edit_rate(getattr(slot, "edit_rate", None)) or rate
         if segment is None:
             return None
         if type(segment).__name__ == "Sequence":
             try:
-                offset = int(getattr(ref_clip, "start", 0) or 0)
+                offset = _rescale(int(getattr(ref_clip, "start", 0) or 0), rate, slot_rate)
             except Exception:
                 offset = 0
             # 🚨 Two offset conventions live in one structure, and only the
@@ -222,27 +250,24 @@ def _hop_referenced_clip(mob, ref_clip):
                 if eff <= offset < eff + ln:
                     found = _find_source_clip(comp)
                     # A filler here means this angle is dark at the offset —
-                    # no source to name; let the caller fall back or stop.
-                    return (found, -eff) if found is not None else None
+                    # no source to name; the caller stops here.
+                    return (found, -eff, slot_rate) if found is not None else None
                 pos += ln
             # Offset past the sequence end — a malformed reference; the old
             # first-clip answer is the least-wrong fallback, with no adjust.
         found = _find_source_clip(segment)
-        return (found, 0) if found is not None else None
+        return (found, 0, slot_rate) if found is not None else None
 
     if sid is not None:
         for slot in slots:
             try:
                 if getattr(slot, "slot_id", None) == sid:
-                    resolved = resolve_at_offset(getattr(slot, "segment", None))
-                    if resolved is not None:
-                        return resolved
-                    break  # the named slot has no SourceClip at the offset — fall back
+                    return resolve_at_offset(slot)
             except Exception:
                 continue
     for slot in slots:
         try:
-            resolved = resolve_at_offset(getattr(slot, "segment", None))
+            resolved = resolve_at_offset(slot)
         except Exception:
             continue
         if resolved is not None:
@@ -250,7 +275,7 @@ def _hop_referenced_clip(mob, ref_clip):
     return None
 
 
-def _source_name(clip):
+def _source_name(clip, rate=None):
     """Best-effort human name for a SourceClip: the nearest NAMED mob it references.
 
     Avid does not point a timeline SourceClip straight at a MasterMob. Subclips, group
@@ -282,10 +307,10 @@ def _source_name(clip):
         # Honor the reference's slot_id — group clips have one slot per camera
         # and the first-slot shortcut returns the wrong member (see
         # _hop_referenced_clip).
-        hop = _hop_referenced_clip(mob, current)
+        hop = _hop_referenced_clip(mob, current, rate)
         if hop is None:
             break
-        current = hop[0]
+        current, _adjust, rate = hop
     # No named mob anywhere in the chain — fall back to the clip's own name.
     return _usable_name(clip) or "UNKNOWN"
 
@@ -314,7 +339,11 @@ def _source_name(clip):
 
 
 def _mob_timecode(mob, _cache={}):
-    """(startFrame, rate, drop) from a mob's timecode slot, or None."""
+    """(startFrame, rate, drop, trueRate) from a mob's timecode slot, or None.
+
+    `rate` is the timecode's whole-number base; `trueRate` is what it runs at (23.976 for a base
+    of 24), which is what a position in samples has to be converted with.
+    """
     try:
         key = str(getattr(mob, "mob_id", "") or id(mob))
     except Exception:
@@ -338,21 +367,25 @@ def _mob_timecode(mob, _cache={}):
         except Exception:
             continue
         if rate > 0 and start >= 0:
-            found = (start, rate, drop)
+            edit_rate = _fps_from_edit_rate(getattr(slot, "edit_rate", None))
+            speed = edit_rate / round(edit_rate) if edit_rate and 1 <= edit_rate < 1000 else 1
+            found = (start, rate, drop, rate * speed)
             break
     _cache[key] = found
     return found
 
 
-def _chase_source_position(clip):
+def _chase_source_position(clip, rate=None):
     """Physical source position + timecode for a SourceClip's FIRST frame.
 
     Walks clip -> referenced mob -> that mob's own SourceClip, accumulating each
-    hop's `start`. Returns (position, timecode_or_None) where `timecode` is
+    hop's `start`. `rate` is the edit rate of the slot `clip` sits in, and the unit
+    of the returned position. Returns (position, timecode_or_None) where `timecode` is
     (tc_start, rate, drop, position_at_that_mob) for the NEAREST mob carrying a
     timecode slot. Bounded and cycle-guarded like _source_name.
     """
     current = clip
+    clip_rate = rate
     position = 0
     timecode = None
     seen = set()
@@ -377,23 +410,24 @@ def _chase_source_position(clip):
         if timecode is None:
             tc = _mob_timecode(mob)
             if tc is not None:
-                timecode = (tc[0], tc[1], tc[2], position)
+                timecode = (tc[0], tc[1], tc[2], int(round(_rescale(position, rate, tc[3]))))
         # Same slot_id discipline as _source_name: the position/timecode chain
         # must descend the SELECTED camera of a group clip, or srcTcFrame is
         # the right frame of the WRONG source. The hop's adjust re-bases a
         # sequence-slot reference onto the covered component (group-tape class).
-        hop = _hop_referenced_clip(mob, current)
+        hop = _hop_referenced_clip(mob, current, rate)
         if hop is None:
             break
-        position += hop[1]
-        current = hop[0]
-    return position, timecode
+        current, adjust, hop_rate = hop
+        position = _rescale(position, rate, hop_rate) + adjust
+        rate = hop_rate
+    return int(round(_rescale(position, rate, clip_rate))), timecode
 
 
-def _source_position_fields(clip):
+def _source_position_fields(clip, rate=None):
     """The srcPos/srcTc* keys for an event. Empty dict when nothing is knowable."""
     try:
-        position, timecode = _chase_source_position(clip)
+        position, timecode = _chase_source_position(clip, rate)
     except Exception:
         return {}
     fields = {}
@@ -416,6 +450,16 @@ def _source_position_fields(clip):
             }
         )
     return fields
+
+
+def _shift_source_position(event, frames):
+    """Move an event's physical position with its srcIn, so the two still name one frame."""
+    if "srcPos" in event:
+        event["srcPos"] += frames
+    if "srcTcFrame" in event:
+        rate = event["srcTcFps"]
+        event["srcTcFrame"] += int(round(_rescale(frames, event.get("fps"), rate)))
+        event["srcTc"] = _frames_to_timecode(event["srcTcFrame"], rate, event["srcTcDrop"])
 
 
 def _nested_named_composition(clip):
@@ -460,7 +504,7 @@ def _emit_source_clip(clip, *, index, track, rec, fps, transition=None):
     event = {
         "index": index,
         "track": track,
-        "source": _source_name(clip),
+        "source": _source_name(clip, fps),
         "srcIn": start,
         "srcOut": start + length,
         "recIn": rec,
@@ -470,7 +514,7 @@ def _emit_source_clip(clip, *, index, track, rec, fps, transition=None):
         "transition": transition,
         "fps": fps,
     }
-    event.update(_source_position_fields(clip))
+    event.update(_source_position_fields(clip, fps))
     return event, length
 
 
@@ -601,7 +645,7 @@ def _pointlist_values(varying):
     if points is None:
         return None
     try:
-        return [float(p.value) for p in points]
+        return [_finite(p.value) for p in points]
     except Exception:
         return None
 
@@ -661,8 +705,8 @@ def _keyframes(varying, *, length, domain):
     out = []
     for p in points:
         try:
-            t = float(p.time)
-            v = float(p.value)
+            t = _finite(p.time)
+            v = _finite(p.value)
         except Exception:
             # A point we cannot read makes the CURVE untrustworthy, not just the
             # point — an animation with a hole in it would interpolate straight
@@ -783,7 +827,7 @@ def _retime_fields(op_group):
                 play = den / num  # stored record/source → play rate is the inverse
         elif _param_name(param) == "PARAM_SPEED_RATIO_U" and play is None:
             try:
-                value = float(param.value)
+                value = _finite(param.value)
             except Exception:
                 continue
             if value:
@@ -913,7 +957,7 @@ _GEOMETRY_RECTS = frozenset(
 def _param_number(param):
     """A Parameter's ConstantValue as a float (AAFRational, int, bool all convert)."""
     try:
-        return round(float(param.value), 6)
+        return round(_finite(param.value), 6)
     except Exception:
         return None
 
@@ -1120,14 +1164,18 @@ def _walk_segment(segment, *, track, fps, rec, state, depth=0, transition=None):
                 a2, b2 = max(0, a), min(length, b)
                 if b2 <= a2:
                     continue
-                k = (float(ev.get("speed") or 100) / 100.0) * (-1 if ev.get("reverse") else 1)
+                speed = ev.get("speed")
+                k = (100.0 if speed is None else float(speed)) / 100.0
+                # A reversed cut starts at its high end, so what its head loses comes off srcOut.
+                low, high = (b - b2, a2 - a) if ev.get("reverse") else (a2 - a, b - b2)
                 flat = dict(ev)
                 flat["index"] = state["idx"]
                 flat["recIn"], flat["recOut"] = rec + a2, rec + b2
                 if flat.get("srcIn") is not None:
-                    flat["srcIn"] = int(round(flat["srcIn"] + (a2 - a) * k))
+                    flat["srcIn"] = int(round(flat["srcIn"] + low * k))
+                    _shift_source_position(flat, flat["srcIn"] - ev["srcIn"])
                 if flat.get("srcOut") is not None:
-                    flat["srcOut"] = int(round(flat["srcOut"] - (b - b2) * k))
+                    flat["srcOut"] = int(round(flat["srcOut"] - high * k))
                 flat["fromCompound"] = _usable_name(comp_mob)
                 if first and transition is not None and not flat.get("transition"):
                     flat["transition"] = transition
@@ -1317,9 +1365,13 @@ def _walk_components(sequence, *, track, fps, rec, state, depth, transition=None
             pending_transition = None
             at_black = cls in ("Filler", "ScopeReference")
         except Exception:
-            # Never let one bad component abort the whole sequence — but say so.
+            # Never let one bad component abort the whole sequence — but say so, and keep the time
+            # it takes, or every later cut on this track would move.
             _note_unhandled(state, cls)
             pending_transition = None
+            if cls != "Transition":
+                rec += _length(comp)
+                at_black = False
             continue
     if pending_transition is not None:
         # Transition as the LAST component = fade-out to the sequence end.
@@ -1327,20 +1379,22 @@ def _walk_components(sequence, *, track, fps, rec, state, depth, transition=None
     return rec - start
 
 
-def _walk_slot(segment, *, prefix, fps, state):
+def _walk_slot(segment, *, prefix, fps, state, lane=1):
     """
-    Walk one mob slot's top-level segment into `state`.
+    Walk one mob slot's top-level segment into `state`. Returns how many lanes it took.
 
-    A NestedScope slot is a multi-layer track: each layer gets its own numbered label
-    (V1..Vn / A1..An) and restarts at record 0, because layers are parallel, not
-    sequential. A plain (single-layer) slot keeps the label the caller numbered it
-    with (first of its kind bare "V"/"A", then "A2", "A3" … per slot order — E109).
+    `lane` is the first free lane of this kind. A NestedScope slot is a multi-layer track: each
+    layer gets its own numbered label (V1..Vn / A1..An) and restarts at record 0, because layers
+    are parallel, not sequential. A plain (single-layer) slot takes one lane: the first of its
+    kind is the bare "V"/"A", then "A2", "A3" … in slot order (E109).
     """
     if type(segment).__name__ == "NestedScope":
-        for n, layer in enumerate(_nested_layers(segment), start=1):
+        layers = _nested_layers(segment)
+        for n, layer in enumerate(layers, start=lane):
             _walk_segment(layer, track=f"{prefix}{n}", fps=fps, rec=0, state=state, depth=1)
-        return
-    _walk_segment(segment, track=prefix, fps=fps, rec=0, state=state, depth=0)
+        return len(layers)
+    _walk_segment(segment, track=prefix if lane == 1 else f"{prefix}{lane}", fps=fps, rec=0, state=state, depth=0)
+    return 1
 
 
 # Slot media kinds that carry no editorial cuts. Matched on MEDIA KIND, not on the
@@ -1548,8 +1602,8 @@ def probe(path):
             # sound MobSlots, and labelling them all "A" stacked every bed onto one
             # lane where the bridge refuses the overlap (measured, E109). The first
             # slot of a kind keeps the bare letter (compat with every reader that
-            # matches /^A$/); NestedScope layers keep their own layer numbering.
-            kind_ordinal = {"A": 0, "V": 0}
+            # matches /^A$/); a NestedScope takes one lane per layer, so a slot after it starts above them.
+            lanes = {"A": 0, "V": 0}
             for slot in getattr(mob, "slots", []) or []:
                 seg = getattr(slot, "segment", None)
                 if seg is None:
@@ -1559,13 +1613,12 @@ def probe(path):
                 if not _is_editorial_slot(slot):
                     continue
                 fps = _fps_from_edit_rate(getattr(slot, "edit_rate", None))
-                if edit_fps is None:
-                    edit_fps = fps  # picks the timecode slot to trust — see above
                 letter = _media_kind_to_track(slot)
-                kind_ordinal[letter] += 1
-                is_nested = getattr(seg, "class_name", "") == "NestedScope" or type(seg).__name__ == "NestedScope"
-                label = letter if (kind_ordinal[letter] == 1 or is_nested) else f"{letter}{kind_ordinal[letter]}"
-                _walk_slot(seg, prefix=label, fps=fps, state=state)
+                # Picks the timecode slot to trust — see above. Sound can count in samples, so a
+                # picture slot's rate wins over it.
+                if edit_fps is None or (letter == "V" and not lanes["V"]):
+                    edit_fps = fps
+                lanes[letter] += _walk_slot(seg, prefix=letter, fps=fps, state=state, lane=lanes[letter] + 1)
             events = state["events"]
             sequences.append(
                 {
@@ -1632,12 +1685,11 @@ def main(argv):
         )
         return 3
     try:
-        sequences = probe(path)
+        text = json.dumps({"ok": True, "sequences": probe(path)}, allow_nan=False)
     except (Exception, SegmentLimitError) as e:  # unreadable / not an AAF / decode failure / too large
         sys.stderr.write(f"AAF_PROBE_UNREADABLE: {type(e).__name__}: {e}\n")
         return 4
-    json.dump({"ok": True, "sequences": sequences}, sys.stdout)
-    sys.stdout.write("\n")
+    sys.stdout.write(text + "\n")
     return 0
 
 

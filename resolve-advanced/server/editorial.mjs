@@ -11,14 +11,15 @@
  *
  * Interchange breadth AT INGEST: EDL (CMX3600) + OTIO (JSON) parse natively here; XMEML via a
  * light clipitem parse. AAF is binary — parsed offline via aaf.mjs → pyaaf2 (async, out-of-band);
- * parseInterchange() itself stays PURE and points AAF callers at that async path. Premiere .prproj
- * is a closed binary project — honest refuse with an actionable convert-upstream message.
+ * parseInterchange() itself stays PURE and points AAF and .prproj callers at their path-based
+ * readers (aaf.mjs, prproj.mjs); turnover-read.mjs picks the right one. FCPXML is not read.
  *
  * PURE + deterministic (edl/otio/xmeml). No Resolve, no LLM.
  */
 import { createRequire } from 'node:module';
 import { callerRegex } from './caller-regex.mjs';
 import boundedRead from '../vendor/bounded-read.js';
+import { drop, own, pickSequence, sameBase, trimSource } from './interchange-common.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -68,16 +69,19 @@ function evt(o) {
     reverse: o.reverse ?? false,
     transition: o.transition || null,
     ...(o.itemMarkers !== undefined ? { itemMarkers: o.itemMarkers } : {}),
+    ...(o.nativeSource !== undefined ? { nativeSource: o.nativeSource } : {}),
     fps: o.fps ?? null,
   };
 }
 
 // ── EDL (CMX3600) ──────────────────────────────────────────────────────
-/** Parse a CMX3600 EDL text into normalized events. */
+/** Parse a CMX3600 EDL text into normalized events; `opts.dropped` collects what it could not carry. */
 export function parseEDL(text, opts = {}) {
   const fps = opts.fps ?? 24;
   const events = [];
-  let pendingSpeed = null; // from an M2 motion line preceding/following the event
+  // The reel column as written: a clip name comment renames a generic reel's `source`, and the M2
+  // line that follows still names the reel.
+  const reelOf = new Map();
   // FCM (frame code mode). The header line describes the record side as well;
   // a later one only changes how the following events' SOURCE labels count.
   let recDrop = false;
@@ -92,15 +96,19 @@ export function parseEDL(text, opts = {}) {
       continue;
     }
     // Motion (speed) line: M2 <reel> <fps-signed> <srcTC>
-    const m2 = /^M2\s+(\S+)\s+(-?\d+(?:\.\d+)?)/.exec(line);
+    const m2 = /^M2\s+(\S+)\s+(-?\d+(?:\.\d+)?)(?:\s+(\S+))?/.exec(line);
     if (m2) {
       const playFps = Number(m2[2]);
-      pendingSpeed = { reel: m2[1], speedPct: fps ? (playFps / fps) * 100 : 100, reverse: playFps < 0 };
-      // Attach to the last event with this reel.
-      const target = [...events].reverse().find((e) => e.source === m2[1]);
+      const at = m2[3] ? tcToFrames(m2[3], fps, srcDrop) : null;
+      const onReel = events.filter((e) => e.track !== 'MARKER' && reelOf.get(e) === m2[1]);
+      const last = events.filter((e) => e.track !== 'MARKER').pop();
+      // Both legs of a dissolve can be on one reel; the line's timecode says which one it means.
+      const target = onReel.filter((e) => e.index === last.index && at != null && e.srcIn === at).pop() || onReel.pop();
       if (target) {
-        target.speed = +Math.abs(pendingSpeed.speedPct).toFixed(2);
-        target.reverse = pendingSpeed.reverse;
+        target.speed = +Math.abs(fps ? (playFps / fps) * 100 : 100).toFixed(2);
+        target.reverse = playFps < 0;
+      } else {
+        drop(opts.dropped, { kind: 'speed change', name: m2[1], reason: 'no event before it uses this reel' });
       }
       continue;
     }
@@ -143,7 +151,10 @@ export function parseEDL(text, opts = {}) {
     const tokens = line.split(/\s+/);
     if (!/^\d+$/.test(tokens[0])) continue; // not an event line
     const tcs = tokens.filter(isTc);
-    if (tcs.length < 4) continue;
+    if (tcs.length < 4) {
+      if (tokens.length > 3) drop(opts.dropped, { kind: 'event', index: Number(tokens[0]), name: tokens[1], reason: 'the line has fewer than four timecodes' });
+      continue;
+    }
     const [srcIn, srcOut, recIn, recOut] = tcs.slice(-4);
     const head = tokens.slice(0, tokens.indexOf(tcs[tcs.length - 4]));
     const [eventNum, reel, channel, transition] = head;
@@ -167,6 +178,11 @@ export function parseEDL(text, opts = {}) {
         fps,
       }),
     );
+    const event = events[events.length - 1];
+    reelOf.set(event, reel);
+    if (track === 'V' && /^(B|.*A.*V.*|.*V.*A.*)$/i.test(chan)) {
+      drop(opts.dropped, { kind: 'audio', index: event.index, name: reel, recIn: event.recIn, recOut: event.recOut, reason: `channel ${chan} is picture and sound; only the picture is read` });
+    }
   }
   return events;
 }
@@ -183,15 +199,73 @@ function fileNameOf(target) {
 }
 
 // ── OTIO (JSON) ────────────────────────────────────────────────────────
-/** Parse an OTIO timeline JSON (object or string) into normalized events. */
+/** Every timeline an OTIO document holds: the document itself, or the ones in a collection. */
+function otioTimelines(doc) {
+  if (!/^SerializableCollection\b/.test(String(doc.OTIO_SCHEMA || ''))) return [doc];
+  return (doc.children || []).filter((c) => c && c.tracks);
+}
+
+/**
+ * The rate an OTIO timeline counts in. Its start time names it; when the first child counts the same
+ * timecode base, the child's spelling (23.976 against 24) is the more exact one.
+ */
+function otioRate(doc, opts) {
+  const first = ((doc.tracks && doc.tracks.children) || []).flatMap((t) => t.children || []).map((c) => Number(c.source_range?.duration?.rate)).find((v) => v > 0);
+  const start = Number(doc.global_start_time?.rate);
+  if (start > 0 && !(first && sameBase(first, start))) return start;
+  return first || opts.fps || 24;
+}
+
+/** Parse an OTIO timeline JSON (object or string) into normalized events; `opts.dropped` collects what it could not carry. */
 export function parseOTIO(otio, opts = {}) {
+  return pickSequence(parseOtioSequences(otio, opts), opts)?.take(opts.dropped) ?? [];
+}
+
+const sequenceOf = (name, fps, events, dropped, extra = {}) => ({
+  name, fps, events, dropped, ...extra,
+  /** The events, with what this sequence lost added to the caller's list. */
+  take(list) { for (const d of dropped) drop(list, d); return events; },
+});
+
+function parseOtioSequences(otio, opts) {
   const doc = typeof otio === 'string' ? JSON.parse(otio) : otio;
+  return otioTimelines(doc).map((tl, i) => {
+    const dropped = [];
+    const fps = otioRate(tl, opts);
+    return sequenceOf(String(tl.name || `Timeline ${i + 1}`), fps, otioEvents(tl, fps, dropped), dropped);
+  });
+}
+
+function otioEvents(doc, fps, dropped) {
   const tracks = (doc.tracks && doc.tracks.children) || [];
   const events = [];
+  // A RationalTime in this timeline's frames. Children may each count at their own rate.
+  const frames = (t) => {
+    const v = (t && Number(t.value)) || 0;
+    const rate = Number(t && t.rate) || fps;
+    return sameBase(rate, fps) ? v : (v * fps) / rate;
+  };
+  let mixed = false;
+  const whole = (v, rate) => (sameBase(rate, fps) && !mixed ? v : Math.round(v));
+  const schemaOf = (child) => String(child.OTIO_SCHEMA || '').split('.')[0];
+  // An item with no source_range plays all it has: its media's available range, or its contents.
+  const rangeOf = (child) => {
+    if (child.source_range) return child.source_range;
+    const ref = child.media_references?.[child.active_media_reference_key || 'DEFAULT_MEDIA'] || child.media_reference;
+    if (ref && ref.available_range) return ref.available_range;
+    if (!child.children) return null;
+    const lengths = child.children.filter((c) => schemaOf(c) !== 'Transition').map((c) => frames(rangeOf(c)?.duration));
+    const total = schemaOf(child) === 'Stack' ? Math.max(0, ...lengths) : lengths.reduce((a, b) => a + b, 0);
+    return { start_time: { value: 0, rate: fps }, duration: { value: total, rate: fps } };
+  };
   let idx = 1;
   let vNum = 0;
   let aNum = 0;
   for (const track of tracks) {
+    if (track.kind && !/^(video|audio)$/i.test(track.kind)) {
+      drop(dropped, { kind: 'track', name: track.name || String(track.kind), count: (track.children || []).length, reason: `a ${track.kind} track is neither picture nor sound` });
+      continue;
+    }
     const isAudio = track.kind === 'Audio';
     if (isAudio) aNum += 1; else vNum += 1;
     // First track of each kind keeps the bare letter (compat); higher tracks
@@ -199,18 +273,17 @@ export function parseOTIO(otio, opts = {}) {
     const kind = isAudio ? (aNum === 1 ? 'A' : `A${aNum}`) : (vNum === 1 ? 'V' : `V${vNum}`);
     // Track-level markers: marked_range is already in track (record) time.
     for (const mk of track.markers || []) {
-      const mrStart = (mk.marked_range && mk.marked_range.start_time && mk.marked_range.start_time.value) || 0;
-      const mrRate = (mk.marked_range && mk.marked_range.start_time && mk.marked_range.start_time.rate) || opts.fps || 24;
+      const mrStart = whole(frames(mk.marked_range && mk.marked_range.start_time), mk.marked_range?.start_time?.rate || fps);
       events.push(evt({
         index: idx++, track: 'MARKER', source: '',
         recIn: mrStart, recOut: null,
-        name: mk.name || undefined, color: mk.color || undefined, fps: mrRate,
+        name: mk.name || undefined, color: mk.color || undefined, fps,
       }));
     }
     // Walk one track's children into `sink`. Recursive: a nested Stack (a
     // compound clip) walks its inner tracks with a private cursor and is
     // flattened into the parent's record time (E120).
-    const walkChildren = (children, kind, sink) => {
+    const walkChildren = (children, kind, sink, inside) => {
     let rec = 0;
     // An OTIO Transition occupies NO record time (like an AAF transition —
     // it overlaps its neighbours); it describes the junction between the
@@ -224,18 +297,19 @@ export function parseOTIO(otio, opts = {}) {
     // black side, and the bridge authors a real clip↔generator dissolve —
     // empty track renders black anyway, so the growth is render-neutral.
     let atBlack = true;
-    const lastRate = () => opts.fps || 24;
     for (const child of children || []) {
       const schema = child.OTIO_SCHEMA || '';
-      const dur = (child.source_range && child.source_range.duration && child.source_range.duration.value) || 0;
-      const rate = (child.source_range && child.source_range.duration && child.source_range.duration.rate) || opts.fps || 24;
+      const range = schema.startsWith('Transition') ? null : rangeOf(child);
+      const rate = Number(range?.duration?.rate) || fps;
+      if (!sameBase(rate, fps)) mixed = true;
+      const dur = frames(range && range.duration);
       if (schema.startsWith('Gap')) {
         if (pendingTransition) {
           // Transition then Gap = fade-out into black: attach it to a
           // synthetic BL leg at the junction (the bridge grows it forward).
           sink.push(evt({
             index: idx++, track: kind, source: 'BL',
-            recIn: rec, recOut: rec, transition: pendingTransition, fps: lastRate(),
+            recIn: whole(rec, fps), recOut: whole(rec, fps), transition: pendingTransition, fps,
           }));
           pendingTransition = null;
         } else {
@@ -254,28 +328,27 @@ export function parseOTIO(otio, opts = {}) {
         // events into the parent's record time through the trim window,
         // trimming source frames at the clip's own play rate. Inner tracks
         // beyond the first land on the next lanes up (V2, V3 …).
-        const sr = child.source_range || {};
-        const winStart = (sr.start_time && sr.start_time.value) || 0;
-        const winDur = (sr.duration && sr.duration.value) || 0;
+        const winStart = frames(range.start_time);
+        const winDur = dur;
         const wantAudio = /^A/.test(kind);
-        const innerTracks = (child.children || []).filter((t) => String(t.OTIO_SCHEMA || '').startsWith('Track') && ((t.kind === 'Audio') === wantAudio));
+        // A Stack may hold clips directly; each is a lane of its own.
+        const layers = (child.children || []).map((t) => (schemaOf(t) === 'Track' ? t : { OTIO_SCHEMA: 'Track.1', kind: wantAudio ? 'Audio' : 'Video', children: [t] }));
+        const innerTracks = layers.filter((t) => String(t.OTIO_SCHEMA || '').startsWith('Track') && ((t.kind === 'Audio') === wantAudio));
         const baseLetter = kind.replace(/\d+$/, '');
         const baseNum = parseInt(kind.replace(/\D/g, '') || '1', 10);
         let first = true;
         innerTracks.forEach((it, i) => {
           const label = baseNum + i === 1 ? baseLetter : `${baseLetter}${baseNum + i}`;
           const tmp = [];
-          walkChildren(it.children || [], label, tmp);
+          walkChildren(it.children || [], label, tmp, child.name || 'compound');
           for (const e of tmp) {
             if (e.track === 'MARKER') continue;
             const a = e.recIn - winStart, b = e.recOut - winStart;
             const a2 = Math.max(0, a), b2 = Math.min(winDur, b);
             if (b2 <= a2) continue;
-            const k = ((e.speed ?? 100) / 100) * (e.reverse ? -1 : 1);
             const flat = {
-              ...e, index: idx++, recIn: rec + a2, recOut: rec + b2,
-              srcIn: e.srcIn != null ? e.srcIn + (a2 - a) * k : e.srcIn,
-              srcOut: e.srcOut != null ? e.srcOut - (b - b2) * k : e.srcOut,
+              ...e, index: idx++, recIn: whole(rec + a2, fps), recOut: whole(rec + b2, fps),
+              ...trimSource(e, a2 - a, b - b2),
               fromCompound: child.name || 'compound',
             };
             // A transition pending INTO the compound attaches to its first flattened cut.
@@ -290,11 +363,15 @@ export function parseOTIO(otio, opts = {}) {
         continue;
       }
       if (schema.startsWith('Transition')) {
-        const inOff = (child.in_offset && child.in_offset.value) || 0;
-        const outOff = (child.out_offset && child.out_offset.value) || 0;
+        const inOff = whole(frames(child.in_offset), child.in_offset?.rate || fps);
+        const outOff = whole(frames(child.out_offset), child.out_offset?.rate || fps);
         // in_offset = frames BEFORE the cut, out_offset = frames after; the
         // bridge places the span [cut - inOffset, cut + outOffset).
         pendingTransition = { type: String(child.transition_type || 'SMPTE_Dissolve'), duration: inOff + outOff, inOffset: inOff };
+        continue;
+      }
+      if (schema.startsWith('Clip') && !range) {
+        drop(dropped, { kind: 'clip', name: child.name || '', track: kind, recIn: rec, reason: 'neither the clip nor its media says how long it is', ...(inside ? { inSequence: inside } : {}) });
         continue;
       }
       if (schema.startsWith('Clip')) {
@@ -303,11 +380,13 @@ export function parseOTIO(otio, opts = {}) {
           // black — the CMX zero-length-BL form, grown by the bridge.
           sink.push(evt({
             index: idx++, track: kind, source: 'BL',
-            recIn: rec, recOut: rec, fps: rate,
+            recIn: whole(rec, fps), recOut: whole(rec, fps), fps,
           }));
         }
         atBlack = false;
-        const startVal = (child.source_range && child.source_range.start_time && child.source_range.start_time.value) || 0;
+        const startRate = Number(range.start_time?.rate) || rate;
+        const converted = !sameBase(startRate, fps) || !sameBase(rate, fps);
+        const startVal = converted ? Math.round(frames(range.start_time)) : frames(range.start_time);
         // Retime via a LinearTimeWarp effect (time_scalar).
         let speed = 100,
           reverse = false;
@@ -362,7 +441,7 @@ export function parseOTIO(otio, opts = {}) {
         // timeline markers.
         const itemMarkers = [];
         for (const mk of child.markers || []) {
-          const mrStart = (mk.marked_range && mk.marked_range.start_time && mk.marked_range.start_time.value) || 0;
+          const mrStart = whole(frames(mk.marked_range && mk.marked_range.start_time), mk.marked_range?.start_time?.rate || fps);
           itemMarkers.push({ frame: mrStart - startVal, name: mk.name || undefined, color: mk.color || undefined });
         }
         sink.push(
@@ -372,27 +451,40 @@ export function parseOTIO(otio, opts = {}) {
             source: src,
             sourcePath: isGeneratorClip ? undefined : mediaPath,
             srcIn: startVal,
-            srcOut: startVal + dur,
-            recIn: rec,
-            recOut: rec + dur,
+            srcOut: whole(startVal + dur, rate),
+            recIn: whole(rec, fps),
+            recOut: whole(rec + dur, rate),
+            nativeSource: converted && sameBase(startRate, rate)
+              ? { srcIn: range.start_time?.value || 0, srcOut: (range.start_time?.value || 0) + range.duration.value, fps: rate }
+              : undefined,
             speed: Math.abs(speed),
             reverse,
             transition: pendingTransition,
             itemMarkers: itemMarkers.length ? itemMarkers : undefined,
             color: genColor,
             generatorName: isGeneratorClip || isOtherGenerator ? (clipName || (mref && mref.name) || 'Solid Color') : undefined,
-            fps: rate,
+            fps,
           }),
         );
         pendingTransition = null;
         rec += dur;
+        continue;
       }
+      // Anything else still takes its time on the track, or every later cut would move.
+      drop(dropped, {
+        kind: schemaOf(child) || 'item', name: child.name || '', track: kind, recIn: whole(rec, fps), recOut: whole(rec + dur, rate),
+        reason: 'not a clip, a gap, a transition or a compound', ...(inside ? { inSequence: inside } : {}),
+      });
+      if (pendingTransition) drop(dropped, { kind: 'transition', name: pendingTransition.type, track: kind, recIn: whole(rec, fps), reason: 'the item it leads into was not read' });
+      pendingTransition = null;
+      rec += dur;
+      atBlack = true;
     }
     if (pendingTransition) {
       // Transition as the LAST child = fade-out to the end of the track.
       sink.push(evt({
         index: idx++, track: kind, source: 'BL',
-        recIn: rec, recOut: rec, transition: pendingTransition, fps: lastRate(),
+        recIn: whole(rec, fps), recOut: whole(rec, fps), transition: pendingTransition, fps,
       }));
     }
     };
@@ -422,13 +514,48 @@ function xmemlFillColor(g) {
   return null;
 }
 
+const listOf = (v) => (v == null || v === '' ? [] : Array.isArray(v) ? v : [v]);
+
+/** The sequences of an FCP7 XML: at the top, or inside projects and bins. Never one nested in a clip. */
+function xmemlSequences(node, out = []) {
+  if (!node || typeof node !== 'object') return out;
+  out.push(...listOf(node.sequence).filter((s) => s && typeof s === 'object'));
+  for (const key of ['project', 'children', 'bin']) for (const child of listOf(node[key])) xmemlSequences(child, out);
+  return out;
+}
+
+/** An FCP7 `<rate>` as frames per second, or null. */
+function xmemlRate(rate) {
+  const base = Number(rate && rate.timebase);
+  if (!(base > 0)) return null;
+  return /^true$/i.test(String(rate.ntsc)) ? +((base * 1000) / 1001).toFixed(3) : base;
+}
+
+/** Parse an FCP7 XML into normalized events; `opts.dropped` collects what it could not carry. */
 export function parseXMEMLEvents(xml, opts = {}) {
+  return pickSequence(parseXmemlSequences(xml, opts), opts)?.take(opts.dropped) ?? [];
+}
+
+function parseXmemlSequences(xml, opts) {
   const { XMLParser } = require('fast-xml-parser');
   const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
   const doc = parser.parse(xml);
+  if (doc.fcpxml !== undefined) {
+    throw new Error('this is an FCPXML (Final Cut Pro X) document, which is a different format from FCP7 XML and is not read here. Export an FCP7 XML, OTIO, AAF or EDL instead.');
+  }
+  const sequences = xmemlSequences(doc.xmeml);
+  if (!sequences.length) throw new Error('the XML holds no <sequence>, so there is no timeline to read. Export the sequence itself as an FCP7 XML.');
+  return sequences.map((seq, i) => {
+    const dropped = [];
+    const stated = opts.fps || xmemlRate(seq.rate);
+    const fps = stated || 24;
+    return sequenceOf(String(seq.name ?? `Sequence ${i + 1}`), fps, xmemlEvents(seq, fps, dropped), dropped, stated ? {} : { fpsAssumed: 24 });
+  });
+}
+
+function xmemlEvents(seq, seqRate, dropped) {
   const events = [];
   let idx = 1;
-  const seqRate = opts.fps || 24;
   let currentJunctions = [];
   // Record-order cursor for -1/-1 edge resolution (E107): a clip whose both
   // edges are -1 pairs junctions at or after the previous CLIP's end —
@@ -503,8 +630,11 @@ export function parseXMEMLEvents(xml, opts = {}) {
         // <file> carries an explicitly EMPTY <pathurl> and no inner content
         // (measured E120/E121). Tag it so the bridge can drop it with a
         // reason instead of refusing the whole turnover as an unmapped reel.
-        const isCompound = !!(it.file && typeof it.file.pathurl === 'string' && it.file.pathurl.trim() === '' && !it.__genColor && name !== 'BL');
+        // A clipitem that carries its own <sequence> is a nested sequence: no media to find either.
+        const isCompound = it.sequence !== undefined || !!(it.file && typeof it.file.pathurl === 'string' && it.file.pathurl.trim() === '' && !it.__genColor && name !== 'BL');
         events.push(evt({ index: idx++, track, source: name, srcIn: Number.isFinite(inF) ? inF + inAdj : inF, srcOut: Number.isFinite(outF) ? outF + inAdj : outF, recIn: start, recOut: end, speed, reverse, itemMarkers: itemMarkers.length ? itemMarkers : undefined, color: it.__genColor || undefined, compound: isCompound ? name : undefined, fps: seqRate }));
+      } else {
+        drop(dropped, { kind: it.__generator ? 'generator' : 'clip', name: String(it.__generator || name), track, reason: 'its start or end sits on a transition that is not in the file, so its position is unknown' });
       }
     }
   };
@@ -565,12 +695,16 @@ export function parseXMEMLEvents(xml, opts = {}) {
             recIn: outgoing.recOut, recOut: outgoing.recOut,
             transition: { type: String(effectId), duration: e2 - s, recStart: s }, fps: seqRate,
           }));
+        } else {
+          drop(dropped, { kind: 'transition', name: String(effectId), track: label, recIn: s, recOut: e2, reason: 'no clip starts or ends inside it' });
         }
       }
     }
   };
-  const seq = doc.xmeml && doc.xmeml.sequence;
-  const media = seq && seq.media;
+  for (const mk of listOf(seq.marker)) {
+    drop(dropped, { kind: 'marker', name: String(mk.name ?? ''), recIn: Number.isFinite(Number(mk.in)) ? Number(mk.in) : null, reason: 'sequence markers are not read from FCP7 XML' });
+  }
+  const media = seq.media;
   if (media) {
     const vtracks = media.video && media.video.track ? (Array.isArray(media.video.track) ? media.video.track : [media.video.track]) : [];
     vtracks.forEach((t, vi) => {
@@ -587,8 +721,11 @@ export function parseXMEMLEvents(xml, opts = {}) {
       for (const g of gens) {
         const gname = String(g.name || '');
         const eid = String((g.effect && (g.effect.effectid || g.effect.name)) || '');
-        if (!(/solid color|black|colou?r matte/i.test(gname) || /^(solid color|color)$/i.test(eid))) continue;
-        walk([{ ...g, name: 'BL', filter: undefined, marker: undefined, __genColor: xmemlFillColor(g) }], label, false);
+        if (!(/solid color|black|colou?r matte/i.test(gname) || /^(solid color|color)$/i.test(eid))) {
+          drop(dropped, { kind: 'generator', name: gname, track: label, recIn: Number(g.start), recOut: Number(g.end), reason: 'only solid colour generators are read' });
+          continue;
+        }
+        walk([{ ...g, __generator: gname || 'Solid Color', name: 'BL', filter: undefined, marker: undefined, __genColor: xmemlFillColor(g) }], label, false);
       }
       clipCursor = 0;
       if (t.clipitem) walk(t.clipitem, label);
@@ -626,15 +763,23 @@ export function parseXMEMLEvents(xml, opts = {}) {
  * unsupported one.
  */
 export function parseInterchange(format, content, opts = {}) {
+  return pickSequence(parseInterchangeSequences(format, content, opts), opts)?.take(opts.dropped) ?? [];
+}
+
+/**
+ * The same, per sequence: [{ name, fps, events, dropped, fpsAssumed? }]. An EDL holds one, and no
+ * frame rate, so a rate nobody gave is reported as assumed.
+ */
+export function parseInterchangeSequences(format, content, opts = {}) {
   switch (String(format).toLowerCase()) {
     case 'edl':
-      return parseEDL(content, opts);
+      return [edlSequence(content, opts)];
     case 'otio':
-      return parseOTIO(content, opts);
+      return parseOtioSequences(content, opts);
     case 'xml':
     case 'xmeml':
     case 'fcp7':
-      return parseXMEMLEvents(content, opts);
+      return parseXmemlSequences(content, opts);
     case 'aaf':
       throw new Error(
         'parse_interchange: AAF is binary — parse it via the async AAF path (aaf.mjs `parseAAF`, backed by pyaaf2), not the sync parseInterchange().',
@@ -651,6 +796,13 @@ export function parseInterchange(format, content, opts = {}) {
     default:
       throw new Error(`parse_interchange: unknown format '${format}' (edl|otio|xml|xmeml|fcp7|drt|drp|aaf|prproj)`);
   }
+}
+
+function edlSequence(content, opts) {
+  const dropped = [];
+  const events = parseEDL(content, { ...opts, dropped });
+  const title = /^\s*TITLE:\s*(.+?)\s*$/im.exec(String(content));
+  return sequenceOf(title ? title[1] : 'EDL', opts.fps ?? 24, events, dropped, opts.fps ? {} : { fpsAssumed: 24 });
 }
 
 // ── DRT → normalized events (E139) ─────────────────────────────────────
@@ -783,6 +935,8 @@ export async function parseDrtEvents(filePath, opts = {}) {
 const sig = (e) => `${e.track}:${e.source}`;
 const isBlackSource = (s) => /^(bl|black|solid color)$/i.test(String(s || '').trim());
 const isAudioTrack = (t) => /^A\d*$/i.test(String(t || ''));
+/** A speed that varies inside the clip; the readers spell it two ways. */
+const isRamp = (e) => Boolean(e.variableSpeed || e.speedVarying);
 // A zero-length event is a CARRIER, never a cut: the outgoing marker line of
 // a CMX dissolve pair, or the zero-length BL slug every parser synthesizes at
 // a fade (E91/E92/E93). It has no picture of its own to be moved/gone/new.
@@ -1004,21 +1158,43 @@ function nameSimilarity(a, b) {
   return (2 * prev[y.length]) / (x.length + y.length);
 }
 /**
+ * Two names of one numbered series: the same name but for its numbers (A001C003 and A001C007). Such
+ * names are almost identical and are different shots, so here likeness is evidence of nothing.
+ */
+const siblingNames = (a, b) => {
+  const shape = (s) => String(s || '').toLowerCase().replace(/\.[a-z0-9]{1,5}$/, '').replace(/\d+/g, '#');
+  return String(a) !== String(b) && shape(a) === shape(b) && shape(a).includes('#');
+};
+/** At least two cuts from different places in the source, most of them moved by one amount: the same frames. */
+function sameFrames(cuts) {
+  const known = cuts.filter((c) => c.from != null && c.to != null);
+  const places = new Map();
+  for (const c of known) {
+    const shift = c.to - c.from;
+    if (!places.has(shift)) places.set(shift, new Set());
+    places.get(shift).add(c.from);
+  }
+  const best = Math.max(0, ...[...places.values()].map((v) => v.size));
+  return best >= 2 && best > known.length / 2;
+}
+/**
  * Infer a systematic RENAME from the cuts a first pass could not pair: an
  * unpaired old cut and an unpaired new cut on the same track with the same
- * record window are the same cut under two names. An alias is adopted when
- * the mapping is one-to-one both ways and either recurs (≥2 cuts) or the two
- * names are clearly the same name (LCS similarity ≥ 0.6) — a genuinely
- * different shot dropped into the same window is neither.
+ * record window may be the same cut under two names. An alias is adopted when
+ * the mapping is one-to-one both ways and either the cuts use the same frames
+ * (one constant source shift) or the two names are clearly the same name (LCS
+ * similarity ≥ 0.6) and not two numbers of one series. Sharing a window is
+ * not enough: a different shot dropped into an old one's place does that too.
  */
 function inferSourceAliases(P, recTol) {
   const cands = new Map(); // from -> Map(to -> {count, overlapOnly})
   const usedNew = new Set();
-  const tally = (from, to, overlapOnly) => {
+  const tally = (oe, ne, overlapOnly) => {
+    const from = String(oe.source ?? ''), to = String(ne.source ?? '');
     if (!cands.has(from)) cands.set(from, new Map());
     const m = cands.get(from);
-    const cur = m.get(to) || { count: 0, overlapOnly: true };
-    m.set(to, { count: cur.count + 1, overlapOnly: cur.overlapOnly && overlapOnly });
+    const cur = m.get(to) || { count: 0, overlapOnly: true, cuts: [] };
+    m.set(to, { count: cur.count + 1, overlapOnly: cur.overlapOnly && overlapOnly, cuts: [...cur.cuts, { from: oe.srcIn, to: ne.srcIn }] });
   };
   // Tier 1: the SAME record window under two names.
   for (const oe of P.unmatchedOld) {
@@ -1028,7 +1204,7 @@ function inferSourceAliases(P, recTol) {
     usedNew.add(hit);
     const from = String(oe.source ?? ''), to = String(hit.source ?? '');
     if (from === to) continue;
-    tally(from, to, false);
+    tally(oe, hit, false);
   }
   // Tier 2 (E149): an OVERLAPPING window under two clearly-the-same names.
   // A source whose only cut sits inside a re-centred dissolve never shares an
@@ -1045,16 +1221,16 @@ function inferSourceAliases(P, recTol) {
       && String(ne.source ?? '') !== from && nameSimilarity(from, ne.source) >= 0.8);
     if (!hit) continue;
     usedNew.add(hit); claimedOld.add(oe);
-    tally(from, String(hit.source ?? ''), true);
+    tally(oe, hit, true);
   }
   const claimed = new Map(); // to -> from
   const out = [];
   for (const [from, tos] of cands) {
     if (tos.size !== 1) continue;
-    const [to, { count, overlapOnly }] = [...tos][0];
+    const [to, { count, overlapOnly, cuts }] = [...tos][0];
     if (claimed.has(to) && claimed.get(to) !== from) continue;
     const similarity = Math.round(nameSimilarity(from, to) * 1000) / 1000;
-    const adopt = overlapOnly ? similarity >= 0.8 : (count >= 2 || similarity >= 0.6);
+    const adopt = sameFrames(cuts) || (!siblingNames(from, to) && similarity >= (overlapOnly ? 0.8 : 0.6));
     if (adopt) { claimed.set(to, from); out.push({ from, to, cuts: count, similarity, inferred: true, ...(overlapOnly ? { byOverlap: true } : {}) }); }
   }
   // A 'to' claimed by two different 'from's is ambiguous — drop both.
@@ -1150,15 +1326,18 @@ function diffChangelistOnce(oldEvents, newEvents, opts = {}) {
     return retimed ? Math.abs(a - b) > srcTol : true;
   };
   const retained = [];
+  const length = (e) => (e.recIn == null || e.recOut == null ? null : e.recOut - e.recIn);
   for (const { oe, ne } of P.pairs) {
     const deltas = {};
     let kind = 'unchanged';
     const tc = tcOffsets.get(String(ne.source ?? ''));
     const off = tc ? tc.offset : 0;
     const oIn = oe.srcIn == null ? null : oe.srcIn + off, oOut = oe.srcOut == null ? null : oe.srcOut + off;
-    if (Math.abs((oe.speed ?? 100) - (ne.speed ?? 100)) > 0.01 || Boolean(oe.reverse) !== Boolean(ne.reverse)) {
+    const resized = length(oe) != null && length(ne) != null && Math.abs(length(oe) - length(ne)) > recTol;
+    if (Math.abs((oe.speed ?? 100) - (ne.speed ?? 100)) > 0.01 || Boolean(oe.reverse) !== Boolean(ne.reverse) || isRamp(oe) !== isRamp(ne)) {
       kind = 'retimed';
       deltas.speed = { old: oe.speed, new: ne.speed };
+      if (isRamp(oe) !== isRamp(ne)) deltas.variableSpeed = { old: isRamp(oe), new: isRamp(ne) };
       if (Boolean(oe.reverse) !== Boolean(ne.reverse)) deltas.reverse = { old: oe.reverse, new: ne.reverse };
     } else if (Math.abs((oe.recIn ?? 0) - (ne.recIn ?? 0)) > recTol) {
       kind = 'moved';
@@ -1166,9 +1345,12 @@ function diffChangelistOnce(oldEvents, newEvents, opts = {}) {
     } else if (srcDiffers(oIn, ne.srcIn, oe, ne) || srcDiffers(oOut, ne.srcOut, oe, ne)) {
       kind = 'trimmed';
       deltas.src = { old: [oIn, oOut], new: [ne.srcIn, ne.srcOut], ...(off ? { tcOffset: off, oldBeforeRebase: [oe.srcIn, oe.srcOut] } : {}) };
+    } else if (resized) {
+      kind = 'trimmed';
     } else if (off && ((oe.srcIn ?? null) !== (ne.srcIn ?? null))) {
       tc.rebased += 1;
     }
+    if (resized && kind !== 'unchanged') deltas.duration = { old: length(oe), new: length(ne) };
     if (kind !== 'unchanged') changes.push({ kind, source: ne.source, track: ne.track, oldRecIn: oe.recIn, newRecIn: ne.recIn, deltas });
     else retained.push(ne);
   }
@@ -1346,10 +1528,13 @@ export function timingGuards(oldEventsRaw, newEvents, opts = {}) {
     // Flattened retime: a speed ramp/change flattened to 100%.
     if ((oe.speed ?? 100) !== 100 && (ne.speed ?? 100) === 100)
       flags.push({ kind: 'flattened_retime', source: oe.source, recIn: oe.recIn, detail: `speed ${oe.speed}% → 100% (retime lost)` });
+    else if (isRamp(oe) && !isRamp(ne))
+      flags.push({ kind: 'flattened_retime', source: oe.source, recIn: oe.recIn, detail: `speed ramp → constant ${ne.speed ?? 100}% (ramp lost)` });
     // Reverse dropped.
     if (oe.reverse && !ne.reverse) flags.push({ kind: 'reverse_dropped', source: oe.source, recIn: oe.recIn, detail: 'reversed clip conformed forward' });
     // Framerate/pulldown slip.
-    if (oe.fps && ne.fps && oe.fps !== ne.fps) flags.push({ kind: 'framerate_slip', source: oe.source, recIn: oe.recIn, detail: `fps ${oe.fps} → ${ne.fps}` });
+    // One rate has several spellings (23.976, 23.98, 24000/1001); 23.976 and 24 differ by 0.024.
+    if (oe.fps && ne.fps && Math.abs(oe.fps - ne.fps) > 0.01) flags.push({ kind: 'framerate_slip', source: oe.source, recIn: oe.recIn, detail: `fps ${oe.fps} → ${ne.fps}` });
   }
   // A fade or dissolve the conform lost is a timing lie too: the picture
   // edges stay put while the blend at the junction silently hard-cuts.
@@ -1376,9 +1561,24 @@ export function timingGuards(oldEventsRaw, newEvents, opts = {}) {
 export function conformManifest(events, resolution = {}, opts = {}) {
   const minHandle = opts.minHandle ?? 0;
   const isBLsrc = (s) => /^(BL|BLACK)$/i.test(String(s || '').trim());
+  // The clip a transition leaves: the last one on the track that reaches its span from before.
+  const outgoingOf = (e) => {
+    const span = transitionSpan(e);
+    if (!span) return null;
+    return events.filter((o) => o !== e && o.track === e.track && o.recIn != null && o.recIn < e.recIn && o.recOut >= span.start)
+      .sort((a, b) => b.recOut - a.recOut)[0] || null;
+  };
+  // Handles are source frames: a retimed clip uses them at its own speed, a reversed one at the other end.
+  const needed = (e, frames) => Math.ceil(frames * (Math.abs(e.speed ?? 100) / 100));
+  /** What the outgoing clip lacks past its end to cover the span, as text, or null. */
+  const tailShort = (prev, span) => {
+    const need = needed(prev, Math.max(0, span.end - prev.recOut));
+    const have = (own(resolution, prev.source) || {})[prev.reverse ? 'handleIn' : 'handleOut'] ?? 0;
+    return have >= need ? null : `${prev.source} needs tail ≥${need}; has ${have}`;
+  };
   const rows = [];
   for (const e of events) {
-    const res = resolution[e.source] || {};
+    const res = own(resolution, e.source) || {};
     const checks = [];
     const add = (name, pass, detail) => checks.push({ name, pass, ...(detail ? { detail } : {}) });
     // BL/BLACK is the EDL's built-in black source: it needs no resolution
@@ -1389,14 +1589,10 @@ export function conformManifest(events, resolution = {}, opts = {}) {
     if (isBLsrc(e.source)) {
       add('source_resolved', true, 'built-in black (BL) — conforms as a Solid Color generator, no source needed');
       if (e.transition && (e.transition.duration || 0) > 0) {
-        const half = Math.ceil(e.transition.duration / 2);
-        const prev = events.find((o) => o !== e && o.track === e.track && o.recOut === e.recIn && !isBLsrc(o.source));
-        if (prev) {
-          const pres = resolution[prev.source] || {};
-          const ok = (pres.handleOut ?? 0) >= half;
-          add('handles', ok, ok
-            ? `fade-out: ${prev.source} carries the outgoing tail`
-            : `fade-out to black: outgoing ${prev.source} needs tail ≥${half}; has ${pres.handleOut ?? 0}`);
+        const prev = outgoingOf(e);
+        if (prev && !isBLsrc(prev.source)) {
+          const tail = tailShort(prev, transitionSpan(e));
+          add('handles', !tail, tail ? `fade-out to black: outgoing ${tail}` : `fade-out: ${prev.source} carries the outgoing tail`);
         }
       }
       const blPass = checks.every((c) => c.pass);
@@ -1412,21 +1608,28 @@ export function conformManifest(events, resolution = {}, opts = {}) {
       continue;
     }
     add('source_resolved', res.online !== false && !!(res.path || res.online), res.online === false ? 'offline' : res.path ? undefined : 'no resolved path');
-    // Handles — and transition-handle starvation (a dissolve needs handle ≥ half its duration each side).
-    const needHandle = Math.max(minHandle, e.transition ? Math.ceil((e.transition.duration || 0) / 2) : 0);
+    // Handles — and transition-handle starvation. A transition uses the incoming clip's media before
+    // its cut and the outgoing clip's after it, for as many frames as its span has on each side.
+    const span = transitionSpan(e);
+    const half = e.transition && !span ? Math.ceil((e.transition.duration || 0) / 2) : 0; // no record position: assume centred
+    const headNeed = Math.max(minHandle, span ? needed(e, Math.max(0, e.recIn - span.start)) : half);
+    const tailNeed = Math.max(minHandle, half);
+    const [head, tail] = e.reverse ? [res.handleOut ?? 0, res.handleIn ?? 0] : [res.handleIn ?? 0, res.handleOut ?? 0];
+    const prev = span && span.duration > 0 ? outgoingOf(e) : null;
+    const prevShort = prev && !isBLsrc(prev.source) ? tailShort(prev, span) : null;
     const fadeInFromBlack = e.transition
       && events.some((o) => o !== e && o.track === e.track && o.recOut === e.recIn && isBLsrc(o.source));
     if (e.transition && fadeInFromBlack) {
       // Fade from black: the boundary shift trims the picture head inside
       // its own material — neither side needs handle media (E91, measured).
       add('handles', true, 'fade from black — no handles needed (the black side extends freely)');
-    } else if (needHandle > 0) {
-      const ok = (res.handleIn ?? 0) >= needHandle && (res.handleOut ?? 0) >= needHandle;
-      add(
-        'handles',
-        ok,
-        ok ? undefined : `need ≥${needHandle} (transition ${e.transition ? e.transition.duration : 0}); have ${res.handleIn ?? 0}/${res.handleOut ?? 0}`,
-      );
+    } else if (headNeed > 0 || tailNeed > 0 || (span && span.duration > 0)) {
+      const short = [
+        head < headNeed || tail < tailNeed
+          ? `need ≥${headNeed} before and ≥${tailNeed} after (transition ${e.transition ? e.transition.duration : 0}); have ${head}/${tail}` : null,
+        prevShort ? `outgoing ${prevShort}` : null,
+      ].filter(Boolean);
+      add('handles', !short.length, short.join('; ') || undefined);
     }
     // Retime preserved (if the event carries a non-100 speed, the resolution must carry it too).
     if ((e.speed ?? 100) !== 100)

@@ -1837,7 +1837,9 @@ first.
 - `plan_turnover(destinations, contents, version?, handle_frames?)` — validate
   **sound / VFX / colour turnover manifests** against spec. Per-destination
   handle floors (sound 48 frames, picture 8 — crossfades and room tone reach
-  past the picture cut), and a **timecode-burned picture reference is required
+  past the picture cut), compared with `handle_frames` or with a length given as
+  `contents.handles` (the shorter wins; `true` claims handles without a length),
+  and a **timecode-burned picture reference is required
   in all three**, its absence a blocker: without one the receiving editor cannot
   verify anything against your intent. Includes the burn-in spec (both source
   *and* record timecode). **Manifests, not exports** — an export that runs
@@ -1866,11 +1868,14 @@ first.
   run before turnover** instead of discovered after picture lock in someone else's
   suite. Blockers: frame-rate mismatch, offline media, two sources claiming one
   source timecode (misnamed cards — the most common reason a relink fails).
+  Offline means no media reference, or an online status of Offline. An item under
+  a layer whose opacity could not be read is info, not a warning.
   Warnings: items buried under opaque layers, track overlaps, missing reel names,
   and effects that will not survive interchange (Premiere's *Scale to Frame Size*
   is the classic — its sizing data does not reach Resolve at all). It reports, it
   does not fix, and **checks that could not run for want of data are listed in
-  `not_checked`** rather than counted as passes.
+  `not_checked`** rather than counted as passes. `clean` is never true for a
+  timeline with no items.
 - Plans now carry a **`handle_report`**: keep ranges that leave too little source
   media at a join for a dissolve, a slip or an audio crossfade. Picture floor 8
   frames, audio 48 — audio is far larger because crossfades and room tone reach

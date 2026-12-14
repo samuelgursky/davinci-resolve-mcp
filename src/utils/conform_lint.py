@@ -20,7 +20,7 @@ None of this needs a running Resolve to detect. It needs the timeline read once
 and checked against a list, which is exactly the sort of thing a human stops
 doing carefully at 2am on the fourth reel.
 
-So this is a pure function over a **timeline snapshot** — a plain dict, no
+So the lint is a pure function over a **timeline snapshot** — a plain dict, no
 Resolve object, no I/O — which is what makes it testable and what lets it run
 against a snapshot captured earlier.
 
@@ -77,6 +77,34 @@ def _name(item: Mapping[str, Any]) -> str:
     return str(item.get("item_name") or item.get("clip_name") or "(unnamed)")
 
 
+def _has_media(item: Mapping[str, Any]) -> bool:
+    return bool(item.get("media_path") or item.get("media_ref"))
+
+
+def read_item_state(item: Any, *, covers: bool) -> Dict[str, Any]:
+    """Online status, and opacity when the item lies over another track.
+
+    A value Resolve does not give is left out, so the lint can say it was not
+    checked.
+    """
+    state: Dict[str, Any] = {}
+    try:
+        clip = item.GetMediaPoolItem()
+        status = clip.GetClipProperty("Online Status") if clip else None
+    except Exception:
+        status = None
+    if isinstance(status, str) and status.strip():
+        state["online_status"] = status.strip()
+    if covers:
+        try:
+            opacity = item.GetProperty("Opacity")
+        except Exception:
+            opacity = None
+        if isinstance(opacity, (int, float)) and not isinstance(opacity, bool):
+            state["opacity"] = float(opacity)
+    return state
+
+
 # ── individual checks ────────────────────────────────────────────────────────
 
 
@@ -103,16 +131,22 @@ def check_frame_rates(items: Sequence[Mapping[str, Any]], timeline_fps: float) -
 
 
 def check_offline_media(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    offenders = [{"item": _name(i)} for i in items if not i.get("media_path") and not i.get("media_ref")]
+    offenders = []
+    for i in items:
+        if not _has_media(i):
+            offenders.append({"item": _name(i), "reason": "no media reference"})
+        elif "offline" in str(i.get("online_status") or "").lower():
+            offenders.append({"item": _name(i), "reason": "media is offline", "media_path": i.get("media_path")})
     if not offenders:
         return []
     return [_finding(
         "OFFLINE_MEDIA", SEVERITY_BLOCKER,
-        f"{len(offenders)} items have no media reference",
+        f"{len(offenders)} items are offline or have no media reference",
         detail=(
-            "These cannot be conformed or relinked because there is nothing to "
-            "relink to. Generators and titles legitimately appear here — check the "
-            "list before treating it as an error."
+            "An item with no media reference cannot be relinked because there is "
+            "nothing to relink to; generators and titles legitimately appear that "
+            "way, so check the list before treating it as an error. An item whose "
+            "media is offline has a path, and nothing Resolve can open at it."
         ),
         items=offenders,
     )]
@@ -194,11 +228,13 @@ def check_stacked_layers(items: Sequence[Mapping[str, Any]], *, max_expected_tra
         ))
 
     buried: List[Dict[str, Any]] = []
+    unsure: List[Dict[str, Any]] = []
     for item in items:
         idx = int(item.get("track_index") or 1)
         start, end = item.get("timeline_start_frame"), item.get("timeline_end_frame")
         if start is None or end is None:
             continue
+        cover = None
         for other in items:
             if int(other.get("track_index") or 1) <= idx:
                 continue
@@ -208,11 +244,15 @@ def check_stacked_layers(items: Sequence[Mapping[str, Any]], *, max_expected_tra
             if o_start is None or o_end is None:
                 continue
             if o_start <= start and o_end >= end:
-                buried.append({
-                    "item": _name(item), "track_index": idx,
-                    "covered_by": _name(other), "covering_track": int(other.get("track_index") or 1),
-                })
-                break
+                cover = other
+                if other.get("opacity") is not None:
+                    break  # known opaque; an unread one keeps looking for better
+        if cover is not None:
+            (unsure if cover.get("opacity") is None else buried).append({
+                "item": _name(item), "track_index": idx,
+                "covered_by": _name(cover), "covering_track": int(cover.get("track_index") or 1),
+                "covering_opacity": cover.get("opacity"),
+            })
     if buried:
         findings.append(_finding(
             "BURIED_ITEM", SEVERITY_WARNING,
@@ -223,6 +263,17 @@ def check_stacked_layers(items: Sequence[Mapping[str, Any]], *, max_expected_tra
                 "version that were never cleaned up."
             ),
             items=buried,
+        ))
+    if unsure:
+        findings.append(_finding(
+            "BURIED_ITEM", SEVERITY_INFO,
+            f"{len(unsure)} items sit under a layer whose opacity was not read",
+            detail=(
+                "A layer above covers the whole item, but whether it hides it is "
+                "unknown: a title, a key or a half-transparent layer does not. Look "
+                "at the stack before removing anything."
+            ),
+            items=unsure,
         ))
     return findings
 
@@ -238,13 +289,19 @@ def check_gaps_and_overlaps(items: Sequence[Mapping[str, Any]]) -> List[Dict[str
     overlaps: List[Dict[str, Any]] = []
     for track, entries in sorted(by_track.items()):
         ordered = sorted(entries, key=lambda i: i["timeline_start_frame"])
-        for prev, nxt in zip(ordered, ordered[1:]):
+        # Against the furthest-reaching earlier item: one long item can lie under
+        # several later ones that do not touch each other.
+        prev = ordered[0]
+        for nxt in ordered[1:]:
             if nxt["timeline_start_frame"] < prev["timeline_end_frame"]:
                 overlaps.append({
                     "track_index": track,
                     "first": _name(prev), "second": _name(nxt),
-                    "overlap_frames": prev["timeline_end_frame"] - nxt["timeline_start_frame"],
+                    "overlap_frames": min(prev["timeline_end_frame"], nxt["timeline_end_frame"])
+                    - nxt["timeline_start_frame"],
                 })
+            if nxt["timeline_end_frame"] > prev["timeline_end_frame"]:
+                prev = nxt
     if overlaps:
         findings.append(_finding(
             "TRACK_OVERLAP", SEVERITY_WARNING,
@@ -309,7 +366,21 @@ def check_source_start_at_zero(items: Sequence[Mapping[str, Any]]) -> List[Dict[
     )]
 
 
-def check_duplicate_usage(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+def _source_length(item: Mapping[str, Any], timeline_fps: Optional[float]) -> int:
+    """Source frames an item uses. Record frames are counted at the timeline rate."""
+    start, end = item.get("timeline_start_frame"), item.get("timeline_end_frame")
+    if start is None or end is None or end <= start:
+        return 0
+    length = int(end) - int(start)
+    clip_fps = item.get("clip_fps")
+    if timeline_fps and isinstance(clip_fps, (int, float)) and clip_fps > 0:
+        length = max(1, round(length * clip_fps / timeline_fps))
+    return length
+
+
+def check_duplicate_usage(
+    items: Sequence[Mapping[str, Any]], timeline_fps: Optional[float] = None
+) -> List[Dict[str, Any]]:
     """The same source range used more than once.
 
     NLEs call this dupe detection and it is deliberately *not* an error — reuse
@@ -332,10 +403,7 @@ def check_duplicate_usage(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, 
         spans = []
         for entry in entries:
             start = int(entry.get("source_start_frame") or 0)
-            length = 0
-            if entry.get("timeline_start_frame") is not None and entry.get("timeline_end_frame") is not None:
-                length = int(entry["timeline_end_frame"]) - int(entry["timeline_start_frame"])
-            spans.append((start, start + max(0, length), _name(entry)))
+            spans.append((start, start + _source_length(entry, timeline_fps), _name(entry)))
         spans.sort()
         # Each pull is compared against the furthest-reaching EARLIER pull, not
         # against its immediate predecessor. Sorted by source in-point, one long
@@ -372,9 +440,8 @@ def check_duplicate_usage(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, 
     )]
 
 
-#: Every check, in the order a human would work through them.
+#: The checks that need only the items, in the order a human would work through them.
 CHECKS = (
-    check_duplicate_usage,
     check_offline_media,
     check_duplicate_source_timecode,
     check_fragile_effects,
@@ -390,7 +457,8 @@ def lint_timeline(snapshot: Mapping[str, Any]) -> Dict[str, Any]:
     `snapshot`: `{"timeline_name", "timeline_fps", "items": [...]}` where each
     item may carry `track_index`, `item_name`, `timeline_start_frame`,
     `timeline_end_frame`, `source_start_frame`, `source_start_timecode`,
-    `clip_fps`, `media_path`/`media_ref`, `reel_name`, `effects`, `opacity`.
+    `clip_fps`, `media_path`/`media_ref`, `reel_name`, `effects`, `opacity`,
+    `online_status`.
 
     Fields that are absent are **not checked**, and the result says which — a
     check that could not run is not a check that passed, and a lint that quietly
@@ -404,6 +472,7 @@ def lint_timeline(snapshot: Mapping[str, Any]) -> Dict[str, Any]:
         findings.extend(check_frame_rates(items, timeline_fps))
     for check in CHECKS:
         findings.extend(check(items))
+    findings.extend(check_duplicate_usage(items, timeline_fps))
     findings.extend(check_stacked_layers(items))
 
     findings.sort(key=lambda f: (_SEVERITY_RANK.get(f["severity"], 9), f["code"]))
@@ -421,7 +490,7 @@ def lint_timeline(snapshot: Mapping[str, Any]) -> Dict[str, Any]:
         "counts": counts,
         "findings": findings,
         "not_checked": _unchecked(items, timeline_fps),
-        "clean": not findings,
+        "clean": bool(items) and not findings,
         "note": (
             "Reports; does not fix. Most findings here are legitimate some of the "
             "time — a shot really can run to the end of its media, a stack really "
@@ -446,4 +515,14 @@ def _unchecked(items: Sequence[Mapping[str, Any]], timeline_fps: Optional[float]
         gaps.append("fragile effects (no effect list captured)")
     if not any(i.get("clip_fps") for i in items):
         gaps.append("per-clip frame rates (no clip_fps captured)")
+    with_media = [i for i in items if _has_media(i)]
+    no_status = sum(1 for i in with_media if not i.get("online_status"))
+    if no_status:
+        gaps.append(f"offline media ({no_status} of {len(with_media)} items have no online status captured)")
+    lowest = min(int(i.get("track_index") or 1) for i in items)
+    no_opacity = sum(
+        1 for i in items if int(i.get("track_index") or 1) > lowest and i.get("opacity") is None
+    )
+    if no_opacity:
+        gaps.append(f"hidden layers (opacity not captured for {no_opacity} items on upper tracks)")
     return gaps

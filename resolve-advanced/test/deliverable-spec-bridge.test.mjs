@@ -236,3 +236,38 @@ test('spec_from_authored rejects passing both or neither input', async () => {
   );
   await assert.rejects(() => deliverableTool.handler({ action: 'spec_from_authored', args: {} }));
 });
+
+test('a true-peak or loudness-range limit is kept when no integrated level is given', () => {
+  const target = (audio) => deliverableSpecFromAuthored({ audio }).loudnessTarget;
+  assert.deepEqual(target({ truePeakMax: -1 }), { truePeakMax: -1 });
+  assert.deepEqual(target({ lraMax: '18 LU', truePeakMax: '-2 dBTP' }), { truePeakMax: -2, lraMax: 18 });
+  assert.deepEqual(target({ loudness: -16, truePeakMax: -1, loudnessTol: 0.5 }), { integrated: -16, truePeakMax: -1, integratedTol: 0.5 });
+  assert.equal(target({ config: 'stereo' }), null);
+  const bad = deliverableSpecFromAuthored({ audio: { truePeakMax: 'quiet', loudnessTol: 1 } });
+  assert.equal(bad.loudnessTarget, null);
+  assert.equal(bad.unmapped.length, 2, JSON.stringify(bad.unmapped));
+});
+
+test('a ProRes profile that was asked for is checked, and another one fails', () => {
+  const video = (codec) => deliverableSpecFromAuthored({ video: { codec } }).spec.video;
+  // The names ffprobe prints for the six profiles.
+  for (const [asked, profile] of [['ProRes 422 HQ', 'HQ'], ['Apple ProRes 422', 'Standard'], ['ProRes 422 LT', 'LT'],
+    ['ProRes 422 Proxy', 'Proxy'], ['ProRes 4444', '4444'], ['ProRes 4444 XQ', 'XQ']]) {
+    assert.equal(video(asked).profile, profile, asked);
+  }
+  assert.equal(video('ProRes').profile, undefined, 'no profile asked for, none asserted');
+  const { spec } = deliverableSpecFromAuthored({ video: { codec: 'ProRes 422 HQ' } });
+  const check = (profile) => checkDeliverable({ video: { codec: 'prores', profile }, audio: [], format: {} }, spec, {});
+  assert.deepEqual([check('HQ').pass, check('Proxy').pass], [true, false]);
+  assert.ok(deliverableSpecFromAuthored({ video: { codec: 'DNxHR HQX' } }).unmapped.some((u) => /HQX/.test(u) && /not checked/.test(u)));
+  assert.deepEqual(deliverableSpecFromAuthored({ video: { codec: 'H.264' } }).unmapped, []);
+});
+
+test('a name every object has is not a known raster, layout, container or token', () => {
+  assert.equal(parseRaster('constructor'), null);
+  assert.equal(inferContainer('constructor'), 'constructor');
+  assert.equal(namingToRegex('<constructor>.mov'), '^[A-Za-z0-9.-]+\\.mov$');
+  const r = deliverableSpecFromAuthored({ audio: { config: 'constructor' } });
+  assert.equal(r.spec.audio, undefined);
+  assert.ok(r.unmapped[0].includes('unknown layout'));
+});

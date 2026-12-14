@@ -9,7 +9,8 @@
  * fidelity; per-clip effects/color do NOT (the Premiere→Resolve semantic gap, flagged not faked).
  */
 import { drt } from './libs.mjs';
-import { diffChangelist, pairEvents } from './editorial.mjs';
+import { diffChangelist, listTransitions, pairEvents } from './editorial.mjs';
+import { drop, onePictureTrack, own, placeable, settledLanes, unplaceable } from './interchange-common.mjs';
 
 const COLOR_MAP = {
   blue: 'Blue', cyan: 'Cyan', green: 'Green', yellow: 'Yellow', red: 'Red',
@@ -31,24 +32,6 @@ export function framesToTc(frames, fps) {
 }
 
 /**
- * Events per lane: V[0] is V1, V[1] is V2 …, and A the same way. The parsers number lanes
- * 'V', 'V2' … / 'A', 'A2' …; a lane no event uses stays as an empty list, so the ones above it keep
- * their number. Any other label lands on V1, including one of more than three digits: a stray number
- * must not ask for a million empty lanes.
- */
-const byTrack = (events) => {
-  const groups = { V: [], A: [] };
-  for (const e of events) {
-    const [, kind, num] = /^([VA])(\d{0,3})$/.exec(String(e.track)) || [null, 'V', ''];
-    const lane = Math.max(1, Number(num));
-    while (groups[kind].length < lane) groups[kind].push([]);
-    groups[kind][lane - 1].push(e);
-  }
-  for (const list of [...groups.V, ...groups.A]) list.sort((a, b) => (a.recIn ?? 0) - (b.recIn ?? 0));
-  return groups;
-};
-
-/**
  * Events whose media timecode ORIGIN had to be assumed as 0 when authoring OTIO. Resolve
  * measures a clip's source_range against the media's real timecode range, so an event with
  * no origin only imports if its media genuinely starts at 00:00:00:00 — otherwise the file
@@ -58,6 +41,7 @@ const byTrack = (events) => {
 export function otioMediaOriginAssumed(events) {
   const out = [];
   (events || []).forEach((e, index) => {
+    if (e.track === 'MARKER' || unplaceable(e)) return;
     if (e.srcTcFrame != null || e.mediaStartTcFrame != null || e.startTcFrame != null) return;
     out.push({
       index,
@@ -73,7 +57,7 @@ export function otioMediaOriginAssumed(events) {
 const rt = (value, rate) => ({ OTIO_SCHEMA: 'RationalTime.1', rate: Number(rate), value: Number(value) });
 const tr = (start, duration, rate) => ({ OTIO_SCHEMA: 'TimeRange.1', duration: rt(duration, rate), start_time: rt(start, rate) });
 const gap = (duration, rate) => ({ OTIO_SCHEMA: 'Gap.1', metadata: {}, source_range: tr(0, duration, rate), effects: [], markers: [], enabled: true });
-const basename = (p) => String(p || '').split('/').pop() || 'UNKNOWN';
+const basename = (p) => String(p || '').split(/[\\/]/).pop() || 'UNKNOWN';
 
 /**
  * Build an OTIO timeline doc (plain object) from normalized events. Inserts gaps so record
@@ -112,11 +96,13 @@ const basename = (p) => String(p || '').split('/').pop() || 'UNKNOWN';
  * in `mediaOriginAssumed` rather than silently producing a file that imports as nothing.
  *
  * Handy inverse: this repo's parseOTIO still reads what we emit, so the bridge round-trips.
+ *
+ * `opts.dropped`, an array, receives every event that could not be written, with the reason.
  */
 export function eventsToOTIO(events, opts = {}) {
   const fps = opts.fps || events.find((e) => e.fps)?.fps || 24;
   const startFrame = opts.startFrame ?? opts.globalStartFrame ?? 0;
-  const groups = byTrack(events);
+  const groups = settledLanes(events, { fps, dropped: opts.dropped });
   const tracks = [];
   for (const [kind, lane, list] of [
     ...groups.V.map((l, i) => ['Video', i + 1, l]),
@@ -224,7 +210,6 @@ export function eventsToOTIO(events, opts = {}) {
   };
 }
 
-/** Build a CMX3600 EDL string (cuts + M2 speed). Video events only, per EDL convention. */
 /**
  * eventsToAssembleSpec — normalized interchange events → drt.assemble media spec.
  *
@@ -250,17 +235,25 @@ export function eventsToOTIO(events, opts = {}) {
  * @param {Object<string,{mediaFilePath:string, spec:object}>} opts.sourceMap -
  *   event.source (reel) → media file + spec. Every VIDEO event's source must
  *   be mapped; unmapped reels refuse with the reel names listed.
+ *   An entry may carry `mediaStartTcFrame`, the media's own start timecode in frames at its
+ *   spec.fps: an event that knows its source timecode (consolidated AAF media, where srcIn
+ *   counts from the start of a trimmed fragment) is then placed by timecode.
  * @param {string} [opts.timelineName]
+ * @param {{frame:number, fps:number}} [opts.recordStart] - the sequence's own start timecode, used
+ *   with preserveStartTimecode when the events count from 0 (AAF).
  * @returns {{spec: object, report: object}}
  */
-export function eventsToAssembleSpec(events, opts = {}) {
-  const { sourceMap, timelineName, preserveStartTimecode = false } = opts;
-  if (!Array.isArray(events) || !events.length) {
+export function eventsToAssembleSpec(allEvents, opts = {}) {
+  const { sourceMap, timelineName, preserveStartTimecode = false, recordStart } = opts;
+  if (!Array.isArray(allEvents) || !allEvents.length) {
     throw new TypeError('eventsToAssembleSpec: events must be a non-empty array');
   }
   if (!sourceMap || typeof sourceMap !== 'object') {
     throw new TypeError('eventsToAssembleSpec: sourceMap {reel: {mediaFilePath, spec}} is required');
   }
+  const mapped = (name) => own(sourceMap, name);
+  const unplaceableEvents = [];
+  const events = placeable(allEvents, unplaceableEvents);
   const DEFAULT_ORIGIN = 86400;
   const isAudio = (t) => /^A\d*$/.test(String(t || ''));
   const isMarker = (t) => t === 'MARKER';
@@ -302,7 +295,7 @@ export function eventsToAssembleSpec(events, opts = {}) {
   for (const list of [vids, auds]) {
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const e = list[i];
-      if (e.compound && !sourceMap[e.source]) {
+      if (e.compound && !mapped(e.source)) {
         unresolvedCompounds.push({ name: e.compound, track: e.track, recIn: e.recIn, recOut: e.recOut, reason: 'XML compound clipitem carries no inner content — re-export as OTIO (nested Stacks flatten) or map the compound name to a flattened media file in sourceMap' });
         list.splice(i, 1);
       }
@@ -321,7 +314,7 @@ export function eventsToAssembleSpec(events, opts = {}) {
   for (const list of [vids, auds]) {
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const e = list[i];
-      if (sourceMap[e.source] || isBL(e.source)) continue;
+      if (mapped(e.source) || isBL(e.source)) continue;
       const gen = e.generatorName || (isBlackGenerator(e.source) ? e.source : null);
       if (!gen) continue;
       if (isBlackGenerator(gen)) { list[i] = { ...e, source: 'BL', generatorName: gen }; continue; }
@@ -329,7 +322,7 @@ export function eventsToAssembleSpec(events, opts = {}) {
       list.splice(i, 1);
     }
   }
-  const unmapped = [...new Set([...vids, ...auds].map((e) => e.source).filter((srcName) => !isBL(srcName) && !sourceMap[srcName]))];
+  const unmapped = [...new Set([...vids, ...auds].map((e) => e.source).filter((srcName) => !isBL(srcName) && !mapped(srcName)))];
   if (unmapped.length) {
     throw new Error(
       `eventsToAssembleSpec: unmapped source reel(s): ${unmapped.join(', ')} — ` +
@@ -352,10 +345,24 @@ export function eventsToAssembleSpec(events, opts = {}) {
   // the assembled timeline starts at the turnover's real first record frame
   // (MediaExtents start-TC patch, measured: imports with the new start TC and
   // renders). AAF conforms need this: build at THAT start, not 01:00:00:00.
-  const minRecRaw = Math.min(...vids.map((e) => toTl(e.recIn, e.fps)));
+  const minRecRaw = vids.reduce((m, e) => Math.min(m, toTl(e.recIn, e.fps)), Infinity);
   const minRec = preserveStartTimecode ? 0 : minRecRaw;
-  const ORIGIN = preserveStartTimecode ? 0 : DEFAULT_ORIGIN;
-  const startFrame = preserveStartTimecode ? minRecRaw : DEFAULT_ORIGIN;
+  const ORIGIN = preserveStartTimecode ? (recordStart ? toTl(recordStart.frame, recordStart.fps) : 0) : DEFAULT_ORIGIN;
+  const startFrame = preserveStartTimecode ? ORIGIN + minRecRaw : DEFAULT_ORIGIN;
+  const unconfirmed = new Map();
+  /** An event's first source frame on the 24-base timeline. */
+  const sourceIn = (e) => {
+    if (e.srcTcFrame == null) return toTl(e.srcIn ?? 0, e.fps);
+    const entry = mapped(e.source);
+    const start = entry.mediaStartTcFrame ?? entry.spec?.mediaStartTcFrame;
+    if (start == null) {
+      unconfirmed.set(e.source, (unconfirmed.get(e.source) || 0) + 1);
+      return toTl(e.srcIn ?? 0, e.fps);
+    }
+    const at = toTl(e.srcTcFrame, e.srcTcFps || e.fps) - toTl(start, entry.spec?.fps || e.srcTcFps || e.fps);
+    if (at < 0) throw new Error(`eventsToAssembleSpec: event ${e.index} uses ${e.source} from before the media starts (source timecode frame ${e.srcTcFrame}, media start ${start}) — check mediaStartTcFrame or the mapped file`);
+    return at;
+  };
   const blackLegs = [];
   for (const e of vids) {
     const recIn = ORIGIN + (toTl(e.recIn, e.fps) - minRec);
@@ -398,7 +405,7 @@ export function eventsToAssembleSpec(events, opts = {}) {
     }
     if (durationFrames <= 0) continue;
     const vTrack = vTrackEarly;
-    const cut = { startFrame: recIn, durationFrames, srcIn: toTl(e.srcIn ?? 0, e.fps), ...(vTrack > 1 ? { track: vTrack } : {}) };
+    const cut = { startFrame: recIn, durationFrames, srcIn: sourceIn(e), ...(vTrack > 1 ? { track: vTrack } : {}) };
     // CLIP markers from the turnover (OTIO clip markers, XMEML clipitem
     // <marker>s) become ITEM markers on the cut (frames clip-relative,
     // nominal→timeline converted; anything landing outside the cut is
@@ -407,7 +414,7 @@ export function eventsToAssembleSpec(events, opts = {}) {
       const ims = e.itemMarkers
         .map((m) => ({
           frame: Math.round(toTl(m.frame ?? 0, e.fps)),
-          color: COLOR_MAP[String(m.color || '').toLowerCase()] || 'Blue',
+          color: own(COLOR_MAP, String(m.color || '').toLowerCase()) || 'Blue',
           ...(m.name ? { name: m.name } : {}),
           ...(m.note ? { note: m.note } : {}),
         }))
@@ -502,7 +509,7 @@ export function eventsToAssembleSpec(events, opts = {}) {
       audioLanesBeyondCeiling.push({ index: e.index, source: e.source, track: e.track, recIn: e.recIn, recOut: e.recOut, reason: `audio lane ${track} exceeds the A16 ceiling Resolve authors — flatten fewer stacked nested sequences or remix the bed` });
       continue;
     }
-    const cut = { startFrame: recIn, durationFrames, srcIn: toTl(e.srcIn ?? 0, e.fps), audioOnly: true, track };
+    const cut = { startFrame: recIn, durationFrames, srcIn: sourceIn(e), audioOnly: true, track };
     if (e.transition) {
       let d = Math.max(2, toTl(e.transition.duration || 0, e.fps) || 2);
       d += d % 2;
@@ -591,8 +598,8 @@ export function eventsToAssembleSpec(events, opts = {}) {
   // assembly sees one source per FILE, not per reel.
   const byFile = new Map();
   for (const [reel, cuts] of perSource.entries()) {
-    const fp = sourceMap[reel].mediaFilePath;
-    if (!byFile.has(fp)) byFile.set(fp, { mediaFilePath: fp, spec: sourceMap[reel].spec, cuts: [] });
+    const fp = mapped(reel).mediaFilePath;
+    if (!byFile.has(fp)) byFile.set(fp, { mediaFilePath: fp, spec: mapped(reel).spec, cuts: [] });
     byFile.get(fp).cuts.push(...cuts);
   }
   const media = [...byFile.values()];
@@ -605,53 +612,94 @@ export function eventsToAssembleSpec(events, opts = {}) {
   // media for the centered span; anything else stays in droppedTransitions
   // with the reason.
   const transitions = [];
-  for (const c of transitionCandidates) {
-    const prev = placements.find((pl) => pl.track === c.track && pl.end === c.atFrame);
-    if (!prev) {
-      droppedTransitions.push({ index: c.index, type: c.type, duration: c.rawDuration, reason: 'no abutting predecessor at the cut' });
-      continue;
-    }
+  // How fast a placed cut uses its source, and which way: audio is always laid at 100% forward.
+  const rateOf = (cut) => (cut.freeze ? 0 : cut.speed ?? 1);
+  const mediaFrames = (name) => {
+    const spec = mapped(name)?.spec;
+    return spec && Number.isFinite(Number(spec.frameCount)) ? Math.floor((Number(spec.frameCount) * 24) / Math.round(Number(spec.fps) || 24)) : null;
+  };
+  // Is there source for `frames` more timeline frames at the cut's end, or before its start? A
+  // reversed cut plays down from its high end, so each side reaches the other way.
+  const reaches = (name, cut, side, frames) => {
+    const k = rateOf(cut);
+    if (isBL(name) || k === 0) return true; // a generator and a freeze have no handles to run out of
+    const high = (side === 'after') !== Boolean(cut.reverse);
+    if (!high) return cut.srcIn >= frames * k;
+    const media = mediaFrames(name);
+    return media != null && cut.srcIn + (cut.durationFrames + frames) * k <= media;
+  };
+  const authorTransition = (c, list, audio) => {
+    const trackType = audio ? { trackType: 'audio' } : {};
+    const what = audio ? 'cross-fade' : 'dissolve';
+    const lost = (reason) => droppedTransitions.push({ index: c.index, type: c.type, duration: c.rawDuration, ...trackType, reason });
+    const prev = list.find((pl) => pl.track === c.track && pl.end === c.atFrame);
+    if (!prev) return lost('no abutting predecessor at the cut');
     // Handle math follows the actual span: `pre` frames before the cut need
-    // incoming pre-roll (srcIn >= pre); `post` frames after need outgoing
-    // tail media. A start-at-cut EDL dissolve needs NO incoming handle and a
-    // FULL-duration outgoing tail.
+    // incoming pre-roll; `post` frames after need outgoing tail media. A
+    // start-at-cut EDL dissolve needs NO incoming handle and a FULL-duration
+    // outgoing tail.
     const pre = c.pre ?? c.durationFrames / 2;
     const post = c.durationFrames - pre;
+    const a = prev.cutRef, b = c.incomingCutRef;
+    const bHandle = reaches(c.source, b, 'before', pre);
+    const aHandle = reaches(prev.source, a, 'after', post);
+    if (!bHandle || !aHandle) {
+      return lost(`insufficient handles for a ${c.durationFrames}f ${what} spanning [cut-${pre}, cut+${post})`
+        + `${bHandle ? '' : ` (incoming head media < ${pre})`}${aHandle ? '' : ` (outgoing tail media < ${post})`}`);
+    }
     // OTIO/XMEML fades (E92): a zero-length BL leg MATERIALIZES to cover its
     // side of the span whenever the boundary shift alone won't grow it —
-    // empty track renders black, so growth beyond the picture is
-    // render-neutral, and placeTransition needs a physical item on each side
-    // of the junction. (The CMX pre===0 form grows through the shift below.)
-    if (isBL(prev.source) && prev.cutRef.durationFrames === 0 && pre > 0) {
-      prev.cutRef.startFrame -= pre;
-      prev.cutRef.durationFrames += pre;
-      prev.start -= pre;
+    // placeTransition needs a physical item on each side of the junction.
+    // (The CMX pre===0 form grows through the shift below.) It may only grow
+    // over empty track inside the timeline: there black is what plays anyway.
+    const growA = isBL(prev.source) && a.durationFrames === 0 ? pre : 0;
+    const growB = isBL(c.source) && b.durationFrames === 0 ? post : 0;
+    const taken = (from, to) => from < startFrame || list.some((pl) => pl.track === c.track && pl.cutRef !== a && pl.cutRef !== b
+      && pl.cutRef.durationFrames > 0 && pl.cutRef.startFrame < to && pl.cutRef.startFrame + pl.cutRef.durationFrames > from);
+    if ((growA && taken(c.atFrame - growA, c.atFrame)) || (growB && taken(c.atFrame, c.atFrame + growB))) {
+      return lost(`no room for the black side of a ${c.durationFrames}f fade: it would start before the timeline or cover another clip`);
     }
-    if (isBL(c.source) && c.incomingCutRef.durationFrames === 0 && post > 0) {
-      c.incomingCutRef.durationFrames += post;
+    // EDGE LAW (E73, measured): the clip boundary must sit STRICTLY INSIDE
+    // the transition span — an edge-aligned span (Start == boundary) renders
+    // INERT. Resolve's own EDL importer solves the CMX start-at-cut case by
+    // MOVING the cut half the duration and centering; reproduce exactly that:
+    // extend the outgoing clip, trim the incoming head (source stays
+    // aligned), and keep the RENDERED span [cut-pre, cut-pre+d) unchanged.
+    let shift = 0;
+    if (c.explicitSpan && (pre === 0 || pre === c.durationFrames)) {
+      // AAF CutPoint: the notional cut's offset within the overlap — shift
+      // the reshaped boundary there when given (clamped strictly inside the
+      // span, the edge law), else center.
+      const cp = Number.isInteger(c.cutPoint) ? Math.min(c.durationFrames - 1, Math.max(1, c.cutPoint)) : c.durationFrames / 2;
+      shift = (pre === 0 ? 1 : -1) * cp;
+      // The shift must leave BOTH legs with positive duration — a leg
+      // shorter than the boundary shift cannot host its half of the span
+      // (and a zero-length survivor would re-create the inert edge form).
+      if (b.durationFrames + growB - shift <= 0 || a.durationFrames + growA + shift <= 0) {
+        return lost(`a leg is shorter than the ${Math.abs(shift)}f boundary shift the edge-aligned span requires`);
+      }
     }
-    // A BL side has infinite handles: a Solid Color generator extends freely
-    // in both directions (srcIn is already Infinity on BL candidates).
-    const bHandle = c.srcIn >= pre;
-    const aSpec = sourceMap[prev.source] && sourceMap[prev.source].spec;
-    const aFrames = aSpec && Number(aSpec.frameCount);
-    const aHandle = isBL(prev.source)
-      ? true
-      : (Number.isFinite(aFrames) ? prev.srcIn + prev.durationFrames + post <= aFrames : false);
-    if (!bHandle || !aHandle) {
-      droppedTransitions.push({
-        index: c.index, type: c.type, duration: c.rawDuration,
-        reason: `insufficient handles for a ${c.durationFrames}f dissolve spanning [cut-${pre}, cut+${post})` +
-          `${bHandle ? '' : ` (incoming srcIn < ${pre})`}${aHandle ? '' : ` (outgoing tail media < ${post})`}`,
-      });
-      continue;
+    if (growA) {
+      a.startFrame -= growA;
+      a.durationFrames += growA;
+      prev.start -= growA;
     }
+    b.durationFrames += growB;
+    // The boundary moves in record frames; each side's source follows at its own speed. Moving it
+    // changes the outgoing clip's end and the incoming clip's head, which for a reversed clip are
+    // its low and its high end.
+    if (a.reverse) a.srcIn -= Math.round(shift * rateOf(a));
+    if (!b.reverse) b.srcIn += Math.round(shift * rateOf(b));
+    a.durationFrames += shift;
+    b.startFrame += shift;
+    b.durationFrames -= shift;
+    prev.end += shift;
     // Style mapping (all render-verified E61/E67/E68, midpoint-fingerprinted):
     // EDL W-codes and XMEML wipe effectids → the single wipe style Resolve's
     // own EDL importer maps every W-code to; XMEML dissolve-family effectids
     // → their PrettyType styles; anything unrecognized → plain dissolve
     // (never dropped — a blend at the right junction beats a hard cut).
-    const raw = String(c.type || '');
+    const raw = audio ? '' : String(c.type || '');
     let kind = 'dissolve';
     if (/^W\d*/i.test(raw) || /wipe/i.test(raw)) kind = 'wipe';
     else if (/dip to color/i.test(raw)) kind = 'dip';
@@ -659,85 +707,16 @@ export function eventsToAssembleSpec(events, opts = {}) {
     else if (/additive/i.test(raw)) kind = 'additive';
     else if (/fade to color/i.test(raw)) kind = 'dip'; // fade-to-color is erratic on the skeleton (measured); dip is the verified fade-to-black-and-back
     else if (/smooth cut/i.test(raw)) kind = 'smooth-cut';
-    // EDGE LAW (E73, measured): the clip boundary must sit STRICTLY INSIDE
-    // the transition span — an edge-aligned span (Start == boundary) renders
-    // INERT. Resolve's own EDL importer solves the CMX start-at-cut case by
-    // MOVING the cut half the duration and centering; reproduce exactly that:
-    // extend the outgoing clip, trim the incoming head (source stays
-    // aligned), and keep the RENDERED span [cut-pre, cut-pre+d) unchanged.
-    let atFrame = c.atFrame;
-    const spanStartAbs = c.atFrame - pre;
-    if (c.explicitSpan && (pre === 0 || pre === c.durationFrames)) {
-      // AAF CutPoint: the notional cut's offset within the overlap — shift
-      // the reshaped boundary there when given (clamped strictly inside the
-      // span, the edge law), else center.
-      const cp = Number.isInteger(c.cutPoint) ? Math.min(c.durationFrames - 1, Math.max(1, c.cutPoint)) : c.durationFrames / 2;
-      const shift = (pre === 0 ? 1 : -1) * cp;
-      // The shift must leave BOTH legs with positive duration — a leg
-      // shorter than the boundary shift cannot host its half of the span
-      // (and a zero-length survivor would re-create the inert edge form).
-      if (c.incomingCutRef.durationFrames - shift <= 0 || prev.cutRef.durationFrames + shift <= 0) {
-        droppedTransitions.push({
-          index: c.index, type: c.type, duration: c.rawDuration,
-          reason: `a leg is shorter than the ${Math.abs(shift)}f boundary shift the edge-aligned span requires`,
-        });
-        continue;
-      }
-      prev.cutRef.durationFrames += shift;
-      c.incomingCutRef.startFrame += shift;
-      c.incomingCutRef.srcIn += shift;
-      c.incomingCutRef.durationFrames -= shift;
-      prev.end += shift;
-      atFrame += shift;
-    }
-    transitions.push({
-      track: c.track, atFrame, durationFrames: c.durationFrames,
+    return transitions.push({
+      track: c.track, atFrame: c.atFrame + shift, durationFrames: c.durationFrames, ...trackType,
       ...(kind === 'dissolve' ? {} : { type: kind }),
-      ...(c.explicitSpan ? { startFrame: spanStartAbs } : {}),
+      ...(c.explicitSpan ? { startFrame: c.atFrame - pre } : {}),
     });
-  }
+  };
+  for (const c of transitionCandidates) authorTransition(c, placements, false);
   // Audio cross-fades, same geometry rules (render-verified on 19.1.3.7 via
   // the harvested cross-fade template: the highpass RMS ramps, not steps).
-  for (const c of audioTransCandidates) {
-    const prev = audioPlacements.find((pl) => pl.track === c.track && pl.end === c.atFrame);
-    if (!prev) {
-      droppedTransitions.push({ index: c.index, type: c.type, duration: c.rawDuration, trackType: 'audio', reason: 'no abutting predecessor at the cut' });
-      continue;
-    }
-    const pre = c.pre ?? c.durationFrames / 2;
-    const post = c.durationFrames - pre;
-    const bHandle = c.srcIn >= pre;
-    const aSpec = sourceMap[prev.source] && sourceMap[prev.source].spec;
-    const aFrames = aSpec && Number(aSpec.frameCount);
-    const aHandle = Number.isFinite(aFrames) ? prev.srcIn + prev.durationFrames + post <= aFrames : false;
-    if (!bHandle || !aHandle) {
-      droppedTransitions.push({
-        index: c.index, type: c.type, duration: c.rawDuration, trackType: 'audio',
-        reason: `insufficient handles for a ${c.durationFrames}f cross-fade spanning [cut-${pre}, cut+${post})` +
-          `${bHandle ? '' : ` (incoming srcIn < ${pre})`}${aHandle ? '' : ` (outgoing tail media < ${post})`}`,
-      });
-      continue;
-    }
-    let atFrame = c.atFrame;
-    const spanStartAbs = c.atFrame - pre;
-    if (c.explicitSpan && (pre === 0 || pre === c.durationFrames)) {
-      // AAF CutPoint: the notional cut's offset within the overlap — shift
-      // the reshaped boundary there when given (clamped strictly inside the
-      // span, the edge law), else center.
-      const cp = Number.isInteger(c.cutPoint) ? Math.min(c.durationFrames - 1, Math.max(1, c.cutPoint)) : c.durationFrames / 2;
-      const shift = (pre === 0 ? 1 : -1) * cp;
-      prev.cutRef.durationFrames += shift;
-      c.incomingCutRef.startFrame += shift;
-      c.incomingCutRef.srcIn += shift;
-      c.incomingCutRef.durationFrames -= shift;
-      prev.end += shift;
-      atFrame += shift;
-    }
-    transitions.push({
-      track: c.track, atFrame, durationFrames: c.durationFrames, trackType: 'audio',
-      ...(c.explicitSpan ? { startFrame: spanStartAbs } : {}),
-    });
-  }
+  for (const c of audioTransCandidates) authorTransition(c, audioPlacements, true);
 
   // Turnover markers (EDL * LOC: locators, OTIO Marker objects) → authored
   // timeline markers. Interchange colors map to the measured Resolve names;
@@ -745,7 +724,7 @@ export function eventsToAssembleSpec(events, opts = {}) {
   const markers = markerEvents
     .map((e) => ({
       frame: ORIGIN + (toTl(e.recIn, e.fps) - minRec),
-      color: COLOR_MAP[String(e.color || '').toLowerCase()] || 'Blue',
+      color: own(COLOR_MAP, String(e.color || '').toLowerCase()) || 'Blue',
       ...(e.name ? { name: e.name } : {}),
     }))
     .filter((m) => m.frame >= (preserveStartTimecode ? startFrame : DEFAULT_ORIGIN));
@@ -771,6 +750,11 @@ export function eventsToAssembleSpec(events, opts = {}) {
       flattenedCompoundEvents: events.filter((e) => e.fromCompound).length,
       unresolvedCompounds,
       unresolvedGenerators,
+      unplaceableEvents,
+      // Cuts whose file gives a source timecode, placed by fragment position because the media's
+      // own start is not known. Right when the mapped file IS the fragment, wrong when it is the
+      // camera original.
+      sourcePositionUnconfirmed: [...unconfirmed].map(([source, cuts]) => ({ source, cuts, reason: 'give mediaStartTcFrame in this sourceMap entry (the media start timecode in frames at spec.fps) to place these by source timecode' })),
       authoredAudioEvents: audioPlacements.length,
       audioRetimesSkipped,
       audioLanesBeyondCeiling,
@@ -787,17 +771,45 @@ export function eventsToAssembleSpec(events, opts = {}) {
   };
 }
 
+/** Build a CMX3600 EDL string (cuts + M2 speed). One picture track, per EDL convention. */
 export function eventsToEDL(events, opts = {}) {
+  return buildEDL(events, opts).content;
+}
+
+/**
+ * A reel name per source: eight characters, and never one name for two sources, nor one the format
+ * keeps for itself (BL is black, AX is "see the clip name").
+ */
+function reelNames() {
+  const bySource = new Map();
+  const taken = new Set(['BL', 'BLACK', 'AX']);
+  return {
+    of(source) {
+      if (!source) return 'AX';
+      if (/^(BL|BLACK)$/i.test(source.trim())) return 'BL';
+      if (!bySource.has(source)) {
+        const base = basename(source).replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'REEL';
+        let name = base.slice(0, 8);
+        for (let n = 2; taken.has(name); n += 1) name = base.slice(0, 8 - String(n).length) + n;
+        taken.add(name);
+        bySource.set(source, name);
+      }
+      return bySource.get(source);
+    },
+    table: () => Object.fromEntries([...bySource].map(([source, reel]) => [reel, source])),
+  };
+}
+
+function buildEDL(events, opts) {
   const fps = opts.fps || events.find((e) => e.fps)?.fps || 24;
-  const vids = events.filter((e) => !/^A\d*$/.test(String(e.track))).sort((a, b) => (a.recIn ?? 0) - (b.recIn ?? 0) || (a.recOut ?? 0) - (b.recOut ?? 0));
+  const lanes = settledLanes(events, { fps, dropped: opts.dropped });
+  for (const e of lanes.A.flat()) {
+    drop(opts.dropped, { kind: 'audio', name: e.source || '', track: e.track, recIn: e.recIn ?? null, recOut: e.recOut ?? null, reason: 'this EDL holds picture only' });
+  }
+  const vids = onePictureTrack(lanes, opts.dropped);
   const lines = [`TITLE: ${opts.name || 'CONFORMED'}`, 'FCM: NON-DROP FRAME'];
-  const reelOf = (e) =>
-    String(e.source || 'AX')
-      .split(/[\\/]/).pop()
-      .replace(/\.[^.]+$/, '')
-      .replace(/[^A-Za-z0-9]/g, '')
-      .slice(0, 8)
-      .toUpperCase() || 'AX';
+  const reels = reelNames();
+  const reelOf = (e) => reels.of(String(e.source || ''));
   let num = 0;
   vids.forEach((e, i) => {
     const reel = reelOf(e);
@@ -829,7 +841,7 @@ export function eventsToEDL(events, opts = {}) {
       lines.push(`M2   ${reel}       ${play.toFixed(1)}             ${framesToTc(e.srcIn, fps)}`);
     }
   });
-  return lines.join('\n') + '\n';
+  return { content: lines.join('\n') + '\n', reels: reels.table() };
 }
 
 const isRetimed = (e) => (e.speed ?? 100) !== 100 || Boolean(e.reverse);
@@ -848,7 +860,7 @@ const isRetimed = (e) => (e.speed ?? 100) !== 100 || Boolean(e.reverse);
 export function drtFlattenedRetimes(events) {
   const out = [];
   (events || []).forEach((e, index) => {
-    if (!isRetimed(e)) return;
+    if (!isRetimed(e) || unplaceable(e)) return;
     out.push({
       index,
       recIn: e.recIn ?? 0,
@@ -870,7 +882,7 @@ export function eventsToDrtSpec(events, opts = {}) {
   // fade transitions themselves flatten on DRT by design; use
   // drt.assemble_from_interchange for a .drt that AUTHORS them.)
   const isBLev = (e) => /^(BL|BLACK)$/i.test(String(e.source || '').trim());
-  const groups = byTrack(events.filter((e) => !isBLev(e)));
+  const groups = settledLanes(events.filter((e) => !isBLev(e)), { fps, dropped: opts.dropped });
   const mkTrack = (list) => ({
     clips: list.map((e) => ({ start: e.recIn ?? 0, duration: (e.recOut ?? 0) - (e.recIn ?? 0), in: e.srcIn ?? 0, mediaFilePath: e.source || '' })),
   });
@@ -892,24 +904,27 @@ export function eventsToDrtSpec(events, opts = {}) {
 /**
  * Author `events` into `target` interchange. Returns { target, content?, spec?, bytes? }.
  * For 'drt', when outputPath is given the .drt bytes are written; otherwise the spec is returned.
+ * `dropped` names every event the file does not carry, with the reason; empty when it carries all.
+ * An EDL's `reels` maps each reel name back to its source.
  * The 'drt' target additionally returns `flattened` — ALWAYS an array, empty when the cut
  * carries no retimes, so a caller can tell "none to lose" from "this build is too old to say".
  */
 export async function authorInterchange(events, target, opts = {}) {
   const t = String(target || 'otio').toLowerCase();
+  const dropped = [];
   if (t === 'otio') {
-    const doc = eventsToOTIO(events, opts);
-    return { target: 'otio', content: JSON.stringify(doc, null, 2), doc, mediaOriginAssumed: otioMediaOriginAssumed(events) };
+    const doc = eventsToOTIO(events, { ...opts, dropped });
+    return { target: 'otio', dropped, content: JSON.stringify(doc, null, 2), doc, mediaOriginAssumed: otioMediaOriginAssumed(events) };
   }
   if (t === 'edl') {
-    return { target: 'edl', content: eventsToEDL(events, opts) };
+    return { target: 'edl', ...buildEDL(events, { ...opts, dropped }), dropped };
   }
   if (t === 'drt') {
-    const spec = eventsToDrtSpec(events, opts);
+    const spec = eventsToDrtSpec(events, { ...opts, dropped });
     const buf = await drt().buildDRT(spec);
     const blackLegsOmitted = events.filter((e) => /^(BL|BLACK)$/i.test(String(e.source || '').trim())).length;
     return {
-      target: 'drt', spec, buffer: buf, bytes: buf.length, flattened: drtFlattenedRetimes(events),
+      target: 'drt', spec, buffer: buf, bytes: buf.length, flattened: drtFlattenedRetimes(events), dropped,
       ...(blackLegsOmitted ? { blackLegsOmitted } : {}),
     };
   }
@@ -950,7 +965,7 @@ export function verifyRoundtrip(inputEvents, exportedEvents, opts = {}) {
   // re-export names them by file basename (cut_src) — the sourceMap that
   // drove the assemble is the authority linking the two. Keys and values
   // canonicalize exactly like event sources.
-  const aliases = {};
+  const aliases = Object.create(null); // a reel may be called 'constructor'
   for (const [k, v] of Object.entries(opts.sourceAliases || {})) aliases[canonSource(k)] = canonSource(v);
   // RELINK + REALIGN laws (E146): the changelist already knows how an
   // offline→online turnover renames its media (proxies "4K-2K" → masters
@@ -998,7 +1013,7 @@ export function verifyRoundtrip(inputEvents, exportedEvents, opts = {}) {
     if (!v.length) return [];
     const off = anchorOfSide(evts);
     return v
-      .map((e) => ({ track: canonTrack(e.track), source: mapSource(canonSource(e.source)), recIn: e.recIn - off, recOut: e.recOut - off, srcIn: e.srcIn ?? 0, speed: e.speed ?? 100, reverse: Boolean(e.reverse), color: e.color && typeof e.color === 'object' ? { r: Number(e.color.r) || 0, g: Number(e.color.g) || 0, b: Number(e.color.b) || 0 } : null, compound: e.compound || null, fromCompound: e.fromCompound || null, generatorName: e.generatorName || null }))
+      .map((e) => ({ track: canonTrack(e.track), source: mapSource(canonSource(e.source)), recIn: e.recIn - off, recOut: e.recOut - off, srcIn: e.srcIn ?? 0, speed: e.speed ?? 100, reverse: Boolean(e.reverse), color: e.color && typeof e.color === 'object' ? { r: Number(e.color.r) || 0, g: Number(e.color.g) || 0, b: Number(e.color.b) || 0 } : null, event: e, compound: e.compound || null, fromCompound: e.fromCompound || null, generatorName: e.generatorName || null }))
       .sort((a, b) => a.track.localeCompare(b.track) || a.recIn - b.recIn);
   };
   // FADES (E94): BL legs on the input side and the Solid Color generators a
@@ -1020,14 +1035,14 @@ export function verifyRoundtrip(inputEvents, exportedEvents, opts = {}) {
     && Math.abs((c.oldRecIn - inAnchor) - edgeIn) <= recTol && Math.abs((c.newRecIn - exAnchor) - edgeExp) <= recTol);
   const junctionsFor = (trackRe) => inputEvents
     .filter((e) => trackRe.test(String(e.track)) && e.recIn != null && e.transition && e.transition.duration > 0)
-    .map((e) => ({ frame: e.recIn - inAnchor, d: e.transition.duration }));
+    .map((e) => ({ frame: e.recIn - inAnchor, d: e.transition.duration, track: canonTrack(e.track) }));
   const fadeReshapedBoundaries = [];
   const mismatches = [];
   const srcOffsets = {};
   const comparePairs = (a, b, junctions, trackType) => {
     const tt = trackType === 'audio' ? { trackType: 'audio' } : {};
-    const inFadeWindow = (edgeIn, edgeExp) => junctions.some(
-      (j) => Math.abs(edgeIn - j.frame) <= j.d && Math.abs(edgeExp - edgeIn) <= j.d,
+    const inFadeWindow = (edgeIn, edgeExp, track) => junctions.some(
+      (j) => j.track === track && Math.abs(edgeIn - j.frame) <= j.d && Math.abs(edgeExp - edgeIn) <= j.d,
     );
     if (a.length !== b.length) mismatches.push({ kind: 'count', ...tt, input: a.length, exported: b.length });
     // PAIRING BY WINDOW (E147): cuts pair the way the changelist pairs them —
@@ -1053,7 +1068,7 @@ export function verifyRoundtrip(inputEvents, exportedEvents, opts = {}) {
       modeOf.get(x.source).set(off, (modeOf.get(x.source).get(off) || 0) + 1);
     }
     for (const [src, tally] of modeOf) {
-      if (srcOffsets[src] === undefined) srcOffsets[src] = [...tally].sort((p1, p2) => p2[1] - p1[1] || Math.abs(p1[0]) - Math.abs(p2[0]))[0][0];
+      if (own(srcOffsets, src) === undefined) srcOffsets[src] = [...tally].sort((p1, p2) => p2[1] - p1[1] || Math.abs(p1[0]) - Math.abs(p2[0]))[0][0];
     }
     const takenNew = new Set(P.pairs.map((pr) => pr.ne));
     const unmatchedNew = new Set(P.unmatchedNew);
@@ -1075,8 +1090,8 @@ export function verifyRoundtrip(inputEvents, exportedEvents, opts = {}) {
       if (inBad || outBad) {
         const inRealigned = inBad && realignedEdge(x.recIn, y.recIn, x.track);
         const outRealigned = outBad && realignedEdge(x.recOut, y.recOut, x.track);
-        const inExcused = !inBad || inRealigned || inFadeWindow(x.recIn, y.recIn);
-        const outExcused = !outBad || outRealigned || inFadeWindow(x.recOut, y.recOut);
+        const inExcused = !inBad || inRealigned || inFadeWindow(x.recIn, y.recIn, x.track);
+        const outExcused = !outBad || outRealigned || inFadeWindow(x.recOut, y.recOut, x.track);
         if ((inRealigned || outRealigned) && inExcused && outExcused) {
           junctionRealigned.push({ at: i, ...tt, source: x.source, input: [x.recIn, x.recOut], exported: [y.recIn, y.recOut] });
         } else if (inExcused && outExcused) {
@@ -1104,7 +1119,7 @@ export function verifyRoundtrip(inputEvents, exportedEvents, opts = {}) {
       // the record shift — otherwise a source cut both plain and faded would
       // read as a source-frames drift.
       const off = offsetOf(x, y);
-      if (srcOffsets[x.source] === undefined) srcOffsets[x.source] = off;
+      if (own(srcOffsets, x.source) === undefined) srcOffsets[x.source] = off;
       else if (Math.abs(off - srcOffsets[x.source]) > srcTol) {
         mismatches.push({ kind: 'source-frames', ...tt, at: i, source: x.source, expectedOffset: srcOffsets[x.source], gotOffset: off });
       }
@@ -1160,7 +1175,8 @@ export function verifyRoundtrip(inputEvents, exportedEvents, opts = {}) {
   const collapsedEx = new Set();
   for (const ex of b0) {
     if (!ex.compound) continue;
-    const inner = a0.filter((e) => e.fromCompound && canonSource(e.fromCompound) === canonSource(ex.compound) && e.track === ex.track && e.recIn < ex.recOut && e.recOut > ex.recIn);
+    const inner = a0.filter((e) => e.fromCompound && canonSource(e.fromCompound) === canonSource(ex.compound) && e.track === ex.track
+      && e.recIn >= ex.recIn - recTol && e.recOut <= ex.recOut + recTol);
     if (!inner.length) continue;
     compoundsCollapsedInExport.push({ name: ex.compound, track: ex.track, record: [ex.recIn, ex.recOut], innerCuts: inner.length });
     for (const e of inner) collapsedIn.add(e);
@@ -1184,6 +1200,28 @@ export function verifyRoundtrip(inputEvents, exportedEvents, opts = {}) {
   const b = b0.filter((e) => !isBlackSeg(e) && !collapsedEx.has(e));
   const blackSegments = { input: a0.length - a.length - genMissing.size, exported: b0.length - b.length };
   const n = comparePairs(a, b, junctionsFor(/^V\d*$/), 'video');
+  // TRANSITIONS: a dissolve that came back as a cut leaves every edge where it was. Each one in the
+  // input must be found on its track over the same span; the span is what a conform keeps when it
+  // moves the cut inside it. Its effect name is not compared: every application has its own.
+  const inputJunctions = listTransitions(inputEvents);
+  const exportJunctions = listTransitions(exportedEvents);
+  const notCompared = new Set([...collapsedIn, ...genMissing].map((e) => e.event));
+  const compareTransitions = (trackRe) => {
+    const left = exportJunctions.filter((t) => trackRe.test(String(t.track)));
+    for (const t of inputJunctions) {
+      if (!trackRe.test(String(t.track)) || notCompared.has(t.incomingEvent) || notCompared.has(t.outgoingEvent)) continue;
+      const start = t.start - inAnchor, end = t.end - inAnchor;
+      const i = left.findIndex((x) => canonTrack(x.track) === canonTrack(t.track) && x.start - exAnchor < end && x.end - exAnchor > start);
+      const found = i >= 0 ? left.splice(i, 1)[0] : null;
+      // The bridge rounds an odd duration up to an even one.
+      if (found && Math.abs(found.duration - t.duration) <= Math.max(1, recTol)) continue;
+      mismatches.push({
+        kind: 'transition', ...(trackRe.test('A') ? { trackType: 'audio' } : {}), track: canonTrack(t.track), at: t.junction - inAnchor,
+        input: { type: t.type, duration: t.duration }, exported: found ? { type: found.type, duration: found.duration } : null,
+      });
+    }
+  };
+  compareTransitions(/^V\d*$/);
 
   // AUDIO (E97): compared only when the INPUT declares audio events — a
   // video-only turnover legitimately re-exports with audio (the A1
@@ -1208,11 +1246,14 @@ export function verifyRoundtrip(inputEvents, exportedEvents, opts = {}) {
     // The export carries NO audio at all while the input declares some: a
     // capability gap (Resolve's EXPORT_EDL is video-only, measured E105),
     // reported as audioNotInExport rather than failed — like markers.
+    // A format that does carry audio and shows none has lost it.
     audio = { input: aa.length, exported: 0, compared: false, note: 'export carries no audio events (format capability, e.g. EDL is video-only) — not compared' };
     audioNotInExport = true;
+    if (exportedFormat && exportedFormat !== 'edl') mismatches.push({ kind: 'audio', trackType: 'audio', input: aa.length, exported: 0 });
   } else if (aa.length) {
     audio = { input: aa.length, exported: ba.length, compared: true };
     comparePairs(aa, ba, junctionsFor(/^A\d*$/), 'audio');
+    compareTransitions(/^A\d*$/);
   } else if (ba.length) {
     audio = { input: 0, exported: ba.length, compared: false, note: 'export-only audio (A1 convenience mirror) — not compared' };
   }
