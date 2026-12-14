@@ -125,6 +125,39 @@ class SubtitleLiveTest(unittest.TestCase):
         self.assertTrue(result['staging_retained'])
         self.assertTrue(Path(result['staging_directory']).is_dir())
 
+    def test_an_import_that_answers_with_an_existing_timeline_is_not_renamed(self):
+        for returned in ('original', None):
+            with self.subTest(returned=returned):
+                self.imported.GetUniqueId.return_value = returned
+                result = self.call()
+                self.assertFalse(result['success'])
+                self.assertIn('did not return a new timeline', result['error'])
+                self.imported.SetName.assert_not_called()
+
+    def test_a_dead_import_handle_still_returns_the_recovery_result(self):
+        self.imported.SetName.return_value = False
+        self.imported.GetName.side_effect = RuntimeError('stale handle')
+        result = self.call()
+        self.assertFalse(result['success'])
+        self.assertIsNone(result['failed_revision'])
+        self.assertTrue(result['original_export'])
+
+    def test_a_track_resolve_does_not_list_is_not_an_empty_track(self):
+        self.t.GetItemListInTrack.return_value = None
+        item = Mock()
+        item.GetName.return_value, item.GetStart.return_value, item.GetEnd.return_value = 'Clip', 1, 2
+        self.imported.GetTrackCount.return_value = 1
+        unread = live._inventory(self.t)
+        self.imported.GetItemListInTrack.return_value = []
+        self.assertNotEqual(unread, live._inventory(self.imported))
+        self.assertEqual(live._unread_tracks(unread), ['video 1', 'audio 1', 'subtitle 1'])
+        result = self.call(inventories=[unread, unread])
+        self.assertTrue(result['success'])
+        self.assertIn('were not compared', result['warnings'][0])
+        self.t.GetTrackCount.return_value = None
+        with self.assertRaisesRegex(RuntimeError, 'did not report'):
+            live._inventory(self.t)
+
     def test_preview_never_imports(self):
         result = self.call({'inputs': {'size': 0.1}, 'dry_run': True})
         self.assertTrue(result['dry_run'])

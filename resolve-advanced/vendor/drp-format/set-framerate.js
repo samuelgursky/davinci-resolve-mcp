@@ -22,7 +22,8 @@
  */
 
 const { openArchive, readFileBounded } = require('../bounded-read');
-const { decodeRateBlob, encodeRateBlob } = require('./media-blobs');
+const { decodeRateBlob, encodeRateBlob, decodeMediaExtentsBlob, encodeMediaExtentsBlob } = require('./media-blobs');
+const { snapFrameRate } = require('./xml-builder');
 
 // Exact timeline FrameRate blob element. `[^]` (not `.`) so a stray newline can't break the match.
 const FRAMERATE_BLOB_RE = /<FrameRate>([0-9a-fA-F]{32})<\/FrameRate>/g;
@@ -40,10 +41,12 @@ async function loadZip(drpInput) {
  * @returns {Promise<{ buffer: Buffer, changes: Array<{entry:string, from:number, to:number}>, timelineFrameRates:number[] }>}
  * @throws if the target is not a finite positive number or no timeline FrameRate blob is found.
  */
-async function setTimelineFrameRate(drpInput, targetFps) {
+async function setTimelineFrameRate(drpInput, requestedFps) {
+  let targetFps = requestedFps;
   if (typeof targetFps !== 'number' || !Number.isFinite(targetFps) || targetFps <= 0) {
     throw new Error(`set-framerate: targetFps must be a positive finite number, got ${targetFps}`);
   }
+  targetFps = snapFrameRate(targetFps); // 23.976 means 24000/1001, the value Resolve stores
   const zip = await loadZip(drpInput);
   const newHex = encodeRateBlob(targetFps); // [double fps][double 0], 32 hex chars
 
@@ -56,7 +59,17 @@ async function setTimelineFrameRate(drpInput, targetFps) {
     const xml = await zip.file(entry).async('string');
     if (!FRAMERATE_BLOB_RE.test(xml)) continue;
     FRAMERATE_BLOB_RE.lastIndex = 0;
-    const next = xml.replace(FRAMERATE_BLOB_RE, (_m, hex) => {
+    // A timeline's start and length are stored in SECONDS, so keeping its frames means rescaling them.
+    const rescaled = xml.replace(/<Sm2Sequence DbId="[^"]+">[\s\S]*?<\/Sm2Sequence>/g, (seq) => {
+      const rate = seq.match(/<FrameRate>([0-9a-fA-F]{32})<\/FrameRate>/);
+      const from = rate && decodeRateBlob(rate[1]);
+      if (!(from > 0) || Math.abs(from - targetFps) < 1e-9) return seq;
+      return seq.replace(/<MediaExtents>([0-9a-fA-F]{32})<\/MediaExtents>/g, (whole, hex) => {
+        const { startSeconds, durationSeconds } = decodeMediaExtentsBlob(hex);
+        return `<MediaExtents>${encodeMediaExtentsBlob({ startSeconds: (startSeconds * from) / targetFps, durationSeconds: (durationSeconds * from) / targetFps })}</MediaExtents>`;
+      });
+    });
+    const next = rescaled.replace(FRAMERATE_BLOB_RE, (_m, hex) => {
       const from = decodeRateBlob(hex);
       if (from != null) seenRates.push(from);
       // Round-trip guard: only record a real change; still rewrite so the blob's

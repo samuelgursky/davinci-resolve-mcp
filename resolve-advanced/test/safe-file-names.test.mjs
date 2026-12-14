@@ -77,7 +77,7 @@ const REVIEWED = new Set([
   'offline-ref-db.mjs: `Sm2Timeline-${safeName}.sql`', // sanitised
   'db-patch.mjs: `${dbPath}.${label}-${Date.now()}-${randomUUID()}.bak`', // beside the caller's own database; label is a checked server constant
   'offline-ref.mjs: `${filePath}.bak`', // the caller's own file
-  'tools/drt.mjs: `${projectFolder}/SeqContainer${existingCount + injected + 1}.xml`', // zip entry, not a file
+  'tools/drt.mjs: `${projectFolder}/SeqContainer${next}.xml`', // zip entry, not a file
   'tools/drt.mjs: `SeqContainer/${cid}.xml`', // zip entry
   'tools/drt.mjs: `MediaPool/Master/${folder}/MpFolder.xml`', // zip entry
   "tools/color_trace.mjs: `trace-${String(i).padStart(4, '0')}.drx`", // counter

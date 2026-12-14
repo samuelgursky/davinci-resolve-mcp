@@ -12,6 +12,10 @@ const path = require('path');
 const { openArchiveSync, readFileBoundedSync } = require('../bounded-read');
 const { isSafeArchiveEntryName } = require('./utils/safe-archive');
 const { XMLParser } = require('fast-xml-parser');
+const { archiveShapeProblems } = require('./archive-shape');
+const { checkGradeBody } = require('./clip-grade');
+const { decodeKeyedDict } = require('./keyed-dict');
+const { decodeTimemap } = require('./media-timemap');
 
 /**
  * Validation result levels
@@ -30,16 +34,6 @@ const VALID_FRAME_RATES = [
 ];
 
 /**
- * Required files in a DRP archive
- */
-const REQUIRED_FILES = ['project.xml'];
-
-/**
- * Valid FieldsBlob type markers
- */
-const VALID_FIELDSBLOB_TYPES = [0x00000001, 0x00000002];
-
-/**
  * Main validation result class
  */
 class ValidationResult {
@@ -53,7 +47,6 @@ class ValidationResult {
       blobsValidated: 0,
       clipsFound: 0,
       groupsFound: 0,
-      markersFound: 0,
     };
   }
 
@@ -172,11 +165,9 @@ function validateDRP(input, options = {}) {
       }
     }
 
-    // Check required files
-    for (const required of REQUIRED_FILES) {
-      if (!files[required]) {
-        result.addIssue(SEVERITY.ERROR, 'archive', `Missing required file: ${required}`);
-      }
+    const xmlFiles = Object.entries(files).filter(([n]) => n.endsWith('.xml')).map(([n, data]) => [n, data.toString('utf-8')]);
+    for (const problem of archiveShapeProblems(Object.fromEntries(xmlFiles))) {
+      result.addIssue(SEVERITY.ERROR, 'archive', problem.path ? `${problem.path}: ${problem.message}` : problem.message);
     }
 
     result.addIssue(SEVERITY.INFO, 'archive', `Extracted ${Object.keys(files).length} files`);
@@ -191,6 +182,7 @@ function validateDRP(input, options = {}) {
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     allowBooleanAttributes: true,
+    parseTagValue: false, // a blob or id made only of digits must stay text
   });
 
   const parsedXml = {};
@@ -271,25 +263,16 @@ function extractReferences(obj, dbIds, linkedGroups, groupDbIds, mediaPoolIds, c
     }
   }
 
-  // Track media pool IDs
-  if (obj['Sm2MpVideoClip'] || obj['Sm2SourceClip']) {
-    const clips = obj['Sm2MpVideoClip'] || obj['Sm2SourceClip'];
-    const clipArray = Array.isArray(clips) ? clips : [clips];
-    for (const clip of clipArray) {
-      if (clip['@_DbId']) {
-        mediaPoolIds.add(clip['@_DbId']);
-      }
+  for (const key of Object.keys(obj)) {
+    const children = Array.isArray(obj[key]) ? obj[key] : [obj[key]];
+    // A clip can stand for a media file, a compound clip or a timeline: every pool item counts.
+    if (/^Sm2(Mp\w+|SourceClip)$/.test(key)) {
+      for (const item of children) if (item && item['@_DbId']) mediaPoolIds.add(item['@_DbId']);
     }
-  }
-
-  // Track clip references
-  if (obj['Sm2VideoClip'] || obj['Sm2TiVideoClip']) {
-    const clips = obj['Sm2VideoClip'] || obj['Sm2TiVideoClip'];
-    const clipArray = Array.isArray(clips) ? clips : [clips];
-    for (const clip of clipArray) {
-      result.stats.clipsFound++;
-      if (clip['MediaRef']) {
-        clipMediaRefs.add(clip['MediaRef']);
+    if (/^Sm2(Ti)?(Video|Audio)Clip$/.test(key)) {
+      for (const clip of children) {
+        result.stats.clipsFound++;
+        if (clip && clip['MediaRef']) clipMediaRefs.add(clip['MediaRef']);
       }
     }
   }
@@ -320,9 +303,9 @@ function validateBlobs(parsedXml, result, verbose) {
       const currentPath = path ? `${path}.${key}` : key;
 
       if (blobFields.includes(key)) {
-        const value = obj[key];
-        if (typeof value === 'string' && value.length > 0) {
-          validateBlobHex(key, value, currentPath, result, verbose);
+        for (const value of [obj[key]].flat()) {
+          if (typeof value !== 'string' || !value.length) continue;
+          validateBlobHex(key, value.replace(/\s+/g, ''), currentPath, result, verbose);
           result.stats.blobsValidated++;
         }
       }
@@ -397,100 +380,23 @@ function validateFieldsBlob(buffer, path, result, verbose) {
   }
 
   const type = buffer.readUInt32BE(0);
-
-  if (!VALID_FIELDSBLOB_TYPES.includes(type)) {
-    // Check for zlib compression
-    if (buffer[0] === 0x78 && buffer[1] === 0x9c) {
-      if (verbose) {
-        result.addIssue(SEVERITY.INFO, 'blob', 'FieldsBlob: Zlib compressed', path);
-      }
-      return;
+  const say = (severity, message) => result.addIssue(severity, 'blob', `FieldsBlob ${message}`, path);
+  if (type === 1) {
+    try {
+      const { entries } = decodeKeyedDict(buffer);
+      if (verbose) say(SEVERITY.INFO, `Type 1: ${entries.length} fields`);
+    } catch (err) {
+      // Not an error: a newer Resolve may write a value type this reader does not know.
+      say(SEVERITY.WARNING, `does not read to its end: ${err.message}`);
     }
-
-    result.addIssue(SEVERITY.WARNING, 'blob', `FieldsBlob unknown type: 0x${type.toString(16)}`, path);
-    return;
-  }
-
-  if (type === 0x00000001) {
-    // Type 1: Key-value format
-    // Note: FieldsBlob format can have internal complexity after first field
-    // We validate the header and first field, but allow for format variations
-    const fieldCount = buffer.readUInt32BE(4);
-    let offset = 8;
-    let validatedFields = 0;
-
-    for (let i = 0; i < fieldCount && offset < buffer.length; i++) {
-      if (offset + 4 > buffer.length) {
-        // Ran out of data - if we validated at least one field, this is OK
-        if (validatedFields === 0) {
-          result.addIssue(SEVERITY.ERROR, 'blob', `FieldsBlob has no valid fields`, path);
-        }
-        return;
-      }
-
-      const nameLen = buffer.readUInt32BE(offset);
-
-      // Sanity check: name length should be reasonable (< 1000 bytes for a field name)
-      // If not, the format likely has internal structure we don't fully understand
-      if (nameLen > 1000 || nameLen === 0) {
-        // After first field, internal format may vary - this is OK
-        if (validatedFields > 0) {
-          if (verbose) {
-            result.addIssue(SEVERITY.INFO, 'blob',
-              `FieldsBlob Type 1: ${validatedFields}+ fields (internal structure)`, path);
-          }
-          return;
-        }
-        // First field has unreasonable name length
-        result.addIssue(SEVERITY.WARNING, 'blob',
-          `FieldsBlob unusual name length: ${nameLen}`, path);
-        return;
-      }
-      offset += 4;
-
-      if (offset + nameLen > buffer.length) {
-        if (validatedFields > 0) return; // OK if we got some fields
-        result.addIssue(SEVERITY.WARNING, 'blob', `FieldsBlob field ${i} name extends beyond buffer`, path);
-        return;
-      }
-      offset += nameLen;
-
-      if (offset + 4 > buffer.length) {
-        if (validatedFields > 0) return;
-        result.addIssue(SEVERITY.WARNING, 'blob', `FieldsBlob field ${i} missing value length`, path);
-        return;
-      }
-
-      const valueLen = buffer.readUInt32BE(offset);
-      offset += 4;
-
-      if (offset + valueLen > buffer.length) {
-        if (validatedFields > 0) return;
-        result.addIssue(SEVERITY.WARNING, 'blob', `FieldsBlob field ${i} value extends beyond buffer`, path);
-        return;
-      }
-      offset += valueLen;
-      validatedFields++;
-    }
-
-    if (verbose) {
-      result.addIssue(SEVERITY.INFO, 'blob', `FieldsBlob Type 1: ${validatedFields} fields validated`, path);
-    }
-
-  } else if (type === 0x00000002) {
-    // Type 2: Protobuf-like
+  } else if (type === 2) {
     const payloadSize = buffer.readUInt32BE(4);
-    const actualSize = buffer.length - 8;
-
-    // Allow some tolerance for size mismatch (internal compression/padding)
-    if (Math.abs(payloadSize - actualSize) > 100 && payloadSize !== actualSize) {
-      result.addIssue(SEVERITY.WARNING, 'blob',
-        `FieldsBlob Type 2 size mismatch: header=${payloadSize}, actual=${actualSize}`, path);
-    }
-
-    if (verbose) {
-      result.addIssue(SEVERITY.INFO, 'blob', `FieldsBlob Type 2: ${payloadSize} bytes payload`, path);
-    }
+    if (payloadSize !== buffer.length - 8) say(SEVERITY.WARNING, `Type 2 size mismatch: header=${payloadSize}, actual=${buffer.length - 8}`);
+    else if (verbose) say(SEVERITY.INFO, `Type 2: ${payloadSize} bytes payload`);
+  } else if (buffer[0] === 0x78 && buffer[1] === 0x9c) {
+    if (verbose) say(SEVERITY.INFO, 'Zlib compressed');
+  } else {
+    say(SEVERITY.WARNING, `unknown type: 0x${type.toString(16)}`);
   }
 }
 
@@ -510,6 +416,9 @@ function validateEffectFiltersBA(buffer, path, result, verbose) {
 
   const payloadSize = buffer.readUInt32BE(4);
   const compressionMarker = buffer[8];
+  if (payloadSize !== buffer.length - 8) {
+    result.addIssue(SEVERITY.WARNING, 'blob', `EffectFiltersBA size mismatch: header=${payloadSize}, actual=${buffer.length - 8}`, path);
+  }
 
   if (compressionMarker !== 0x80 && compressionMarker !== 0x81) {
     result.addIssue(SEVERITY.WARNING, 'blob',
@@ -553,7 +462,7 @@ function validateMediaFrameRate(buffer, path, result, verbose) {
     result.addIssue(SEVERITY.WARNING, 'blob', `MediaFrameRate unusual value: ${fps.toFixed(6)} fps`, path);
   }
 
-  if (fps <= 0 || fps > 240) {
+  if (!(fps > 0 && fps <= 240)) {
     result.addIssue(SEVERITY.ERROR, 'blob', `MediaFrameRate invalid: ${fps}`, path);
   }
 
@@ -586,42 +495,14 @@ function validateMediaTimemapBA(buffer, path, result, verbose) {
     return;
   }
 
-  const typeMarker = buffer[0];
-
-  if (typeMarker === 0x00) {
-    // No retime effect applied - this is valid
+  try {
+    const map = decodeTimemap(buffer);
     if (verbose) {
-      result.addIssue(SEVERITY.INFO, 'blob', 'MediaTimemapBA: no retime effect', path);
+      const what = map.form === 'retimed' ? `retimed, ${map.variable ? 'variable speed' : `speed ${map.speed.toFixed(4)}`}` : 'no retime';
+      result.addIssue(SEVERITY.INFO, 'blob', `MediaTimemapBA: ${what}`, path);
     }
-  } else if (typeMarker === 0x02) {
-    // Standard timing format
-    if (buffer.length === 9) {
-      // Simple format
-      if (verbose) {
-        const duration = buffer.readDoubleBE(1);
-        result.addIssue(SEVERITY.INFO, 'blob', `MediaTimemapBA simple: ${duration.toFixed(4)}s`, path);
-      }
-    } else if (buffer.length === 41) {
-      // Standard format
-      if (verbose) {
-        result.addIssue(SEVERITY.INFO, 'blob', 'MediaTimemapBA standard (41 bytes)', path);
-      }
-    } else if (buffer.length > 100) {
-      // Complex format with keyframes
-      if (verbose) {
-        result.addIssue(SEVERITY.INFO, 'blob', `MediaTimemapBA complex (${buffer.length} bytes)`, path);
-      }
-    } else {
-      if (verbose) {
-        result.addIssue(SEVERITY.INFO, 'blob', `MediaTimemapBA: ${buffer.length} bytes`, path);
-      }
-    }
-  } else {
-    // Other type markers may be valid variants
-    if (verbose) {
-      result.addIssue(SEVERITY.INFO, 'blob',
-        `MediaTimemapBA type 0x${typeMarker.toString(16)}: ${buffer.length} bytes`, path);
-    }
+  } catch (err) {
+    result.addIssue(SEVERITY.WARNING, 'blob', `MediaTimemapBA is not a map this version knows: ${err.message}`, path);
   }
 }
 
@@ -629,32 +510,11 @@ function validateMediaTimemapBA(buffer, path, result, verbose) {
  * Validate Body (grade) structure
  */
 function validateBody(buffer, path, result, verbose) {
-  if (buffer.length < 2) {
-    result.addIssue(SEVERITY.ERROR, 'blob', 'Body too short', path);
-    return;
-  }
-
-  const header = buffer[0];
-
-  if (header === 0x80 && buffer[1] === 0x0a) {
-    // Uncompressed format
-    if (verbose) {
-      result.addIssue(SEVERITY.INFO, 'blob', `Body uncompressed (${buffer.length} bytes)`, path);
-    }
-  } else if (header === 0x81) {
-    // Check for ZSTD
-    if (buffer.length >= 5 &&
-        buffer[1] === 0x28 && buffer[2] === 0xb5 &&
-        buffer[3] === 0x2f && buffer[4] === 0xfd) {
-      if (verbose) {
-        result.addIssue(SEVERITY.INFO, 'blob', `Body ZSTD compressed (${buffer.length} bytes)`, path);
-      }
-    } else {
-      result.addIssue(SEVERITY.WARNING, 'blob', 'Body marked compressed but no ZSTD magic', path);
-    }
-  } else {
-    result.addIssue(SEVERITY.WARNING, 'blob',
-      `Body unknown header: 0x${header.toString(16)}`, path);
+  try {
+    checkGradeBody(buffer.toString('hex'));
+    if (verbose) result.addIssue(SEVERITY.INFO, 'blob', `Body readable (${buffer.length} bytes)`, path);
+  } catch (err) {
+    result.addIssue(SEVERITY.ERROR, 'blob', `Body: ${err.message}`, path);
   }
 }
 
@@ -672,7 +532,7 @@ function validateReferences(linkedGroups, groupDbIds, clipMediaRefs, mediaPoolId
 
   // Check clip media references (if we have any)
   // Note: This is a simplified check; full validation would need more context
-  if (clipMediaRefs.size > 0 && mediaPoolIds.size > 0) {
+  if (clipMediaRefs.size > 0) {
     let orphanedRefs = 0;
     for (const ref of clipMediaRefs) {
       if (!mediaPoolIds.has(ref)) {
@@ -710,11 +570,12 @@ function validateTiming(parsedXml, result) {
       }
     }
 
-    // Check Duration
-    if (obj['Duration'] !== undefined) {
-      const duration = parseInt(obj['Duration'], 10);
-      if (isNaN(duration) || duration < 0) {
-        result.addIssue(SEVERITY.ERROR, 'timing', `Invalid Duration at ${path}`);
+    // A timeline item's position: whole frames, with Resolve 21's `|<part of a frame>` tail on audio.
+    if (/(^|\.)Sm2Ti\w+(\.\d+)?$/.test(path) && obj['Start'] !== undefined && obj['Duration'] !== undefined) {
+      for (const field of ['Start', 'Duration']) {
+        if (!/^\d+(\|[0-9a-fA-F]{16})?$/.test(String(obj[field]))) {
+          result.addIssue(SEVERITY.ERROR, 'timing', `Invalid ${field} "${obj[field]}" at ${path}`);
+        }
       }
     }
 

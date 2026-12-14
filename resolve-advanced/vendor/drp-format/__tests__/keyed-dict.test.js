@@ -83,3 +83,20 @@ test('readKeyedDict back-compat returns [{key,value}]', async (t) => {
   const keys = readKeyedDict((await grabAll('Time'))[0]).map((e) => e.key);
   assert.ok(keys.includes('NumFrames'));
 });
+
+test('a blob that does not parse cleanly to its end is refused, so a rewrite cannot drop the rest', () => {
+  const { decodeKeyedDict, encodeKeyedDict, setKeyedValue } = require('../keyed-dict');
+  const good = encodeKeyedDict({ entries: [
+    { key: 'Name', type: 0x0a, subType: 0, value: 'one' }, { key: 'Rate', type: 0x02, subType: 0, value: 7 },
+    { key: 'Blob', type: 0x0c, subType: 0, value: 'aabb' }, { key: 'Empty', type: 0x0c, subType: 0, value: null },
+    { key: 'NoText', type: 0x0a, subType: 0, value: null }] });
+  assert.equal(decodeKeyedDict(good).entries.length, 5);
+  assert.ok(encodeKeyedDict(decodeKeyedDict(good)).equals(good));
+  assert.deepEqual(decodeKeyedDict(Buffer.from('0000000100000000', 'hex')).entries, []);
+  const count = Buffer.from(good); count.writeUInt32BE(9, 4);
+  const overrun = encodeKeyedDict({ entries: [{ key: 'Name', type: 0x0a, subType: 0, value: 'one' }] }); overrun.writeUInt32BE(400, 8 + 4 + 8 + 5);
+  for (const [what, bad] of Object.entries({ count, overrun, trailing: Buffer.concat([good, Buffer.from('00')]), cut: good.subarray(0, good.length - 3), flag: encodeKeyedDict({ hdr: 7, entries: [] }) })) {
+    assert.throws(() => decodeKeyedDict(bad), /keyed-dict/, what);
+  }
+  assert.throws(() => setKeyedValue(count, 'Rate', 8), /keyed-dict/);
+});

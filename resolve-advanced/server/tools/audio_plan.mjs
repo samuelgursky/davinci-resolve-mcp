@@ -20,11 +20,11 @@ const planSchema = z.object({
   opts: z.object({}).passthrough().optional(),
 });
 const coverageSchema = z.object({
-  clips: z.array(z.object({}).passthrough()).describe('Timeline audio clips, in seconds: [{ start, duration, track }], or [{ startTime, endTime, trackIndex, trackName }]'),
+  clips: z.array(z.object({}).passthrough()).describe('Timeline audio clips, in seconds: [{ start, duration, track, hasAudio? }], or [{ startTime, endTime, trackIndex, trackName }]'),
   opts: z.object({}).passthrough().optional(),
 });
 const loudnessSchema = z.object({
-  measurements: z.object({}).passthrough().describe('Measured loudness: { integratedLUFS, truePeak?, lra? }; the names loudness_qc reports are read too'),
+  measurements: z.object({}).passthrough().describe('Measured loudness: { integratedLUFS, truePeak?, lra? }, a value left out is not checked; the names loudness_qc reports are read too'),
   targetLUFS: z.number().describe('Target integrated LUFS (e.g. -23 EBU R128, -24 ATSC, -14 streaming)'),
 });
 

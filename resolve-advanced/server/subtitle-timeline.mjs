@@ -77,8 +77,12 @@ export async function editSubtitleTimeline({ source, output, track = 1, inputs =
   // references intact; remapping only SeqContainer loses subtitle tracks.
   exported.zip.file(exported.entry, xml);
   const buffer = await exported.zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-  await writeFileAtomic(output, buffer, { overwrite: false });
   const decoded = decodePreset(patched);
+  const back = await inspectSubtitleTimeline({ source: buffer, track });
+  if (back.templateId !== decoded.templateId || JSON.stringify(back.inputs) !== JSON.stringify(decoded.inputs)) {
+    throw new Error('the edited timeline does not read back with the requested preset; nothing was written');
+  }
+  await writeFileAtomic(output, buffer, { overwrite: false });
   return { output, templateId: chosen.decoded.templateId, before: before?.decoded.inputs ?? null, after: decoded.inputs,
     editableInputs: decoded.editableInputs,
     verification: 'exported_preset_readback', restart_required: false };
@@ -158,7 +162,12 @@ export async function editCaptionTimeline({ source, output, track = 1, add = [],
   const trackText = target.text.slice(0, field.index) + `<Items>${separator}${elements.join(separator)}${separator}</Items>`
     + target.text.slice(field.index + field[0].length);
   exported.zip.file(exported.entry, exported.xml.slice(0, target.offset) + trackText + exported.xml.slice(target.offset + target.text.length));
-  await writeFileAtomic(output, await exported.zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), { overwrite: false });
+  const buffer = await exported.zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const shape = (list) => JSON.stringify(list.map((c) => [c.text, c.start, c.end, c.words.map((w) => w.text)]).sort((a, b) => a[1] - b[1]));
+  if (shape((await inspectCaptionTimeline({ source: buffer, track })).captions) !== shape(final)) {
+    throw new Error('the edited timeline does not read back with the requested captions; nothing was written');
+  }
+  await writeFileAtomic(output, buffer, { overwrite: false });
   return { output, track, fps, added: staged.filter((s) => s.fresh).map((s) => String(s.caption.start)), replaced: p.replace.map((c) => c.id),
     deleted: p.delete, captions: final.map((c) => ({ ...c, id: String(c.start) })),
     verification: 'exported_caption_readback', restart_required: false };

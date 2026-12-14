@@ -173,3 +173,16 @@ test('forward maps are unaffected by the origin fix', () => {
   assert.equal(d.variable, true);
   assert.deepEqual(d.segments.map((s) => s.speed), [0.5, 2]);
 });
+
+test('a retime map of an unknown type is refused, never read as 1x speed', () => {
+  const { decodeTimemap, encodeTimemap } = require('../media-timemap');
+  const map = encodeTimemap({ seconds: [10, 0, 10, 0, 10] });
+  assert.equal(decodeTimemap(map).form, 'identity');
+  for (const type of [0x00, 0x01, 0x03, 0x7f]) {
+    const other = Buffer.from(map); other[0] = type;
+    assert.throws(() => decodeTimemap(other), /type 0x/, String(type));
+  }
+  assert.throws(() => decodeTimemap(Buffer.from([2])), /MediaTimemapBA/);
+  const nan = Buffer.from(map); nan.writeDoubleBE(NaN, 1);
+  assert.throws(() => decodeTimemap(nan), /MediaTimemapBA/);
+});

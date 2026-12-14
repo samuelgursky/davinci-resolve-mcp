@@ -18,10 +18,11 @@
 
 import fs from 'node:fs';
 import boundedRead from '../vendor/bounded-read.js';
+import xmlBuilder from '../vendor/drp-format/xml-builder.js';
 
 const scalar = (xml, tag) => {
   const m = xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`));
-  return m ? m[1].trim() : null;
+  return m ? xmlBuilder.unescapeXml(m[1].trim()) : null;
 };
 const blank = (xml, tag) => new RegExp(`<${tag}/>`).test(xml);
 
@@ -48,7 +49,8 @@ function decodeIn(v) {
 }
 
 /** Active grade of one clip element: {gradeVersion, gradeBody} or nulls.
- * pActive names the active version; fall back to the first corrected one. */
+ * pActive names the active version. Another version's grade is never reported in its place:
+ * a clean active version means the clip shows no grade. */
 function activeGrade(clipXml) {
   const vt = clipXml.match(/<pLmVerTable>([\s\S]*?)<\/pLmVerTable>/);
   if (!vt) return { gradeVersion: null, gradeBody: null };
@@ -63,8 +65,8 @@ function activeGrade(clipXml) {
       bodyHex: bodyHex ? bodyHex.replace(/[^0-9a-fA-F]/g, '').toLowerCase() : '',
     };
   });
-  const pick = versions.find((v) => v.id === active && v.corrected && v.bodyHex) || versions.find((v) => v.corrected && v.bodyHex);
-  return pick ? { gradeVersion: pick.name, gradeBody: pick.bodyHex } : { gradeVersion: null, gradeBody: null };
+  const pick = active ? versions.find((v) => v.id === active) : versions.length === 1 ? versions[0] : null;
+  return pick && pick.corrected && pick.bodyHex ? { gradeVersion: pick.name, gradeBody: pick.bodyHex } : { gradeVersion: null, gradeBody: null };
 }
 
 /** Clips of the tracks that belong to `sequenceId` inside one SeqContainer XML.
@@ -78,7 +80,7 @@ export function parseSeqContainerClips(containerXml, sequenceId, { includeGrade 
     const tag = trackType === 0 ? 'Sm2TiVideoClip' : 'Sm2TiAudioClip';
     for (const c of trackXml.matchAll(new RegExp(`<${tag} DbId="([^"]+)">([\\s\\S]*?)</${tag}>`, 'g'))) {
       const x = c[2];
-      const g = includeGrade ? activeGrade(x) : { gradeVersion: null, gradeBody: null };
+      const g = activeGrade(x);
       rows.push({
         itemId: c[1],
         name: scalar(x, 'Name'),
@@ -92,8 +94,8 @@ export function parseSeqContainerClips(containerXml, sequenceId, { includeGrade 
         mediaPath: blank(x, 'MediaFilePath') ? '' : scalar(x, 'MediaFilePath') || '',
         poolId: scalar(x, 'MediaRef'), // per-project media ref; equal only inside one project
         trackId: t[1],
-        gradeVersion: g.gradeVersion,
-        hasGrade: /<HasCorrection>true<\/HasCorrection>/.test(x),
+        gradeVersion: includeGrade ? g.gradeVersion : null,
+        hasGrade: !!g.gradeBody,
         ...(includeGrade ? { gradeBody: g.gradeBody } : {}),
       });
     }

@@ -58,13 +58,15 @@ function backupInsideDbFolder(dbPath, backupPath) {
 }
 
 const readBlobSchema = z.object({ blobHex: z.string().describe('Hex of a FLStudioModelBA blob to decode + read buses from') });
-const dbReadSchema = z.object({ dbPath: z.string().describe('Path to the Resolve project SQLite DB') });
+const timelineName = z.string().optional().describe('Timeline name; required when several timelines in the project have a mixer');
+const dbReadSchema = z.object({ dbPath: z.string().describe('Path to the Resolve project SQLite DB'), timeline: timelineName });
 const expandSchema = z.object({
   dbPath: z.string(),
   iConfirmProjectClosed: confirmClosed,
   sourceTimeline: z.string(),
   targetTimeline: z.string(),
-  targetBuses: z.array(z.object({}).passthrough()).describe('Bus specs: [{ name, format: "stereo"|"5.1"|"7.1"|... }]'),
+  targetBuses: z.array(z.object({}).passthrough()).describe('Bus specs: [{ name, format: "mono"|"stereo"|"5.1"|"5.1film"|"7.1"|"7.1.4" }] (or channels: 1, 2, 6, 8, 16); names are plain ASCII, at most 32 buses'),
+  replaceTargetMixer: z.boolean().optional().describe('Needed when sourceTimeline is another timeline with a different mixer: the target\'s whole mixer (strips, EQ, dynamics, automation) is replaced by the source\'s'),
 }).strict();
 
 export const fairlightTool = {
@@ -77,7 +79,7 @@ export const fairlightTool = {
     'import_template', 'backup', 'restore',
   ],
   description:
-    'Fairlight audio bus routing — patches the FLStudioModelBA blob (no scripting API exists for buses). Actions: read_buses_from_blob (offline codec); read_buses_from_db, expand_buses, export_template, import_template, backup, restore (DB path; needs optional better-sqlite3). The writes (expand_buses, import_template, restore) need iConfirmProjectClosed: true with Resolve fully quit, and take a snapshot of the Project.db first; restore reads only a .blob that backup wrote. The .drp-zip offline path is in progress.',
+    'Fairlight audio bus routing — patches the FLStudioModelBA blob (no scripting API exists for buses). Actions: read_buses_from_blob (offline codec); read_buses_from_db, expand_buses, export_template, import_template, backup, restore (DB path; needs optional better-sqlite3). The writes (expand_buses, import_template, restore) need iConfirmProjectClosed: true with Resolve fully quit, and take a snapshot of the Project.db first; restore reads only a .blob that backup wrote for that same timeline. export_template / import_template need timeline when several timelines have a mixer; expand_buses from another timeline needs replaceTargetMixer: true, because the whole mixer of the target is replaced. The .drp-zip offline path is in progress.',
   async handler({ action, args }) {
     if (action === 'read_buses_from_blob') {
       const p = readBlobSchema.parse(args);
@@ -92,7 +94,7 @@ export const fairlightTool = {
         // Summarize: the full readFromDatabase result carries the multi-
         // hundred-KB decompressed model + raw blobs — dumped into the tool
         // response as JSON byte arrays (measured E60). Return the facts.
-        const m = patcher.readFromDatabase(db);
+        const m = patcher.readFromDatabase(db, { timeline: p.timeline });
         return {
           busFormat: m.busFormat,
           buses: m.buses,
@@ -108,21 +110,21 @@ export const fairlightTool = {
     if (action === 'expand_buses') {
       const p = expandSchema.parse(args);
       return withProjectDbWrite(p.dbPath, p, { ...FAIRLIGHT_GUARD, label: 'fairlight-expand' },
-        (db) => patcher.applyBusExpansion(db, p.sourceTimeline, p.targetTimeline, p.targetBuses));
+        (db) => patcher.applyBusExpansion(db, p.sourceTimeline, p.targetTimeline, p.targetBuses, { replaceTargetMixer: p.replaceTargetMixer }));
     }
     if (action === 'export_template') {
       const p = dbReadSchema.parse(args);
       const db = openDb(p.dbPath);
       try {
-        return patcher.exportTemplate(db);
+        return patcher.exportTemplate(db, { timeline: p.timeline });
       } finally {
         db.close();
       }
     }
     if (action === 'import_template') {
-      const p = z.object({ dbPath: z.string(), template: z.object({}).passthrough(), iConfirmProjectClosed: confirmClosed }).strict().parse(args);
+      const p = z.object({ dbPath: z.string(), template: z.object({}).passthrough(), timeline: timelineName, iConfirmProjectClosed: confirmClosed }).strict().parse(args);
       return withProjectDbWrite(p.dbPath, p, { ...FAIRLIGHT_GUARD, label: 'fairlight-import' },
-        (db) => patcher.importTemplate(db, p.template));
+        (db) => patcher.importTemplate(db, p.template, { timeline: p.timeline }));
     }
     if (action === 'backup') {
       const p = z.object({ dbPath: z.string(), timeline: z.string() }).parse(args);

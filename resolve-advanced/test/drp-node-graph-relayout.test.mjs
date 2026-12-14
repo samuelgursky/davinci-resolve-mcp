@@ -230,3 +230,42 @@ test('write: explicit layout tuning reaches every rewritten graph', async () => 
   const again = await drp('relayout_node_graphs', { drpPath: outputPath, scope: { clipIds: ['a'] }, layout: { originX: 100, originY: 50, spacingX: 200 } });
   assert.equal(again.totals.alreadyClean, 2);
 });
+
+test('a wildcard timeline scope takes the clips on timelines, not remote or group grades', async () => {
+  const r = await drp('relayout_node_graphs', { drpPath: fixture.drpPath, scope: { timelines: ['*'] } });
+  assert.ok(r.items.length > 0);
+  assert.deepEqual([...new Set(r.items.map((i) => i.kind))].filter((k) => k === 'remote' || k === 'group'), []);
+});
+
+test('a relayout that fails its check leaves the file already at the output path alone', async () => {
+  const zip = await JSZip.loadAsync(fs.readFileSync(fixture.drpPath));
+  const xml = await zip.file('SeqContainer/c1.xml').async('string');
+  // One version id on two clips: the rewrite can only reach the first.
+  zip.file('SeqContainer/c1.xml', xml.replaceAll('"f1"', '"e1"').replaceAll('>f1<', '>e1<'));
+  const src = path.join(dir, 'twice.drp');
+  fs.writeFileSync(src, await zip.generateAsync({ type: 'nodebuffer' }));
+  const out = path.join(dir, 'keep-me.drp');
+  fs.writeFileSync(out, 'previous');
+  await assert.rejects(drp('relayout_node_graphs', { drpPath: src, outputPath: out, overwrite: true }), /verify failed/);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'previous');
+});
+
+test('a timeline named like an object property is reported like any other', async () => {
+  const zip = await JSZip.loadAsync(fs.readFileSync(fixture.drpPath));
+  const xml = await zip.file('MediaPool/Master/MpFolder.xml').async('string');
+  zip.file('MediaPool/Master/MpFolder.xml', xml.replace('REEL_01', '__proto__'));
+  const src = path.join(dir, 'proto.drp');
+  fs.writeFileSync(src, await zip.generateAsync({ type: 'nodebuffer' }));
+  const r = await drp('relayout_node_graphs', { drpPath: src });
+  assert.equal(r.context.timelines.find((t) => t.name === '__proto__').clips, 5);
+});
+
+test('an unnamed clip is not given the name of something inside it, and names are unescaped', async () => {
+  const zip = await JSZip.loadAsync(fs.readFileSync(fixture.drpPath));
+  const xml = await zip.file('SeqContainer/c1.xml').async('string');
+  zip.file('SeqContainer/c1.xml', xml.replace('<Name>E.mov</Name>', '<Name/>').replace('<Name>F.mov</Name>', '<Name>F &amp; G.mov</Name>'));
+  const src = path.join(dir, 'names.drp');
+  fs.writeFileSync(src, await zip.generateAsync({ type: 'nodebuffer' }));
+  const r = await drp('relayout_node_graphs', { drpPath: src });
+  assert.deepEqual(['e', 'f'].map((id) => r.items.find((i) => i.clipId === id).clipName), ['E.mov', 'F & G.mov']);
+});

@@ -30,20 +30,11 @@ let _fzstd = null;
 try { _fzstd = require('fzstd'); } catch (e) { /* optional; zstd Clip blobs need it */ }
 const _zlib = require('node:zlib');
 const _crypto = require('node:crypto');
-const { escapeXml } = require('./xml-builder');
+const { escapeXml, unescapeXml } = require('./xml-builder');
 const { decodeKeyedDict, encodeKeyedDict } = require('./keyed-dict');
 
 // An identity record is a few hundred bytes; anything that inflates past this is not one.
 const MAX_RECORD_BYTES = 1 << 20;
-
-function unescapeXml(s) {
-  return s.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (whole, e) => {
-    const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[e];
-    if (named) return named;
-    const cp = e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
-    return cp <= 0x10ffff ? String.fromCodePoint(cp) : whole;
-  });
-}
 
 /** Folder and file name of a path in either separator style (a POSIX path splits on "/" only). */
 function splitPath(p) {

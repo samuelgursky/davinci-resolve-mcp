@@ -147,10 +147,11 @@ async function cutSourceIntoClips(drpInput, opts = {}) {
     // donor is only required for cuts without one.
     const donor = clips[0] || null;
     if (!donor) {
-      const donorless = cuts.filter((cut) => !(trackType === 'audio' ? cut.donorClipAudio : cut.donorClipVideo));
+      const own = cuts.filter((cut) => Boolean(cut.audioOnly) === (trackType === 'audio'));
+      const donorless = own.filter((cut) => !(trackType === 'audio' ? cut.donorClipAudio : cut.donorClipVideo));
       if (trackType === 'audio' && !cuts.some((cut) => cut.audioOnly)) continue; // no donor, no explicit audio: nothing to mirror
       if (donorless.length) {
-        if (trackType === 'audio') continue; // audio-less media: nothing to cut on A1
+        if (trackType === 'audio') throw new Error(`cutSourceIntoClips: ${donorless.length} audio placement(s) have no audio clip to copy: the media has no captured audio clip element — re-capture the media template, or check that the file has sound`);
         throw new Error('cutSourceIntoClips: the target timeline has no donor clip and some cuts carry no captured native clip element — re-capture the media template');
       }
     }

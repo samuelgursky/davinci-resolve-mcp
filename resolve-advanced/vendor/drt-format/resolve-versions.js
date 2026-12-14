@@ -36,7 +36,9 @@ const VERSIONS = {
 const PROJECT_SHELL = path.join(__dirname, 'templates', 'drt-project-shell.xml');
 
 function resolveVersion(key) {
-  const v = VERSIONS[String(key).split('.')[0]];
+  const text = String(key);
+  const major = text.split('.')[0];
+  const v = /^\d+(?:\.[0-9A-Za-z]+)*$/.test(text) && Object.hasOwn(VERSIONS, major) ? VERSIONS[major] : null;
   if (!v) {
     throw new Error(
       `resolve-versions: no registry entry for Resolve ${key}. ` +
@@ -89,25 +91,30 @@ async function retargetDRT(drtBuffer, targetKey, opts = {}) {
   const target = resolveVersion(targetKey);
   const zin = await openArchive(drtBuffer);
 
-  // find the source stamp from the (first) SeqContainer
-  let seqEntry = null;
-  zin.forEach((p, e) => { if (!e.dir && SEQ_RE.test(p) && !seqEntry) seqEntry = p; });
-  if (!seqEntry) throw new Error('retargetDRT: no SeqContainer/<uuid>.xml found — not a real-schema DRT?');
-  const seqXml = await zin.file(seqEntry).async('string');
-  const src = readVersionStamp(seqXml);
-  if (!src) throw new Error('retargetDRT: source SeqContainer has no DbAppVer/DbPrjVer header to retarget from.');
-
-  // capability gate: refuse a downgrade the target can't actually open (unless forced).
-  if (Number(target.dbPrjVer) < Number(src.dbPrjVer) && !opts.force) {
-    const { used, unknownElements } = collectCapabilities(seqXml);
-    const { ok, blocked } = checkCapabilities(used, unknownElements, target.dbPrjVer);
-    if (!ok) {
-      throw new Error(
-        `retargetDRT: timeline uses capabilities newer than Resolve ${target.marketing} ` +
-        `(DbPrjVer ${target.dbPrjVer}): ${blocked.map((b) => `${b.cap}≥${b.min}`).join(', ')}. ` +
-        `Pass { force: true } to override, or strip/substitute those elements first.`,
-      );
+  // Every container counts: one file can hold timelines written by different versions.
+  const seqEntries = Object.keys(zin.files).filter((p) => !zin.files[p].dir && SEQ_RE.test(p));
+  if (!seqEntries.length) throw new Error('retargetDRT: no SeqContainer/<uuid>.xml found — not a real-schema DRT?');
+  const stamps = [];
+  const problems = new Set();
+  for (const p of seqEntries) {
+    const seqXml = await zin.file(p).async('string');
+    const src = readVersionStamp(seqXml);
+    if (!src) throw new Error(`retargetDRT: ${p} has no DbAppVer/DbPrjVer header to retarget from.`);
+    if (!/^\d+$/.test(src.dbPrjVer)) throw new Error(`retargetDRT: ${p} carries the project version ${JSON.stringify(src.dbPrjVer)}, which is not a number.`);
+    if (!stamps.some((s) => s.dbAppVer === src.dbAppVer && s.dbPrjVer === src.dbPrjVer)) stamps.push(src);
+    if (Number(target.dbPrjVer) < Number(src.dbPrjVer)) {
+      const { used, unknownElements } = collectCapabilities(seqXml);
+      const { blocked, unknown } = checkCapabilities(used, unknownElements, target.dbPrjVer);
+      for (const b of blocked) problems.add(`${b.cap} needs DbPrjVer ${b.min}`);
+      for (const u of unknown) problems.add(`${u} has not been seen in a Resolve ${target.marketing} file`);
     }
+  }
+  // capability gate: refuse a downgrade the target can't actually open (unless forced).
+  if (problems.size && !opts.force) {
+    throw new Error(
+      `retargetDRT: the timeline may not open in Resolve ${target.marketing} (DbPrjVer ${target.dbPrjVer}): ${[...problems].join('; ')}. ` +
+        'Pass { force: true } to override, or strip/substitute those elements first.',
+    );
   }
 
   const zout = new JSZip();
@@ -121,7 +128,7 @@ async function retargetDRT(drtBuffer, targetKey, opts = {}) {
     const data = await e.async('nodebuffer');
     // Re-stamp every XML entry in place — including project.xml, so a DRP keeps its
     // full project (settings/render/color) rather than having it replaced.
-    zout.file(p, p.endsWith('.xml') ? restampVersions(data.toString('utf8'), src, target) : data);
+    zout.file(p, p.endsWith('.xml') ? stamps.reduce((xml, src) => restampVersions(xml, src, target), data.toString('utf8')) : data);
   }
   // A tool-built DRT has no project.xml; add a stamped generic shell so the result
   // is a complete, importable DRT. (Real DRTs and all DRPs already carry one, kept above.)

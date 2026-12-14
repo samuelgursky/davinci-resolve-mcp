@@ -111,6 +111,16 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
+/** The plain text behind XML character data: the five named entities and numeric references. */
+function unescapeXml(s) {
+  return s.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (whole, e) => {
+    const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[e];
+    if (named) return named;
+    const cp = e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+    return cp <= 0x10ffff ? String.fromCodePoint(cp) : whole;
+  });
+}
+
 /**
  * Encodes a frame position as an integer
  *
@@ -162,6 +172,13 @@ function createFieldsBlob(fields = {}) {
   return buffer.toString('hex');
 }
 
+const TEXT_TAGS = new Set([
+  'Name', 'UserDefinedName', 'PrettyType', 'MediaFilePath', 'MediaRef', 'MediaReelNumber', 'MediaStartTime',
+  'StartTC', 'ColorTag', 'Start', 'Duration', 'ImplVersion', 'Body', 'MpFolder', 'Buffer', 'AlignmentType',
+  'ColorScience', 'InputColorSpace', 'TimelineColorSpace', 'OutputColorSpace', 'InputGamma', 'OutputGamma',
+  'InputLUT', 'OutputLUT', 'TimelineLUT', 'MonitorLUT', 'TimelineResolutionWidth', 'TimelineResolutionHeight',
+]);
+
 /**
  * Builds XML element with attributes and children
  *
@@ -172,6 +189,10 @@ function createFieldsBlob(fields = {}) {
  * @returns {string} XML element string
  */
 function buildXmlElement(tagName, attrs = {}, children = '', selfClosing = false) {
+  // An array is written as finished markup, so a caller's array in a text field would be markup too.
+  if (TEXT_TAGS.has(tagName) && children !== null && typeof children === 'object') {
+    throw new TypeError(`${tagName} must be text, not a list or an object`);
+  }
   let xml = `<${tagName}`;
 
   // Add attributes
@@ -188,7 +209,7 @@ function buildXmlElement(tagName, attrs = {}, children = '', selfClosing = false
 
     if (Array.isArray(children)) {
       xml += '\n' + children.map(c => '  ' + c.split('\n').join('\n  ')).join('\n') + '\n';
-    } else if (children) {
+    } else if (children || children === 0 || children === false) {
       xml += escapeXml(String(children));
     }
 
@@ -695,7 +716,7 @@ function buildTransitionXml(transition) {
     buildXmlElement('PrettyType', {}, transition.type || 'Cross Dissolve'),
     buildXmlElement('Start', {}, encodeFramePosition(transition.start)),
     buildXmlElement('Duration', {}, encodeFramePosition(transition.duration)),
-    buildXmlElement('AlignmentType', {}, transition.alignmentType || 1)
+    buildXmlElement('AlignmentType', {}, transition.alignmentType ?? 1)
   ];
 
   return buildXmlElement('Sm2TiTransition', { DbId: transitionId }, children);
@@ -730,6 +751,7 @@ module.exports = {
   generateUUID,
   encodeFrameRate,
   escapeXml,
+  unescapeXml,
   encodeFramePosition,
   encodeInOutPoint,
   generateTimestamp,

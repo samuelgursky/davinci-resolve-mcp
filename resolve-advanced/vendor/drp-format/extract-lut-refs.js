@@ -18,6 +18,7 @@
  */
 
 const { openArchive, readFileBounded } = require('../bounded-read');
+const { unescapeXml } = require('./xml-builder');
 
 // Project-XML tags that historically hold a LUT path. Update as fixtures
 // surface new names. Documented mapping:
@@ -50,13 +51,14 @@ const COLOR_SPACE_TAGS = [
 function extractScalar(xml, tag) {
   const re = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`);
   const m = xml.match(re);
-  return m ? m[1].trim() : null;
+  return m ? unescapeXml(m[1].trim()) : null;
 }
 
 function findProjectXmlEntry(zip) {
   let found = null;
   zip.forEach((p, e) => {
-    if (!e.dir && /(^|\/)project\.xml$/.test(p)) found = p;
+    // The archive's own project.xml, not a copy kept in a deeper folder.
+    if (!e.dir && /(^|\/)project\.xml$/.test(p) && (found === null || p.split('/').length < found.split('/').length)) found = p;
   });
   return found;
 }
@@ -72,6 +74,9 @@ function extractClaimedSpaces(projectXml) {
 
 /**
  * Extract project-level LUT references from a DRP.
+ *
+ * A .drp Resolve wrote has none of these tags: where it keeps its LUT settings is not known here,
+ * so an empty list from such a file is not "no LUTs".
  *
  * @param {string|Buffer} drpPathOrBuffer
  * @returns {Promise<Array<{slot, path, claimedSpaces}>>}

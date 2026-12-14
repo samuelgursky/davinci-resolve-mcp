@@ -26,6 +26,7 @@
 const crypto = require('node:crypto');
 const { escapeXml } = require('./xml-builder');
 const { loadDrpZip, selectTargetSeq } = require('./seq-surgery');
+const { finishEdit } = require('./edit-guard');
 
 // Harvested track FieldsBlob: keyed dict { NumLayers: int32 0 } — identical
 // across video/audio/subtitle tracks.
@@ -100,8 +101,7 @@ async function placeSubtitles(drpInput, opts = {}) {
   } else {
     throw new Error('placeSubtitles: timeline has no SubtitleTrackVec');
   }
-  zip.file(entry, xml);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buffer = await finishEdit(zip, entry, xml);
   return { buffer, entry, timelineUuid: seqId, count: sorted.length };
 }
 
@@ -109,15 +109,19 @@ async function placeSubtitles(drpInput, opts = {}) {
 function parseSrt(srt, fps = 24) {
   const cues = [];
   const tc = (s) => {
-    const m = /(\d{2}):(\d{2}):(\d{2})[,.](\d{3})/.exec(s);
-    return Math.round(((+m[1] * 3600 + +m[2] * 60 + +m[3]) + +m[4] / 1000) * fps);
+    const m = /(\d{1,3}):(\d{2}):(\d{2})[,.](\d{1,3})/.exec(s);
+    return Math.round(((+m[1] * 3600 + +m[2] * 60 + +m[3]) + Number(m[4].padEnd(3, '0')) / 1000) * fps);
   };
-  for (const block of String(srt).replace(/\r/g, '').split(/\n\n+/)) {
-    const lines = block.split('\n').filter((l) => l.trim().length);
-    const ti = lines.findIndex((l) => /-->/.test(l));
-    if (ti < 0) continue;
-    const [a, b] = lines[ti].split('-->');
-    const text = lines.slice(ti + 1).join('\n').trim();
+  // Cues start at their timing line; a blank line inside a cue's text does not end it.
+  const TIMING = /^\s*\d{1,3}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,3}:\d{2}:\d{2}[,.]\d{1,3}/;
+  const lines = String(srt).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
+  const starts = lines.flatMap((l, i) => (TIMING.test(l) ? [i] : []));
+  for (const [n, at] of starts.entries()) {
+    let until = starts[n + 1] ?? lines.length;
+    // The next cue's number sits on the line before its timing, after a blank line.
+    if (n + 1 < starts.length && /^\s*\d+\s*$/.test(lines[until - 1]) && until - 1 > at + 1 && !lines[until - 2].trim()) until -= 1;
+    const [a, b] = lines[at].split('-->');
+    const text = lines.slice(at + 1, until).filter((l) => l.trim().length).join('\n').trim();
     if (!text) continue;
     const start = tc(a), end = tc(b);
     if (end > start) cues.push({ startFrame: start, durationFrames: end - start, text });

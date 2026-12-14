@@ -585,9 +585,16 @@ Operating rules an agent must know:
   timeline, clip or folder has; a name that fits several is refused, and
   `set_speed_ramp` needs `itemId` or `timeline`. When `list_video_items` says
   `trackOrderKnown:false`, select by `itemId`. Fairlight
-  `restore` reads only a `.blob` that `backup` wrote. Resolve caches open
-  projects in memory: relaunch Resolve after patching or the patch will not be
-  visible.
+  `restore` reads only a `.blob` that `backup` wrote, for the timeline it came
+  from, and its template actions need `timeline` when several timelines have a
+  mixer. Resolve caches open projects in memory: relaunch Resolve after patching
+  or the patch will not be visible.
+- **Project files** (`drp`, `drt`): select a clip by `clipDbId` and, in a project
+  with several timelines, the timeline by `timelineUuid`; a name that fits two is
+  refused, and so is a key the action does not know. `inject_grades` writes the
+  grade version the clip is showing. Each `drp` edit is read back and nothing is
+  written when anything but the named clips changed. A file holding data these
+  tools cannot read in full is refused rather than rewritten.
 - **Live subtitle effects**: use `timeline_ai.set_subtitle_preset` with Resolve
   open. `timeline_ai.list_title_presets` discovers installed title/subtitle names
   and full IDs. `preset` accepts a bundled or installed subtitle preset; omit it

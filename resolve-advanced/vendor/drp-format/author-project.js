@@ -19,6 +19,7 @@ const JSZip = require('jszip');
 const { escapeXml } = require('./xml-builder');
 const { repointMedia } = require('./relink-media');
 const { trimClip } = require('./splice-clips');
+const { templateGeneration } = require('./template-generation');
 
 const TEMPLATE_DRP = path.join(__dirname, 'templates', 'empty-project.drp');
 const DEFAULT_TIMELINE_NAME = 'Timeline 1';
@@ -53,10 +54,7 @@ const TEMPLATES = {
 };
 
 function templateFor(templateVersion) {
-  const key = Number(templateVersion) || 21;
-  const entry = TEMPLATES[key >= 21 ? 21 : 19];
-  if (!entry) throw new Error(`no template generation for version ${templateVersion}`);
-  return entry;
+  return TEMPLATES[templateGeneration(templateVersion)];
 }
 // The template timeline begins at 01:00:00:00 (24fps) — clips placed BEFORE this frame are
 // dropped by Resolve on import. Callers should place at >= startFrame.

@@ -78,23 +78,45 @@ def _inventory(timeline, edited_subtitle_track=None):
     """Compare track counts and item names, bounds and media IDs only.
 
     edited_subtitle_track is left out of the comparison when a call rewrites its
-    captions; those are verified by decoding the re-export instead.
+    captions; those are verified by decoding the re-export instead. A track Resolve
+    does not list is kept as None, never as an empty track.
     """
     result = {}
     for kind in ("video", "audio", "subtitle"):
         tracks = []
-        for index in range(1, int(timeline.GetTrackCount(kind) or 0) + 1):
+        count = timeline.GetTrackCount(kind)
+        if count is None:
+            raise RuntimeError(f"Resolve did not report how many {kind} tracks the timeline has")
+        for index in range(1, int(count) + 1):
             if kind == "subtitle" and index == edited_subtitle_track:
                 tracks.append("edited")
                 continue
             items = []
-            for item in timeline.GetItemListInTrack(kind, index) or []:
+            listed = timeline.GetItemListInTrack(kind, index)
+            if listed is None:
+                tracks.append(None)
+                continue
+            for item in listed:
                 media = item.GetMediaPoolItem()
                 items.append((item.GetName(), item.GetStart(), item.GetEnd(),
                               media.GetMediaId() if media else None))
             tracks.append(items)
         result[kind] = tracks
     return result
+
+
+def _unread_tracks(inventory):
+    """'video 1'-style names of the tracks whose items could not be listed."""
+    return [f"{kind} {index}" for kind, tracks in inventory.items() if isinstance(tracks, list)
+            for index, items in enumerate(tracks, 1) if items is None]
+
+
+def _name_of(timeline):
+    """A timeline's name for a report; None when the handle no longer answers."""
+    try:
+        return timeline.GetName() if timeline else None
+    except Exception:
+        return None
 
 
 def _codec(node, request, default_error="Subtitle codec failed"):
@@ -222,14 +244,19 @@ def _revise(resolve, project, timeline, params, safe_dir, *, dry_run, build, che
     project_id = unique_id(project)
     database_health = None
     name = params.get("revision_name") or f"{timeline.GetName()} - subtitles {uuid.uuid4().hex[:8]}"
-    if any(project.GetTimelineByIndex(i).GetName() == name for i in range(1, project.GetTimelineCount() + 1)):
+    existing = [project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount() + 1)]
+    if any(entry.GetName() == name for entry in existing):
         return {"success": False, "error": "revision_name already exists"}
+    existing_ids = {unique_id(entry) for entry in [timeline, *existing]}
+    try:
+        before = _inventory(timeline, edited_track)
+    except RuntimeError as exc:
+        return {"success": False, "error": str(exc)}
     staging = Path(safe_dir(str(ROOT / "logs" / "subtitle-live"))) / uuid.uuid4().hex
     staging.mkdir(parents=True, exist_ok=False)
     source, output = staging / "original.drt", staging / "revision.drt"
     original_active = project.GetCurrentTimeline()
     original_timecode = timeline.GetCurrentTimecode()
-    before = _inventory(timeline, edited_track)
     imported = None
     succeeded = False
     result = None
@@ -247,6 +274,11 @@ def _revise(resolve, project, timeline, params, safe_dir, *, dry_run, build, che
         imported = project.GetMediaPool().ImportTimelineFromFile(str(output), {"importSourceClips": False})
         if not imported:
             raise RuntimeError("Resolve refused the patched native timeline")
+        imported_id = unique_id(imported)
+        if not imported_id or imported_id in existing_ids:
+            # An import can answer with a timeline that was already there; never rename that one.
+            imported = None
+            raise RuntimeError("Resolve did not return a new timeline for the import; nothing was renamed")
         if _inventory(imported, edited_track) != before:
             raise RuntimeError("Imported edit differs in track counts, clip/caption names, bounds or media IDs")
         if not imported.SetName(name):
@@ -263,6 +295,9 @@ def _revise(resolve, project, timeline, params, safe_dir, *, dry_run, build, che
         if not selected:
             raise RuntimeError(describe_switch_failure(detail, "selecting subtitle revision"))
         warnings = []
+        unread = _unread_tracks(before)
+        if unread:
+            warnings.append(f"Resolve did not list the items on {', '.join(unread)}; those tracks were not compared")
         if original_timecode:
             if not imported.SetCurrentTimecode(original_timecode) or imported.GetCurrentTimecode() != original_timecode:
                 warnings.append("Subtitle revision was selected, but its playhead could not be restored")
@@ -281,7 +316,7 @@ def _revise(resolve, project, timeline, params, safe_dir, *, dry_run, build, che
                 "verified": False,
                 "database_health": database_health,
                 "original_export": str(source),
-                "failed_revision": imported.GetName(),
+                "failed_revision": _name_of(imported),
             }
             return result
         succeeded = True
@@ -296,7 +331,7 @@ def _revise(resolve, project, timeline, params, safe_dir, *, dry_run, build, che
         result = {"success": False, "error": str(exc), "restart_required": False,
                   "api_success": False, "verified": False,
                   "original_export": str(source),
-                  "failed_revision": imported.GetName() if imported else None}
+                  "failed_revision": _name_of(imported)}
         if database_health is not None:
             result["database_health"] = database_health
         return result

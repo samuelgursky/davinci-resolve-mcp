@@ -139,6 +139,10 @@ function sourceSecAt(decoded, recordSec) {
   return pts[0].sourceSec;
 }
 
+function _sourceFrameAt(decoded, n, fps) {
+  return Math.floor(fps * sourceSecAt(decoded, n / fps) + 2e-3);
+}
+
 /**
  * Predicted source frame on each of `frameCount` record frames: floor(fps x S(n/fps) + 0.002).
  * The 0.002-frame tolerance is fitted, not derived: it absorbs float noise at exact boundaries
@@ -147,7 +151,7 @@ function sourceSecAt(decoded, recordSec) {
  * match (two linear, two Resolve-eased, two written offline); 0.001 misses 3 and 0.003 misses 2.
  */
 function predictSourceFrames(decoded, frameCount, fps) {
-  return Array.from({ length: frameCount }, (_, n) => Math.floor(fps * sourceSecAt(decoded, n / fps) + 2e-3));
+  return Array.from({ length: frameCount }, (_, n) => _sourceFrameAt(decoded, n, fps));
 }
 
 /**
@@ -242,11 +246,14 @@ function decodeTimemap(input) {
       sourceDurationSec, recordDurationSec, entries,
     };
   }
-  if (b.length < 1 || (b.length - 1) % 8 !== 0) {
+  if (b.length < 9 || (b.length - 1) % 8 !== 0) {
     throw new Error(`MediaTimemapBA: unexpected length ${b.length}`);
   }
+  // Every identity map in a real export is type 2. Anything else may be a speed change.
+  if (b[0] !== TYPE_LINEAR) throw new Error(`MediaTimemapBA: unknown map type 0x${b[0].toString(16).padStart(2, '0')}`);
   const seconds = [];
   for (let o = 1; o + 8 <= b.length; o += 8) seconds.push(b.readDoubleBE(o));
+  if (!seconds.every(Number.isFinite)) throw new Error('MediaTimemapBA: a source time is not a number');
   return { form: 'identity', type: b[0], seconds };
 }
 
@@ -569,7 +576,7 @@ function buildRampTimemapR21({ segments, sourceFrames, fps, uniqueId }) {
   let sourceEndFrame = Math.floor(src - last.speed);
   if (eased) {
     const decoded = { origin: { recordSec: 0, sourceSec: 0 }, keyframes };
-    sourceEndFrame = predictSourceFrames(decoded, rec, fps)[rec - 1];
+    sourceEndFrame = _sourceFrameAt(decoded, rec - 1, fps);
   }
   if (sourceEndFrame > sourceFrames - 1) {
     throw new RangeError(`buildRampTimemapR21: ramp reaches source frame ${sourceEndFrame} but the media ends at ${sourceFrames - 1}`);

@@ -46,14 +46,18 @@ const xmlEscape = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').
 const sel = {
   clipIndex: z.number().int().nonnegative().optional().describe('0-based clip on the track (default 0)'),
   clipDbId: z.string().optional().describe('Select the clip by DbId'),
-  nameContains: z.string().optional().describe('Select the clip by Name substring'),
-  timelineUuid: z.string().optional().describe('Target SeqContainer DbId; default = first timeline with a video track'),
+  nameContains: z.string().optional().describe('Select the clip by Name substring; refused when it fits more than one clip'),
+  timelineUuid: z.string().optional().describe('Which timeline: its SeqContainer, sequence, timeline or media-pool DbId. Needed when the archive holds more than one'),
   trackType: z.enum(['video', 'audio']).optional().describe('Track vector: video (default) or audio'),
 };
 const io = {
   drpPath: z.string().describe('Absolute path to the source.drp'),
   outputPath: z.string().describe('Absolute path for the written .drp'),
 };
+// An edit names its target. An argument it does not know (a mistyped selector) is refused: dropped,
+// it would leave the default target, which is the first clip.
+const overwrite = z.boolean().optional().describe('Replace outputPath if it exists');
+const edit = (shape) => z.object({ ...io, overwrite, ...shape }).strict();
 
 const strList = z.union([z.string(), z.array(z.string())]);
 const graphScope = z
@@ -78,24 +82,30 @@ const graphScope = z
   })
   .strict();
 
+const nestedSel = {
+  name: z.string().optional().describe('Compound or nested-timeline name as it appears in the media pool; refused when two share it'),
+  sequenceDbId: z.string().optional().describe('Select by the sequenceDbId that list_nested reports'),
+};
+
 const S = {
-  create_empty_project: z.object({ outputPath: io.outputPath, timelineName: z.string().optional() }),
+  create_empty_project: z.object({ outputPath: io.outputPath, overwrite, timelineName: z.string().optional() }).strict(),
   assemble_timeline: z.object({
     outputPath: io.outputPath,
+    overwrite,
     spec: z
       .object({})
       .passthrough()
       .describe('{ timelineName?, elements:[{type:"title"|"generator",track,startFrame,...}], transitions? } — startFrame >= 86400'),
-  }),
+  }).strict(),
   add_media_clip: z.object({
     outputPath: io.outputPath,
+    overwrite,
     mediaFile: z.string(),
     spec: z.object({ width: z.number().int(), height: z.number().int(), frameCount: z.number().int(), fps: z.number() }),
     timelineName: z.string().optional(),
     durationFrames: z.number().int().positive().optional(),
-  }),
-  place_fusion_title: z.object({
-    ...io,
+  }).strict(),
+  place_fusion_title: edit({
     startFrame: z.number().int(),
     trackIndex: z.number().int().positive().optional(),
     durationFrames: z.number().int().positive().optional(),
@@ -109,45 +119,45 @@ const S = {
     color: z.object({ r: z.number(), g: z.number(), b: z.number() }).partial().optional(),
     timelineUuid: sel.timelineUuid,
   }),
-  place_generator: z.object({
-    ...io,
+  place_generator: edit({
     startFrame: z.number().int(),
     generatorName: z.string().optional(),
     trackIndex: z.number().int().positive().optional(),
     durationFrames: z.number().int().positive().optional(),
     timelineUuid: sel.timelineUuid,
   }),
-  place_transition: z.object({
-    ...io,
+  place_transition: edit({
     track: z.number().int().positive(),
     atFrame: z.number().int(),
     durationFrames: z.number().int().positive().optional(),
+    trackType: z.enum(['video', 'audio']).optional().describe('video (default) or audio (a cross-fade)'),
+    type: z.enum(['dissolve', 'wipe', 'dip', 'additive', 'smooth-cut', 'non-additive']).optional().describe('Video style (default dissolve)'),
+    spanStart: z.number().int().optional().describe('First frame of the transition; default centres it on the cut'),
     timelineUuid: sel.timelineUuid,
   }),
-  move_clip: z.object({ ...io, fromTrack: z.number().int().positive(), toTrack: z.number().int().positive(), toStart: z.number().int().optional(), ...sel }),
-  delete_clip: z.object({ ...io, fromTrack: z.number().int().positive(), ripple: z.boolean().optional(), ...sel }),
-  trim_clip: z.object({ ...io, track: z.number().int().positive(), newDuration: z.number().int().positive(), ripple: z.boolean().optional(), ...sel }),
-  trim_clip_head: z.object({ ...io, track: z.number().int().positive(), frames: z.number().int().positive(), ripple: z.boolean().optional(), ...sel }),
-  split_clip: z.object({ ...io, track: z.number().int().positive(), at: z.number().int(), timelineUuid: sel.timelineUuid, trackType: sel.trackType }),
-  ripple_timeline: z.object({ ...io, at: z.number().int(), delta: z.number().int(), timelineUuid: sel.timelineUuid }),
-  relink_media: z.object({ ...io, mappings: z.array(z.object({ from: z.string(), to: z.string(), clipId: z.string().optional() })).describe('[{from,to,clipId?}] absolute paths. Changes only the clips whose stored path is exactly `from` (clipId = a Media Pool item DbId or UniqueMediaPoolItemId narrows it to that one item); other clips, including ones in the same folder, are left byte-identical. The written file is read back offline and must differ only there (readBackVerified); it has not been opened in Resolve. Refused when a stored media identity cannot be decoded') }),
-  repoint_media: z.object({ ...io, mappings: z.array(z.object({ from: z.string(), to: z.string(), clipId: z.string().optional(), fromSpec: z.object({}).passthrough().optional(), toSpec: z.object({}).passthrough().optional() })).describe('[{from,to,clipId?,fromSpec?,toSpec?}] spec={width,height,frameCount,fps}. Same matching as relink_media, plus writes toSpec into the matched clip\'s cached specs; a fromSpec that does not match what is stored is refused') }),
-  inject_grades: z.object({ ...io, grades: z.array(z.object({}).passthrough()).describe('[{ clipId|resolveId, drxContent }]') }),
+  move_clip: edit({ fromTrack: z.number().int().positive(), toTrack: z.number().int().positive(), toStart: z.number().int().optional(), ...sel }),
+  delete_clip: edit({ fromTrack: z.number().int().positive(), ripple: z.boolean().optional(), ...sel }),
+  trim_clip: edit({ track: z.number().int().positive(), newDuration: z.number().int().positive(), ripple: z.boolean().optional(), ...sel }),
+  trim_clip_head: edit({ track: z.number().int().positive(), frames: z.number().int().positive(), ripple: z.boolean().optional(), ...sel }),
+  split_clip: edit({ track: z.number().int().positive(), at: z.number().int(), timelineUuid: sel.timelineUuid, trackType: sel.trackType }),
+  ripple_timeline: edit({ at: z.number().int(), delta: z.number().int(), timelineUuid: sel.timelineUuid }),
+  relink_media: edit({ mappings: z.array(z.object({ from: z.string(), to: z.string(), clipId: z.string().optional() })).describe('[{from,to,clipId?}] absolute paths. Changes only the clips whose stored path is exactly `from` (clipId = a Media Pool item DbId or UniqueMediaPoolItemId narrows it to that one item); other clips, including ones in the same folder, are left byte-identical. The written file is read back offline and must differ only there (readBackVerified); it has not been opened in Resolve. Refused when a stored media identity cannot be decoded') }),
+  repoint_media: edit({ mappings: z.array(z.object({ from: z.string(), to: z.string(), clipId: z.string().optional(), fromSpec: z.object({}).passthrough().optional(), toSpec: z.object({}).passthrough().optional() })).describe('[{from,to,clipId?,fromSpec?,toSpec?}] spec={width,height,frameCount,fps}. Same matching as relink_media, plus writes toSpec into the matched clip\'s cached specs; a fromSpec that does not match what is stored is refused') }),
+  inject_grades: edit({ grades: z.array(z.object({}).passthrough()).describe('[{ clipId|resolveId, drxContent }] — each grade replaces the clip\'s ACTIVE version; other versions are untouched. A grade that cannot be decoded is refused') }),
   extract_node_graphs: z.object({ drpPath: io.drpPath, includeBodyHex: z.boolean().optional() }),
   list_nested: z.object({
     drpPath: io.drpPath,
   }),
   read_nested: z.object({
     drpPath: io.drpPath,
-    name: z.string().describe('Compound or nested-timeline name as it appears in the media pool'),
+    ...nestedSel,
   }),
   read_nested_titles: z.object({
     drpPath: io.drpPath,
-    name: z.string().describe('Compound or nested-timeline name'),
+    ...nestedSel,
   }),
-  set_nested_title_text: z.object({
-    ...io,
-    name: z.string().describe('Compound or nested-timeline name'),
+  set_nested_title_text: edit({
+    ...nestedSel,
     titleIndex: z.number().int().nonnegative().optional().describe('Which title inside, if several (default 0)'),
     text: z.string().optional().describe('New on-screen text. No double quotes.'),
     font: z.string().optional(),
@@ -157,6 +167,7 @@ const S = {
   relayout_node_graphs: z.object({
     drpPath: io.drpPath,
     outputPath: z.string().optional().describe('Where to write the relaid-out .drp (never the source). Omit for a dry run.'),
+    overwrite,
     dryRun: z.boolean().optional().describe('Report without writing (default: true when outputPath is omitted)'),
     scope: z.union([graphScope, z.array(graphScope)]).optional().describe('One scope (selectors AND) or several (rows union). Omit = every graded graph in the project.'),
     layout: z
@@ -170,7 +181,7 @@ const S = {
       .optional(),
     includeLabels: z.boolean().optional().describe('Decode node labels into every item (slower; implied by scope.nodeLabels)'),
     itemLimit: z.number().int().positive().optional().describe('Cap on report items (default 2000)'),
-  }),
+  }).strict(),
   extract_group_grades: z.object({
     drpPath: io.drpPath,
     groups: z.array(z.string()).optional().describe('Color group names; default = all groups in the project'),
@@ -287,9 +298,11 @@ export const drpTool = {
 
     if (action === 'inject_grades') {
       const p = S.inject_grades.parse(args);
-      // The library writes the file itself: confine it first.
-      p.outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(args), args });
-      const report = await gen.injectGrades(p.drpPath, p.grades, { outputPath: p.outputPath });
+      // Refuse a bad destination before the work, and check it again at the write itself.
+      resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(args), args });
+      const report = await gen.injectGrades(p.drpPath, p.grades, {
+        write: async (data) => { p.outputPath = await writeToolOutput(p.outputPath, data, { field: 'outputPath', args }); },
+      });
       return { outputPath: p.outputPath, gradeCount: p.grades.length, bytes: report.bytes, clipsInjected: report.clipsInjected, misses: report.misses };
     }
     if (action === 'diff') {
@@ -300,7 +313,8 @@ export const drpTool = {
       const p = S.extract_lut_refs.parse(args);
       if (typeof gen.extractProjectLUTRefs !== 'function') return { error: 'drp-format does not expose extractProjectLUTRefs' };
       const refs = await gen.extractProjectLUTRefs(p.drpPath);
-      return { drpPath: p.drpPath, recognizedSlots: gen.LUT_RECOGNIZED_SLOTS, refs };
+      return { drpPath: p.drpPath, recognizedSlots: gen.LUT_RECOGNIZED_SLOTS, refs,
+        ...(refs.length ? {} : { note: 'None of the recognized slots are in this file. A .drp exported by Resolve does not use them, so this is not evidence that the project has no LUTs.' }) };
     }
     if (action === 'extract_node_graphs') {
       const p = S.extract_node_graphs.parse(args);
@@ -327,11 +341,11 @@ export const drpTool = {
     }
     if (action === 'read_nested') {
       const p = S.read_nested.parse(args);
-      return await gen.readNestedSequence(p.drpPath, { name: p.name });
+      return await gen.readNestedSequence(p.drpPath, p);
     }
     if (action === 'read_nested_titles') {
       const p = S.read_nested_titles.parse(args);
-      return { titles: await gen.readNestedTitles(p.drpPath, { name: p.name }) };
+      return { titles: await gen.readNestedTitles(p.drpPath, p) };
     }
     if (action === 'set_nested_title_text') {
       const p = S.set_nested_title_text.parse(args);

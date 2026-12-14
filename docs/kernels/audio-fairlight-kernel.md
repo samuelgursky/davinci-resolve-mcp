@@ -123,7 +123,9 @@ patches audio **offline, no Resolve running**:
   `import_template`, `backup`, `restore` (DB path — needs optional
   `better-sqlite3`). The writes need Resolve quit plus
   `iConfirmProjectClosed:true` and take a Project.db snapshot first, like other
-  DB patches; relaunch afterwards.
+  DB patches; relaunch afterwards. Pass `timeline` when several timelines have
+  a mixer; `expand_buses` from another timeline replaces the target's whole mixer
+  and needs `replaceTargetMixer:true`.
 - **`audio`** — offline ffmpeg ops: `split` (silence/TC/intervals), `trim`,
   `convert` (needs ffmpeg on PATH — GPL, not bundled). Align/loudness-measure are
   not yet vendored.

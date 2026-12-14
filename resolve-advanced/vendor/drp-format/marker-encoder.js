@@ -63,7 +63,7 @@ function decodeVarint(data, offset = 0) {
 
   while (offset + bytesRead < data.length) {
     const byte = data[offset + bytesRead];
-    value |= (byte & 0x7f) << shift;
+    value += (byte & 0x7f) * 2 ** shift; // not <<, which turns a large length negative
     bytesRead++;
 
     if ((byte & 0x80) === 0) {

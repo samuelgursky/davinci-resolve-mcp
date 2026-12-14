@@ -84,7 +84,11 @@ function decodeCaption(blob, { name = '', start, end, fps }) {
 function encodeCaption(blob, caption, fps, { fresh = false } = {}) {
   const { outer, entry, inner } = message(blob);
   const replaced = new Set([14, 15, 16, 21, ...(fresh ? [18, 19, 20] : [])]);
-  const parts = inner.filter((r) => !replaced.has(r.field)).map((r) => r.raw);
+  // The original words are stored against the anchor, which is about to move.
+  const anchor = inner.find((r) => r.field === 21 && r.wire === 0);
+  const shift = anchor && !fresh ? Math.round((caption.start - safeNumber(anchor.value)) * 60 / fps) : 0;
+  const moved = (r) => (shift && (r.field === 19 || r.field === 20) && r.wire === 0 ? field(r.field, Math.max(0, safeNumber(r.value) + shift)) : r.raw);
+  const parts = inner.filter((r) => !replaced.has(r.field)).map(moved);
   for (const w of caption.words) parts.push(field(14, Buffer.from(` ${w.text}`, 'utf8')));
   for (const w of caption.words) parts.push(field(15, Math.round(w.start * 60 / fps)));
   for (const w of caption.words) parts.push(field(16, Math.round(w.end * 60 / fps)));

@@ -58,41 +58,44 @@ function decodeKeyedDict(input) {
   const b = Buffer.isBuffer(input) ? input : Buffer.from(input, 'hex');
   if (b.length < 8) throw new Error('keyed-dict too short');
   const hdr = b.readUInt32BE(0);
+  if (hdr !== 1) throw new Error(`keyed-dict header is ${hdr}, not 1`);
   const count = b.readUInt32BE(4);
   let o = 8;
   const entries = [];
-  while (o < b.length - 4) {
-    const kl = b.readUInt32BE(o);
-    if (!(kl >= 2 && kl <= 200 && kl % 2 === 0 && o + 4 + kl <= b.length)) break;
-    const key = _utf16beDecode(b.slice(o + 4, o + 4 + kl));
-    o += 4 + kl;
-    const valType = b.readUInt32BE(o); o += 4;
-    const subType = b[o]; o += 1;
+  const take = (n) => {
+    if (n > b.length - o) throw new Error(`keyed-dict: ${n} bytes expected at ${o}, ${b.length - o} left`);
+    o += n;
+    return b.subarray(o - n, o);
+  };
+  while (entries.length < count) {
+    const kl = take(4).readUInt32BE(0);
+    if (!(kl >= 2 && kl <= 200 && kl % 2 === 0)) throw new Error(`keyed-dict: key length ${kl} at ${o - 4}`);
+    const key = _utf16beDecode(take(kl));
+    const valType = take(4).readUInt32BE(0);
+    const subType = take(1)[0];
     let value;
-    if (valType === T_STRING) {
-      const ln = b.readUInt32BE(o); o += 4;
-      value = _utf16beDecode(b.slice(o, o + ln)); o += ln;
-    } else if (valType === T_BYTES) {
-      const ln = b.readUInt32BE(o); o += 4;
-      if (ln === 0xffffffff) { value = null; } // null/empty marker — no payload
-      else { value = b.slice(o, o + ln).toString('hex'); o += ln; }
+    if (valType === T_STRING || valType === T_BYTES) {
+      const ln = take(4).readUInt32BE(0);
+      if (ln === 0xffffffff) value = null; // null/empty marker — no payload
+      else value = valType === T_STRING ? _utf16beDecode(take(ln)) : take(ln).toString('hex');
     } else if (valType === T_BOOL) {
-      value = b[o] !== 0; o += 1;
+      value = take(1)[0] !== 0;
     } else if (valType === T_INT32) {
-      value = b.readInt32BE(o); o += 4;
+      value = take(4).readInt32BE(0);
     } else if (valType === T_UINT32) {
-      value = b.readUInt32BE(o); o += 4;
+      value = take(4).readUInt32BE(0);
     } else if (valType === T_INT64A || valType === T_INT64C) {
-      value = b.readBigInt64BE(o); o += 8;
+      value = take(8).readBigInt64BE(0);
     } else if (valType === T_DOUBLE) {
-      value = b.readDoubleBE(o); o += 8;
+      value = take(8).readDoubleBE(0);
     } else if (valType === T_DATE) {
-      value = b.slice(o, o + 9).toString('hex'); o += 9;
+      value = take(9).toString('hex');
     } else {
       throw new Error(`keyed-dict unknown valType 0x${valType.toString(16)} at ${o - 5} (key=${key})`);
     }
     entries.push({ key, type: valType, subType, value });
   }
+  if (o !== b.length) throw new Error(`keyed-dict: ${b.length - o} bytes left after its ${count} entries`);
   return { hdr, count, entries };
 }
 
@@ -110,19 +113,10 @@ function encodeKeyedDict({ hdr = 1, entries }) {
     const vh = Buffer.alloc(5);
     vh.writeUInt32BE(e.type, 0); vh.writeUInt8(e.subType || 0, 4);
     parts.push(vh);
-    if (e.type === T_STRING) {
-      const sb = _utf16beEncode(e.value);
-      const lh = Buffer.alloc(4); lh.writeUInt32BE(sb.length, 0);
-      parts.push(lh, sb);
-    } else if (e.type === T_BYTES) {
-      if (e.value === null) {
-        const lh = Buffer.alloc(4); lh.writeUInt32BE(0xffffffff, 0);
-        parts.push(lh);
-      } else {
-        const raw = Buffer.from(e.value, 'hex');
-        const lh = Buffer.alloc(4); lh.writeUInt32BE(raw.length, 0);
-        parts.push(lh, raw);
-      }
+    if (e.type === T_STRING || e.type === T_BYTES) {
+      const raw = e.value === null ? null : e.type === T_STRING ? _utf16beEncode(e.value) : Buffer.from(e.value, 'hex');
+      const lh = Buffer.alloc(4); lh.writeUInt32BE(raw ? raw.length : 0xffffffff, 0);
+      parts.push(lh, ...(raw ? [raw] : []));
     } else if (e.type === T_BOOL) {
       parts.push(Buffer.from([e.value ? 1 : 0]));
     } else if (e.type === T_INT32) {
@@ -212,9 +206,10 @@ function readAudioTracks(input) {
  */
 function classifyBlob(input) {
   const b = Buffer.isBuffer(input) ? input : Buffer.from(input, 'hex');
-  if (b.length >= 8 && b.indexOf(Buffer.from('28b52ffd', 'hex')) >= 0) return 'zstd';
   const hdr = b.length >= 4 ? b.readUInt32BE(0) : -1;
+  // A dictionary may hold a compressed value, so its own header decides first.
   if (hdr === 1) return 'keyed-dict';
+  if (b.length >= 8 && b.indexOf(Buffer.from('28b52ffd', 'hex')) >= 0) return 'zstd';
   if (hdr === 2) return 'protobuf';
   return 'unknown';
 }

@@ -272,6 +272,18 @@ function parseFontDescriptor(descriptor) {
 
 function buildFontDescriptor(parsed, changes) {
   const parts = parsed._parts.slice();
+  for (const key of ['family', 'styleName']) {
+    if (changes[key] != null && /[,\u0000-\u001f]/.test(String(changes[key]))) {
+      throw new Error(`${key} must not contain a comma or a control character — commas separate the fields of the stored font`);
+    }
+  }
+  for (const key of ['pointSize', 'weight']) {
+    if (changes[key] != null && !(Number.isFinite(Number(changes[key])) && Number(changes[key]) > 0)) throw new Error(`${key} must be a positive number`);
+  }
+  // A font stored with its first ten fields only: the style name is the eleventh.
+  if (changes.styleName != null && parts.length === 10) parts.push('');
+  const missing = [['pointSize', 1], ['weight', 4], ['italic', 5], ['styleName', 10]].filter(([key, at]) => changes[key] != null && parts.length <= at);
+  if (missing.length) throw new Error(`the stored font "${parsed.raw}" has no ${missing[0][0]} field to change`);
   if (changes.family != null) parts[0] = String(changes.family);
   if (changes.pointSize != null && parts.length > 1) parts[1] = String(changes.pointSize);
   if (changes.weight != null && parts.length > 4) parts[4] = String(changes.weight);

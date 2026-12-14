@@ -48,7 +48,10 @@ const DETECTORS = {
  */
 function collectCapabilities(seqXml) {
   const used = Object.keys(DETECTORS).filter((id) => DETECTORS[id](seqXml));
-  const known = new Set(['Sm2TiTrack', 'Sm2TiVideoClip', 'Sm2TiAudioClip', 'Sm2TiTransition']);
+  // Each of these has been read from a Resolve 19 export.
+  const known = new Set([
+    'Sm2TiTrack', 'Sm2TiVideoClip', 'Sm2TiAudioClip', 'Sm2TiTransition', 'Sm2TiGenerator', 'Sm2TiCompositionTable',
+  ]);
   const unknownElements = [...new Set(
     (seqXml.match(/<Sm2Ti[A-Za-z0-9]+/g) || []).map((t) => t.slice(1)),
   )].filter((t) => !known.has(t));
@@ -62,8 +65,9 @@ function collectCapabilities(seqXml) {
 function checkCapabilities(used, unknownElements, targetDbPrjVer) {
   const blocked = used
     .map((cap) => ({ cap, min: CAPABILITIES[cap] ?? Infinity }))
-    .filter((r) => r.min > Number(targetDbPrjVer));
-  return { ok: blocked.length === 0, blocked, unknown: unknownElements || [] };
+    .filter((r) => !(r.min <= Number(targetDbPrjVer)));
+  const unknown = unknownElements || [];
+  return { ok: blocked.length === 0 && unknown.length === 0, blocked, unknown };
 }
 
 module.exports = { CAPABILITIES, collectCapabilities, checkCapabilities };

@@ -268,7 +268,7 @@ function buildInnerClipElement(clip, trackType, frameRate) {
   // Handle different property naming conventions from storage
   const start = clip.start || clip.startFrame || 0;
   const duration = clip.duration || clip.durationFrames || 0;
-  const inFrame = clip.in !== undefined ? clip.in : start;
+  const inFrame = clip.in !== undefined ? clip.in : 0;
   const mediaPath = clip.mediaFilePath || clip.sourceFile || '';
 
   const inPoint = encodeInOutPoint(inFrame);

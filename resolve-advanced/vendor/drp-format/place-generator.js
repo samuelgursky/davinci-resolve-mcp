@@ -30,6 +30,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { escapeXml } = require('./xml-builder');
+const { templateGeneration } = require('./template-generation');
 const {
   loadDrpZip,
   selectTargetSeq,
@@ -40,14 +41,16 @@ const {
   getItemsInner,
   setItemsInner,
   freshDbIds,
+  assertAfterOrigin,
 } = require('./seq-surgery');
+const { finishEdit } = require('./edit-guard');
 
 const TEMPLATE_PATH = path.join(__dirname, 'templates', 'generator-solid-color.xml');
 const TEMPLATE_PATH_R19 = path.join(__dirname, 'templates', 'generator-solid-color-r19.xml');
 // Generation-bound like every other harvested structure (R21 snippet renders
 // black on 19 — measured); r19 variant harvested live from 19.1.3.7.
 function snippetPathFor(templateVersion) {
-  return (Number(templateVersion) || 21) >= 21 ? TEMPLATE_PATH : TEMPLATE_PATH_R19;
+  return templateGeneration(templateVersion) === 21 ? TEMPLATE_PATH : TEMPLATE_PATH_R19;
 }
 
 /**
@@ -59,19 +62,23 @@ function snippetPathFor(templateVersion) {
  * @param {number} [opts.trackIndex=2]   - 1-based video track (created empty up to it as needed).
  * @param {number} opts.startFrame       - timeline start frame (required; must be >= timeline origin).
  * @param {number} [opts.durationFrames=120]
+ * @param {number} [opts.originFrame] - first frame of the timeline, when the archive does not hold it yet.
  * @param {string} [opts.timelineUuid]
  * @param {{r:number,g:number,b:number,a?:number}} [opts.color] - Solid Color fill (0..1 floats, or 0..255 ints).
  * @returns {Promise<{buffer:Buffer, entry:string, timelineUuid:string, trackIndex:number,
  *   generatorName:string, videoTrackCount:number, createdTracks:number, color:object|null}>}
  */
 async function placeGenerator(drpInput, opts = {}) {
-  const { generatorName = 'Solid Color', trackIndex = 2, startFrame, durationFrames = 120, timelineUuid, templateVersion, color } = opts;
+  const { generatorName = 'Solid Color', trackIndex = 2, startFrame, durationFrames = 120, timelineUuid, templateVersion, color, originFrame } = opts;
   if (!Number.isInteger(startFrame)) throw new TypeError('placeGenerator: startFrame (int) is required');
   if (!Number.isInteger(trackIndex) || trackIndex < 1) throw new TypeError('placeGenerator: trackIndex must be a positive integer');
+  if (!Number.isInteger(durationFrames) || durationFrames < 1) throw new TypeError('placeGenerator: durationFrames must be a positive integer');
+  if (typeof generatorName !== 'string' || !generatorName) throw new TypeError('placeGenerator: generatorName must be a non-empty string');
   if (/[<>]/.test(generatorName)) throw new Error('placeGenerator: generatorName must not contain < or >');
 
   const zip = await loadDrpZip(drpInput);
   const { entry, xml: seqXml, seqId } = await selectTargetSeq(zip, timelineUuid);
+  await assertAfterOrigin('placeGenerator: startFrame', zip, seqXml, startFrame, originFrame);
 
   let gen = fs.readFileSync(snippetPathFor(templateVersion), 'utf8').trim();
   gen = freshDbIds(gen);
@@ -112,8 +119,7 @@ async function placeGenerator(drpInput, opts = {}) {
     : insertClipIntoTrack(track, gen);
 
   const xml = replaceTrackVec(seqXml, 'video', vtv, tracks);
-  zip.file(entry, xml);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buffer = await finishEdit(zip, entry, xml);
   return {
     buffer, entry, timelineUuid: seqId, trackIndex, generatorName,
     videoTrackCount: tracks.length, createdTracks, color: colorNorm,
@@ -131,10 +137,9 @@ function normalizeColor(c) {
   if (vals.some((v) => !Number.isFinite(v) || v < 0)) throw new RangeError('placeGenerator: color r/g/b must be finite numbers >= 0');
   const a = c.a == null ? null : Number(c.a);
   if (a != null && (!Number.isFinite(a) || a < 0)) throw new RangeError('placeGenerator: color a must be a finite number >= 0');
-  const all = a == null ? vals : [...vals, a];
-  const eightBit = all.some((v) => v > 1);
+  const eightBit = vals.some((v) => v > 1);
   const norm = (v) => (eightBit ? v / 255 : v);
-  const out = { r: norm(vals[0]), g: norm(vals[1]), b: norm(vals[2]), a: a == null ? 1 : norm(a) };
+  const out = { r: norm(vals[0]), g: norm(vals[1]), b: norm(vals[2]), a: a == null ? 1 : a > 1 ? a / 255 : a }; // alpha has its own scale: 1 is opaque beside 255s
   for (const k of ['r', 'g', 'b', 'a']) if (out[k] > 1) throw new RangeError(`placeGenerator: color ${k} exceeds range (0..1 floats or 0..255 ints)`);
   return out;
 }

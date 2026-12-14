@@ -25,6 +25,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 // Source modules directly (not ./index) to avoid a circular require — index.js re-exports us.
 const { escapeXml } = require('./xml-builder');
+const { templateGeneration } = require('./template-generation');
 const { setTitleInputs } = require('./composition-text');
 const {
   loadDrpZip,
@@ -34,7 +35,9 @@ const {
   insertClipIntoTrack,
   replaceVideoTrackVec,
   freshDbIds,
+  assertAfterOrigin,
 } = require('./seq-surgery');
+const { finishEdit } = require('./edit-guard');
 
 const TEMPLATE_PATH = path.join(__dirname, 'templates', 'fusion-title.xml');
 // Snippets are generation-bound like the project templates: an R21-harvested
@@ -42,7 +45,7 @@ const TEMPLATE_PATH = path.join(__dirname, 'templates', 'fusion-title.xml');
 // harvested live from Studio 19.1.3.7.
 const TEMPLATE_PATH_R19 = path.join(__dirname, 'templates', 'fusion-title-r19.xml');
 function snippetPathFor(templateVersion) {
-  return (Number(templateVersion) || 21) >= 21 ? TEMPLATE_PATH : TEMPLATE_PATH_R19;
+  return templateGeneration(templateVersion) === 21 ? TEMPLATE_PATH : TEMPLATE_PATH_R19;
 }
 
 /**
@@ -60,6 +63,7 @@ function snippetPathFor(templateVersion) {
  *                                            the template's text.
  * @param {string} [opts.timelineUuid]      - target SeqContainer DbId; default = first timeline
  *                                            that has a VideoTrackVec.
+ * @param {number} [opts.originFrame]        - first frame of the timeline, when the archive does not hold it yet.
  * @param {string} [opts.titleClipXml]      - override template clip <Element> XML; default bundled.
  * @returns {Promise<{buffer: Buffer, entry: string, timelineUuid: string, trackIndex: number,
  *                     videoTrackCount: number, createdTracks: number}>}
@@ -80,13 +84,17 @@ async function placeFusionTitle(drpInput, opts = {}) {
     timelineUuid,
     titleClipXml,
     templateVersion,
+    originFrame,
   } = opts;
 
   if (!Number.isInteger(startFrame)) throw new TypeError('placeFusionTitle: startFrame (int) is required');
   if (!Number.isInteger(trackIndex) || trackIndex < 1) throw new TypeError('placeFusionTitle: trackIndex must be a positive integer');
+  if (!Number.isInteger(durationFrames) || durationFrames < 1) throw new TypeError('placeFusionTitle: durationFrames must be a positive integer');
+  if (name !== undefined && name !== null && typeof name !== 'string') throw new TypeError('placeFusionTitle: name must be a string');
 
   const zip = await loadDrpZip(drpInput);
   const { entry, xml: seqXml, seqId } = await selectTargetSeq(zip, timelineUuid);
+  await assertAfterOrigin('placeFusionTitle: startFrame', zip, seqXml, startFrame, originFrame);
   let xml = seqXml;
 
   // Prepare the title clip (clone + rewrite identity/timing).
@@ -123,8 +131,7 @@ async function placeFusionTitle(drpInput, opts = {}) {
   tracks[trackIndex - 1] = insertClipIntoTrack(tracks[trackIndex - 1], clip);
 
   xml = replaceVideoTrackVec(xml, tracks);
-  zip.file(entry, xml);
-  const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const outBuf = await finishEdit(zip, entry, xml);
 
   return {
     buffer: outBuf,

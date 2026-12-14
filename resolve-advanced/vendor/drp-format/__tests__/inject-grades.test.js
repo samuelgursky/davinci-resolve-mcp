@@ -19,11 +19,11 @@ const JSZip = require('jszip');
 
 const drpFormat = require('..');
 
-// A plausible-shaped synthetic body. The injector does not parse the bytes,
-// only substitutes them. Hex characters only.
+// Synthetic bodies. The injector substitutes the bytes as they are, but refuses a new one it
+// cannot decode, so the injected body is a small stored (0x80) protobuf.
 const BASELINE_BODY = '80aaaaaaaaaaaaaaaa';
 const ORIGINAL_BODY_CLIP_2 = '80bbbbbbbbbbbbbbbb';
-const INJECTED_BODY = '81cafebabe0102030405060708090a0b0c0d0e0f';
+const INJECTED_BODY = '80080110c8011a03010203';
 
 function makeSyntheticDrx(bodyHex) {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<Resolve_Color_Exchange>\n  <Body>${bodyHex}</Body>\n</Resolve_Color_Exchange>\n`;

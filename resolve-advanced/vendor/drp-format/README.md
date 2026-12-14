@@ -38,8 +38,8 @@ and `.../resolve-authoring-completion.md`.
 |---|---|
 | `parse` | `.drt`/`.drp` → `{ timelines, metadata }` (reads real Resolve exports) |
 | `author` | spec → `.drt` |
-| `validate` | structural check |
-| `inject_into_drp` / `extract_from_drp` | graft / pull a SeqContainer |
+| `validate` | structural check; `importable` says whether the file is in the form Resolve imports |
+| `inject_into_drp` / `extract_from_drp` | graft a template-schema timeline (a `.drt` in Resolve's own format is refused: its media-pool half would be lost) / pull a timeline with the compounds and timelines nested in it |
 
 ### `drp` tool — project authoring + editing (all offline/local unless noted)
 
@@ -55,17 +55,17 @@ and `.../resolve-authoring-completion.md`.
 |---|---|
 | `place_fusion_title` | ⚠️ **INERT on Studio 21.0.4.5 and free 21.1.0 — placed but not rendered, see below** (one contributor-reported visible render on Studio 21.0.3.7). Text+ on a chosen track. Options: `text, font, style, size, vJustify, hJustify, color:{r,g,b}`, `trackIndex`, `startFrame`, `durationFrames` |
 | `place_generator` | built-in generator (`generatorName`, e.g. "Solid Color") on a chosen track |
-| `place_transition` | cross-dissolve at an abutting cut (`track`, `atFrame`, `durationFrames`) — clips need handle media |
+| `place_transition` | cross-dissolve at an abutting cut (`track`, `atFrame`, `durationFrames`, `trackType`, `type`, `spanStart`) — clips need handle media |
 
 **Edit in place (video or audio via `trackType`)**
 | Action | What it does |
 |---|---|
-| `move_clip` | relocate a clip to another track / new `toStart` |
-| `delete_clip` | remove a clip; `ripple` closes the gap on that track |
+| `move_clip` | relocate a clip to another track / new `toStart`; audio clips only to a track that exists |
+| `delete_clip` | remove a clip and the transitions on its cuts (`removedTransitions`); `ripple` closes the gap on that track |
 | `trim_clip` | tail-trim `newDuration`; `ripple` shifts later clips |
 | `trim_clip_head` | head trim — advances the source `<In>`; `ripple` keeps Start |
 | `split_clip` | razor at `atFrame` → two source-continuous clips |
-| `ripple_timeline` | cross-track ripple — shift all clips ≥ `at` by `delta` (video+audio, keeps sync) |
+| `ripple_timeline` | cross-track ripple — shift everything ≥ `at` by `delta` (clips, generators, transitions, subtitles) |
 
 **Media (conform / relink)**
 | Action | What it does |
@@ -76,12 +76,15 @@ and `.../resolve-authoring-completion.md`.
 **Grades + analysis (server/local)**
 | Action | What it does |
 |---|---|
-| `inject_grades` | apply DRX grades into a `.drp` |
+| `inject_grades` | apply DRX grades into a `.drp`, on the version each clip is showing |
 | `extract_node_graphs` | pull per-clip grade `<Body>` blobs as DRX envelopes |
-| `diff` | structural diff of two `.drp`s |
+| `diff` | structural diff of two `.drp`s: added, removed, moved (frame or track), edited (trim, slip, source, speed), regraded |
 | `validate` / `validate_async` / `status` | DRP validation (server) |
 
-> Clip selectors on the edit ops: `clipIndex` (0-based), `clipDbId`, or `nameContains`.
+> Clip selectors on the edit ops: `clipIndex` (0-based), `clipDbId`, or `nameContains` (refused when
+> it fits several clips). A project with several timelines needs `timelineUuid`. Keys an action does
+> not know are refused. Every edit is read back, and nothing is written when anything but the named
+> clips changed.
 
 ---
 

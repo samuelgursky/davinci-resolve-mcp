@@ -38,6 +38,10 @@ function decodeProtobuf(input) {
   const b = Buffer.isBuffer(input) ? input : Buffer.from(input, 'hex');
   const fields = [];
   let o = 0;
+  const take = (n) => {
+    if (n > b.length - o) throw new Error(`protobuf: ${n} bytes expected at ${o}, ${b.length - o} left`);
+    return b.slice(o, o + n);
+  };
   while (o < b.length) {
     const key = _readVarint(b, o); o = key.next;
     const field = Number(key.value >> 3n);
@@ -46,13 +50,13 @@ function decodeProtobuf(input) {
       const v = _readVarint(b, o); o = v.next;
       fields.push({ field, wire, value: v.value });
     } else if (wire === 1) {
-      fields.push({ field, wire, value: b.slice(o, o + 8) }); o += 8;
+      fields.push({ field, wire, value: take(8) }); o += 8;
     } else if (wire === 2) {
       const len = _readVarint(b, o); o = len.next;
       const n = Number(len.value);
-      fields.push({ field, wire, value: b.slice(o, o + n) }); o += n;
+      fields.push({ field, wire, value: take(n) }); o += n;
     } else if (wire === 5) {
-      fields.push({ field, wire, value: b.slice(o, o + 4) }); o += 4;
+      fields.push({ field, wire, value: take(4) }); o += 4;
     } else {
       throw new Error(`protobuf: unsupported wire type ${wire} at ${o}`);
     }

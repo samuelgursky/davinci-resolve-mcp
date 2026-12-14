@@ -25,6 +25,8 @@ const { createEmptyProject, addMediaClip, DEFAULT_START_FRAME } = require('./aut
 const { loadMediaTemplate, transplantMediaElement, insertMediaElement } = require('./media-template-cache');
 const JSZip = require('jszip');
 const { cutSourceIntoClips } = require('./cut-media');
+const { getTrackVec, replaceTrackVec, setItemsInner } = require('./seq-surgery');
+const { escapeXml } = require('./xml-builder');
 const { buildConstantSpeedTimemapKeyed, buildFreezeTimemapKeyed, buildRampTimemapKeyed } = require('./media-timemap');
 const { encodeTimelineMarkersBlob } = require('./timeline-markers-blob');
 const { placeSubtitles, parseSrt } = require('./place-subtitles');
@@ -33,6 +35,9 @@ const { randomUUID } = require('node:crypto');
 const { placeFusionTitle } = require('./place-fusion-title');
 const { placeGenerator } = require('./place-generator');
 const { placeTransition } = require('./place-transition');
+
+// What placeGenerator and placeFusionTitle use when no length is given.
+const DEFAULT_ELEMENT_FRAMES = 120;
 
 async function assembleTimeline(spec = {}) {
   const { timelineName, elements = [], transitions = [], media, templateVersion } = spec;
@@ -65,6 +70,12 @@ async function assembleTimeline(spec = {}) {
           `missing for: ${missing.join(', ')}. Run media_pool.capture_media_template(path) with Resolve open for each.`,
         );
       }
+    }
+    // Copying the template's clip for another source's picture mixes two files' identities; Resolve
+    // then fails the render or the import.
+    const legacy = sources.filter((src, i) => i > 0 && !caches[i].videoClipElement && (src.cuts || []).some((cut) => !cut.audioOnly));
+    if (legacy.length) {
+      throw new Error(`assembleTimeline: the media template for ${legacy.map((src) => src.mediaFilePath).join(', ')} predates native clip capture. Run media_pool.capture_media_template(path) again with Resolve open.`);
     }
     const validateCuts = (src, label) => {
       const mediaSpec = src.spec;
@@ -202,6 +213,18 @@ async function assembleTimeline(spec = {}) {
     if (allCuts.length) {
       const cutRes = await cutSourceIntoClips(base.buffer, { cuts: allCuts });
       base.buffer = cutRes.buffer;
+    } else {
+      // The template's own clip is there to be cut from; with no cuts it must not stay.
+      zip = await JSZip.loadAsync(base.buffer);
+      for (const n of seqNames) {
+        let xml = await zip.file(n).async('string');
+        for (const trackType of ['video', 'audio']) {
+          const { match, tracks } = getTrackVec(xml, trackType);
+          xml = replaceTrackVec(xml, trackType, match, tracks.map((t) => setItemsInner(t, '')));
+        }
+        zip.file(n, xml);
+      }
+      base.buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
     }
   } else {
     base = await createEmptyProject({ timelineName, templateVersion });
@@ -225,13 +248,16 @@ async function assembleTimeline(spec = {}) {
       });
     });
     if (itemMarkerCuts.length) {
-      const { getTrackVec } = require('./seq-surgery');
       const zipIM = await JSZip.loadAsync(buffer);
       const seqName = Object.keys(zipIM.files).find((n) => !zipIM.files[n].dir && /SeqContainer\/.+\.xml$/.test(n));
       const seqXml = await zipIM.file(seqName).async('string');
       let pj = await zipIM.file('project.xml').async('string');
       if (!/<LocableBlobSet>[\s\S]*?<\/LocableBlobSet>/.test(pj)) throw new Error('assembleTimeline: project.xml has no LocableBlobSet for item markers');
+      const place = (cut) => `${cut.audioOnly ? 'audio' : 'video'} track ${cut.track ?? 1} frame ${cut.startFrame}`;
+      const everyCut = (Array.isArray(media) ? media : [media]).flatMap((src) => src.cuts || []);
       for (const cut of itemMarkerCuts) {
+        // The clip is found by where it sits, so it must be alone there.
+        if (everyCut.filter((other) => place(other) === place(cut)).length > 1) throw new Error(`assembleTimeline: item markers — two cuts are in the same place (${place(cut)})`);
         for (const m of cut.markers) {
           if (!Number.isInteger(m.frame) || m.frame < 0 || m.frame >= cut.durationFrames) {
             throw new RangeError(`assembleTimeline: item marker frame ${m.frame} outside the cut (frames are ITEM-relative, [0, ${cut.durationFrames}))`);
@@ -260,13 +286,13 @@ async function assembleTimeline(spec = {}) {
       ({ buffer } = await placeFusionTitle(buffer, {
         trackIndex: el.track, startFrame: el.startFrame, durationFrames: el.durationFrames,
         text: el.text, font: el.font, style: el.style, size: el.size, color: el.color,
-        vJustify: el.vJustify, hJustify: el.hJustify, name: el.name, templateVersion,
+        vJustify: el.vJustify, hJustify: el.hJustify, name: el.name, templateVersion, originFrame,
       }));
     } else if (el.type === 'generator') {
       ({ buffer } = await placeGenerator(buffer, {
         generatorName: el.generatorName, trackIndex: el.track,
         startFrame: el.startFrame, durationFrames: el.durationFrames, templateVersion,
-        color: el.color,
+        color: el.color, originFrame,
       }));
     } else {
       throw new Error(`assembleTimeline: elements[${i}] unknown type "${el.type}" (title|generator)`);
@@ -427,14 +453,16 @@ async function assembleTimeline(spec = {}) {
     const mpP = 'MediaPool/Master/MpFolder.xml';
     let mpF = await zipF.file(mpP).async('string');
     const tlBlocks = mpF.match(/<Sm2MpTimelineClip[\s\S]*?<\/Sm2MpTimelineClip>/g) || [];
-    const tlBlock = tlBlocks.find((b) => b.includes(`<Name>${tlName}</Name>`)) || tlBlocks[0];
+    const tlBlock = tlBlocks.find((b) => b.includes(`<Name>${escapeXml(tlName)}</Name>`)) || tlBlocks[0];
     if (!tlBlock) throw new Error('assembleTimeline: timeline pool clip not found for startFrame patch');
     const meM = tlBlock.match(/<MediaExtents>([0-9a-fA-F]*)<\/MediaExtents>/);
     if (!meM) throw new Error('assembleTimeline: timeline pool clip has no MediaExtents to patch');
     let maxEnd = originFrame;
     const collect = (arr) => (arr || []).forEach((x) => { const e = (x.startFrame ?? 0) + (x.durationFrames ?? 0); if (e > maxEnd) maxEnd = e; });
     (Array.isArray(media) ? media : media ? [media] : []).forEach((src) => collect(src.cuts));
-    collect(elements);
+    collect(elements.map((el) => ({ ...el, durationFrames: el.durationFrames ?? DEFAULT_ELEMENT_FRAMES })));
+    collect(Array.isArray(spec.compounds) ? spec.compounds : []);
+    collect(subtitles);
     const me = Buffer.alloc(16);
     me.writeDoubleLE(originFrame / 24, 0);
     me.writeDoubleLE((maxEnd - originFrame) / 24, 8);

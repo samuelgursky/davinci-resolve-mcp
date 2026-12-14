@@ -230,11 +230,12 @@ test('trimClipHead on the AUDIO vec advances In', async () => {
   assert.strictEqual(res.newDuration, 75);
 });
 
-test('moveClip relocates an audio clip to a new A-track', async () => {
+test('moveClip moves an audio clip in time, and refuses to add an audio track (it would render silent)', async () => {
   const buf = await synthAV();
-  const res = await moveClip(buf, { trackType: 'audio', fromTrack: 1, toTrack: 2, clipIndex: 0, toStart: 500 });
-  assert.strictEqual(res.createdTracks, 1);
+  const res = await moveClip(buf, { trackType: 'audio', fromTrack: 1, toTrack: 1, clipIndex: 0, toStart: 500 });
+  assert.strictEqual(res.createdTracks, 0);
   assert.strictEqual(res.movedClipDbId, 'a0');
+  await assert.rejects(moveClip(buf, { trackType: 'audio', fromTrack: 1, toTrack: 2, clipIndex: 0 }), /silent/);
 });
 
 const { rippleTimeline } = require('../splice-clips');

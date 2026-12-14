@@ -15,6 +15,9 @@ const {
   loadDrpZip,
   selectTargetSeq,
   splitClipElements,
+  splitTrackItems,
+  itemDbId,
+  assertAfterOrigin,
   emptyTrackClone,
   getItemsInner,
   setItemsInner,
@@ -23,6 +26,8 @@ const {
   getTrackVec,
   replaceTrackVec,
 } = require('./seq-surgery');
+const { finishEdit } = require('./edit-guard');
+const { unescapeXml } = require('./xml-builder');
 
 function clipDbId(clipXml) {
   return (clipXml.match(/<Sm2Ti(?:Video|Audio)Clip DbId="([^"]+)"/) || [])[1] || null;
@@ -83,16 +88,39 @@ function setClipInEmpty(clipXml) {
   return clipXml;
 }
 
-// Rewrite each clip on a track via fn(clipXml) -> clipXml. Clips have unique DbIds so a
-// first-occurrence replace per clip is unambiguous.
-function mapClipsOnTrack(trackElement, fn) {
-  const inner = getItemsInner(trackElement);
-  let out = inner;
-  for (const c of splitClipElements(inner)) {
-    const nc = fn(c);
-    if (nc !== c) out = out.replace(c, () => nc);
+// Every item on a track with the frames it covers. An item whose place cannot be read would be
+// left behind by a ripple, so it stops the edit.
+function readItems(trackElement) {
+  return splitTrackItems(getItemsInner(trackElement)).map((xml) => {
+    const id = itemDbId(xml);
+    const kind = (xml.match(/<(Sm2Ti\w+)/) || [])[1];
+    const start = clipStart(xml);
+    const duration = clipDuration(xml);
+    if (start === null || duration === null) throw new Error(`splice: cannot read where ${kind} ${id} sits on its track; refusing to edit around it`);
+    return { xml, id, start, end: start + duration, transition: kind === 'Sm2TiTransition' };
+  });
+}
+
+// Shift the items `pick` selects by `delta`. Items carry unique DbIds, so a first-occurrence
+// replace per item is unambiguous.
+function shiftItems(trackElement, delta, pick) {
+  let inner = getItemsInner(trackElement);
+  const shifted = [];
+  for (const it of readItems(trackElement)) {
+    if (!pick(it)) continue;
+    if (it.start + delta < 0) throw new Error(`splice: ${it.id} would start before frame 0`);
+    inner = inner.replace(it.xml, () => setClipStart(it.xml, it.start + delta));
+    shifted.push(it.id);
   }
-  return setItemsInner(trackElement, out);
+  return { track: setItemsInner(trackElement, inner), shifted };
+}
+
+const transitionsOver = (trackElement, frame) => readItems(trackElement).filter((it) => it.transition && it.start <= frame && it.end >= frame);
+
+/** A transition sits on a cut. Refuse an edit that moves the cut and cannot take it along. */
+function refuseTransitions(op, trackElement, frame, why) {
+  const [hit] = transitionsOver(trackElement, frame);
+  if (hit) throw new Error(`${op}: transition ${hit.id} sits on the cut at frame ${frame}, and ${why}. Remove the transition first.`);
 }
 
 function pickClip(clips, { clipDbId: wantId, nameContains, clipIndex = 0 }) {
@@ -102,12 +130,11 @@ function pickClip(clips, { clipDbId: wantId, nameContains, clipIndex = 0 }) {
     return i;
   }
   if (nameContains) {
-    const i = clips.findIndex((c) => {
-      const m = c.match(/<Name>([\s\S]*?)<\/Name>/);
-      return m && m[1].includes(nameContains);
-    });
-    if (i < 0) throw new Error(`splice: no clip whose Name contains "${nameContains}" on source track`);
-    return i;
+    const hits = clips.map((c, i) => [i, unescapeXml((c.match(/<Name>([\s\S]*?)<\/Name>/) || [null, ''])[1])])
+      .filter(([, name]) => name.includes(nameContains));
+    if (!hits.length) throw new Error(`splice: no clip whose Name contains "${nameContains}" on source track`);
+    if (hits.length > 1) throw new Error(`splice: ${hits.length} clips on the track match "${nameContains}"; pass clipDbId: ${hits.map(([i]) => clipDbId(clips[i])).join(', ')}`);
+    return hits[0][0];
   }
   if (clipIndex < 0 || clipIndex >= clips.length) {
     throw new Error(`splice: clipIndex ${clipIndex} out of range (source track has ${clips.length} clip(s))`);
@@ -126,7 +153,7 @@ function pickClip(clips, { clipDbId: wantId, nameContains, clipIndex = 0 }) {
  * @param {string} [opts.clipDbId]       - select the clip by DbId.
  * @param {string} [opts.nameContains]   - select the clip by Name substring.
  * @param {number} [opts.toStart]        - new timeline Start frame (omit to keep current).
- * @param {string} [opts.timelineUuid]   - target SeqContainer DbId; default = first with a VideoTrackVec.
+ * @param {string} [opts.timelineUuid]   - which timeline; needed when the archive holds several.
  * @returns {Promise<{buffer:Buffer, entry:string, timelineUuid:string, fromTrack:number, toTrack:number,
  *                     movedClipDbId:string|null, videoTrackCount:number, createdTracks:number}>}
  */
@@ -149,6 +176,14 @@ async function moveClip(drpInput, opts = {}) {
   let clip = srcClips[idx];
   const movedClipDbId = clipDbId(clip);
 
+  if (trackType === 'audio' && toTrack > tracks.length) {
+    // A track needs a strip in the timeline's Fairlight model. One without it imports and renders silent.
+    throw new Error(`moveClip: audio track ${toTrack} does not exist (timeline has ${tracks.length}), and an audio track cannot be added offline: it would play silent. Add the track in Resolve first.`);
+  }
+  for (const edge of [clipStart(clip), clipStart(clip) + clipDuration(clip)]) {
+    refuseTransitions('moveClip', tracks[fromTrack - 1], edge, 'moving the clip would leave it behind');
+  }
+
   // Remove it from the source track (preserve the other clips' surrounding text).
   const remaining = srcItems.replace(clip, '');
   tracks[fromTrack - 1] = setItemsInner(tracks[fromTrack - 1], remaining);
@@ -156,6 +191,7 @@ async function moveClip(drpInput, opts = {}) {
   // Optionally retime.
   if (toStart !== undefined && toStart !== null) {
     if (!Number.isInteger(toStart)) throw new TypeError('moveClip: toStart must be an integer');
+    await assertAfterOrigin('moveClip: toStart', zip, seqXml, toStart);
     clip = clip.replace(/<Start>\d+<\/Start>/, () => `<Start>${toStart}</Start>`);
   }
 
@@ -169,8 +205,7 @@ async function moveClip(drpInput, opts = {}) {
   tracks[toTrack - 1] = insertClipIntoTrack(tracks[toTrack - 1], clip);
 
   const xml = replaceTrackVec(seqXml, trackType, vtv, tracks);
-  zip.file(entry, xml);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buffer = await finishEdit(zip, entry, xml, { changed: [movedClipDbId] });
 
   return {
     buffer,
@@ -217,24 +252,24 @@ async function deleteClip(drpInput, opts = {}) {
   const tDur = clipDuration(target);
   const deletedClipDbId = clipDbId(target);
 
-  let track = setItemsInner(tracks[fromTrack - 1], items.replace(target, ''));
-  if (ripple && tStart !== null && tDur !== null) {
-    track = mapClipsOnTrack(track, (c) => {
-      const s = clipStart(c);
-      return s !== null && s > tStart ? setClipStart(c, s - tDur) : c;
-    });
-  }
+  if (tStart === null || tDur === null) throw new Error(`deleteClip: cannot read the position of clip ${deletedClipDbId}`);
+  // A transition on either edge has lost one of its two clips.
+  const gone = [...new Map([...transitionsOver(tracks[fromTrack - 1], tStart), ...transitionsOver(tracks[fromTrack - 1], tStart + tDur)].map((it) => [it.id, it])).values()];
+  const removedTransitions = gone.map((it) => it.id);
+
+  let track = setItemsInner(tracks[fromTrack - 1], gone.reduce((inner, it) => inner.replace(it.xml, ''), items.replace(target, '')));
+  if (ripple) ({ track } = shiftItems(track, -tDur, (it) => it.start > tStart));
   tracks[fromTrack - 1] = track;
 
   const xml = replaceTrackVec(seqXml, trackType, vtv, tracks);
-  zip.file(entry, xml);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buffer = await finishEdit(zip, entry, xml, { removed: [deletedClipDbId, ...removedTransitions] });
   return {
     buffer,
     entry,
     timelineUuid: seqId,
     track: fromTrack,
     deletedClipDbId,
+    removedTransitions,
     rippled: Boolean(ripple),
     remainingClips: clips.length - 1,
   };
@@ -276,20 +311,19 @@ async function trimClip(drpInput, opts = {}) {
   const tStart = clipStart(target);
   const trimmedClipDbId = clipDbId(target);
 
-  let track = setItemsInner(tracks[trackIdx - 1], items.replace(target, () => setClipDuration(target, newDuration)));
-  if (ripple && oldDuration !== null && tStart !== null) {
-    const delta = newDuration - oldDuration;
-    const tEnd = tStart + oldDuration;
-    track = mapClipsOnTrack(track, (c) => {
-      const s = clipStart(c);
-      return s !== null && s >= tEnd ? setClipStart(c, s + delta) : c;
-    });
-  }
+  const trimmed = setClipDuration(target, newDuration); // refuses a length it cannot read
+  if (tStart === null) throw new Error(`trimClip: cannot read the position of clip ${trimmedClipDbId}`);
+  const tEnd = tStart + oldDuration;
+  const onTail = transitionsOver(tracks[trackIdx - 1], tEnd);
+  if (newDuration !== oldDuration && !ripple) refuseTransitions('trimClip', tracks[trackIdx - 1], tEnd, 'trimming without ripple moves the clip\'s end off it');
+  if (onTail.some((it) => it.start + newDuration - oldDuration <= tStart)) throw new Error(`trimClip: ${newDuration} frames is too short for transition ${onTail[0].id} at the clip's end`);
+
+  let track = setItemsInner(tracks[trackIdx - 1], items.replace(target, () => trimmed));
+  if (ripple) ({ track } = shiftItems(track, newDuration - oldDuration, (it) => it.start >= tEnd || onTail.some((t) => t.id === it.id)));
   tracks[trackIdx - 1] = track;
 
   const xml = replaceTrackVec(seqXml, trackType, vtv, tracks);
-  zip.file(entry, xml);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buffer = await finishEdit(zip, entry, xml, { changed: [trimmedClipDbId] });
   return {
     buffer,
     entry,
@@ -348,18 +382,17 @@ async function trimClipHead(drpInput, opts = {}) {
   edited = setClipDuration(edited, newDur);
   edited = setClipStart(edited, newStart);
 
+  const onHead = transitionsOver(tracks[trackIdx - 1], oldStart).map((it) => it.id);
+  const onTail = transitionsOver(tracks[trackIdx - 1], oldStart + oldDur).map((it) => it.id);
+  if (!ripple) refuseTransitions('trimClipHead', tracks[trackIdx - 1], oldStart, 'trimming the head without ripple moves the clip\'s start off it');
+  if (onHead.some((id) => onTail.includes(id))) throw new Error(`trimClipHead: transition ${onHead[0]} covers the whole clip`);
+
   let track = setItemsInner(tracks[trackIdx - 1], items.replace(target, () => edited));
-  if (ripple) {
-    track = mapClipsOnTrack(track, (c) => {
-      const s = clipStart(c);
-      return s !== null && s > oldStart ? setClipStart(c, s - frames) : c;
-    });
-  }
+  if (ripple) ({ track } = shiftItems(track, -frames, (it) => !onHead.includes(it.id) && it.id !== clipDbId(target) && (it.start > oldStart || onTail.includes(it.id))));
   tracks[trackIdx - 1] = track;
 
   const xml = replaceTrackVec(seqXml, trackType, vtv, tracks);
-  zip.file(entry, xml);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buffer = await finishEdit(zip, entry, xml, { changed: [clipDbId(target)] });
   return {
     buffer, entry, timelineUuid: seqId, track: trackIdx, clipDbId: clipDbId(target),
     framesTrimmed: frames, newIn, newStart, newDuration: newDur, rippled: Boolean(ripple),
@@ -403,6 +436,9 @@ async function splitClip(drpInput, opts = {}) {
   const dur = clipDuration(target);
   const leftIn = clipIn(target);
 
+  const [across] = readItems(tracks[trackIdx - 1]).filter((it) => it.transition && it.start < at && it.end > at);
+  if (across) throw new Error(`splitClip: frame ${at} is inside transition ${across.id}. Remove the transition first.`);
+
   const leftDur = at - start;
   const rightDur = start + dur - at;
 
@@ -416,8 +452,7 @@ async function splitClip(drpInput, opts = {}) {
   tracks[trackIdx - 1] = track;
 
   const xml = replaceTrackVec(seqXml, trackType, vtv, tracks);
-  zip.file(entry, xml);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buffer = await finishEdit(zip, entry, xml, { changed: [clipDbId(target)] });
   return {
     buffer, entry, timelineUuid: seqId, track: trackIdx,
     leftDbId: clipDbId(left), rightDbId: clipDbId(right), at, leftDuration: leftDur, rightDuration: rightDur,
@@ -425,8 +460,8 @@ async function splitClip(drpInput, opts = {}) {
 }
 
 /**
- * Cross-track ripple: shift EVERY clip whose Start >= `at` by `delta`, on BOTH the video
- * and audio vecs — so linked video + audio move together and stay in sync. Use to close or
+ * Cross-track ripple: shift EVERY item whose Start >= `at` by `delta` — clips, generators,
+ * transitions and subtitles, on every track — so the timeline stays in sync. Use to close or
  * open a gap across the whole timeline (true ripple), vs. the track-scoped ripple in
  * delete/trim which only touches one track.
  *
@@ -447,19 +482,20 @@ async function rippleTimeline(drpInput, opts = {}) {
 
   let xml = seqXml;
   let shifted = 0;
-  for (const trackType of ['video', 'audio']) {
+  for (const trackType of ['video', 'audio', 'subtitle']) {
     let vec;
     try { vec = getTrackVec(xml, trackType); } catch { continue; } // vec may be absent
-    const tracks = vec.tracks.map((track) => mapClipsOnTrack(track, (c) => {
-      const s = clipStart(c);
-      if (s !== null && s >= at) { shifted += 1; return setClipStart(c, s + delta); }
-      return c;
-    }));
+    const tracks = vec.tracks.map((trackElement) => {
+      const across = readItems(trackElement).find((it) => it.transition && it.start < at && it.end > at);
+      if (across && delta) throw new Error(`rippleTimeline: transition ${across.id} covers frame ${at}; moving only what follows would pull its two clips apart. Ripple from another cut, or remove the transition first.`);
+      const res = shiftItems(trackElement, delta, (it) => it.start >= at);
+      shifted += res.shifted.length;
+      return res.track;
+    });
     if (tracks.length) xml = replaceTrackVec(xml, trackType, vec.match, tracks);
   }
 
-  zip.file(entry, xml);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buffer = await finishEdit(zip, entry, xml);
   return { buffer, entry, timelineUuid: seqId, at, delta, shifted };
 }
 

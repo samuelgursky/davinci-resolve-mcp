@@ -16,6 +16,8 @@
 
 const crypto = require('node:crypto');
 const { openArchive, readFileBounded } = require('../bounded-read');
+const { shownGradeBody } = require('./clip-grade');
+const { unescapeXml } = require('./xml-builder');
 
 const CLIP_TAGS = ['Sm2TiVideoClip', 'Sm2VideoClip', 'Sm2TiAudioClip', 'Sm2AudioClip'];
 
@@ -51,7 +53,8 @@ function trackTypeFromTag(tag) {
 
 /**
  * Scrape clips out of a SeqContainer XML. Returns
- *   [{ clipId, trackType, mediaFilePath, start, duration, bodyHex|null }]
+ *   [{ clipId, trackType, mediaFilePath, start, duration, bodyHex|null, versionsHash|null }]
+ * bodyHex is the ACTIVE version's grade.
  *
  * Light regex parsing — we never write back through this path, so we
  * don't need fast-xml-parser's lossy round-trip. The fields we extract
@@ -66,27 +69,35 @@ function extractClips(seqXml) {
     `<(${tagAlternation})\\b([^>]*?)DbId="([^"]+)"([^>]*)>([\\s\\S]*?)</\\1>`,
     'g',
   );
+  // Where each track starts, so a clip's position says which track it is on.
+  const marks = [...seqXml.matchAll(/<(?:(Video|Audio)TrackVec>|Sm2Ti(?:Video|Audio)?Track\b)/g)];
+  let mark = 0;
+  let track = 0;
   let m;
   while ((m = clipRe.exec(seqXml)) !== null) {
+    for (; mark < marks.length && marks[mark].index < m.index; mark += 1) track = marks[mark][1] ? 0 : track + 1;
     const tag = tagOf(m);
     const dbId = m[3];
     const inner = m[5];
     const mediaFilePath = extractScalar(inner, 'MediaFilePath');
     const start = extractInt(inner, 'Start');
     const duration = extractInt(inner, 'Duration');
-    const bodyMatch = inner.match(/<Body>([0-9a-fA-F\s]*)<\/Body>/);
-    let bodyHex = null;
-    if (bodyMatch) {
-      const stripped = bodyMatch[1].replace(/[^0-9a-fA-F]/g, '');
-      if (stripped.length > 0) bodyHex = stripped;
-    }
+    const bodyHex = shownGradeBody(inner);
+    const versions = inner.match(/<(?:pActive|HasCorrection|Body)>[^<]*/g);
     clips.push({
       clipId: dbId,
       trackType: trackTypeFromTag(tag),
       mediaFilePath,
       start,
       duration,
+      track,
+      source: {
+        in: extractScalar(inner, 'In'),
+        mediaRef: extractScalar(inner, 'MediaRef'),
+        speed: extractScalar(inner, 'MediaTimemapBA'),
+      },
       bodyHex,
+      versionsHash: versions ? hashBody(versions.join('|')) : null,
     });
   }
   return clips;
@@ -95,7 +106,7 @@ function extractClips(seqXml) {
 function extractScalar(xml, tagName) {
   const re = new RegExp(`<${tagName}>([\\s\\S]*?)</${tagName}>`);
   const m = xml.match(re);
-  return m ? m[1].trim() : null;
+  return m ? unescapeXml(m[1].trim()) : null;
 }
 
 function extractInt(xml, tagName) {
@@ -189,6 +200,7 @@ async function diff(drpAPath, drpBPath) {
   const addedClips = [];
   const removedClips = [];
   const movedClips = [];
+  const editedClips = [];
   const gradeChanges = [];
 
   // Walk A → find removed + (moved + gradeChanged within shared set)
@@ -199,20 +211,30 @@ async function diff(drpAPath, drpBPath) {
       continue;
     }
 
-    // Move detection: any change in (sequence, start) for the same clip.
-    if (clipA.sequence !== clipB.sequence || clipA.start !== clipB.start) {
+    // Move detection: any change in (sequence, track, start) for the same clip.
+    if (clipA.sequence !== clipB.sequence || clipA.track !== clipB.track || clipA.start !== clipB.start) {
       movedClips.push({
         clipId,
         trackType: clipA.trackType,
-        before: { sequence: clipA.sequence, start: clipA.start },
-        after: { sequence: clipB.sequence, start: clipB.start },
+        before: { sequence: clipA.sequence, track: clipA.track, start: clipA.start },
+        after: { sequence: clipB.sequence, track: clipB.track, start: clipB.start },
       });
+    }
+
+    // Trim, slip, source swap, retime.
+    const editsA = { duration: clipA.duration, mediaFilePath: clipA.mediaFilePath, ...clipA.source };
+    const editsB = { duration: clipB.duration, mediaFilePath: clipB.mediaFilePath, ...clipB.source };
+    const changed = Object.keys(editsA).filter((k) => editsA[k] !== editsB[k]);
+    if (changed.length) {
+      const pick = (o) => Object.fromEntries(changed.filter((k) => k !== 'speed').map((k) => [k, o[k]]));
+      editedClips.push({ clipId, trackType: clipA.trackType, sequence: clipB.sequence, changed, before: pick(editsA), after: pick(editsB) });
     }
 
     // Grade detection: hash hex bodies, compare.
     const beforeHash = clipA.bodyHex ? hashBody(clipA.bodyHex) : null;
     const afterHash = clipB.bodyHex ? hashBody(clipB.bodyHex) : null;
-    if (beforeHash !== afterHash) {
+    // The grade on show decides; a change in a version the clip is not showing still counts.
+    if (beforeHash !== afterHash || clipA.versionsHash !== clipB.versionsHash) {
       gradeChanges.push({
         clipId,
         sequence: clipB.sequence,
@@ -220,6 +242,7 @@ async function diff(drpAPath, drpBPath) {
         afterBodyHash: afterHash,
         hadGrade: Boolean(clipA.bodyHex),
         hasGrade: Boolean(clipB.bodyHex),
+        ...(beforeHash === afterHash ? { onlyOtherVersions: true } : {}),
       });
     }
   }
@@ -256,6 +279,7 @@ async function diff(drpAPath, drpBPath) {
       addedClips.length > 0 ||
       removedClips.length > 0 ||
       movedClips.length > 0 ||
+      editedClips.length > 0 ||
       gradeChanges.length > 0 ||
       timelineSettingDeltas.length > 0 ||
       mediaPoolDeltas.added.length > 0 ||
@@ -266,6 +290,7 @@ async function diff(drpAPath, drpBPath) {
     addedClips,
     removedClips,
     movedClips,
+    editedClips,
     gradeChanges,
     timelineSettingDeltas,
     mediaPoolDeltas,

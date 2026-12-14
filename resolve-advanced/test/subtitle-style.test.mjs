@@ -335,3 +335,13 @@ test('project_db.set_subtitle_style: a track with a position and no font can be 
   assert.equal(r.after.font, null);
   assert.ok(Math.abs(r.after.position.y - 0.8) < 1e-12);
 });
+
+test('a style name that has no field is added to a ten-field font, and a comma cannot shift fields', () => {
+  const ten = buildFieldsBlob('Helvetica,13,-1,5,50,0,0,0,0,0', 0.5, 0.1);
+  assert.equal(style.decodeSubtitleStyle(style.encodeSubtitleStyle(ten, { styleName: 'Bold' })).font.styleName, 'Bold');
+  const short = buildFieldsBlob('Helvetica,13', 0.5, 0.1);
+  assert.throws(() => style.encodeSubtitleStyle(short, { italic: true }), /no italic field/);
+  const full = buildFieldsBlob(DESCRIPTOR, 0.5, 0.1);
+  assert.throws(() => style.encodeSubtitleStyle(full, { family: 'Arial,99' }), /comma/);
+  assert.equal(style.decodeSubtitleStyle(style.encodeSubtitleStyle(full, { family: 'Arial' })).font.family, 'Arial');
+});

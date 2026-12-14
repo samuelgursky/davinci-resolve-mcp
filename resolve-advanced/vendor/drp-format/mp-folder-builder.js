@@ -187,7 +187,7 @@ function buildAudioClipElement(clip) {
  * @returns {Object} Media pool configuration
  */
 function buildMediaPoolFromLineItems(lineItems, options = {}) {
-  const { groupByFolder = true, groupByReel = false } = options;
+  const { groupByReel = false, groupByFolder = !groupByReel } = options;
 
   // Extract unique clips (by source file path)
   const uniqueClips = new Map();
@@ -198,7 +198,7 @@ function buildMediaPoolFromLineItems(lineItems, options = {}) {
     const key = item.sourceFile;
     if (!uniqueClips.has(key)) {
       uniqueClips.set(key, {
-        name: item.clipName || key.split('/').pop(),
+        name: item.clipName || key.split(/[\\/]/).pop(),
         filePath: item.sourceFile,
         type: item.trackType || 'video',
         frameRate: item.frameRate || 24,
@@ -275,7 +275,7 @@ function buildMediaPoolFromLineItems(lineItems, options = {}) {
 function extractFolderFromPath(filePath) {
   if (!filePath) return 'Unsorted';
 
-  const parts = filePath.split('/');
+  const parts = filePath.split(/[\\/]/);
   if (parts.length < 2) return 'Unsorted';
 
   // Return parent folder name

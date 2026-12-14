@@ -17,6 +17,7 @@
 const fs = require('node:fs/promises');
 const { openArchive, readFileBounded } = require('../bounded-read');
 const { writeFileAtomic } = require('../atomic-write.js');
+const { activeVersion, checkGradeBody } = require('./clip-grade');
 
 /** Find all SeqContainer*.xml entries regardless of folder name. */
 function listSeqContainerEntries(zip) {
@@ -46,8 +47,10 @@ function extractDrxBodyHex(drxContent) {
     throw new Error('DRX content has no <Body>HEX</Body> block');
   }
   // The hex stream may contain whitespace from how Resolve formats DRX
-  // exports — strip everything that isn't hex.
-  return match[1].replace(/[^0-9a-fA-F]/g, '');
+  // exports. Anything else is damage: dropping it would shift every byte after it.
+  const hex = match[1].replace(/\s+/g, '');
+  if (/[^0-9a-fA-F]/.test(hex)) throw new Error('DRX grade <Body> holds characters that are not hex');
+  return hex;
 }
 
 /**
@@ -57,8 +60,8 @@ function extractDrxBodyHex(drxContent) {
  *
  * Scoping: the regex anchors on `<Sm2TiVideoClip ... DbId="<id>"` and
  * runs forward to the matching `</Sm2TiVideoClip>`. Inside that range we
- * replace exactly one <Body>HEX</Body> and flip the owning version's
- * <HasCorrection> to true. If a clip has no Body yet (a
+ * replace the <Body>HEX</Body> of the clip's ACTIVE version (pActive) and
+ * flip that version's <HasCorrection> to true. If a clip has no Body yet (a
  * brand-new clip with no grade) we don't synthesize the surrounding
  * LmVersionTable scaffolding — that's a builder responsibility, not an
  * injector one. Callers wanting to add grades to clean clips should
@@ -99,12 +102,18 @@ function replaceBodyForClip(seqXml, targetDbId, newBodyHex) {
   }
   const clipEnd = cursor;
 
-  // 3. Within the clip's range, replace exactly one <Body>...</Body>.
+  // 3. Within the clip's range, replace the active version's <Body>.
   const clipRange = seqXml.slice(openStart, clipEnd);
   const bodyRe = /<Body>([\s\S]*?)<\/Body>/;
-  const bodyAt = clipRange.search(bodyRe);
+  let owner = activeVersion(clipRange);
+  if (!owner) {
+    const bodies = clipRange.match(/<Body>/g) || [];
+    if (bodies.length > 1) throw new Error(`it has ${bodies.length} grades and no version table to choose by`);
+    owner = { start: 0, end: clipRange.length, xml: clipRange };
+  }
+  const bodyAt = owner.xml.search(bodyRe);
   if (bodyAt < 0) return null;
-  let newClipRange = clipRange.replace(
+  let newOwner = owner.xml.replace(
     bodyRe,
     () => `<Body>${newBodyHex}</Body>`,
   );
@@ -114,20 +123,20 @@ function replaceBodyForClip(seqXml, targetDbId, newBodyHex) {
   //    "graded"/"ungraded", clip filters), not the body bytes — a body
   //    injected into a version left at false renders the grade but shows the
   //    clip as ungraded (2026-09-13). The version element lists
-  //    HasCorrection before Body, so the last HasCorrection preceding the
-  //    replaced Body is the owner's.
-  const head = newClipRange.slice(0, bodyAt);
+  //    HasCorrection before Body.
+  const head = newOwner.slice(0, bodyAt);
   const hcAt = head.lastIndexOf('<HasCorrection>');
   if (hcAt >= 0) {
     const hcEnd = head.indexOf('</HasCorrection>', hcAt);
     if (hcEnd > hcAt) {
-      newClipRange =
+      newOwner =
         head.slice(0, hcAt) +
         '<HasCorrection>true</HasCorrection>' +
-        newClipRange.slice(hcEnd + '</HasCorrection>'.length);
+        newOwner.slice(hcEnd + '</HasCorrection>'.length);
     }
   }
 
+  const newClipRange = clipRange.slice(0, owner.start) + newOwner + clipRange.slice(owner.end);
   return seqXml.slice(0, openStart) + newClipRange + seqXml.slice(clipEnd);
 }
 
@@ -147,6 +156,8 @@ function escapeRegex(s) {
  * @param {object} [opts]
  * @param {string} [opts.outputPath] - Where to write the modified DRP.
  *   If omitted, the source file is overwritten in place atomically.
+ * @param {(data: Buffer) => Promise} [opts.write] - Write the modified DRP some other way;
+ *   outputPath is then ignored.
  * @returns {Promise<{bytes: number, clipsInjected: number, misses: string[]}>}
  *   bytes: size of the written DRP.
  *   clipsInjected: number of grade entries that found their target.
@@ -189,11 +200,21 @@ async function injectGrades(drpPath, grades, opts = {}) {
     }
 
     const bodyHex = extractDrxBodyHex(entry.drxContent);
+    try {
+      checkGradeBody(bodyHex);
+    } catch (err) {
+      throw new Error(`injectGrades: grade for clip ${targetId}: ${err.message}. Nothing was written.`);
+    }
 
     let injected = false;
     for (const p of seqPaths) {
       const before = seqXmls.get(p);
-      const after = replaceBodyForClip(before, targetId, bodyHex);
+      let after;
+      try {
+        after = replaceBodyForClip(before, targetId, bodyHex);
+      } catch (err) {
+        throw new Error(`injectGrades: clip ${targetId}: ${err.message}. Nothing was written.`);
+      }
       if (after !== null) {
         seqXmls.set(p, after);
         injected = true;
@@ -219,8 +240,8 @@ async function injectGrades(drpPath, grades, opts = {}) {
     compressionOptions: { level: 6 },
   });
 
-  const outputPath = opts.outputPath || drpPath;
-  await writeFileAtomic(outputPath, outBuf);
+  if (opts.write) await opts.write(outBuf);
+  else await writeFileAtomic(opts.outputPath || drpPath, outBuf);
 
   return { bytes: outBuf.length, clipsInjected, misses };
 }

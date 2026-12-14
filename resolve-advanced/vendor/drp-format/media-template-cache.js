@@ -31,16 +31,26 @@ function cachePathFor(mediaFilePath) {
   return path.join(CACHE_DIR, `${key}.json`);
 }
 
-/** Load the cached native descriptor for a media file, or null. */
+/**
+ * Load the cached native descriptor for a media file, or null when there is none. Throws when the
+ * file was rewritten after the capture: the descriptor carries its size and modification time, and
+ * Resolve refuses to render one that does not match. A file not on this machine is not checked.
+ */
 function loadMediaTemplate(mediaFilePath) {
+  let data;
   try {
-    const raw = fs.readFileSync(cachePathFor(mediaFilePath), 'utf8');
-    const data = JSON.parse(raw);
-    if (!data.poolElement || !data.mediaRef) return null;
-    return data;
+    data = JSON.parse(fs.readFileSync(cachePathFor(mediaFilePath), 'utf8'));
   } catch (e) {
     return null;
   }
+  if (!data || !data.poolElement || !data.mediaRef) return null;
+  const stat = fs.statSync(mediaFilePath, { throwIfNoEntry: false });
+  // Two seconds: the coarsest modification time a common file system keeps.
+  const moved = stat && Number.isFinite(data.mtimeMs) && Math.abs(stat.mtimeMs - data.mtimeMs) > 2000;
+  if (stat && (moved || (Number.isFinite(data.sizeBytes) && stat.size !== data.sizeBytes))) {
+    throw new Error(`${mediaFilePath} has changed since its media template was captured. Run media_pool.capture_media_template(path) again with Resolve open.`);
+  }
+  return data;
 }
 
 /** Replace the pool media <Element> holding `marker` and rewire MediaRefs. */
@@ -72,7 +82,8 @@ function transplantMediaElement(mpXml, seqXmls, { poolElement, mediaRef }) {
 function insertMediaElement(mpXml, poolElement) {
   const close = mpXml.indexOf('</MediaVec>');
   if (close < 0) throw new Error('insertMediaElement: no MediaVec in MpFolder');
-  const folderId = (mpXml.match(/<Sm2MpVideoClip[^>]*>[\s\S]*?<MpFolder>([0-9a-f-]{36})<\/MpFolder>/) || [])[1];
+  // The folder's own id: a project without media has no clip to copy it from.
+  const folderId = (mpXml.match(/<Sm2MpFolder DbId="([^"]+)"/) || mpXml.match(/<Sm2MpVideoClip[^>]*>[\s\S]*?<MpFolder>([0-9a-f-]{36})<\/MpFolder>/) || [])[1];
   let element = poolElement;
   if (folderId) {
     element = element.replace(/<MpFolder>[0-9a-f-]{36}<\/MpFolder>/, () => `<MpFolder>${folderId}</MpFolder>`);

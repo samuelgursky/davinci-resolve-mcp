@@ -303,7 +303,7 @@ test('an output that is also an input is refused, however it is spelled', async 
   await assert.rejects(() => relayoutDrpNodeGraphs(path.join(alias, 'source.drp'), { outputPath: source }), /refusing to overwrite the source/);
   for (const action of ['inject_grades', 'relayout_node_graphs']) {
     await assert.rejects(
-      () => drpTool.handler({ action, args: { drpPath: path.join(alias, 'source.drp'), grades: [], outputPath: source, overwrite: true } }),
+      () => drpTool.handler({ action, args: { drpPath: path.join(alias, 'source.drp'), ...(action === 'inject_grades' ? { grades: [] } : {}), outputPath: source, overwrite: true } }),
       /cannot also write it/,
       action,
     );

@@ -19,8 +19,6 @@
 const zlib = require('node:zlib');
 const { inflate, LIMITS, LimitError } = require('../bounded-read');
 
-// Matches the StyledText value, allowing Lua escape sequences (e.g. \" \\ \n) inside it.
-const STYLED_RE = /StyledText = Input \{ Value = "((?:[^"\\]|\\.)*)"/;
 const COMPRESSED_MARKER = 'Compressed = true, }';
 
 // Fusion stores StyledText as a Lua string. Escape on write, unescape on read so callers
@@ -47,8 +45,8 @@ function inflateLoose(buf, budget) {
 // like a zlib header, so bound the tries as well as the bytes they produce.
 const MAX_STREAM_TRIES = 10000;
 
-/** Every zlib layer of a CompositionBA as one text, or null when it is not one. */
-function unpackText(hex) {
+/** Every zlib layer of a CompositionBA as text, the innermost (the tool table) first, or null when it is not one. */
+function unpackTexts(hex) {
   const b = Buffer.from(hex, 'hex');
   const budget = { left: LIMITS.blobBytes };
   const attempt = (buf) => {
@@ -70,7 +68,7 @@ function unpackText(hex) {
       if (inner) buffers.push(inner);
     }
   }
-  return Buffer.concat(buffers).toString('utf8');
+  return buffers.reverse().map((b2) => b2.toString('utf8'));
 }
 
 /**
@@ -80,10 +78,9 @@ function unpackText(hex) {
  * @returns {string|null}
  */
 function decodeTitleText(hex) {
-  const text = unpackText(hex);
-  if (text === null) return null;
-  const m = text.match(STYLED_RE);
-  return m ? luaUnescape(m[1]) : null;
+  const input = inputReader(hex);
+  const value = input && input('StyledText');
+  return value ? luaUnescape(value.slice(1, -1)) : null;
 }
 
 /**
@@ -141,10 +138,32 @@ const TITLE_FIELDS = {
   hJustify: { name: 'HorizontalJustificationNew', type: 'int' },
 };
 
-function fieldRegex(name, type) {
-  const val = type === 'string' ? '"(?:[^"\\\\]|\\\\.)*"' : '[^,}]+';
-  return new RegExp(`(${name} = Input \\{ Value = )(${val})`);
+// Blank out every string literal, keeping lengths, so a search cannot land inside displayed text.
+const maskStrings = (t) => t.replace(/"(?:[^"\\]|\\.)*"/g, (s) => `"${' '.repeat(s.length - 2)}"`);
+
+/** Where the value of input `name` sits in the tool text: { start, end, value }, or null. */
+function findInput(t, name, masked = maskStrings(t)) {
+  const m = new RegExp(`(?<![\\w.])${name}\\s*=\\s*Input\\s*\\{\\s*Value\\s*=\\s*("[^"]*"|[^,}]+)`).exec(masked);
+  if (!m) return null;
+  const end = m.index + m[0].length;
+  const start = end - m[1].length;
+  return { start, end, value: t.slice(start, end) };
 }
+/** name → value text of an input in a CompositionBA, or null. Each layer is searched on its own:
+ * the outer one is partly binary, and a stray quote in it would shift every string after it. */
+function inputReader(hex) {
+  const texts = unpackTexts(hex);
+  if (texts === null) return null;
+  const layers = texts.map((t) => [t, maskStrings(t)]);
+  return (name) => {
+    for (const [t, masked] of layers) {
+      const at = findInput(t, name, masked);
+      if (at) return at.value;
+    }
+    return null;
+  };
+}
+const spliceValue = (t, at, value) => t.slice(0, at.start) + value + t.slice(at.end);
 
 /**
  * Set one or more Text+ inputs on a CompositionBA blob.
@@ -155,17 +174,20 @@ function fieldRegex(name, type) {
 // Set/replace the text color (Red1/Green1/Blue1, 0..1). These inputs aren't serialized in the
 // default Text+, so when absent we INJECT them right after StyledText (verified live: Resolve
 // accepts and persists them). When present, we replace in place.
-function applyColor(t, { r = 1, g = 1, b = 1 }) {
-  for (const [name, v] of [['Red1', r], ['Green1', g], ['Blue1', b]]) {
-    const val = Number(v);
-    if (!Number.isFinite(val) || val < 0 || val > 1) throw new RangeError(`setTitleInputs: color ${name} must be 0..1`);
-    const re = new RegExp(`(${name} = Input \\{ Value = )[^,}]+`);
-    if (re.test(t)) {
-      t = t.replace(re, (_m, pre) => `${pre}${val}`);
-    } else {
-      // inject after the StyledText input (which always exists)
-      t = t.replace(/(StyledText = Input \{ Value = "(?:[^"\\]|\\.)*", \}, )/, (m) => `${m}${name} = Input { Value = ${val}, }, `);
+function applyColor(t, color) {
+  for (const [name, v] of [['Red1', color.r], ['Green1', color.g], ['Blue1', color.b]]) {
+    const at = findInput(t, name);
+    if (v === undefined || v === null) {
+      if (at) continue; // a channel that was not named keeps its value
+    } else if (!Number.isFinite(Number(v)) || Number(v) < 0 || Number(v) > 1) {
+      throw new RangeError(`setTitleInputs: color ${name} must be 0..1`);
     }
+    const val = v === undefined || v === null ? 1 : Number(v);
+    if (at) { t = spliceValue(t, at, String(val)); continue; }
+    const text = findInput(t, 'StyledText');
+    const close = text ? t.indexOf('}', text.end) : -1;
+    if (close < 0) throw new Error(`setTitleInputs: no StyledText input to add ${name} after`);
+    t = `${t.slice(0, close + 1)}, ${name} = Input { Value = ${val}, }${t.slice(close + 1)}`;
   }
   return t;
 }
@@ -176,7 +198,7 @@ function setTitleInputs(hex, inputs = {}) {
   for (const k of keys) if (!TITLE_FIELDS[k]) throw new Error(`setTitleInputs: unknown input "${k}"`);
   if (keys.length === 0 && !color) return hex;
 
-  return rewriteInner(hex, (innerText) => {
+  const written = rewriteInner(hex, (innerText) => {
     let t = innerText;
     for (const k of keys) {
       const { name, type } = TITLE_FIELDS[k];
@@ -188,13 +210,21 @@ function setTitleInputs(hex, inputs = {}) {
         if (!Number.isFinite(n)) throw new TypeError(`setTitleInputs: ${k} must be a number`);
         valueStr = type === 'int' ? String(Math.round(n)) : String(n);
       }
-      const re = fieldRegex(name, type);
-      if (!re.test(t)) throw new Error(`setTitleInputs: input "${name}" not present in composition`);
-      t = t.replace(re, (_m, pre) => `${pre}${valueStr}`);
+      const at = findInput(t, name);
+      if (!at) throw new Error(`setTitleInputs: input "${name}" not present in composition`);
+      t = spliceValue(t, at, valueStr);
     }
     if (color) t = applyColor(t, color);
     return t;
   });
+  // Read it back: a blob that holds several compositions could be read from one and written to another.
+  const back = decodeTitleInputs(written);
+  for (const k of keys) {
+    const { type } = TITLE_FIELDS[k];
+    const want = type === 'string' ? String(simple[k]) : type === 'int' ? Math.round(Number(simple[k])) : Number(simple[k]);
+    if (back[k] !== want) throw new Error(`setTitleInputs: ${k} reads back as ${JSON.stringify(back[k])}; nothing was changed`);
+  }
+  return written;
 }
 
 function setTitleText(hex, newText) {
@@ -208,19 +238,18 @@ function setTitleText(hex, newText) {
  * @returns {object} e.g. { text, font, style, size, vJustify, hJustify }
  */
 function decodeTitleInputs(hex) {
-  const text = unpackText(hex);
-  if (text === null) return {};
+  const input = inputReader(hex);
+  if (!input) return {};
   const out = {};
   for (const [key, { name, type }] of Object.entries(TITLE_FIELDS)) {
-    const m = text.match(fieldRegex(name, type));
-    if (!m) continue;
-    if (type === 'string') out[key] = luaUnescape(m[2].slice(1, -1));
-    else out[key] = Number(m[2]);
+    const value = input(name);
+    if (value === null) continue;
+    out[key] = type === 'string' ? luaUnescape(value.slice(1, -1)) : Number(value);
   }
   const col = {};
   for (const [key, name] of [['r', 'Red1'], ['g', 'Green1'], ['b', 'Blue1']]) {
-    const m = text.match(new RegExp(`${name} = Input \\{ Value = ([0-9.]+)`));
-    if (m) col[key] = Number(m[1]);
+    const value = input(name);
+    if (value !== null) col[key] = Number(value);
   }
   if (Object.keys(col).length) out.color = col;
   return out;

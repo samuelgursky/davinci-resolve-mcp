@@ -1,24 +1,22 @@
 /**
  * DRT validator — structural integrity check.
  *
- * Returns { valid: bool, errors: [{ code, path?, message }] } per the
- * harness's documented contract. Does NOT depend on drp-format's
- * drp-validator (broken `safe-archive` require).
+ * Returns { valid, importable, errors: [{ code, path?, message }] }.
  *
- * Validation rules:
- *   - zip-open       must open as a valid zip
- *   - no-seq         at least one SeqContainer*.xml entry present
- *   - has-project    DRT must NOT have project.xml (DRP-vs-DRT signal)
- *   - seq-schema     each SeqContainer XML has <Sm2SequenceContainer>
- *                    root with required scalar fields (Name, FrameRate)
- *   - orphan-media   any <MediaFilePath> referenced should not also be
- *                    empty; we DO NOT yet check fs existence (path
- *                    resolution is consumer territory)
+ * Two layouts exist. Resolve's own .drt export is a whole project (project.xml, the media pool and
+ * one container per timeline); it is checked as one, and is what Resolve imports. `buildDRT` writes
+ * containers alone, with each timeline's name and rate inside them: valid for this package's own
+ * readers, but `importable: false`.
+ *
+ * Codes: zip-open, no-seq, has-project (a project.xml that is not Resolve's), native-shape (see
+ * drp-format/archive-shape), seq-schema, orphan-media (an empty <MediaFilePath>; whether a named
+ * file exists is not checked).
  *
  * @module drt-format/drt-validator
  */
 
 const { openArchive, readFileBounded } = require('../bounded-read');
+const { archiveShapeProblems, rootOf, SEQ_CONTAINER } = require('../drp-format/archive-shape');
 
 async function validateDRT(drtPathOrBuffer) {
   const errors = [];
@@ -30,26 +28,28 @@ async function validateDRT(drtPathOrBuffer) {
     try {
       buf = await readFileBounded(drtPathOrBuffer);
     } catch (e) {
-      return { valid: false, errors: [{ code: 'read-failed', message: e.message }] };
+      return { valid: false, importable: false, errors: [{ code: 'read-failed', message: e.message }] };
     }
   } else {
-    return { valid: false, errors: [{ code: 'bad-input', message: 'expected a string path or a Buffer' }] };
+    return { valid: false, importable: false, errors: [{ code: 'bad-input', message: 'expected a string path or a Buffer' }] };
   }
 
   let zip;
   try {
     zip = await openArchive(buf);
   } catch (e) {
-    return { valid: false, errors: [{ code: 'zip-open', message: `failed to open zip: ${e.message}` }] };
+    return { valid: false, importable: false, errors: [{ code: 'zip-open', message: `failed to open zip: ${e.message}` }] };
   }
 
   const seqEntries = [];
+  const xmlEntries = [];
   let hasProject = false;
   zip.forEach((p, e) => {
     if (e.dir) return;
     // Match both tool-authored SeqContainer<N>.xml and real Resolve SeqContainer/<uuid>.xml.
-    if (/(^|\/)SeqContainer(\d*\.xml|\/[^/]+\.xml)$/.test(p)) seqEntries.push(p);
+    if (SEQ_CONTAINER.test(p)) seqEntries.push(p);
     if (/(^|\/)project\.xml$/.test(p)) hasProject = true;
+    if (p.endsWith('.xml')) xmlEntries.push(p);
   });
 
   if (seqEntries.length === 0) {
@@ -57,9 +57,17 @@ async function validateDRT(drtPathOrBuffer) {
   }
 
   if (hasProject) {
+    const files = {};
+    for (const p of xmlEntries) files[p] = await zip.file(p).async('string');
+    if (files['project.xml'] !== undefined && rootOf(files['project.xml']) === 'SM_Project') {
+      for (const problem of archiveShapeProblems(files)) {
+        errors.push({ code: 'native-shape', ...(problem.path ? { path: problem.path } : {}), message: problem.message });
+      }
+      return { valid: errors.length === 0, importable: errors.length === 0, errors };
+    }
     errors.push({
       code: 'has-project',
-      message: 'DRT must NOT contain project.xml (use parseDRP for a DRP archive)',
+      message: 'project.xml is not a Resolve project (<SM_Project>)',
     });
   }
 
@@ -91,7 +99,7 @@ async function validateDRT(drtPathOrBuffer) {
     }
   }
 
-  return { valid: errors.length === 0, errors };
+  return { valid: errors.length === 0, importable: false, errors };
 }
 
 module.exports = { validateDRT };

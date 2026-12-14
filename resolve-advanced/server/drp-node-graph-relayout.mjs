@@ -30,6 +30,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { openArchive } = require('../vendor/bounded-read.js');
 const { sameFile, writeFileAtomic } = require('../vendor/atomic-write.js');
+const { unescapeXml } = require('../vendor/drp-format/xml-builder.js');
 const layout = () => require('../vendor/drx-codec/node-layout.js');
 const drxParser = () => require('../vendor/drx-codec/drx-parser.js');
 
@@ -38,8 +39,9 @@ export const GRAPH_KINDS = ['local', 'remote', 'group', 'sequence'];
 // ── tiny XML helpers (Resolve's serializer is regular enough for regex) ─────
 
 const scalar = (xml, tag) => {
-  const m = xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`));
-  return m ? m[1].trim() : null;
+  // An empty <Name/> is this element's own answer; a later <Name> belongs to something inside it.
+  const m = xml.match(new RegExp(`<${tag}/>|<${tag}>([^<]*)</${tag}>`));
+  return m && m[1] !== undefined ? unescapeXml(m[1].trim()) : null;
 };
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -102,8 +104,8 @@ const isSeqContainer = (p) => /(^|\/)SeqContainer(\d*\.xml|\/[^/]+\.xml)$/.test(
 const isMpFolder = (p) => /(^|\/)MpFolder\.xml$/.test(p);
 const isProjectXml = (p) => /(^|\/)project\.xml$/.test(p);
 
-async function loadZip(drpPath) {
-  const zip = await openArchive(drpPath);
+async function loadZip(pathOrBuffer) {
+  const zip = await openArchive(pathOrBuffer);
   const entries = {};
   const names = [];
   zip.forEach((p, e) => {
@@ -275,7 +277,7 @@ export function graphInScope(g, s, decoded) {
   const clipish = g.kind === 'local';
   const clipOnly = (cond) => (clipish ? cond() : false);
 
-  if (s.timelines !== undefined && asList(s.timelines).length && !(asList(s.timelines).includes('*'))) {
+  if (s.timelines !== undefined && asList(s.timelines).length) {
     if (g.kind === 'group' || g.kind === 'remote') return false;
     if (!matchesAny(g.timeline, s.timelines)) return false;
   }
@@ -398,7 +400,7 @@ export async function relayoutDrpNodeGraphs(drpPath, opts = {}) {
   };
   const versionNames = new Set();
   let stacked = 0;
-  const nodeCountByTimeline = {};
+  const nodeCountByTimeline = Object.create(null); // keyed by names read from the file
 
   for (const g of index.graphs) {
     bump(g.kind, 'graphs');
@@ -534,11 +536,9 @@ export async function relayoutDrpNodeGraphs(drpPath, opts = {}) {
   }
   for (const [entry, xml] of touched) zip.file(entry, xml);
   const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-  await fs.mkdir(path.dirname(opts.outputPath), { recursive: true });
-  await writeFileAtomic(opts.outputPath, outBuf);
 
-  // ── read-back verify: the file on disk, re-indexed from scratch ───────────
-  const back = await loadZip(opts.outputPath);
+  // ── read-back verify: the new bytes, re-indexed from scratch, before they replace anything ──
+  const back = await loadZip(outBuf);
   const backIndex = indexNodeGraphs(back.entries);
   const byId = new Map(backIndex.graphs.map((g) => [g.versionId, g]));
   const problems = [];
@@ -569,9 +569,9 @@ export async function relayoutDrpNodeGraphs(drpPath, opts = {}) {
   }
   report.verify = { ok: problems.length === 0, checked: index.graphs.length, rewritten: changes.length, bytes: outBuf.length, problems: problems.slice(0, 50) };
   if (problems.length) {
-    // Never hand back a file that failed its own read-back.
-    await fs.rm(opts.outputPath, { force: true });
-    throw new Error(`relayout read-back verify failed (${problems.length}): ${problems.slice(0, 3).join(' | ')} — output deleted`);
+    throw new Error(`relayout read-back verify failed (${problems.length}): ${problems.slice(0, 3).join(' | ')} — nothing was written`);
   }
+  await fs.mkdir(path.dirname(opts.outputPath), { recursive: true });
+  await writeFileAtomic(opts.outputPath, outBuf);
   return report;
 }

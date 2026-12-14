@@ -10,6 +10,8 @@
  */
 
 const { openArchive, readFileBounded } = require('../bounded-read');
+const { shownGradeBody } = require('../drp-format/clip-grade');
+const { unescapeXml } = require('../drp-format/xml-builder');
 
 function listSeqContainerEntries(zip) {
   const out = [];
@@ -26,7 +28,7 @@ function listSeqContainerEntries(zip) {
 
 function extractScalar(xml, tag) {
   const m = xml.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
-  return m ? m[1].trim() : null;
+  return m ? unescapeXml(m[1].trim()) : null;
 }
 
 function extractInt(xml, tag) {
@@ -134,12 +136,7 @@ function extractClipsFromTrackXml(trackXml, trackType) {
     const mediaFilePath = extractScalar(inner, 'MediaFilePath');
     const start = extractInt(inner, 'Start');
     const duration = extractInt(inner, 'Duration');
-    const bodyMatch = inner.match(/<Body>([0-9a-fA-F\s]*)<\/Body>/);
-    let bodyHex = null;
-    if (bodyMatch) {
-      const stripped = bodyMatch[1].replace(/[^0-9a-fA-F]/g, '');
-      if (stripped.length > 0) bodyHex = stripped;
-    }
+    const bodyHex = shownGradeBody(inner);
     const inRaw = extractScalar(inner, 'In');
     const mst = extractScalar(inner, 'MediaStartTime');
     clips.push({
@@ -249,6 +246,14 @@ function poolStartTimecode(pool) {
   return `${pad(Math.floor(totalS / 3600))}:${pad(Math.floor(totalS / 60) % 60)}:${pad(totalS % 60)}:${pad(ff)}`;
 }
 
+// A container's own <FrameRate>: the template schema writes a plain number, Resolve 16 hex
+// digits of a double plus padding. A native one whose rate is elsewhere answers null.
+function containerFrameRate(seqXml) {
+  const outside = seqXml.replace(/<(Video|Audio|Subtitle)TrackVec>[\s\S]*?<\/\1TrackVec>/g, '');
+  const raw = extractScalar(outside, 'FrameRate');
+  return raw !== null && /^[0-9a-fA-F]{32}$/.test(raw) ? leDouble(raw) : raw;
+}
+
 function parseSeqContainer(seqXml, sequenceName, poolNames = new Map()) {
   const seqId = extractScalar(seqXml, 'Sequence');
   const pool = seqId ? poolNames.get(seqId) : null;
@@ -259,7 +264,7 @@ function parseSeqContainer(seqXml, sequenceName, poolNames = new Map()) {
     name: (pool && pool.name) || extractScalar(seqXml, 'Name') || sequenceName,
     kind: pool ? pool.kind : null,
     sequence: sequenceName,
-    frameRate: extractScalar(seqXml, 'FrameRate') ?? (pool && pool.frameRate != null ? pool.frameRate : null),
+    frameRate: containerFrameRate(seqXml) ?? (pool && pool.frameRate != null ? pool.frameRate : null),
     startTimecode: extractScalar(seqXml, 'StartTC') ?? poolStartTimecode(pool),
     startFrame: extractInt(seqXml, 'StartFrame') ?? poolStartFrame(pool),
     resolution: (() => {

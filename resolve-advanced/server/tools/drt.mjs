@@ -17,6 +17,7 @@
  */
 
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { writeToolOutput } from '../output-root.mjs';
 import { z } from 'zod';
 import JSZip from 'jszip';
@@ -25,6 +26,10 @@ import { summarizeDrtTimelines } from '../sequences.mjs';
 import boundedRead from '../../vendor/bounded-read.js';
 
 const { openArchive } = boundedRead;
+
+// A version is written into an XML comment and into attributes, so only characters a version can hold.
+const versionText = z.string().regex(/^\d{1,4}(?:\.\d{1,6}){0,4}[A-Za-z]?\d{0,3}$/, 'must be a version number such as 19.1.3');
+const targetVersion = z.union([versionText, z.number().positive().finite()]);
 
 const parseSchema = z.object({ drtPath: z.string().describe('Absolute path to a .drt (or .drp) file') });
 const listSequencesSchema = z.object({ drpPath: z.string().describe('Absolute path to a .drp (or .drt) file') });
@@ -43,7 +48,7 @@ const assembleFromInterchangeSchema = z.object({
     .describe('reel/source name → {mediaFilePath, spec:{width,height,frameCount,fps}, mediaStartTcFrame?}; every video event must map. mediaStartTcFrame is the media start timecode in frames at spec.fps: with it, AAF cuts of consolidated media are placed by source timecode'),
   timelineName: z.string().optional(),
   outputPath: z.string().describe('Where the importable .drt is written'),
-  targetAppVersion: z.union([z.string(), z.number()]).optional()
+  targetAppVersion: targetVersion.optional()
     .describe("Host Resolve version, e.g. '19.1' for pre-21"),
   subtitlesSrtPath: z.string().optional().describe('Sidecar .srt for the turnover: cues are authored onto the subtitle track (anchored at the timeline origin)'),
   sequenceName: z.string().optional().describe('File with several sequences (AAF/prproj/xml/otio): assemble THIS one (see editorial.list_sequences)'),
@@ -57,8 +62,7 @@ const assembleSchema = z.object({
     .passthrough()
     .describe("assembleTimeline spec: { timelineName?, startFrame? (timeline start frame @24, default 86400=01:00:00:00 — sets the start TIMECODE, render-verified on 19), media?: {mediaFilePath, spec:{width,height,frameCount,fps}, cuts:[{startFrame,durationFrames,srcIn?,track? (1-based video track; >1 = video-only, render-verified stacking),speed?/reverse? (constant retime, e.g. 0.5, forward or backwards; video-only; readback+render-verified on 19),freeze? (true = hold source frame srcIn for the whole cut; video-only; render-proven frozen on 19 via freezedetect),ramp? ([{durationFrames,speed},...] >=2 LINEAR segments from the cut head, srcIn honored; video-only; render-proven cadence on 19 — eased/curved ramps are NOT authorable, an interp!=0 keyframe crashes Resolve on import (measured)),audioOnly?+track? (explicit AUDIO placement on audio track 1-16; presence suppresses the A1 mirror; A1-A8 and the raised A9-A16 ceiling render-verified on 19),markers? (ITEM markers/clip locators: [{frame ITEM-relative, color?, name?, note?, duration?, customData?}] — readback-verified on 19; NOTE Resolve's own EXPORT_DRT drops item markers, this authoring path is the only .drt carrier)}]} | [same, ...] (multi-source needs media_pool.capture_media_template run once per file), transitions?: [{track, atFrame, durationFrames?, trackType? ('video' | 'audio' cross-fade), type? ('dissolve' default | 'wipe' | 'dip' | 'additive' | 'smooth-cut' | 'non-additive' — all render-verified on 19 w/ midpoint fingerprints; XMEML/EDL transition codes route automatically, and NOTE Resolve's own XMEML importer writes transitions that render INERT, so this route beats it)}], markers?: [{frame (timeline-absolute), color? (16 names), name?, note?, duration?, customData?}] (readback-verified on 19), compounds?: [{name, startFrame (parent, absolute), durationFrames, track?, cuts:[{mediaFilePath, startFrame (INNER, 0-based), durationFrames, srcIn?}], compounds?: [same, nested — frames inner-relative]}] (multiple PARALLEL compounds compose AND compounds NEST recursively — depth-2 through depth-4 playback render-verified on 19 (the old depth-2 black was a missing SequenceSetup key, fixed); inner cuts need captured templates w/ native clips), subtitles?: [{startFrame (timeline-absolute), durationFrames, text}] + subtitlesSrt? (raw SRT, cues anchor at the origin; readback-verified on 19; angle-bracket runs read as SRT markup), elements?: [{type:'title'|'generator', track, startFrame, durationFrames?, text?, generatorName? ('Solid Color'|'SMPTE Color Bar'|'Grey Scale' render-verified on 19), color? ({r,g,b[,a]} 0..1 floats or 0..255 ints — a Solid Color FILL; authored as the EffectFiltersBA Resolve's own writer emits, render-verified E110: white 235, BT.601-exact colours), ...}] }. startFrame is timeline-absolute (origin 86400)."),
   outputPath: z.string().describe('Absolute path where the importable .drt will be written'),
-  targetAppVersion: z
-    .union([z.string(), z.number()])
+  targetAppVersion: targetVersion
     .optional()
     .describe("Resolve version that must import it, e.g. '19.1' — stamps ProjectVersion down from the template's Resolve-21 capture. Omit for 21+ hosts."),
 });
@@ -123,7 +127,7 @@ function resolveTargetProjectVersion({ targetProjectVersion, targetAppVersion })
   if (targetAppVersion) {
     const parts = String(targetAppVersion).split('.');
     for (const key of [`${parts[0]}.${parts[1]}`, parts[0]]) {
-      if (key in PROJECT_VERSION_BY_APP) return PROJECT_VERSION_BY_APP[key];
+      if (Object.hasOwn(PROJECT_VERSION_BY_APP, key)) return PROJECT_VERSION_BY_APP[key];
     }
     throw new Error(
       `unknown targetAppVersion "${targetAppVersion}" — pass targetProjectVersion explicitly (known apps: ${Object.keys(PROJECT_VERSION_BY_APP).join(', ')})`,
@@ -140,8 +144,8 @@ function resolveTargetProjectVersion({ targetProjectVersion, targetAppVersion })
 function registryRowFor(targetAppVersion) {
   if (targetAppVersion === undefined || targetAppVersion === null || targetAppVersion === '') return null;
   const { VERSIONS } = drt().resolveVersions;
-  const row = VERSIONS[String(targetAppVersion).split('.')[0]];
-  return row || null;
+  const major = String(targetAppVersion).split('.')[0];
+  return Object.hasOwn(VERSIONS, major) ? VERSIONS[major] : null;
 }
 
 /**
@@ -204,8 +208,8 @@ const downgradeSchema = z.object({
   drtPath: z.string().describe('Source .drt/.drp (e.g. exported from a newer Resolve)'),
   outputPath: z.string().describe('Where to write the downgraded file'),
   targetProjectVersion: z.number().int().optional().describe('On-disk <ProjectVersion> to stamp (overrides targetAppVersion)'),
-  targetAppVersion: z.string().optional().describe('Target Resolve app version, e.g. "19.1.3" — a major with a verified registry row (19, 20, 21) takes its DbAppVer/DbPrjVer from it; other majors use the ProjectVersion map'),
-  appVersionString: z.string().optional().describe('DbAppVer comment to stamp (overrides the registry; default = the verified registry build for targetAppVersion, else a padded fallback, labelled in appVersionSource)'),
+  targetAppVersion: versionText.optional().describe('Target Resolve app version, e.g. "19.1.3" — a major with a verified registry row (19, 20, 21) takes its DbAppVer/DbPrjVer from it; other majors use the ProjectVersion map'),
+  appVersionString: versionText.optional().describe('DbAppVer comment to stamp (overrides the registry; default = the verified registry build for targetAppVersion, else a padded fallback, labelled in appVersionSource)'),
 });
 
 /**
@@ -259,34 +263,28 @@ export const drtTool = {
       const p = injectIntoDrpSchema.parse(args);
       const drpZip = await openArchive(p.drpPath);
       const drtZip = await openArchive(p.drtPath);
-      let projectFolder = 'Primary1';
-      let existingCount = 0;
-      drpZip.forEach((path, e) => {
-        if (e.dir) return;
-        const m = path.match(/^(.*?)\/?SeqContainer\d*\.xml$/);
-        if (m) {
-          existingCount += 1;
-          if (m[1]) projectFolder = m[1];
-        }
-      });
-      let injected = 0;
-      const jobs = [];
-      drtZip.forEach((path, e) => {
-        if (e.dir || !/(^|\/)SeqContainer\d*\.xml$/.test(path)) return;
-        jobs.push(
-          drtZip
-            .file(path)
-            .async('string')
-            .then((xml) => {
-              drpZip.file(`${projectFolder}/SeqContainer${existingCount + injected + 1}.xml`, xml);
-              injected += 1;
-            }),
+      const sources = drt().listSeqContainerEntries(drtZip);
+      if (!sources.length) throw new Error('inject_into_drp: the .drt holds no timeline container — nothing to graft');
+      if (sources.some((e) => /SeqContainer\/[^/]+\.xml$/.test(e))) {
+        throw new Error(
+          "inject_into_drp: this .drt is in Resolve's own format, where a timeline also lives in the media pool and the project's timeline list. " +
+            'Copying its container alone would leave a timeline Resolve never shows. Import the .drt in Resolve (timeline.import_timeline_checked), or build one file with drt.assemble_project.',
         );
-      });
-      await Promise.all(jobs);
+      }
+      const existing = drt().listSeqContainerEntries(drpZip);
+      const flat = existing.map((e) => e.match(/^(?:(.*)\/)?SeqContainer(\d*)\.xml$/)).filter(Boolean);
+      const projectFolder = flat.map((m) => m[1]).filter(Boolean).pop() || 'Primary1';
+      let next = flat.reduce((top, m) => Math.max(top, Number(m[2] || 0)), 0);
+      for (const entry of sources) {
+        next += 1;
+        drpZip.file(`${projectFolder}/SeqContainer${next}.xml`, await drtZip.file(entry).async('string'));
+      }
+      const injected = sources.length;
+      const nativeTarget = existing.length > flat.length;
       const outBuf = await drpZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
       p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
-      return { outputPath: p.outputPath, bytes: outBuf.length, seqContainersInjected: injected, projectFolder };
+      return { outputPath: p.outputPath, bytes: outBuf.length, seqContainersInjected: injected, projectFolder,
+        ...(nativeTarget ? { warning: "The target .drp is in Resolve's own format; the grafted timelines are readable offline but Resolve will not show them." } : {}) };
     }
     if (action === 'assemble_from_interchange') {
       // Coast-to-coast conform: interchange in, importable RENDERING .drt out.
@@ -353,14 +351,14 @@ export const drtTool = {
         timelines: z.array(z.object({}).passthrough()).min(2)
           .describe("Two or more assembleTimeline specs (same shape as `assemble` spec); timelineName required and unique per entry. Optional per-entry `folder` places that timeline's pool clip in a named Master subfolder (bins for reel-per-timeline packages; entries sharing a name share the bin)."),
         outputPath: z.string().describe('Where the multi-timeline .drp is written'),
-        targetAppVersion: z.union([z.string(), z.number()]).optional(),
+        targetAppVersion: targetVersion.optional(),
       }).parse(args);
       const names = p.timelines.map((t, i) => t.timelineName || `Timeline ${i + 1}`);
       if (new Set(names).size !== names.length) throw new Error(`assemble_project: timelineName must be unique per timeline (got: ${names.join(', ')})`);
       const folders = p.timelines.map((t) => {
         if (t.folder === undefined) return null;
         const f = String(t.folder).trim();
-        if (!f || /[\/\\]/.test(f)) throw new Error(`assemble_project: folder must be a plain bin name (no path separators): ${JSON.stringify(t.folder)}`);
+        if (!f || /[\/\\\u0000-\u001f]/.test(f) || /^\.+$/.test(f)) throw new Error(`assemble_project: folder must be a plain bin name (no path separators): ${JSON.stringify(t.folder)}`);
         return f;
       });
       const { assembleTimeline, escapeXml } = drp();
@@ -389,6 +387,7 @@ export const drtTool = {
       const { createRequire } = await import('node:module');
       const requireCjs = createRequire(import.meta.url);
       const { decodeKeyedDict, encodeKeyedDict } = requireCjs('../../vendor/drp-format/keyed-dict.js');
+      const { addSubfolders } = requireCjs('../../vendor/drp-format/subfolder-registry.js');
       const { randomUUID } = await import('node:crypto');
       const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
       const TL_EL_RE = /<Element>\s*<Sm2MpTimelineClip DbId="[^"]+">[\s\S]*?<\/Sm2MpTimelineClip>\s*<\/Element>/g;
@@ -402,10 +401,32 @@ export const drtTool = {
       const mpP = 'MediaPool/Master/MpFolder.xml';
       let mpXml = await base.file(mpP).async('string');
       let pjXml = await base.file('project.xml').async('string');
+      const masterFolderId = (mpXml.match(/<Sm2MpFolder DbId="([^"]+)"/) || [])[1];
+      if (!masterFolderId) throw new Error('assemble_project: the assembled media pool has no Master folder');
+      // An element moved in from another archive names that archive's Master folder.
+      const inMaster = (el) => el.replace(/<MpFolder>[^<]*<\/MpFolder>/, () => `<MpFolder>${masterFolderId}</MpFolder>`);
+      // media pool id → the file its clips play, to notice one id standing for two files
+      const filesById = new Map();
+      const noteFiles = (xml) => {
+        for (const [, inner] of xml.matchAll(/<Sm2Ti(?:Video|Audio)Clip\b[^>]*>([\s\S]*?)<\/Sm2Ti(?:Video|Audio)Clip>/g)) {
+          const ref = (inner.match(/<MediaRef>([^<]+)<\/MediaRef>/) || [])[1];
+          const file = (inner.match(/<MediaFilePath>([^<]+)<\/MediaFilePath>/) || [])[1];
+          if (!ref || !file) continue;
+          if (filesById.has(ref) && filesById.get(ref) !== file) {
+            throw new Error(
+              `assemble_project: ${filesById.get(ref)} and ${file} would share one media pool clip, so one timeline would play the other's media. ` +
+                'Run media_pool.capture_media_template(media_path) once for each file with Resolve open, then assemble again.',
+            );
+          }
+          filesById.set(ref, file);
+        }
+      };
       const baseIds = new Set((mpXml + pjXml).match(UUID_RE) || []);
       for (const n of Object.keys(base.files)) {
         if (!base.files[n].dir && /SeqContainer\/.+\.xml$/.test(n)) {
-          for (const id of (await base.file(n).async('string')).match(UUID_RE) || []) baseIds.add(id);
+          const xml = await base.file(n).async('string');
+          noteFiles(xml);
+          for (const id of xml.match(UUID_RE) || []) baseIds.add(id);
         }
       }
       let nextPoolId = 101; // template pool clips carry <ID>100</ID>
@@ -419,7 +440,10 @@ export const drtTool = {
         // cluster text: the pool clip element + every SeqContainer entry
         const containers = {};
         for (const n of Object.keys(zip.files)) {
-          if (!zip.files[n].dir && /SeqContainer\/.+\.xml$/.test(n)) containers[n] = await zip.file(n).async('string');
+          if (!zip.files[n].dir && /SeqContainer\/.+\.xml$/.test(n)) {
+            containers[n] = await zip.file(n).async('string');
+            noteFiles(containers[n]);
+          }
         }
         const clusterText = tlEl + Object.values(containers).join('');
         const remap = new Map();
@@ -465,10 +489,10 @@ export const drtTool = {
         // Children live INSIDE <MediaVec> — an element appended after its
         // close parses fine and is silently invisible (measured: the whole
         // REEL_02 subtree vanished while every id chain checked out).
-        mpXml = mpXml.replace('</MediaVec>', () => `${tlNew}\n</MediaVec>`);
+        mpXml = mpXml.replace('</MediaVec>', () => `${inMaster(tlNew)}\n</MediaVec>`);
         for (const el of mediaEls) {
           const id = el.match(/DbId="([^"]+)"/)[1];
-          if (!mpXml.includes(`DbId="${id}"`)) mpXml = mpXml.replace('</MediaVec>', () => `${el}\n</MediaVec>`);
+          if (!mpXml.includes(`DbId="${id}"`)) mpXml = mpXml.replace('</MediaVec>', () => `${inMaster(el)}\n</MediaVec>`);
         }
         const pj2 = await zip.file('project.xml').async('string');
         for (const blob of pj2.match(/<Element>\s*<Sm2(?:Sequence|TiItem)LockableBlob DbId="[^"]+">[\s\S]*?<\/Sm2(?:Sequence|TiItem)LockableBlob>\s*<\/Element>/g) || []) {
@@ -495,7 +519,6 @@ export const drtTool = {
       // pool clip from Master's MediaVec into its bin's, and repoint the
       // back-ref. Media elements stay in Master (shared by design).
       if (folders.some(Boolean)) {
-        const masterFolderId = mpXml.match(/<Sm2MpFolder DbId="([^"]+)"/)[1];
         const poolId = (mpXml.match(/<MediaPool>([^<]+)<\/MediaPool>/) || [])[1] || '';
         const bins = new Map();
         for (const [i, folder] of folders.entries()) {
@@ -508,40 +531,16 @@ export const drtTool = {
           const bin = bins.get(folder);
           // The name reached the pool clip through escapeXml: `Reel 1 & 2` is stored
           // `Reel 1 &amp; 2`, and the raw name matched nothing.
-          const nameXml = escapeXml(names[i]).replace(/[.*+?^$()|[\]{}]/g, '\\$&');
+          const nameXml = escapeXml(names[i]).replace(/[.*+?^$()|[\]{}\\]/g, '\\$&');
           const tlRe = new RegExp(`<Element>\\s*<Sm2MpTimelineClip DbId="[^"]+">(?:(?!<\\/Element>\\s*<Element>)[\\s\\S])*?<Name>${nameXml}<\\/Name>[\\s\\S]*?<\\/Sm2MpTimelineClip>\\s*<\\/Element>`);
           const hit = mpXml.match(tlRe);
           if (!hit) throw new Error(`assemble_project: could not locate pool clip for timeline ${names[i]} to move into folder ${folder}`);
           mpXml = mpXml.replace(hit[0], '');
           bin.clips.push(hit[0].replace(/<MpFolder>[^<]*<\/MpFolder>/, () => `<MpFolder>${bin.id}</MpFolder>`));
         }
-        // Register the bins in Master's FieldsBlob — the parent folder blob
-        // is the SUBFOLDER registry (measured: with it blanked, a bin's
-        // directory + MpFolder.xml import as NOTHING — its clips and their
-        // timelines all vanish; media/timeline children are discovered by
-        // scan, subfolders are not). Inner format byte-verified against the
-        // template harvest: protobuf{field2: keyedDict{"0": binId, ...},
-        // field4: time-varint} in the [u32 2][u32 len][0x81][zstd] wrapper.
-        const { zstdRawFrame, lenDelim } = requireCjs('../../vendor/drp-format/timeline-markers-blob.js');
-        const binIds = [...bins.values()].map((b) => b.id);
-        const childDict = encodeKeyedDict({ hdr: 1, entries: binIds.map((id, i) => ({ key: String(i), type: 0x0a, subType: 0, value: id })) });
-        // field 2's length is a protobuf VARINT, not one raw byte: one bin's
-        // dict is 95 bytes and fits, two bins' is 182 and does not, so
-        // `[0x12, 182]` emitted a 0xb6 continuation byte that swallowed the
-        // dict's first byte and read as length 54 — the registry parsed back
-        // empty with neither bin in it. lenDelim() writes the same single byte
-        // for the one-bin case, so that blob is unchanged.
-        const inner = Buffer.concat([
-          lenDelim(2, childDict),
-          Buffer.from([0x20]), Buffer.from('b6cba6a90d', 'hex'),
-        ]);
-        const frame = zstdRawFrame(inner);
-        const folderBlob = Buffer.concat([
-          Buffer.from([0, 0, 0, 2]),
-          (() => { const b = Buffer.alloc(4); b.writeUInt32BE(frame.length + 1, 0); return b; })(),
-          Buffer.from([0x81]), frame,
-        ]).toString('hex');
-        mpXml = mpXml.replace(/(<Sm2MpFolder DbId="[^"]+">\s*)<FieldsBlob\/>/, `$1<FieldsBlob>${folderBlob}</FieldsBlob>`);
+        // Register the bins in Master's FieldsBlob (measured: with it blanked, a bin's
+        // directory + MpFolder.xml import as NOTHING — its clips and their timelines vanish).
+        mpXml = addSubfolders(mpXml, [...bins.values()].map((b) => b.id));
         for (const [folder, bin] of bins) {
           base.file(bin.entry,
             `<?xml version="1.0" encoding="UTF-8"?>\n` +
@@ -676,7 +675,8 @@ export const drtTool = {
       const keepEntry = seqEntries[idx];
       const keepXml = await drpZip.file(keepEntry).async('string');
       const keepSeqIds = [...keepXml.matchAll(/<Sequence>([0-9a-f-]{36})<\/Sequence>/g)].map((m) => m[1]);
-      // COMPOUND CLIPS: a compound is a pool Sm2MpCompoundClip with an
+      // COMPOUND CLIPS (and nested timelines, the same shape with an
+      // Sm2MpTimelineClip): a compound is a pool Sm2MpCompoundClip with an
       // EMBEDDED Sm2Sequence whose tracks live in their OWN SeqContainer —
       // dropping that container ships a compound that imports and reads back
       // but is hollow. Walk MediaRefs of the kept container(s) → compound
@@ -699,11 +699,12 @@ export const drtTool = {
           const ref = m[1];
           if (compoundIds.has(ref)) continue;
           for (const mpXml of Object.values(mpXmlByName)) {
-            const cm = mpXml.match(new RegExp(`<Sm2MpCompoundClip DbId="${ref}">[\\s\\S]*?</Sm2MpCompoundClip>`));
+            const cm = mpXml.match(new RegExp(`<(Sm2MpCompoundClip|Sm2MpTimelineClip) DbId="${ref}">[\\s\\S]*?</\\1>`));
             if (!cm) continue;
             compoundIds.add(ref);
             const innerSeq = (cm[0].match(/<Sm2Sequence DbId="([0-9a-f-]{36})">/) || [])[1];
             if (!innerSeq) continue;
+            keepSeqIds.push(innerSeq);
             for (const entryName of seqEntries) {
               if (keepContainers.has(entryName)) continue;
               const sx = seqXmlByEntry[entryName] ?? (seqXmlByEntry[entryName] = await drpZip.file(entryName).async('string'));
@@ -717,7 +718,10 @@ export const drtTool = {
       }
       const out = new JSZip();
       let droppedTimelines = 0;
-      for (const name of Object.keys(drpZip.files)) {
+      const droppedHandles = new Set();
+      // project.xml last: its timeline list loses the timelines dropped from the pool.
+      const outNames = Object.keys(drpZip.files).sort((x, y) => Number(x === 'project.xml') - Number(y === 'project.xml'));
+      for (const name of outNames) {
         const entry = drpZip.files[name];
         if (entry.dir) continue;
         if (name === 'Gallery.xml') continue;
@@ -730,9 +734,14 @@ export const drtTool = {
             (block) => {
               if (keepSeqIds.some((id) => block.includes(id))) return block;
               droppedTimelines += 1;
+              for (const h of block.matchAll(/<Sm2Timeline DbId="([^"]+)"/g)) droppedHandles.add(h[1]);
               return '';
             },
           );
+        }
+        if (name === 'project.xml' && droppedHandles.size) {
+          content = content.replace(/<TimelineHandleVec>[\s\S]*?<\/TimelineHandleVec>/, (vec) =>
+            vec.replace(/\s*<Element>([^<]*)<\/Element>/g, (el, id) => (droppedHandles.has(id.trim()) ? '' : el)));
         }
         out.file(name, content);
       }
@@ -741,7 +750,7 @@ export const drtTool = {
         JSON.stringify(
           {
             source: 'extract_from_drp',
-            sourceDrp: p.drpPath,
+            sourceDrp: path.basename(p.drpPath),
             sourceSeqContainer: keepEntry,
             droppedTimelines,
             exportedFrom: 'davinci-resolve-advanced-mcp drt.extract_from_drp',

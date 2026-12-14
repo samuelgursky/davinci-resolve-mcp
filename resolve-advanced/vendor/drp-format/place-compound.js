@@ -49,6 +49,7 @@ const T = (f) => path.join(__dirname, 'templates', f);
  */
 async function placeCompound(drpInput, opts = {}) {
   const { name, startFrame, durationFrames, track = 1, fps = 24, timelineUuid } = opts;
+  if (fps !== 24) throw new Error('placeCompound: the compound template runs at 24 fps; another rate would be written into only part of it');
   if (typeof name !== 'string' || !name.length) throw new TypeError('placeCompound: name is required');
   if (!Number.isInteger(startFrame) || !Number.isInteger(durationFrames) || durationFrames <= 0) {
     throw new TypeError('placeCompound: integer startFrame and positive durationFrames are required');

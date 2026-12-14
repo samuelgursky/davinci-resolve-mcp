@@ -16,7 +16,7 @@
  *   - Section 6 (offset 281,839+) contains all bus/track configuration
  *   - Bus definition table at offset 281,907: u32LE count + per-bus records
  *   - Bus names stored as id=0xBC records near end of Section 6
- *   - Per-bus property records follow bus names (0xBD, 0xBE, 0xDE, etc.)
+ *   - Per-bus property records surround the bus names; bus-records.js finds and resizes them
  *
  * @module fairlight-bus-patcher
  */
@@ -24,20 +24,11 @@
 const zlib = require('zlib');
 const { inflate } = require('../bounded-read');
 
-// Fixed offsets (verified across 16+ projects, all Resolve versions)
-const SECTION_6_OFFSET = 281839;
-const BUS_TABLE_OFFSET = 281907; // sec6 + 68
-const BUS_TYPE_AUDIO = 7;
+const {
+  SECTION_6_OFFSET, BUS_TABLE_OFFSET, FORMAT_CHANNELS,
+  assertModel, busName, encodeNames, expandBuses, findBusRecords, resolveBusSpecs, splice,
+} = require('./bus-records');
 
-// Bus format → channel count mapping
-const FORMAT_CHANNELS = {
-  mono: 1,
-  stereo: 2,
-  '5.1': 6,
-  '5.1film': 6,
-  '7.1': 8,
-  '7.1.4': 16,
-};
 const CHANNELS_FORMAT = { 1: 'mono', 2: 'stereo', 6: '5.1', 8: '7.1', 16: '7.1.4' };
 
 // ============================================================
@@ -50,16 +41,25 @@ const CHANNELS_FORMAT = { 1: 'mono', 2: 'stereo', 6: '5.1', 8: '7.1', 16: '7.1.4
  *
  * Format: u32BE(version=1) + u32BE(count) + entries
  * Entry: u32BE(keyLen) + utf16be(key) + u32BE(typeCode) + u8(pad=0) + value
- * Types: 1=bool(1B), 2=u32(4B), 3=f64(8B), 4=i64(8B), 10=string(4+N), 12=blob(4+N)
+ * Types (the same dictionary drp-format/keyed-dict.js reads): 1=bool(1B), 2/3=int32(4B),
+ * 4/5/6=64-bit(8B), 10=string(4+N), 12=bytes(4+N), 16=date(9B). A length of 0xFFFFFFFF is null.
  */
+const FIXED_SIZES = { 1: 1, 2: 4, 3: 4, 4: 8, 5: 8, 6: 8, 16: 9 };
 function parseFieldsBlob(buf) {
+  const need = (end) => {
+    if (end > buf.length) throw new Error(`FieldsBlob is cut short: ${buf.length} bytes, needs at least ${end}`);
+  };
+  need(8);
   const version = buf.readUInt32BE(0);
+  if (version !== 1) throw new Error(`FieldsBlob version ${version} is not supported (expected 1)`);
   const count = buf.readUInt32BE(4);
   const entries = [];
   let offset = 8;
 
   for (let i = 0; i < count; i++) {
+    need(offset + 4);
     const keyLen = buf.readUInt32BE(offset); offset += 4;
+    need(offset + keyLen + 5);
     let key = '';
     for (let j = 0; j < keyLen; j += 2) {
       key += String.fromCharCode(buf.readUInt16BE(offset + j));
@@ -69,21 +69,19 @@ function parseFieldsBlob(buf) {
     const typeCode = buf.readUInt32BE(offset); offset += 4;
     offset += 1; // pad byte
 
-    let valueSize;
-    switch (typeCode) {
-      case 1: valueSize = 1; break;
-      case 2: valueSize = 4; break;
-      case 3: case 4: valueSize = 8; break;
-      case 10: case 12:
-        valueSize = 4 + buf.readUInt32BE(offset);
-        break;
-      default:
-        throw new Error(`Unknown FieldsBlob type code: ${typeCode} for key "${key}"`);
+    let valueSize = FIXED_SIZES[typeCode];
+    if (typeCode === 10 || typeCode === 12) {
+      need(offset + 4);
+      const len = buf.readUInt32BE(offset);
+      valueSize = 4 + (len === 0xffffffff ? 0 : len);
+    } else if (valueSize === undefined) {
+      throw new Error(`Unknown FieldsBlob type code: ${typeCode} for key "${key}"`);
     }
-
+    need(offset + valueSize);
     entries.push({ key, typeCode, rawValue: buf.slice(offset, offset + valueSize) });
     offset += valueSize;
   }
+  if (offset !== buf.length) throw new Error(`FieldsBlob has ${buf.length - offset} bytes after its last entry`);
 
   return { version, entries };
 }
@@ -178,29 +176,13 @@ function readBusConfig(data) {
     off += 8;
   }
 
-  // Find bus name record (flag=1, id=0xBC with nameCount === busCount)
-  const bcPattern = Buffer.from([0x01, 0x00, 0x00, 0x00, 0xbc, 0x00, 0x00, 0x00]);
-  let busNameOffset = -1;
-  let searchFrom = SECTION_6_OFFSET + 10000;
-
-  while (searchFrom < data.length) {
-    const idx = data.indexOf(bcPattern, searchFrom);
-    if (idx === -1) break;
-    const nameCount = data.readUInt32LE(idx + 8);
-    if (nameCount === busCount) {
-      const strLen = data.readUInt32LE(idx + 12);
-      if (strLen > 0 && strLen < 200) {
-        busNameOffset = idx;
-        break;
-      }
-    }
-    searchFrom = idx + 8;
-  }
+  const busNameOffset = findBusNameRecord(data, busCount);
 
   // Read bus names
   if (busNameOffset >= 0) {
     let strOff = busNameOffset + 12;
     for (let i = 0; i < busCount; i++) {
+      if (strOff + 4 > data.length) break;
       const len = data.readUInt32LE(strOff);
       if (len <= 0 || len > 200 || strOff + 4 + len > data.length) break;
       buses[i].name = data.slice(strOff + 4, strOff + 4 + len).toString('ascii').replace(/\0/g, '');
@@ -211,66 +193,117 @@ function readBusConfig(data) {
   return { buses, busNameOffset, busCount };
 }
 
+/** The decompressed model in a FieldsBlob's entries, or null when it carries none. */
+function modelIn(entries) {
+  const model = entries.find((e) => e.key === 'FLStudioModelBA');
+  return model && model.rawValue.length > 8 ? decompressFLModel(model.rawValue.slice(4)) : null;
+}
+
 /**
  * Read complete Fairlight model info from a project database.
+ *
+ * `target` names the sequence by `sequenceId` or by `timeline`; without one the first
+ * sequence carrying a model is read. The entries returned always belong to the sequence
+ * named in `sequenceId`, so a write based on them cannot carry another timeline's data.
+ *
  * @param {Database} db - better-sqlite3 database instance
+ * @param {{sequenceId?: string, timeline?: string}} [target]
  * @returns {{ busFormat, buses, data, rawBlob, fieldsBlob, entries }}
  */
-function readFromDatabase(db) {
-  // Iterate EVERY blob-bearing sequence row and pick one that actually
-  // carries the Fairlight model. "First row wins" is wrong the moment a
-  // project holds a COMPOUND CLIP: a compound's embedded Sm2Sequence has a
-  // FieldsBlob (SeqRef/SequenceSetup/thumbnail) but no FLStudioModelBA, and
-  // whichever row the engine returns first decided whether this function
-  // worked at all (measured: a one-timeline project with compounds reported
-  // "No FLStudioModelBA found" while the model sat in the next row).
+function readFromDatabase(db, target = {}) {
+  // A COMPOUND CLIP's embedded Sm2Sequence has a FieldsBlob (SeqRef/SequenceSetup/thumbnail)
+  // but no FLStudioModelBA, so every row is tried, never just the first.
   const rows = db.prepare('SELECT Sm2Sequence_id, FieldsBlob FROM Sm2Sequence WHERE FieldsBlob IS NOT NULL').all();
   if (!rows.length) throw new Error('No Sm2Sequence with FieldsBlob found');
 
-  let busFormat = null;
-  let rawBlob = null;
-  let data = null;
-  let fieldsBlobBuf = null;
-  let entries = null;
-  let sequenceId = null;
-  let modelRowCount = 0;
-
-  for (const row of rows) {
-    const buf = Buffer.from(row.FieldsBlob);
-    let parsed;
-    try {
-      parsed = parseFieldsBlob(buf);
-    } catch {
-      continue; // not a keyed FieldsBlob — not a candidate
-    }
-    const model = parsed.entries.find(e => e.key === 'FLStudioModelBA');
-    if (!model) continue;
-    modelRowCount += 1;
-    if (data) continue; // keep the first model-bearing row; count the rest
-    fieldsBlobBuf = buf;
-    entries = parsed.entries;
-    sequenceId = row.Sm2Sequence_id;
-    const fmt = parsed.entries.find(e => e.key === 'FirstMainBusFormat');
-    if (fmt) busFormat = fmt.rawValue.readUInt32BE(0);
-    rawBlob = model.rawValue.slice(4); // skip size prefix
-    data = decompressFLModel(rawBlob);
+  let wantedId = target.sequenceId;
+  if (target.timeline !== undefined) {
+    const row = timelineSequence(db, target.timeline);
+    if (!row) throw new Error(`Timeline not found: ${target.timeline}`);
+    if (wantedId !== undefined && wantedId !== row.Sm2Sequence_id) throw new Error(`Timeline ${target.timeline} is not sequence ${wantedId}`);
+    wantedId = row.Sm2Sequence_id;
   }
 
-  if (!data) throw new Error('No FLStudioModelBA found in any Sm2Sequence FieldsBlob');
+  let found = null;
+  let modelRowCount = 0;
+  for (const row of rows) {
+    const wanted = wantedId !== undefined && row.Sm2Sequence_id === wantedId;
+    const buf = Buffer.from(row.FieldsBlob);
+    let entries;
+    try {
+      ({ entries } = parseFieldsBlob(buf));
+    } catch (err) {
+      if (wanted) throw new Error(`Sequence ${wantedId}: ${err.message}`);
+      continue; // not a keyed FieldsBlob — not a candidate
+    }
+    if (!entries.some((e) => e.key === 'FLStudioModelBA')) continue;
+    modelRowCount += 1;
+    if (wanted && found) throw new Error(`Sequence ${wantedId} is in the project database twice`);
+    if (wantedId === undefined ? !found : wanted) found = { buf, entries, sequenceId: row.Sm2Sequence_id };
+  }
+  if (!found) {
+    throw new Error(wantedId === undefined
+      ? 'No FLStudioModelBA found in any Sm2Sequence FieldsBlob'
+      : `Sequence ${wantedId} does not exist or has no Fairlight model`);
+  }
 
+  const { entries } = found;
+  const data = modelIn(entries);
+  if (!data) throw new Error(`Sequence ${found.sequenceId} has an empty Fairlight model`);
+  const fmt = entries.find((e) => e.key === 'FirstMainBusFormat');
   const busConfig = readBusConfig(data);
 
   return {
-    busFormat,
+    busFormat: fmt ? fmt.rawValue.readUInt32BE(0) : null,
     buses: busConfig.buses,
     data,
-    rawBlob,
-    fieldsBlobBuf,
+    rawBlob: entries.find((e) => e.key === 'FLStudioModelBA').rawValue.slice(4), // skip size prefix
+    fieldsBlobBuf: found.buf,
     entries,
-    sequenceId,
+    sequenceId: found.sequenceId,
     modelRowCount,
     busNameOffset: busConfig.busNameOffset,
   };
+}
+
+/** As readFromDatabase, but a project with several models needs a named target. */
+function readNamedModel(db, target, action) {
+  const model = readFromDatabase(db, target);
+  if (model.modelRowCount > 1 && target.sequenceId === undefined && target.timeline === undefined) {
+    throw new Error(
+      `${action}: ${model.modelRowCount} sequences carry a Fairlight model (multi-timeline project) — ` +
+        'pass options.sequenceId (Sm2Sequence_id) or the timeline name to say which one.',
+    );
+  }
+  return model;
+}
+
+/**
+ * Put a model into one sequence's entries and write that row. Every other entry must come
+ * back byte-identical from the encoded blob, or nothing is written.
+ */
+function writeModel(db, sequenceId, entries, data, busFormat) {
+  if (!entries.some((e) => e.key === 'FLStudioModelBA')) throw new Error(`Sequence ${sequenceId} has no Fairlight model to replace`);
+  const raw = compressFLModel(data);
+  const rawValue = Buffer.alloc(4 + raw.length);
+  rawValue.writeUInt32BE(raw.length, 0);
+  raw.copy(rawValue, 4);
+  const formatValue = busFormat === undefined || busFormat === null ? null : Buffer.alloc(4);
+  if (formatValue) formatValue.writeUInt32BE(busFormat, 0);
+
+  const blob = encodeFieldsBlob(entries.map((e) => {
+    if (e.key === 'FLStudioModelBA') return { ...e, rawValue };
+    if (e.key === 'FirstMainBusFormat' && formatValue) return { ...e, rawValue: formatValue };
+    return e;
+  }));
+  const after = parseFieldsBlob(blob).entries;
+  const intact = after.length === entries.length && after.every((e, i) => e.key === entries[i].key
+    && (['FLStudioModelBA', 'FirstMainBusFormat'].includes(e.key) || e.rawValue.equals(entries[i].rawValue)));
+  if (!intact || !modelIn(after).equals(data)) throw new Error('The rewritten sequence data does not read back as intended. Nothing was written.');
+
+  const { changes } = db.prepare('UPDATE Sm2Sequence SET FieldsBlob = ? WHERE Sm2Sequence_id = ?').run(blob, sequenceId);
+  if (Number(changes) !== 1) throw new Error(`Sequence ${sequenceId}: ${changes} rows changed, expected 1`);
+  return { compressedBytes: raw.length };
 }
 
 // ============================================================
@@ -288,69 +321,23 @@ function readFromDatabase(db) {
  * @param {Object} [options]
  * @param {string[]} [options.busNames] - Bus names to set (replaces template names)
  * @param {number} [options.busFormat] - FirstMainBusFormat value to set
- * @returns {{ success: boolean, details: string }}
+ * @param {string} [options.sequenceId] - Sm2Sequence_id to write to
+ * @param {string} [options.timeline] - timeline name to write to, in place of sequenceId
+ * @returns {{ success: boolean, details: string, sequenceId: string }}
  */
 function applyTemplate(db, templateData, options = {}) {
-  // Read the MODEL-BEARING FieldsBlob and remember which row it came from —
-  // the write below must target exactly that row. The old blanket
-  // `UPDATE ... WHERE FieldsBlob IS NOT NULL` stamped one timeline's blob
-  // into EVERY sequence row: compound clips' embedded sequences (whose blob
-  // carries their SeqRef container link), other timelines, everything —
-  // cross-wiring the project. Scoped by Sm2Sequence_id instead, and refused
-  // when several timelines carry models and no target was named.
-  const model = readFromDatabase(db);
-  if (model.modelRowCount > 1 && options.sequenceId === undefined) {
-    throw new Error(
-      `applyTemplate: ${model.modelRowCount} sequences carry a Fairlight model (multi-timeline project) — ` +
-        'pass options.sequenceId (Sm2Sequence_id) to name the target, or use the timeline-scoped actions.',
-    );
-  }
-  const targetSequenceId = options.sequenceId !== undefined ? options.sequenceId : model.sequenceId;
-  const { entries } = model;
+  assertModel(templateData);
+  const { sequenceId, timeline } = options;
+  const model = readNamedModel(db, { sequenceId, timeline }, 'applyTemplate');
 
   let patchedData = Buffer.from(templateData);
+  if (options.busNames) patchedData = patchBusNames(patchedData, readBusConfig(patchedData), options.busNames);
 
-  // Patch bus names if provided
-  if (options.busNames) {
-    const config = readBusConfig(patchedData);
-    if (config.busNameOffset >= 0) {
-      patchedData = patchBusNames(patchedData, config, options.busNames);
-    }
-  }
-
-  // Update AdrDatabase size field (offset 8, u32LE = total size - 12)
-  patchedData.writeUInt32LE(patchedData.length - 12, 8);
-
-  // Compress
-  const newRawBlob = compressFLModel(patchedData);
-
-  // Build new rawValue for the FLStudioModelBA entry (size prefix + blob)
-  const newRawValue = Buffer.alloc(4 + newRawBlob.length);
-  newRawValue.writeUInt32BE(newRawBlob.length, 0);
-  newRawBlob.copy(newRawValue, 4);
-
-  // Update entries
-  const newEntries = entries.map(e => {
-    if (e.key === 'FLStudioModelBA') {
-      return { ...e, rawValue: newRawValue };
-    }
-    if (e.key === 'FirstMainBusFormat' && options.busFormat !== undefined) {
-      const val = Buffer.alloc(4);
-      val.writeUInt32BE(options.busFormat, 0);
-      return { ...e, rawValue: val };
-    }
-    return e;
-  });
-
-  // Encode new FieldsBlob
-  const newFieldsBlob = encodeFieldsBlob(newEntries);
-
-  // Write to database — ONLY the row the model came from.
-  db.prepare('UPDATE Sm2Sequence SET FieldsBlob = ? WHERE Sm2Sequence_id = ?').run(newFieldsBlob, targetSequenceId);
-
+  const { compressedBytes } = writeModel(db, model.sequenceId, model.entries, patchedData, options.busFormat);
   return {
     success: true,
-    details: `Applied template: ${patchedData.length}B decompressed, ${newRawBlob.length}B compressed`,
+    sequenceId: model.sequenceId,
+    details: `Applied template: ${patchedData.length}B decompressed, ${compressedBytes}B compressed`,
   };
 }
 
@@ -364,39 +351,16 @@ function applyTemplate(db, templateData, options = {}) {
  * @returns {Buffer} New decompressed data with patched names
  */
 function patchBusNames(data, config, newNames) {
-  if (config.busNameOffset < 0) return data;
-
-  // Read current names to find the exact byte range to replace
-  let off = config.busNameOffset + 12; // skip flag(4) + id(4) + count(4)
-  const oldNameStart = off;
-  for (let i = 0; i < config.busCount; i++) {
-    const len = data.readUInt32LE(off);
-    if (len <= 0 || len > 200) break;
-    off += 4 + len;
-  }
-  const oldNameEnd = off;
-  const oldNameBytes = data.slice(oldNameStart, oldNameEnd);
-
-  // Build new name bytes
-  const nameParts = [];
-  for (const name of newNames) {
-    const lenBuf = Buffer.alloc(4);
-    lenBuf.writeUInt32LE(name.length, 0);
-    nameParts.push(lenBuf, Buffer.from(name, 'ascii'));
-  }
-  const newNameBytes = Buffer.concat(nameParts);
-
-  // Splice: before + new names + after
-  const before = data.slice(0, oldNameStart);
-  const after = data.slice(oldNameEnd);
-  const result = Buffer.concat([before, newNameBytes, after]);
-
-  // Update the name count if it changed
   if (newNames.length !== config.busCount) {
-    result.writeUInt32LE(newNames.length, config.busNameOffset + 8);
+    throw new Error(`${newNames.length} bus names for a model with ${config.busCount} bus${config.busCount === 1 ? '' : 'es'}; give one name per bus`);
   }
+  newNames.forEach((name, i) => busName(name, `bus name ${i + 1}`));
+  if (config.busNameOffset < 0) throw new Error('The bus names of this Fairlight model cannot be located, so they cannot be changed');
 
-  return result;
+  const start = config.busNameOffset + 12; // skip flag(4) + id(4) + count(4)
+  let end = start;
+  for (let i = 0; i < config.busCount; i++) end += 4 + data.readUInt32LE(end);
+  return splice(data, [{ start, end, bytes: encodeNames(newNames) }]);
 }
 
 // ============================================================
@@ -406,10 +370,11 @@ function patchBusNames(data, config, newNames) {
 /**
  * Export a routing template from a configured project.
  * @param {Database} db - better-sqlite3 database (readonly)
+ * @param {{sequenceId?: string, timeline?: string}} [target] - needed when several timelines have a mixer
  * @returns {Object} Template object (JSON-serializable)
  */
-function exportTemplate(db) {
-  const model = readFromDatabase(db);
+function exportTemplate(db, target = {}) {
+  const model = readNamedModel(db, target, 'exportTemplate');
   const config = readBusConfig(model.data);
 
   return {
@@ -433,13 +398,22 @@ function exportTemplate(db) {
  * @param {Object} template - Template object from exportTemplate()
  * @param {Object} [options]
  * @param {string[]} [options.busNames] - Override bus names
+ * @param {string} [options.sequenceId] @param {string} [options.timeline] - which timeline to write
  * @returns {{ success: boolean, details: string }}
  */
 function importTemplate(db, template, options = {}) {
+  if (!template || typeof template.blob !== 'string' || !Array.isArray(template.buses)) {
+    throw new Error('The template needs the blob and buses that export_template writes');
+  }
   const templateData = Buffer.from(template.blob, 'base64');
+  if (template.blobSize !== undefined && template.blobSize !== templateData.length) {
+    throw new Error(`The template is damaged: blob size ${templateData.length}, expected ${template.blobSize}`);
+  }
   return applyTemplate(db, templateData, {
-    busNames: options.busNames || template.buses.map(b => b.name),
+    busNames: options.busNames || template.buses.map(b => b && b.name),
     busFormat: template.busFormat,
+    sequenceId: options.sequenceId,
+    timeline: options.timeline,
   });
 }
 
@@ -499,6 +473,28 @@ function backupFieldsBlob(db, timelineName) {
 }
 
 /**
+ * Refuse a backup that is not a whole sequence blob, or that was taken from another timeline.
+ * SeqRef names the container that holds the timeline's tracks: with another timeline's SeqRef
+ * this one would open showing the other one's tracks.
+ */
+function assertSameSequence(backup, current, timelineName) {
+  let entries;
+  try {
+    ({ entries } = parseFieldsBlob(backup));
+    if (entries.some((e) => e.key === 'FLStudioModelBA')) assertModel(modelIn(entries));
+  } catch (err) {
+    throw new Error(`The backup is not a usable Fairlight backup (${err.message}). Nothing was restored.`);
+  }
+  const seqRef = (list) => (list.find((e) => e.key === 'SeqRef') || { rawValue: Buffer.alloc(0) }).rawValue;
+  if (!seqRef(entries).length) throw new Error('The backup is not a usable Fairlight backup (it names no timeline). Nothing was restored.');
+  let now = null;
+  try { now = current && parseFieldsBlob(Buffer.from(current)).entries; } catch { /* a damaged blob is what a restore repairs */ }
+  if (now && seqRef(now).length && !seqRef(now).equals(seqRef(entries))) {
+    throw new Error(`The backup was taken from another timeline, not "${timelineName}". Nothing was restored.`);
+  }
+}
+
+/**
  * Restore a FieldsBlob from a backup file.
  *
  * @param {Object} db - better-sqlite3 database instance (writable)
@@ -519,6 +515,8 @@ function restoreFieldsBlob(db, backupPath, timelineName) {
     throw new Error(`Target timeline not found: ${timelineName}`);
   }
 
+  assertSameSequence(backupData, targetRow.FieldsBlob, timelineName);
+
   const result = db.prepare('UPDATE Sm2Sequence SET FieldsBlob = ? WHERE Sm2Sequence_id = ?')
     .run(backupData, targetRow.Sm2Sequence_id);
 
@@ -531,9 +529,7 @@ function restoreFieldsBlob(db, backupPath, timelineName) {
 // ============================================================
 // Dynamic Bus Expansion Engine
 // ============================================================
-// Expands bus configuration from any source blob to any target layout.
-// Uses 0xBC-anchored zone detection (verified across 35 projects).
-// The bus property zone contains exactly 303 records (302 property + 1 name).
+// Resizes the bus class of a model to a target layout; see bus-records.js.
 
 /**
  * Find the 0xBC bus name record for a given bus count.
@@ -542,11 +538,14 @@ function restoreFieldsBlob(db, backupPath, timelineName) {
  * @returns {number} Offset of the 0xBC record, or -1 if not found
  */
 function findBusNameRecord(data, busCount) {
+  // Strips and tracks keep names under the same id, so the count alone can match one of those.
+  const exact = findBusRecords(data, busCount);
+  if (exact) return exact.find((r) => r.isNames).offset;
   const bcPattern = Buffer.from([0x01, 0x00, 0x00, 0x00, 0xBC, 0x00, 0x00, 0x00]);
   let searchFrom = SECTION_6_OFFSET + 10000;
   while (searchFrom < data.length) {
     const idx = data.indexOf(bcPattern, searchFrom);
-    if (idx === -1) return -1;
+    if (idx === -1 || idx + 16 > data.length) return -1;
     const nc = data.readUInt32LE(idx + 8);
     if (nc === busCount) {
       const strLen = data.readUInt32LE(idx + 12);
@@ -558,268 +557,40 @@ function findBusNameRecord(data, busCount) {
 }
 
 /**
- * Scan the bus property zone for all count=busCount records.
- * Anchored to 0xBC: searches from bcOffset-75000 to bcOffset+10000.
- * @param {Buffer} data - Decompressed AdrDatabase
- * @param {number} busCount - Current bus count to match
- * @param {number} bcOffset - Offset of the 0xBC bus name record
- * @returns {Array<{offset,id,count,dataStart,values,isNames}>}
- */
-function findBusZoneRecords(data, busCount, bcOffset) {
-  const searchStart = Math.max(BUS_TABLE_OFFSET + 4 + busCount * 8, bcOffset - 75000);
-  const searchEnd = Math.min(data.length, bcOffset + 10000);
-  const records = [];
-  let search = searchStart;
-
-  while (search < searchEnd - 12) {
-    if (data.readUInt32LE(search) === 1) {
-      const id = data.readUInt32LE(search + 4);
-      const count = data.readUInt32LE(search + 8);
-      if (count === busCount && id > 0 && id < 0x2000) {
-        const dataStart = search + 12;
-        if (id === 0xBC) {
-          records.push({ offset: search, id, count, dataStart, values: [], isNames: true });
-          let off = dataStart;
-          for (let i = 0; i < count; i++) {
-            if (off + 4 > data.length) break;
-            const len = data.readUInt32LE(off);
-            if (len <= 0 || len > 200) break;
-            off += 4 + len;
-          }
-          search = off;
-          continue;
-        }
-        const values = [];
-        for (let i = 0; i < count; i++) {
-          if (dataStart + i * 4 + 4 <= data.length) {
-            values.push(data.readUInt32LE(dataStart + i * 4));
-          }
-        }
-        records.push({ offset: search, id, count, dataStart, values, isNames: false });
-        search = dataStart + count * 4;
-        continue;
-      }
-    }
-    search++;
-  }
-  return records;
-}
-
-/**
- * Expand a single property record to a new bus count.
- * @param {Buffer} data - Current blob
- * @param {{offset,id,count,values}} record - Record to expand
- * @param {number} newCount - Target bus count
- * @param {number[]} allValues - Complete value array for all newCount entries
- * @returns {Buffer} New blob with expanded record
- */
-function expandRecord(data, record, newCount, allValues) {
-  const oldSize = 12 + record.count * 4;
-  const newSize = 12 + newCount * 4;
-  const newRecord = Buffer.alloc(newSize);
-  newRecord.writeUInt32LE(1, 0);
-  newRecord.writeUInt32LE(record.id, 4);
-  newRecord.writeUInt32LE(newCount, 8);
-  for (let i = 0; i < newCount; i++) {
-    newRecord.writeUInt32LE(allValues[i], 12 + i * 4);
-  }
-  return Buffer.concat([data.slice(0, record.offset), newRecord, data.slice(record.offset + oldSize)]);
-}
-
-/**
- * Expand bus names to a new set of names.
- * @param {Buffer} data - Current blob
- * @param {number} bcOffset - Offset of the 0xBC record
- * @param {number} oldCount - Current bus count
- * @param {string[]} newNames - New bus names
- * @returns {Buffer} New blob with expanded names
- */
-function expandBusNameRecord(data, bcOffset, oldCount, newNames) {
-  let off = bcOffset + 12;
-  for (let i = 0; i < oldCount; i++) {
-    const len = data.readUInt32LE(off);
-    if (len <= 0 || len > 200 || off + 4 + len > data.length) break;
-    off += 4 + len;
-  }
-  const oldEnd = off;
-  const header = Buffer.alloc(12);
-  header.writeUInt32LE(1, 0);
-  header.writeUInt32LE(0xBC, 4);
-  header.writeUInt32LE(newNames.length, 8);
-  const nameParts = [header];
-  for (const name of newNames) {
-    const lenBuf = Buffer.alloc(4);
-    lenBuf.writeUInt32LE(name.length, 0);
-    nameParts.push(lenBuf, Buffer.from(name, 'ascii'));
-  }
-  return Buffer.concat([data.slice(0, bcOffset), Buffer.concat(nameParts), data.slice(oldEnd)]);
-}
-
-/**
- * Dynamically expand bus configuration from a source blob to a target layout.
- *
- * This is the core dynamic expansion function. It takes any source blob (with ≥1 bus)
- * and expands it to an arbitrary target layout with any mix of channel formats.
- *
- * @param {Buffer} sourceData - Decompressed AdrDatabase from source timeline
- * @param {Array<{name: string, channels: number}>} targetBuses - Target bus configuration
- * @returns {{ data: Buffer, stats: { oldBusCount, newBusCount, recordsExpanded, oldSize, newSize } }}
- */
-function expandBuses(sourceData, targetBuses) {
-  let modified = Buffer.from(sourceData);
-  const oldConfig = readBusConfig(modified);
-  const oldBusCount = oldConfig.busCount;
-  const newBusCount = targetBuses.length;
-
-  if (newBusCount === 0) throw new Error('targetBuses must not be empty');
-
-  // Step 1: Find 0xBC anchor
-  const bcOffset = findBusNameRecord(modified, oldBusCount);
-  if (bcOffset < 0) throw new Error('Bus name record (0xBC) not found in source blob');
-
-  // Step 2: Scan bus zone for all property records
-  const busRecords = findBusZoneRecords(modified, oldBusCount, bcOffset);
-  const normalRecords = busRecords.filter(r => !r.isNames);
-
-  // Step 3: Expand bus table
-  const oldTableSize = 4 + oldBusCount * 8;
-  const newTableSize = 4 + newBusCount * 8;
-  const newTable = Buffer.alloc(newTableSize);
-  newTable.writeUInt32LE(newBusCount, 0);
-  for (let i = 0; i < newBusCount; i++) {
-    newTable.writeUInt16LE(i, 4 + i * 8);
-    newTable.writeUInt16LE(BUS_TYPE_AUDIO, 4 + i * 8 + 2);
-    newTable.writeUInt32LE(targetBuses[i].channels, 4 + i * 8 + 4);
-  }
-  modified = Buffer.concat([
-    modified.slice(0, BUS_TABLE_OFFSET),
-    newTable,
-    modified.slice(BUS_TABLE_OFFSET + oldTableSize),
-  ]);
-  const tableShift = newTableSize - oldTableSize;
-
-  // Step 4: Expand all property records (bottom-up to preserve offsets)
-  const adjustedRecords = normalRecords.map(r => ({
-    ...r,
-    offset: r.offset + tableShift,
-    dataStart: r.dataStart + tableShift,
-  }));
-  const sortedRecords = [...adjustedRecords].sort((a, b) => b.offset - a.offset);
-
-  for (const rec of sortedRecords) {
-    const allValues = [];
-    for (let i = 0; i < newBusCount; i++) {
-      if (rec.id === 0x01B4) {
-        // Channel count per bus — MUST match target format for ALL buses
-        allValues.push(targetBuses[i].channels);
-      } else if (rec.id === 0x0458) {
-        // Strip IDs — continue sequential
-        if (i < rec.count) allValues.push(rec.values[i]);
-        else allValues.push(rec.values[rec.count - 1] + (i - rec.count + 1));
-      } else {
-        // Preserve existing values; copy first value for new entries
-        if (i < rec.count) allValues.push(rec.values[i]);
-        else allValues.push(rec.values[0]);
-      }
-    }
-    modified = expandRecord(modified, rec, newBusCount, allValues);
-  }
-
-  // Step 5: Expand bus names
-  const bcPatternBuf = Buffer.from([0x01, 0x00, 0x00, 0x00, 0xBC, 0x00, 0x00, 0x00]);
-  let newBcOffset = -1;
-  let bcSearchStart = Math.max(SECTION_6_OFFSET + 10000, bcOffset + tableShift - 5000);
-  while (bcSearchStart < modified.length) {
-    const idx = modified.indexOf(bcPatternBuf, bcSearchStart);
-    if (idx === -1) break;
-    if (modified.readUInt32LE(idx + 8) === oldBusCount) {
-      newBcOffset = idx;
-      break;
-    }
-    bcSearchStart = idx + 8;
-  }
-  if (newBcOffset >= 0) {
-    modified = expandBusNameRecord(modified, newBcOffset, oldBusCount, targetBuses.map(b => b.name));
-  }
-
-  // Step 6: Update AdrDatabase size field
-  modified.writeUInt32LE(modified.length - 12, 8);
-
-  return {
-    data: modified,
-    stats: {
-      oldBusCount,
-      newBusCount,
-      recordsExpanded: sortedRecords.length,
-      busZoneTotal: busRecords.length,
-      oldSize: sourceData.length,
-      newSize: modified.length,
-    },
-  };
-}
-
-/**
  * Apply dynamic bus expansion to a specific timeline in a project database.
+ *
+ * The whole mixer model is written, so taking it from another timeline replaces the target's
+ * strips, EQ, dynamics and automation too. That needs options.replaceTargetMixer.
  *
  * @param {Object} db - better-sqlite3 database (writable)
  * @param {string} sourceTimelineName - Timeline to read source blob from
  * @param {string} targetTimelineName - Timeline to write expanded blob to
- * @param {Array<{name: string, channels: number}>} targetBuses - Target bus layout
+ * @param {Array<{name: string, format?: string, channels?: number}>} targetBuses - Target bus layout
+ * @param {{replaceTargetMixer?: boolean}} [options]
  * @returns {{ success: boolean, stats: Object }}
  */
-function applyBusExpansion(db, sourceTimelineName, targetTimelineName, targetBuses) {
-  // Read source blob
-  const sourceRow = timelineSequence(db, sourceTimelineName);
-  if (!sourceRow) throw new Error(`Source timeline not found: ${sourceTimelineName}`);
+function applyBusExpansion(db, sourceTimelineName, targetTimelineName, targetBuses, options = {}) {
+  const buses = resolveBusSpecs(targetBuses);
+  for (const [label, name] of [['Source', sourceTimelineName], ['Target', targetTimelineName]]) {
+    if (!timelineSequence(db, name)) throw new Error(`${label} timeline not found: ${name}`);
+  }
+  const source = readFromDatabase(db, { timeline: sourceTimelineName });
+  const target = readFromDatabase(db, { timeline: targetTimelineName });
+  if (!source.data.equals(target.data) && options.replaceTargetMixer !== true) {
+    throw new Error(
+      `Timeline "${targetTimelineName}" has its own mixer. Taking the buses from "${sourceTimelineName}" replaces all of it ` +
+      `(strips, EQ, dynamics, automation). To keep it, use "${targetTimelineName}" as the source too; to replace it, pass replaceTargetMixer: true.`,
+    );
+  }
+  const { data: expanded, stats } = expandBuses(source.data, buses);
 
   // Back up the target FieldsBlob before any write (Phase 3C). A failed backup
   // stops the expansion: the blob is the only copy of the timeline's bus routing.
   const backupPath = backupFieldsBlob(db, targetTimelineName);
+  // FirstMainBusFormat matches the first bus.
+  writeModel(db, target.sequenceId, target.entries, expanded, buses[0].channels);
 
-  // Read target row
-  const targetRow = timelineSequence(db, targetTimelineName);
-  if (!targetRow) throw new Error(`Target timeline not found: ${targetTimelineName}`);
-
-  // Extract source FLStudioModelBA
-  const sourceParsed = parseFieldsBlob(Buffer.from(sourceRow.FieldsBlob));
-  let sourceData = null;
-  for (const e of sourceParsed.entries) {
-    if (e.key === 'FLStudioModelBA') {
-      const sz = e.rawValue.readUInt32BE(0);
-      sourceData = decompressFLModel(e.rawValue.slice(4, 4 + sz));
-    }
-  }
-  if (!sourceData) throw new Error('No FLStudioModelBA in source timeline');
-
-  // Expand
-  const { data: expanded, stats } = expandBuses(sourceData, targetBuses);
-
-  // Compress and write to target
-  const compressed = compressFLModel(expanded);
-  const newRawValue = Buffer.alloc(4 + compressed.length);
-  newRawValue.writeUInt32BE(compressed.length, 0);
-  compressed.copy(newRawValue, 4);
-
-  // Set FirstMainBusFormat to match first bus
-  const newBusFormatVal = Buffer.alloc(4);
-  newBusFormatVal.writeUInt32BE(targetBuses[0].channels, 0);
-
-  const targetParsed = parseFieldsBlob(Buffer.from(targetRow.FieldsBlob));
-  const newEntries = targetParsed.entries.map(e => {
-    if (e.key === 'FLStudioModelBA') return { ...e, rawValue: newRawValue };
-    if (e.key === 'FirstMainBusFormat') return { ...e, rawValue: newBusFormatVal };
-    return e;
-  });
-
-  const newFieldsBlob = encodeFieldsBlob(newEntries);
-  const result = db.prepare('UPDATE Sm2Sequence SET FieldsBlob = ? WHERE Sm2Sequence_id = ?')
-    .run(newFieldsBlob, targetRow.Sm2Sequence_id);
-
-  return {
-    success: result.changes > 0,
-    stats,
-    backupPath,
-  };
+  return { success: true, stats, backupPath };
 }
 
 // ============================================================
@@ -849,7 +620,7 @@ module.exports = {
 
   // Dynamic bus expansion
   findBusNameRecord,
-  findBusZoneRecords,
+  findBusRecords,
   expandBuses,
   applyBusExpansion,
 

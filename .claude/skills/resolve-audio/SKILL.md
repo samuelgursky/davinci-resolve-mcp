@@ -61,7 +61,9 @@ can use live UI; direct DB maintenance remains offline. See
   `expand_buses`, `export_template`/`import_template`, `backup`, `restore` (DB
   path — needs `better-sqlite3`). Writes need Resolve quit plus
   `iConfirmProjectClosed:true` and snapshot the Project.db first, like other DB
-  patches.
+  patches. Pass `timeline` when several timelines have a mixer; `expand_buses`
+  from another timeline replaces the target's whole mixer and needs
+  `replaceTargetMixer:true`.
 - **`audio`** — offline ffmpeg: `split` (silence/TC/intervals), `trim`,
   `convert` (needs ffmpeg on PATH — GPL, not bundled). Align/loudness-measure not
   yet vendored.

@@ -267,3 +267,13 @@ test('added and moved captions return start-frame IDs usable by subsequent edits
     assert.deepEqual(next.added, ['108400']);
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
+
+test('preset text with a control character is refused instead of turning into other letters', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'subtitle-drt-test-'));
+  try {
+    const source = await fixture(dir, 'source.drt'), output = path.join(dir, 'out.drt');
+    await assert.rejects(editSubtitleTimeline({ source, output, inputs: { font: 'Ari\u0001al' } }), /control character/);
+    await assert.rejects(fs.access(output));
+    assert.equal((await editSubtitleTimeline({ source, output, inputs: { font: 'Arial' } })).after.font, 'Arial');
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});

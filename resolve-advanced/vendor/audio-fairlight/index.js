@@ -160,30 +160,46 @@ function generateTrackPlan(template, opts = {}) {
     tracks,
     buses: template.buses,
     resolveCommands,
+    // AddTrack appends, so the names land on the new tracks only on a timeline with this many.
+    precondition: { existingAudioTracks: startIndex - 1 },
   };
+}
+
+/** One clip as { key, startTime, endTime }; `start`/`duration`/`track` are accepted as well. */
+function _readClip(clip, i) {
+  const startTime = clip.startTime ?? clip.start;
+  const endTime = clip.endTime ?? clip.end ?? (Number.isFinite(clip.duration) ? startTime + clip.duration : undefined);
+  const track = clip.trackName ?? clip.track ?? clip.trackIndex;
+  if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime < startTime || track === undefined || track === null) {
+    throw new Error(
+      `clips[${i}] needs a track (track, trackIndex or trackName), a start (start or startTime) and a length (duration, end or endTime), as numbers`,
+    );
+  }
+  return { key: typeof track === 'number' ? `Track ${track}` : String(track), startTime, endTime, hasAudio: clip.hasAudio !== false };
 }
 
 /**
  * Analyze audio clip coverage on a timeline.
+ * A clip marked hasAudio: false counts as silence: its span is a gap.
  *
  * Detects gaps, overlaps, and silence per track.
  *
- * @param {object[]} clips — [{ trackIndex, trackName, startTime, endTime, hasAudio? }]
+ * @param {object[]} clips — [{ track, start, duration, hasAudio? }] or [{ trackIndex|trackName, startTime, endTime, hasAudio? }]
  * @param {object} [opts]
  * @param {number} [opts.minGap=0.5] — minimum gap (seconds) to flag
  * @param {number} [opts.timelineStart=0]
  * @param {number} [opts.timelineEnd] — if omitted, derived from last clip
  * @returns {object} { tracks: { [trackName]: { clips, gaps, overlaps, coveragePercent } }, summary }
  */
-function analyzeAudioCoverage(clips, opts = {}) {
+function analyzeAudioCoverage(rawClips, opts = {}) {
+  const clips = rawClips.map(_readClip);
   const { minGap = 0.5, timelineStart = 0 } = opts;
 
   // Group by track
-  const trackGroups = {};
+  const trackGroups = Object.create(null);
   for (const clip of clips) {
-    const key = clip.trackName || `Track ${clip.trackIndex}`;
-    if (!trackGroups[key]) trackGroups[key] = [];
-    trackGroups[key].push(clip);
+    if (!trackGroups[clip.key]) trackGroups[clip.key] = [];
+    if (clip.hasAudio) trackGroups[clip.key].push(clip);
   }
 
   // Derive timeline end
@@ -196,7 +212,7 @@ function analyzeAudioCoverage(clips, opts = {}) {
   }
 
   const totalDuration = timelineEnd - timelineStart;
-  const tracks = {};
+  const tracks = Object.create(null);
   let totalGaps = 0;
   let totalOverlaps = 0;
 
@@ -216,14 +232,16 @@ function analyzeAudioCoverage(clips, opts = {}) {
     }
 
     // Check between clips
+    let reach = 0; // the clip that has run longest so far, not just the previous one
     for (let i = 1; i < sorted.length; i++) {
-      const prev = sorted[i - 1];
+      if (i > 1 && sorted[i - 1].endTime > sorted[reach].endTime) reach = i - 1;
+      const prev = sorted[reach];
       const curr = sorted[i];
 
       if (curr.startTime < prev.endTime) {
         // Overlap
         overlaps.push({
-          clipA: i - 1,
+          clipA: reach,
           clipB: i,
           startTime: curr.startTime,
           endTime: Math.min(prev.endTime, curr.endTime),
@@ -241,7 +259,7 @@ function analyzeAudioCoverage(clips, opts = {}) {
 
     // Check gap after last clip
     if (sorted.length > 0) {
-      const last = sorted[sorted.length - 1];
+      const last = sorted.reduce((a, b) => (b.endTime > a.endTime ? b : a));
       if (timelineEnd - last.endTime > minGap) {
         gaps.push({
           startTime: last.endTime,
@@ -251,11 +269,15 @@ function analyzeAudioCoverage(clips, opts = {}) {
       }
     }
 
+    if (!sorted.length && totalDuration > minGap) {
+      gaps.push({ startTime: timelineStart, endTime: timelineEnd, duration: totalDuration });
+    }
+
     // Calculate coverage
     let coveredTime = 0;
     const merged = _mergeIntervals(sorted.map(c => [c.startTime, c.endTime]));
     for (const [s, e] of merged) {
-      coveredTime += Math.min(e, timelineEnd) - Math.max(s, timelineStart);
+      coveredTime += Math.max(0, Math.min(e, timelineEnd) - Math.max(s, timelineStart));
     }
 
     const coveragePercent = totalDuration > 0
@@ -309,15 +331,25 @@ function _mergeIntervals(intervals) {
 /**
  * Validate loudness measurements against a target.
  *
- * @param {object} measurements — { integratedLUFS, truePeakdBTP, shortTermMax?, momentaryMax?, LRA? }
+ * @param {object} rawMeasurements — { integratedLUFS, truePeakdBTP (or truePeak)?, LRA (or lra)? }; a peak that is not given is not checked
  * @param {number|string} targetLUFS — target in LUFS or a preset key (e.g. 'broadcast_us')
  * @returns {object} { pass, results: [{ check, value, target, pass, message }] }
  */
-function checkLoudness(measurements, targetLUFS) {
+function checkLoudness(rawMeasurements, targetLUFS) {
+  const measurements = {
+    ...rawMeasurements,
+    truePeakdBTP: rawMeasurements.truePeakdBTP ?? rawMeasurements.truePeak,
+    LRA: rawMeasurements.LRA ?? rawMeasurements.lra,
+  };
+  if (!Number.isFinite(measurements.integratedLUFS)) throw new Error('measurements.integratedLUFS must be a number');
+  for (const key of ['truePeakdBTP', 'LRA']) {
+    if (measurements[key] !== undefined && !Number.isFinite(measurements[key])) throw new Error(`measurements.${key} must be a number`);
+  }
   let target;
 
   if (typeof targetLUFS === 'string') {
-    const preset = LOUDNESS_TARGETS[targetLUFS.toLowerCase().replace(/[\s-]/g, '_')];
+    const key = targetLUFS.toLowerCase().replace(/[\s-]/g, '_');
+    const preset = Object.hasOwn(LOUDNESS_TARGETS, key) ? LOUDNESS_TARGETS[key] : null;
     if (!preset) throw new Error(`Unknown loudness target "${targetLUFS}"`);
     target = preset;
   } else {

@@ -86,6 +86,8 @@ function inputTable(text) {
   return { start: tool.start + inputs.start, end: tool.start + inputs.end };
 }
 function literal(value) {
+  // JSON writes these as \uXXXX, which Lua reads as the letter u and four digits.
+  if (typeof value === 'string' && /[\u0000-\u0007\u000b\u000e-\u001f]/.test(value)) throw new Error('preset text must not contain control characters');
   if (typeof value === 'string') return JSON.stringify(value).replace(/\u2028/g, '\\n').replace(/\u2029/g, '\\n');
   if (Array.isArray(value) && value.length === 2 && value.every(Number.isFinite)) return `{ ${value.join(', ')} }`;
   if (Number.isFinite(value)) return String(value);

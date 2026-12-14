@@ -3,6 +3,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadSqlite } from '../server/db-patch.mjs';
+import { readTimelineClips } from '../server/tools/project_read.mjs';
 import { listDrpTimelines, parseSeqContainerClips } from '../server/drp-timeline-clips.mjs';
 
 const MP = `<MpFolder><Sm2Timeline DbId="tl-1">
@@ -80,4 +85,42 @@ test('a Resolve 21 fractional audio Duration reads as whole frames, not NaN (#44
   const xml = CONTAINER.replace(/(<Name>AU<\/Name><Start>86677<\/Start>)<Duration>107<\/Duration>/, '$1<Duration>5989|00808fc2f528dc3f</Duration>');
   assert.notEqual(xml, CONTAINER);
   assert.equal(parseSeqContainerClips(xml, 'seq-1').find((r) => r.itemId === 'au').duration, 5989);
+});
+
+test('a clean active version is no grade, even when another version is corrected', () => {
+  const xml = CONTAINER.replace(version('ver-2', 'Version 2', 'true', 'BB22'), version('ver-2', 'Version 2', 'false', 'BB22'));
+  assert.notEqual(xml, CONTAINER);
+  const a = parseSeqContainerClips(xml, 'seq-1', { includeGrade: true })[0];
+  assert.equal(a.gradeBody, null);
+  assert.equal(a.gradeVersion, null);
+  assert.equal(a.hasGrade, false);
+});
+
+test('names and paths are read as plain text, not as XML', () => {
+  assert.equal(listDrpTimelines([MP.replace('REEL_01 v07', 'Night &amp; Day &#x2014; 1')])[0].name, 'Night & Day — 1');
+  const a = parseSeqContainerClips(CONTAINER.replaceAll('A025C025', 'A&amp;B'), 'seq-1')[0];
+  assert.equal(a.name, 'A&B');
+  assert.equal(a.mediaPath, '/Volumes/x/A&B.mov');
+});
+
+test('the database reader agrees: a clean active version is no grade', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'clips-db-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'Project.db');
+  const db = new (await loadSqlite())(file);
+  db.exec(`CREATE TABLE Sm2Timeline (Sm2Timeline_id TEXT, Name TEXT);
+    CREATE TABLE Sm2Sequence (Sm2Sequence_id TEXT, Sm2Timeline_id TEXT);
+    CREATE TABLE Sm2TiTrack (Sm2TiTrack_id TEXT, Type INTEGER, Sequence TEXT);
+    CREATE TABLE Sm2MpMedia (Sm2MpMedia_id TEXT, UniqueMediaPoolItemId TEXT);
+    CREATE TABLE Sm2TiItem (Sm2TiItem_id TEXT, Name TEXT, Start INTEGER, Duration INTEGER, MediaReelNumber TEXT, MediaStartTime TEXT, "In" TEXT, MediaFilePath TEXT, MediaRef TEXT, Sm2TiTrack_id TEXT, pLmVerTable TEXT);
+    CREATE TABLE "ListMgt::LmVersionTable" ("ListMgt::LmVersionTable_id" TEXT, pActive TEXT);
+    CREATE TABLE "ListMgt::LmVersion" ("ListMgt::LmVersion_id" TEXT, "ListMgt::LmVersionTable_id" TEXT, Name TEXT, HasCorrection TEXT, Body BLOB);
+    INSERT INTO Sm2Timeline VALUES ('tl', 'Cut'); INSERT INTO Sm2Sequence VALUES ('sq', 'tl'); INSERT INTO Sm2TiTrack VALUES ('v1', 0, 'sq');
+    INSERT INTO Sm2TiItem VALUES ('clean', 'A', 0, 10, '', '0', '0', '/a.mov', '', 'v1', 'vt1'), ('graded', 'B', 10, 10, '', '0', '0', '/b.mov', '', 'v1', 'vt2');
+    INSERT INTO "ListMgt::LmVersionTable" VALUES ('vt1', 'v2'), ('vt2', 'v3');
+    INSERT INTO "ListMgt::LmVersion" VALUES ('v1', 'vt1', 'Version 1', '1', X'AA'), ('v2', 'vt1', 'Version 2', '0', X'BB'), ('v3', 'vt2', 'Version 1', '1', X'CC');`);
+  db.close();
+  const rows = readTimelineClips(file, 'Cut', 'video', true);
+  assert.deepEqual(rows.map((r) => [r.itemId, r.gradeBody, r.gradeVersion, r.hasGrade]), [['clean', null, null, false], ['graded', 'cc', 'Version 1', true]]);
+  assert.equal('activeVersion' in rows[0], false);
 });

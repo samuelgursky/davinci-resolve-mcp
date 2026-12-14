@@ -26,6 +26,7 @@ const {
   setItemsInner,
   freshDbIds,
 } = require('./seq-surgery');
+const { finishEdit } = require('./edit-guard');
 const { clipStart, clipDuration } = require('./splice-clips');
 
 // Timeline items a transition can sit between: media/title clips AND generators (Sm2TiGenerator).
@@ -139,8 +140,7 @@ async function placeTransition(drpInput, opts = {}) {
   tracks[track - 1] = setItemsInner(tracks[track - 1], newItems);
 
   const xml = replaceTrackVec(seqXml, trackType, vec, tracks);
-  zip.file(entry, xml);
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const buffer = await finishEdit(zip, entry, xml);
   return { buffer, entry, timelineUuid: seqId, track, atFrame, start, durationFrames, transitionDbId };
 }
 

@@ -19,7 +19,7 @@ const drpFormat = require('..');
 
 const BODY_A = '80aaaaaaaaaaaaaaaa';
 const BODY_B = '80bbbbbbbbbbbbbbbb';
-const BODY_C = '80cccccccccccccccc';
+const BODY_C = '80080110c801';
 
 async function buildTwoClipDrp(outPath, clipSpecs) {
   const buf = await drpFormat.buildDRP({

@@ -38,8 +38,7 @@ const timelineClipsSchema = z.object({ ...dbTarget, timeline: z.string().describ
 // Identity columns for color_trace (2026-09-08): MediaRef → Sm2MpMedia gives the
 // pool item's UniqueMediaPoolItemId (poolId); the version table's pActive names
 // the ACTIVE grade version, so an item carrying several corrected versions
-// reads back ONE row — the active one (or the first corrected one when the
-// active version has no correction). Measured on a 21k-item show DB: no item
+// reads back ONE row — the active one, with no grade when the active version is clean. Measured on a 21k-item show DB: no item
 // held two corrected versions, but the dedupe below is what keeps that from
 // becoming a duplicate-clip bug the day one does.
 const TIMELINE_CLIPS_SQL = `
@@ -49,6 +48,7 @@ const TIMELINE_CLIPS_SQL = `
  m.UniqueMediaPoolItemId AS poolId,
  i.Sm2TiTrack_id AS trackId,
  v.Name AS gradeVersion,
+ vt.pActive AS activeVersion,
  CASE WHEN vt.pActive IS NOT NULL AND v."ListMgt::LmVersion_id" = vt.pActive THEN 1 ELSE 0 END AS gradeIsActive,
  lower(hex(v.Body)) AS gradeBody
  FROM Sm2TiItem i
@@ -128,9 +128,11 @@ export function readTimelineClips(dbPath, timeline, trackType = 'all', includeGr
     rows.sort((a, b) => a.trackType - b.trackType || Number(a.start) - Number(b.start));
     // grade Body is large + only needed for ColorTrace — strip it by default to avoid bloat.
     for (const r of rows) {
+      if (r.activeVersion && !r.gradeIsActive) { r.gradeVersion = null; r.gradeBody = null; }
       r.hasGrade = !!r.gradeBody;
       if (!includeGrade) delete r.gradeBody;
       delete r.gradeIsActive;
+      delete r.activeVersion;
       r.sourceIn = decodeItemIn(r.sourceIn);
     }
     return rows;
