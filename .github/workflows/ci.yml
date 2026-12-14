@@ -78,7 +78,14 @@ jobs:
         # loudness measurement and sync-event detection all shell out to it.
         # Most tests skip without it, but not all — and the ones that do skip
         # are the ones worth actually running.
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        # A slow mirror once spent 17 of the job's 30 minutes here. Only the
+        # download is cut off and tried again; it continues where it stopped.
+        run: |
+          for attempt in 1 2 3; do
+            sudo timeout 60 apt-get update && sudo timeout 180 apt-get install -y --download-only ffmpeg && break
+            echo "ffmpeg is not downloaded (attempt $attempt of 3)"
+          done
+          sudo apt-get install -y ffmpeg
 
       - name: Install advanced-server Node dependencies
         # The Python offline-fallback tier shells into resolve-advanced's
@@ -319,7 +326,14 @@ jobs:
         # without them.
         if: runner.os == 'Linux'
         working-directory: .
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        # A slow mirror once spent 17 of the job's 30 minutes here. Only the
+        # download is cut off and tried again; it continues where it stopped.
+        run: |
+          for attempt in 1 2 3; do
+            sudo timeout 60 apt-get update && sudo timeout 180 apt-get install -y --download-only ffmpeg && break
+            echo "ffmpeg is not downloaded (attempt $attempt of 3)"
+          done
+          sudo apt-get install -y ffmpeg
 
       - name: Install ffmpeg (macOS)
         if: runner.os == 'macOS'
