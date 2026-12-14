@@ -161,7 +161,7 @@ class ResolveOperations:
         "set_current_timeline",
     )
     #: The transparent proxy. See the module docstring for its security model.
-    PROXY_OPERATIONS = ("call", "release_handles", "list_methods", "get_attribute")
+    PROXY_OPERATIONS = ("call", "release_handles", "list_methods", "get_attribute", "get_item", "set_item")
     #: Lifecycle: they act on the bridge, never on the project. Separated from the
     #: write surface so "writes stay narrower than reads" keeps measuring what it
     #: was written to measure.
@@ -773,6 +773,56 @@ class ResolveOperations:
                             "from absent, because getattr never raises"}
         encoded = self._encoded(value, shape=f"{self._shape_of(arguments.get('target', 'resolve'))}.{name}")
         return {"kind": "value", **encoded}
+
+    @staticmethod
+    def _item_key(arguments: Dict[str, Any]) -> Any:
+        """The subscript of `get_item`/`set_item`: a string or a number, never bool."""
+        key = arguments.get("key")
+        if isinstance(key, bool) or not isinstance(key, (str, int, float)):
+            raise OperationError("invalid_arguments", "key must be a string or a number")
+        return key
+
+    def op_get_item(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """`target[key]` on a live object: how Fusion hands out its Inputs.
+
+        Fusion reaches an Input object by subscripting its Tool
+        (`tool["XRefraction"]`), and the server's `fusion_comp` actions do the
+        same, because the Input is what carries `GetConnectedOutput`,
+        `SetExpression` and `GetKeyFrames`. Over `call` alone there is no way to
+        express a subscript, so every one of those actions failed on the bridge
+        with "'BridgeProxy' object is not subscriptable" (issue #451). The key is
+        data, not an attribute name, so it opens no attribute traversal: only
+        objects the bridge already handed out can be subscripted.
+        """
+        target_key = arguments.get("target", "resolve")
+        target = self._resolve_target(target_key)
+        if target is None:
+            raise OperationError("not_found", "the requested object is not available right now")
+        key = self._item_key(arguments)
+        try:
+            value = target[key]
+        except Exception as exc:  # noqa: BLE001 - reported, as `call` does
+            raise OperationError("resolve_raised", f"reading [{key!r}] raised: {str(exc)[:200]}")
+        return self._encoded(value, shape=f"{self._shape_of(target_key)}[]")
+
+    def op_set_item(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """`target[key] = value` on a live object: how Fusion sets a keyframe.
+
+        `tool[input][time] = value` is the documented way to key an animated
+        Fusion Input, and the server's `add_keyframe` writes keys exactly so.
+        The value is decoded like a `call` argument, so a proxy sent back
+        arrives as the live object it stands for.
+        """
+        target = self._resolve_target(arguments.get("target", "resolve"))
+        if target is None:
+            raise OperationError("not_found", "the requested object is not available right now")
+        key = self._item_key(arguments)
+        value = self._decode(arguments.get("value"))
+        try:
+            target[key] = value
+        except Exception as exc:  # noqa: BLE001 - reported, as `call` does
+            raise OperationError("resolve_raised", f"setting [{key!r}] raised: {str(exc)[:200]}")
+        return {"set": True}
 
     def op_release_handles(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Drop handles a client no longer needs, or all of them."""
