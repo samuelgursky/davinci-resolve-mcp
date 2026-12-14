@@ -2,6 +2,25 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v9.1.0 — many multicams in one call, and previews that name clips in use
+
+### New
+
+- **`media_pool create_multicam_clips`** creates many native multicam clips from lists of clip ids (#444, requested by @sfingali). Every entry gets its own result, a bad one does not stop the rest, and `dry_run` shows what would be created. A name that is already a multicam clip is skipped, so the same call can be sent again after a disconnect. It needs Resolve 21.1.
+
+### Fixes
+
+- **The `apply_clip_data` dry run did not say that a clip was in use** (#444, reported by @sfingali). It now gives the usage and the timelines for each clip in use that would get a new Start TC, and says whether the real call will ask first. The confirmation lists the same timelines.
+
+### Limits
+
+- An existing multicam is matched by name only, because scripting cannot list its angles.
+- The timelines are read for at most 10 seconds for the whole batch. The reply says when the list may be incomplete.
+
+### Validation
+
+- Tested against stand-in objects. Neither change has been run in a live Resolve.
+
 ## What's New in v9.0.0 — "success" now means it was read back
 
 When Resolve accepts a call and nothing changes, the server now says so. Mixed frame rates and drop-frame timecode come out right, and a call that never returns no longer has to take the server with it.
