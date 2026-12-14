@@ -2,6 +2,63 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v8.0.0 — edits hit only what you confirmed, and results say what was really checked
+
+A large safety release. Several actions now refuse or ask where they used to guess, so read "Changes to know about" before you update a script.
+
+**None of this has been run in a live Resolve yet.** It was tested offline against a stand-in. Try it on a copy of a project first.
+
+### Changes to know about
+
+- **Page switches stop during playback.** An action that has to switch Resolve's page is refused with `PLAYBACK_ACTIVE` while playback runs, because that has hung Resolve. Stop playback, or pass `allow_during_playback=true`.
+- **Edit-engine plans** run only on the timeline they were made on, and only if it has not changed since. Otherwise you get `PLAN_STALE`. Plans saved earlier need `allow_stale=true`.
+- **`execute_swap` requires `inherit_properties`**, so you are asked whether the new shot takes the old one's grade and sizing.
+- **Vision answers need the `vision_token`** of the analysis run they belong to. `commit_vision` with `dry_run=true` now stores nothing.
+- **Granular tools (`--full`) ask for confirmation** wherever the compound server does, and refuse a name that fits more than one clip, bin or timeline.
+- **Conform relinking links a source only to the same clip.** `IMG_0012` no longer matches `IMG_0045`; near names are listed as suggestions.
+- **Turnover files with several sequences** are no longer merged. The readers list the sequences and ask for `sequenceName` or `sequenceIndex`.
+- **Delivery checks** answer `verified`, `contradicted` or `unknown`, and `pass` is true only for `verified`. `audio trim` starts at the head of the file unless you pass `preRoll`.
+- **Offline project-file edits** refuse options they do not know and names that fit several clips. `expand_buses` from another timeline needs `replaceTargetMixer:true`.
+- **Pruning keeps an archived timeline** unless its `.drt` export opens and holds the same number of clips.
+- **Below Resolve 21, node inspection no longer reads each node's tools**, because that has crashed Resolve 19.1.3. `allow_node_scan=true` reads them anyway.
+- **A render to a drive that is not connected is refused** with `RENDER_TARGET_MISSING`.
+
+### New
+
+- **`resolve_control(action="observe")`** reports what Resolve is doing without asking Resolve, so it answers while a call is stuck or a dialog is open: its log, an unfinished save, the file and timecode behind a failed render, free disk space, and which of its ports other computers may reach. The same evidence is added to busy and not-answering errors. Formats were checked on Studio 19.1.3.7 on macOS.
+- **Every change is written down before it starts**, in a private file on your machine that holds no names, text or paths. If a server is killed in the middle of an edit, `resolve_control(action="runtime_mode")` and `scripts/doctor.py` name that edit, and repeating it carries a warning.
+- **A change that crashed Resolve twice on the same build is refused** (`CRASHED_BEFORE`). `allow_risky_operation: true` runs it anyway; `--full` tools without that parameter need the server started with `RESOLVE_MCP_ALLOW_CRASHING_CALLS=granular.<tool>`. Crash reports are read on macOS only.
+- **Doctor and `connected_clients` list every running server** with its version.
+
+### Fixes
+
+- **Confirmed actions change exactly what the preview listed.** If a clip was moved, replaced or trimmed, or a grade file was edited in between, the action is refused and says what changed.
+- **In-app bridge:** an edit that Resolve does not answer in time is reported as `OUTCOME_UNKNOWN` and is never sent twice, even across a bridge restart. Slow calls get the time they need, health answers while Resolve is busy, and the connection limits are firmer.
+- **Several servers:** their locks now live in `~/.davinci-resolve-mcp/run`, so servers started with different temp folders no longer drive Resolve at the same time. Timeline locks hold across servers.
+- **Versions:** they are tied to the timeline's id, so two timelines with the same name are no longer confused. Rollback refuses a missing version or archive before it creates anything.
+- **Edit engine:** a swap is tried on a temporary track before anything is deleted. Tighten and silence ripple carry every track with its own sound and never shorten material that was not analysed. Drop-frame rates are read correctly.
+- **Grades:** `color_trace` no longer hands over a grade when several different ones fit, and trace plans stop when a grade lands outside its clip. Grade matchers skip frames with nothing to measure. Pre-balance and reference-match values land on their targets when applied as a CDL.
+- **Your corrections win.** Transcripts, shots, clips, entities and shot links corrected by a person survive re-analysis, rebuilds and repair. Transcribing again in the panel asks before replacing your edits, and keeps them in a dated file.
+- **Metadata** is no longer written to a clip that was relinked since it was analysed, or whose current metadata could not be read.
+- **Control panel:** it acts only on the project it shows, and refuses when Resolve has another one open. A late answer can no longer put a rating or transcript on another clip. "Cancel" cancels.
+- **Interchange:** every reader and writer names what it could not carry in `dropped`. Retimes, reversed nested clips, mixed frame rates, dissolve handles and fades are placed correctly in more cases.
+- **Project files:** edits are read back before anything is written. Grade injection writes the version each clip is showing. Ripple edits also move generators, transitions and subtitles.
+- **Seventeen granular tools that always failed now work**, among them positioned timeline creation, cloud project loading, speech generation, gallery albums, opacity, rotation and composite mode.
+- **Your view comes back** after a call that switches the page, playhead or timeline, unless you moved meanwhile.
+- **Transcription and frame capture that run out of time** are ended with their child programs and can no longer overwrite a newer result.
+- **Built-in guidance** no longer suggests steps that can lose work, and names the guarded action instead.
+
+### Upgrading
+
+- **Using the in-app bridge?** Run `python scripts/install_resolve_bridge.py` again and restart the bridge once.
+- Restart every program that runs this server, so that all servers use the new locks. The old locks are still honoured until then.
+- Project databases upgrade themselves. Frame embeddings, film picture fingerprints and stem previews are made again once. Frame QC verdicts are measured again once.
+
+### Validation
+
+- Full Python and Node test suites, with several thousand stand-in edits, confirmations and interrupted calls. Windows and Linux are covered by the automated tests only.
+- Not tested in a live Resolve.
+
 ## What's New in v7.1.2 — Fusion keyframes and inputs work on the free edition
 
 ### Fixes
