@@ -3333,6 +3333,20 @@ def _first_param(p: Dict[str, Any], *keys: str, default=None):
     return default
 
 
+def _marker_custom_data(p: Dict[str, Any], action: str, *, empty_clears: bool = False):
+    """(custom data, error). "" matches any marker without custom data, so it finds and deletes nothing here.
+
+    With `empty_clears` an empty string is the way to clear a marker's own, but it has to be said.
+    """
+    custom = _first_param(p, "custom_data", "customData")
+    if custom is None:
+        return None, _err(f"{action} requires custom_data", category="invalid_input")
+    if custom == "" and not empty_clears:
+        return None, _err(f"{action} needs a custom_data that is not empty: every marker without one would match",
+                          category="invalid_input")
+    return custom, None
+
+
 def _normalize_marker_color(value):
     raw = str(value if value is not None else "Blue").strip()
     if not raw:
@@ -3885,7 +3899,9 @@ def _sync_marker_custom_data(tl, p: Dict[str, Any]):
     frame, frame_err = _marker_frame_from_params(p, tl=tl if scope == "timeline" else None)
     if frame_err:
         return frame_err
-    custom = _first_param(p, "custom_data", "customData", default="")
+    custom, custom_err = _marker_custom_data(p, "sync_marker_custom_data", empty_clears=True)
+    if custom_err:
+        return custom_err
     if not _has_method(target, "UpdateMarkerCustomData"):
         return _err(f"{scope} does not expose UpdateMarkerCustomData")
     return {**_write(target, "UpdateMarkerCustomData", frame, custom), "frame": frame}
@@ -3896,10 +3912,14 @@ def _clear_annotations_by_scope(tl, p: Dict[str, Any]):
     target, err = _annotation_target(scope, p, tl=tl)
     if err:
         return err
-    if p.get("custom_data") or p.get("customData"):
+    if "custom_data" in p or "customData" in p:
+        # An empty one names no marker. It must not fall through to every marker below.
+        custom, custom_err = _marker_custom_data(p, "clear_annotations_by_scope")
+        if custom_err:
+            return custom_err
         if not _has_method(target, "DeleteMarkerByCustomData"):
             return _err(f"{scope} does not expose DeleteMarkerByCustomData")
-        return _write(target, "DeleteMarkerByCustomData", _first_param(p, "custom_data", "customData", default=""))
+        return _write(target, "DeleteMarkerByCustomData", custom)
     color = p.get("color", "All" if _coerce_bool(p.get("all"), True) else "Blue")
     if not _has_method(target, "DeleteMarkersByColor"):
         return _err(f"{scope} does not expose DeleteMarkersByColor")
@@ -27811,12 +27831,14 @@ def media_pool_item_markers(action: str, params: Optional[Dict[str, Any]] = None
     elif action == "get_all":
         return {"markers": _ser(clip.GetMarkers())}
     elif action == "get_by_custom_data":
-        return {"markers": _ser(clip.GetMarkerByCustomData(_first_param(p, "custom_data", "customData", default="")))}
+        custom, custom_err = _marker_custom_data(p, action)
+        return custom_err or {"markers": _ser(clip.GetMarkerByCustomData(custom))}
     elif action == "update_custom_data":
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
             return frame_err
-        return _write(clip, "UpdateMarkerCustomData", frame, _first_param(p, "custom_data", "customData", default=""))
+        custom, custom_err = _marker_custom_data(p, action, empty_clears=True)
+        return custom_err or _write(clip, "UpdateMarkerCustomData", frame, custom)
     elif action == "get_custom_data":
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
@@ -27832,7 +27854,8 @@ def media_pool_item_markers(action: str, params: Optional[Dict[str, Any]] = None
             return frame_err
         return _write(clip, "DeleteMarkerAtFrame", frame)
     elif action == "delete_by_custom_data":
-        return _write(clip, "DeleteMarkerByCustomData", _first_param(p, "custom_data", "customData", default=""))
+        custom, custom_err = _marker_custom_data(p, action)
+        return custom_err or _write(clip, "DeleteMarkerByCustomData", custom)
     elif action == "add_flag":
         return _write(clip, "AddFlag", p["color"])
     elif action == "get_flags":
@@ -32125,12 +32148,14 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
         except (ValueError, TypeError, OverflowError) as exc:
             return _err(str(exc))
     elif action == "get_by_custom_data":
-        return {"markers": _ser(tl.GetMarkerByCustomData(_first_param(p, "custom_data", "customData", default="")))}
+        custom, custom_err = _marker_custom_data(p, action)
+        return custom_err or {"markers": _ser(tl.GetMarkerByCustomData(custom))}
     elif action == "update_custom_data":
         frame, frame_err = _marker_frame_from_params(p, tl=tl)
         if frame_err:
             return frame_err
-        return _write(tl, "UpdateMarkerCustomData", frame, _first_param(p, "custom_data", "customData", default=""))
+        custom, custom_err = _marker_custom_data(p, action, empty_clears=True)
+        return custom_err or _write(tl, "UpdateMarkerCustomData", frame, custom)
     elif action == "get_custom_data":
         frame, frame_err = _marker_frame_from_params(p, tl=tl)
         if frame_err:
@@ -32146,7 +32171,8 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
             return frame_err
         return _write(tl, "DeleteMarkerAtFrame", frame)
     elif action == "delete_by_custom_data":
-        return _write(tl, "DeleteMarkerByCustomData", _first_param(p, "custom_data", "customData", default=""))
+        custom, custom_err = _marker_custom_data(p, action)
+        return custom_err or _write(tl, "DeleteMarkerByCustomData", custom)
     elif action == "get_current_timecode":
         return {"timecode": tl.GetCurrentTimecode()}
     elif action == "set_current_timecode":
@@ -32959,12 +32985,14 @@ def timeline_item_markers(action: str, params: Optional[Dict[str, Any]] = None) 
     elif action == "get_all":
         return {"markers": _ser(item.GetMarkers())}
     elif action == "get_by_custom_data":
-        return {"markers": _ser(item.GetMarkerByCustomData(_first_param(p, "custom_data", "customData", default="")))}
+        custom, custom_err = _marker_custom_data(p, action)
+        return custom_err or {"markers": _ser(item.GetMarkerByCustomData(custom))}
     elif action == "update_custom_data":
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
             return frame_err
-        return _write(item, "UpdateMarkerCustomData", frame, _first_param(p, "custom_data", "customData", default=""))
+        custom, custom_err = _marker_custom_data(p, action, empty_clears=True)
+        return custom_err or _write(item, "UpdateMarkerCustomData", frame, custom)
     elif action == "get_custom_data":
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
@@ -32980,7 +33008,8 @@ def timeline_item_markers(action: str, params: Optional[Dict[str, Any]] = None) 
             return frame_err
         return _write(item, "DeleteMarkerAtFrame", frame)
     elif action == "delete_by_custom_data":
-        return _write(item, "DeleteMarkerByCustomData", _first_param(p, "custom_data", "customData", default=""))
+        custom, custom_err = _marker_custom_data(p, action)
+        return custom_err or _write(item, "DeleteMarkerByCustomData", custom)
     elif action == "add_flag":
         return _write(item, "AddFlag", p["color"])
     elif action == "get_flags":

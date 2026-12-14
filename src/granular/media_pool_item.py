@@ -467,6 +467,8 @@ def delete_clip_marker_by_custom_data(clip_id: str, custom_data: str) -> Dict[st
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
+    if not custom_data:
+        return {"error": "custom_data is empty: every marker without custom data would match"}
     result = clip.DeleteMarkerByCustomData(custom_data)
     return {"success": bool(result)}
 

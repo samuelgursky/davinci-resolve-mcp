@@ -589,6 +589,8 @@ def timeline_delete_marker_by_custom_data(custom_data: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
+    if not custom_data:
+        return {"error": "custom_data is empty: every marker without custom data would match"}
     result = tl.DeleteMarkerByCustomData(custom_data)
     return {"success": bool(result)}
 
