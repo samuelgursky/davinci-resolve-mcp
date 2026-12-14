@@ -490,6 +490,46 @@ class BridgeProxy:
                 )
         return _BoundMethod(self._transport, self._handle, name)
 
+    # -- subscripts ---------------------------------------------------------
+    #
+    # Fusion hands out its Input objects by subscript, `tool["Blend"]`, and keys
+    # an animated input with `tool["Blend"][time] = value`. Without these two the
+    # server's `fusion_comp` add_keyframe, add_modifier and bulk_set_expressions
+    # failed on the bridge with "'BridgeProxy' object is not subscriptable" while
+    # working against a native object (issue #451).
+
+    def __getitem__(self, key: Any) -> Any:
+        result = self._item_request("get_item", {"target": self._handle, "key": key}) or {}
+        self._transport.note_truncation(f"[{key!r}]", result.get("truncated"))
+        return _decode_value(self._transport, result.get("value"))
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._item_request("set_item", {"target": self._handle, "key": key,
+                                        "value": _encode_argument(value)})
+
+    #: Defining `__getitem__` alone would make every proxy iterable through the
+    #: old sequence protocol: `iter(proxy)` and `x in proxy` would send
+    #: `proxy[0]`, `proxy[1]`, ... over the bridge. Native Resolve objects are not
+    #: iterable, and a proxy must not become so by accident.
+    __iter__ = None
+
+    def _item_request(self, operation: str, arguments: Dict[str, Any]) -> Any:
+        try:
+            return self._transport.request(operation, arguments)
+        except BridgeCallError as exc:
+            if exc.code != "operation_not_allowed":
+                raise
+            # Optional rather than in REQUIRED_BRIDGE_OPERATIONS: an older bridge
+            # still serves everything else, so it should keep connecting.
+            raise BridgeCallError(
+                exc.code,
+                "The running in-Resolve bridge is older than this client and cannot "
+                "subscript objects (tool[input]). The script inside Resolve is a copy "
+                "taken at install time. Fix: re-run `python scripts/install_resolve_bridge.py`, "
+                "then stop and restart Workspace > Scripts > resolve_bridge.",
+                exc.details,
+            ) from exc
+
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"<BridgeProxy {self._handle}>"
 

@@ -2478,6 +2478,133 @@ class AttributeReadingTests(unittest.TestCase):
         self.assertTrue(rbo.ResolveOperations.PROXY_OPERATIONS)
 
 
+class SubscriptTests(unittest.TestCase):
+    """`tool[input]` and `tool[input][time] = value` work over the bridge (#451).
+
+    Fusion reaches an Input object by subscripting its Tool, and keys an
+    animated input by assigning to a subscript of that Input. The `fusion_comp`
+    actions add_keyframe, add_modifier and bulk_set_expressions are written that
+    way, so on the bridge each failed with "'BridgeProxy' object is not
+    subscriptable" before a single Fusion call was made.
+    """
+
+    class InputLike:
+        """A Fusion Input: methods listed by dir(), keys set by subscript."""
+
+        def __init__(self):
+            self.keys = {}
+
+        def GetConnectedOutput(self):
+            return None
+
+        def __setitem__(self, time, value):
+            self.keys[time] = value
+
+        def __getitem__(self, time):
+            return self.keys.get(time)
+
+    class ToolLike:
+        """A Fusion Tool: its Inputs come back from a subscript."""
+
+        def __init__(self, inputs):
+            self.inputs = inputs
+
+        def ConnectInput(self, *a):
+            return True
+
+        def __getitem__(self, name):
+            return self.inputs.get(name)
+
+    def _serve(self, target, operations_class=None):
+        import tempfile
+        from src.utils import resolve_bridge_client as rbc
+        from src.utils import resolve_bridge_ops as rbo
+
+        root = tempfile.mkdtemp(prefix="item_")
+        ops = (operations_class or rbo.ResolveOperations)(target, media_roots=[root], output_roots=[root])
+        config = {"host": "127.0.0.1", "port": 0, "token": TOKEN, "auth_clock_skew_seconds": 60}
+        bridge = rb.Bridge(target, config, rbo.make_dispatch(ops))
+        bridge.start()
+        self.addCleanup(bridge.stop)
+        transport = rbc.BridgeTransport({**config, "port": bridge.port})
+        return rbc.BridgeProxy(transport, "resolve", type_name="Tool", shape="resolve"), transport
+
+    def test_a_tool_subscript_returns_its_input_and_keys_it(self) -> None:
+        from src.utils import resolve_bridge_client as rbc
+
+        xref = self.InputLike()
+        tool, _ = self._serve(self.ToolLike({"XRefraction": xref}))
+        inp = tool["XRefraction"]
+        self.assertIsInstance(inp, rbc.BridgeProxy)
+        self.assertIsNone(inp.GetConnectedOutput())
+        # Verbatim the shape add_keyframe writes.
+        tool["XRefraction"][0] = 0.015
+        tool["XRefraction"][30] = 0.0
+        self.assertEqual(xref.keys, {0: 0.015, 30: 0.0})
+        self.assertEqual(tool["XRefraction"][30], 0.0)
+
+    def test_a_missing_input_reads_as_none_like_the_native_object(self) -> None:
+        tool, _ = self._serve(self.ToolLike({}))
+        self.assertIsNone(tool["NoSuchInput"])
+
+    def test_a_dict_value_keeps_its_number_keys(self) -> None:
+        """Point inputs take a {1: x, 2: y} table; JSON would turn 1 into "1"."""
+        xy = self.InputLike()
+        tool, _ = self._serve(self.ToolLike({"Center": xy}))
+        tool["Center"][12] = {1: 0.25, 2: 0.75}
+        self.assertEqual(xy.keys, {12: {1: 0.25, 2: 0.75}})
+
+    def test_a_proxy_is_still_not_iterable(self) -> None:
+        """__getitem__ alone would make iter() walk proxy[0], proxy[1], ... over the wire."""
+        import collections.abc
+
+        tool, transport = self._serve(self.ToolLike({}))
+        seen = []
+        original = transport.request
+        transport.request = lambda op, args: (seen.append(op), original(op, args))[1]
+        with self.assertRaises(TypeError):
+            iter(tool)
+        with self.assertRaises(TypeError):
+            "Blend" in tool
+        self.assertNotIsInstance(tool, collections.abc.Iterable)
+        self.assertNotIn("get_item", seen)
+
+    def test_a_bad_key_is_refused(self) -> None:
+        from src.utils import resolve_bridge_client as rbc
+
+        _, transport = self._serve(self.ToolLike({}))
+        for key in (True, None, [1], {"a": 1}):
+            with self.subTest(key=key):
+                with self.assertRaises(rbc.BridgeCallError) as ctx:
+                    transport.request("get_item", {"target": "resolve", "key": key})
+                self.assertEqual(ctx.exception.code, "invalid_arguments")
+
+    def test_an_object_without_subscripts_reports_the_error(self) -> None:
+        from src.utils import resolve_bridge_client as rbc
+
+        tool, _ = self._serve(object())
+        with self.assertRaises(rbc.BridgeCallError) as ctx:
+            tool["Blend"]
+        self.assertEqual(ctx.exception.code, "resolve_raised")
+
+    def test_an_older_bridge_names_the_fix(self) -> None:
+        """A bridge installed before get_item still connects; the subscript says what to do."""
+        from src.utils import resolve_bridge_client as rbc
+        from src.utils import resolve_bridge_ops as rbo
+
+        class OldOperations(rbo.ResolveOperations):
+            OPERATIONS = tuple(op for op in rbo.ResolveOperations.OPERATIONS
+                               if op not in ("get_item", "set_item"))
+
+        tool, _ = self._serve(self.ToolLike({"Blend": self.InputLike()}), OldOperations)
+        with self.assertRaises(rbc.BridgeCallError) as ctx:
+            tool["Blend"]
+        self.assertIn("install_resolve_bridge.py", str(ctx.exception))
+        with self.assertRaises(rbc.BridgeCallError):
+            tool["Blend"] = 1.0
+        self.assertTrue(tool.ConnectInput())
+
+
 class ServerReachesTheBridgeTests(unittest.TestCase):
     """The bridge has to be reachable on the machine it was built for.
 
