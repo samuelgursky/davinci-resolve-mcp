@@ -2448,6 +2448,32 @@ class AttributeReadingTests(unittest.TestCase):
         self.assertNotIn("GetAttrs", tool._methods(refresh=True))
         self.assertEqual(tool.GetAttrs(), {"TOOLS_Name": "Blur1", "TOOLS_RegID": "Blur"})
 
+    def test_a_fusion_input_keeps_get_attrs(self) -> None:
+        """An Input has none of the Tool or Composition names (issue #452)."""
+        class FusionInputLike:
+            def ConnectTo(self, *a): return True
+            def GetConnectedOutput(self): return None
+            def GetKeyFrames(self): return {}
+            def GetAttrs(self): return {"INPS_ID": "Garbage.Matte"}
+
+            def __dir__(self):
+                return ["ConnectTo", "GetConnectedOutput", "GetKeyFrames"]
+
+        inp, _ = self._serve(FusionInputLike())
+        self.assertEqual(inp.GetAttrs(), {"INPS_ID": "Garbage.Matte"})
+
+    def test_a_fusion_output_keeps_get_attrs(self) -> None:
+        """`include_io` and `get_outputs` call GetAttrs on every Output."""
+        class FusionOutputLike:
+            def GetConnectedInputs(self): return {}
+            def GetAttrs(self): return {"OUTS_ID": "Output"}
+
+            def __dir__(self):
+                return ["GetConnectedInputs"]
+
+        out, _ = self._serve(FusionOutputLike())
+        self.assertEqual(out.GetAttrs(), {"OUTS_ID": "Output"})
+
     def test_resolve_objects_still_refuse_an_absent_method(self) -> None:
         """The exception above must not become a hole in capability detection.
 
