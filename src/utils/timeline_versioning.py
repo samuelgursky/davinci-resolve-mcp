@@ -25,16 +25,21 @@ documented stable scripting calls.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
+import shutil
+import tempfile
 import time
 import uuid
 
+from collections import Counter
 from src.utils.resolve_probe import has_method
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.utils import actor_identity, timeline_brain_db
+from src.utils import actor_identity, timeline_brain_db, timeline_identity
+from src.utils.timeline_archive_check import drt_problem, live_item_counts
 from .output_paths import OutputPathRefused, export_through, write_atomically
 from .project_cleanup import save_project_if_safe
 from .resolve_writes import set_current_timeline, describe_switch_failure
@@ -101,14 +106,10 @@ def _list_all_timelines(project: Any) -> List[Any]:
     return out
 
 
-def _find_timeline_by_name(project: Any, name: str) -> Optional[Any]:
-    for tl in _list_all_timelines(project):
-        try:
-            if tl.GetName() == name:
-                return tl
-        except Exception:
-            continue
-    return None
+def _frame_rate(value: Any) -> Optional[float]:
+    """The number in a timelineFrameRate setting, which may read '29.97 DF'."""
+    m = re.match(r"\s*(\d+(?:\.\d+)?)", str(value or ""))
+    return (float(m.group(1)) or None) if m else None
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -201,7 +202,7 @@ def archive_current_timeline(
     timeline_fps: Optional[float] = None
     timeline_start_frame: Optional[int] = None
     try:
-        timeline_fps = float(tl.GetSetting("timelineFrameRate") or 0) or None
+        timeline_fps = _frame_rate(tl.GetSetting("timelineFrameRate"))
     except Exception:
         pass
     try:
@@ -209,14 +210,18 @@ def archive_current_timeline(
     except Exception:
         pass
 
+    timeline_id = timeline_identity.timeline_id(tl)
     with timeline_brain_db.transaction(project_root) as txn:
+        # Another server may have taken this number since it was read. The copy
+        # exists either way, so it is recorded under the next free one.
+        next_version = max(next_version, (timeline_brain_db.latest_version(txn, working_name) or 0) + 1)
         cursor = txn.execute(
             """
             INSERT INTO timeline_versions(
                 timeline_name, version, created_at, analysis_run_id,
                 archived_timeline_name, archived_bin_path, reason, initiator, actor,
-                fps, start_frame
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                fps, start_frame, timeline_id, archived_timeline_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 working_name,
@@ -230,6 +235,8 @@ def archive_current_timeline(
                 actor_identity.actor_string(),
                 timeline_fps,
                 timeline_start_frame,
+                timeline_id,
+                timeline_identity.timeline_id(dup),
             ),
         )
         row_id = cursor.lastrowid
@@ -313,13 +320,12 @@ def _resolve_media_pool_item_id(item: Any) -> Optional[str]:
     try:
         mpi = item.GetMediaPoolItem()
         if has_method(mpi, "GetUniqueId"):
-            return str(mpi.GetUniqueId())
+            source_id = mpi.GetUniqueId()
+            if source_id:
+                return str(source_id)
     except Exception:
         pass
-    try:
-        return str(item.GetUniqueId()) if has_method(item, "GetUniqueId") else None
-    except Exception:
-        return None
+    return timeline_identity.timeline_id(item)
 
 
 def capture_timeline_clip_usage(timeline: Any) -> List[Dict[str, Any]]:
@@ -409,9 +415,17 @@ def diff_versions(
     """Compare two structural snapshots — which clips were added, removed, moved?
 
     Returns {added: [...], removed: [...], moved: [...]} where each entry is
-    (media_pool_item_id, track_type, track_index, in_frame, out_frame).
+    (media_pool_item_id, track_type, track_index, in_frame, out_frame), or
+    {success: False, error} when one of the versions does not exist.
     """
     conn = timeline_brain_db.connect(project_root)
+    source_ids = {row["version"]: row["timeline_id"] for row in conn.execute(
+        "SELECT version, timeline_id FROM timeline_versions WHERE timeline_name = ? AND version IN (?, ?)",
+        (timeline_name, from_version, to_version))}
+    for version in (from_version, to_version):
+        if version not in source_ids:
+            return {"success": False, "from_version": from_version, "to_version": to_version,
+                    "error": f"No version v{version} for '{timeline_name}'"}
 
     def _snapshot(version: int) -> List[Dict[str, Any]]:
         rows = conn.execute(
@@ -427,11 +441,15 @@ def diff_versions(
 
     before = _snapshot(from_version)
     after = _snapshot(to_version)
-    return {
+    out = {
         "from_version": from_version,
         "to_version": to_version,
         **compare_usage_snapshots(before, after),
     }
+    if None not in source_ids.values() and len(set(source_ids.values())) > 1:
+        out["warning"] = (f"These versions were taken from two different timelines named '{timeline_name}', "
+                          "so this is not the history of one timeline.")
+    return out
 
 
 def compare_usage_snapshots(
@@ -441,7 +459,8 @@ def compare_usage_snapshots(
 
     Position key: (media id, track type, track index, in_frame). Same key in
     both snapshots = same placement; a differing out_frame on that same key is
-    a *trim*. A differing track/in_frame for the same media id is a *move*.
+    a *trim*. A placement that went away and a new one of the same media and
+    track type are a *move*, paired one to one; any further use is only *added*.
     """
     def _key(row: Dict[str, Any]) -> Tuple[str, str, int, int]:
         return (row["media_pool_item_id"], row["track_type"], row["track_index"], row["in_frame"])
@@ -462,15 +481,14 @@ def compare_usage_snapshots(
             row["out_frame_before"] = before_by_key[key]["out_frame"]
             trimmed.append(row)
 
-    # Moved: same media id present on both sides but at a different placement
-    # (so it shows up in both `added` and `removed` above). Report it once.
-    before_by_id: Dict[str, List[Dict[str, Any]]] = {}
-    for r in before:
-        before_by_id.setdefault(r["media_pool_item_id"], []).append(r)
+    # Moved: one placement gone and one new for the same media, so it shows up
+    # in both `added` and `removed` above.
+    gone = Counter((r["media_pool_item_id"], r["track_type"]) for r in removed)
     moved: List[Dict[str, Any]] = []
     for r in added:
-        prevs = before_by_id.get(r["media_pool_item_id"])
-        if prevs and any(_key(p) != _key(r) for p in prevs):
+        source = (r["media_pool_item_id"], r["track_type"])
+        if gone[source]:
+            gone[source] -= 1
             moved.append(r)
 
     return {
@@ -503,14 +521,13 @@ def diff_timelines(
     For moved/trimmed to mean anything the timelines should share source
     clips; for unrelated timelines everything reports as added/removed.
     """
-    from_tl = _find_timeline_by_name(project, from_timeline)
-    if from_tl is None:
-        return {"success": False, "error": f"Timeline '{from_timeline}' not found"}
-    to_tl = _find_timeline_by_name(project, to_timeline)
-    if to_tl is None:
-        return {"success": False, "error": f"Timeline '{to_timeline}' not found"}
-    before = capture_timeline_clip_usage(from_tl)
-    after = capture_timeline_clip_usage(to_tl)
+    entries = timeline_identity.list_timelines(project)
+    from_tl = timeline_identity.find_by_name(entries, from_timeline)
+    to_tl = timeline_identity.find_by_name(entries, to_timeline)
+    if from_tl.problem or to_tl.problem:
+        return {"success": False, "error": from_tl.problem or to_tl.problem}
+    before = capture_timeline_clip_usage(from_tl.timeline)
+    after = capture_timeline_clip_usage(to_tl.timeline)
     return {
         "success": True,
         "from_timeline": from_timeline,
@@ -528,12 +545,14 @@ def ensure_versioned_before_mutation(
     reason: Optional[str] = None,
     initiator: Optional[str] = None,
     auto_save: bool = False,
+    archives_after: int = 0,
 ) -> Dict[str, Any]:
     """Idempotent guard called before any destructive timeline op.
 
     If this `analysis_run_id` has not yet archived the current timeline, archive
     it. If it has, no-op. Returns a dict with `archived: bool` and the version
-    info if an archive happened.
+    info if an archive happened. `archives_after` is the last version row that is
+    too old to count (see `analysis_runs.archives_count_after`).
     """
     tl = project.GetCurrentTimeline()
     if tl is None:
@@ -555,7 +574,9 @@ def ensure_versioned_before_mutation(
             ),
         }
     conn = timeline_brain_db.connect(project_root)
-    if timeline_brain_db.run_archived_for_run(conn, working_name, analysis_run_id):
+    if timeline_brain_db.run_archived_for_run(
+            conn, working_name, analysis_run_id,
+            timeline_id=timeline_identity.timeline_id(tl), after_row=archives_after):
         return {"archived": False, "skipped_reason": "already_archived_for_run"}
 
     result = archive_current_timeline(
@@ -588,7 +609,8 @@ def list_timeline_versions(
     rows = conn.execute(
         """
         SELECT id, timeline_name, version, created_at, analysis_run_id,
-               archived_timeline_name, archived_bin_path, drt_export_path, reason
+               archived_timeline_name, archived_bin_path, drt_export_path, reason,
+               timeline_id, archived_timeline_id
         FROM timeline_versions
         WHERE timeline_name = ?
         ORDER BY version ASC
@@ -610,13 +632,37 @@ def rollback_to_version(
     """Restore `timeline_name` to an archived `version`.
 
     Steps:
-    1. Archive the current working state (rollback is itself a versioned op).
-    2. Locate the archived timeline (by name in the Archive bin OR re-import from
-       `.drt` if it was retention-collapsed).
-    3. Duplicate the archived timeline back to the project root, name it
-       `<timeline_name>_rolled_back_<HHMMSS>` to avoid collision. The caller can
-       rename via `timeline.set_name` if desired.
+    1. Look the version and its archive up, before anything is added to the
+       chain: archiving first could itself create the version asked for.
+    2. Archive the current working state (rollback is itself a versioned op).
+    3. Duplicate the archived timeline (re-imported from its `.drt` if it was
+       retention-collapsed) as `<timeline_name>_rolled_back_<HHMMSS>` to avoid
+       collision. The caller can rename via `timeline.set_name` if desired.
     """
+    conn = timeline_brain_db.connect(project_root)
+    row = conn.execute(
+        """
+        SELECT id, archived_timeline_name, archived_timeline_id, drt_export_path
+        FROM timeline_versions
+        WHERE timeline_name = ? AND version = ?
+        """,
+        (timeline_name, version),
+    ).fetchone()
+    if row is None:
+        return {"success": False, "error": f"No version v{version} for '{timeline_name}'"}
+
+    media_pool = project.GetMediaPool()
+    if media_pool is None:
+        return {"success": False, "error": "Cannot access media pool"}
+
+    entries = timeline_identity.list_timelines(project)
+    found = timeline_identity.find_recorded(
+        entries, row["archived_timeline_name"], row["archived_timeline_id"])
+    drt_path = row["drt_export_path"]
+    has_drt = bool(drt_path) and os.path.isfile(drt_path)
+    if found.timeline is None and not has_drt:
+        return {"success": False, "error": found.problem}
+
     run = analysis_run_id or new_analysis_run_id()
     archive_result = ensure_versioned_before_mutation(
         resolve=resolve,
@@ -626,40 +672,26 @@ def rollback_to_version(
         reason=f"pre-rollback to v{version:02d}",
     )
 
-    conn = timeline_brain_db.connect(project_root)
-    row = conn.execute(
-        """
-        SELECT archived_timeline_name, drt_export_path
-        FROM timeline_versions
-        WHERE timeline_name = ? AND version = ?
-        """,
-        (timeline_name, version),
-    ).fetchone()
-    if row is None:
-        return {"success": False, "error": f"No version v{version} for '{timeline_name}'"}
-
-    archived_name = row["archived_timeline_name"]
-    drt_path = row["drt_export_path"]
-
-    media_pool = project.GetMediaPool()
-    if media_pool is None:
-        return {"success": False, "error": "Cannot access media pool"}
-
-    archived_tl = _find_timeline_by_name(project, archived_name)
-    if archived_tl is None and drt_path and os.path.isfile(drt_path):
-        # Retention-collapsed: re-import the .drt back into the project.
-        imported = media_pool.ImportTimelineFromFile(drt_path)
-        if imported is None:
-            return {"success": False, "error": f"Failed to re-import {drt_path}"}
-        archived_tl = imported
+    taken = {entry.name for entry in entries}
+    archived_tl = found.timeline
     if archived_tl is None:
-        return {"success": False, "error": f"Archived timeline '{archived_name}' not found"}
+        archived_tl = _import_drt(media_pool, drt_path, taken)
+        if archived_tl is None:
+            return {"success": False, "error": f"Failed to re-import {drt_path}",
+                    "archive_of_previous": archive_result}
+        with timeline_brain_db.transaction(project_root) as txn:
+            txn.execute("UPDATE timeline_versions SET archived_timeline_id = ? WHERE id = ?",
+                        (timeline_identity.timeline_id(archived_tl), row["id"]))
 
-    timestamp = time.strftime("%H%M%S", time.gmtime())
-    restored_name = f"{timeline_name}_rolled_back_{timestamp}"
+    base = restored_name = f"{timeline_name}_rolled_back_{time.strftime('%H%M%S', time.gmtime())}"
+    number = 2
+    while restored_name in taken:  # a name already in use stops Resolve on a dialog
+        restored_name = f"{base}_{number}"
+        number += 1
     restored = archived_tl.DuplicateTimeline(restored_name)
     if restored is None:
-        return {"success": False, "error": f"DuplicateTimeline('{restored_name}') failed"}
+        return {"success": False, "error": f"DuplicateTimeline('{restored_name}') failed",
+                "archive_of_previous": archive_result}
 
     switched, switch_detail = set_current_timeline(project, restored)
 
@@ -675,7 +707,46 @@ def rollback_to_version(
     }
 
 
+def _import_drt(media_pool: Any, drt_path: str, taken: Any) -> Optional[Any]:
+    """Import a .drt. Resolve names the timeline after the file, so a name that
+    is already in use is avoided by importing a copy of the file."""
+    stem, extension = os.path.splitext(os.path.basename(drt_path))
+    if stem not in taken:
+        return media_pool.ImportTimelineFromFile(drt_path)
+    with tempfile.TemporaryDirectory(
+            prefix="resolve-mcp-import-", dir=os.path.dirname(drt_path), ignore_cleanup_errors=True) as folder:
+        copy = os.path.join(folder, f"{stem}-{uuid.uuid4().hex[:8]}{extension}")
+        shutil.copyfile(drt_path, copy)
+        return media_pool.ImportTimelineFromFile(copy)
+
+
 # ── Retention ─────────────────────────────────────────────────────────────────
+
+
+def _rows_to_prune(project_root: str, timeline_name: str, keep_n: int) -> Tuple[int, int, List[Any]]:
+    """(versions in the chain, versions kept, rows to collapse), newest first.
+
+    Two timelines can share a name and so a chain. Each keeps its own newest
+    `keep_n`, or the busier one would push out every archive of the other.
+    """
+    rows = timeline_brain_db.connect(project_root).execute(
+        """
+        SELECT id, version, archived_timeline_name, drt_export_path, timeline_id, archived_timeline_id
+        FROM timeline_versions
+        WHERE timeline_name = ?
+        ORDER BY version DESC
+        """,
+        (timeline_name,),
+    ).fetchall()
+    shared = len({row["timeline_id"] for row in rows if row["timeline_id"]}) > 1
+    seen: Counter = Counter()
+    beyond = []
+    for row in rows:
+        source = row["timeline_id"] if shared else None
+        seen[source] += 1
+        if seen[source] > keep_n:
+            beyond.append(row)
+    return len(rows), len(rows) - len(beyond), [row for row in beyond if not row["drt_export_path"]]
 
 
 def plan_prune(*, project_root: str, timeline_name: str, keep_n: int = 10) -> Dict[str, Any]:
@@ -685,23 +756,12 @@ def plan_prune(*, project_root: str, timeline_name: str, keep_n: int = 10) -> Di
     the versions the prune selects (older than the newest `keep_n`, and not
     already collapsed to a .drt).
     """
-    keep_n = max(1, int(keep_n))
-    conn = timeline_brain_db.connect(project_root)
-    rows = conn.execute(
-        """
-        SELECT version, archived_timeline_name, drt_export_path
-        FROM timeline_versions
-        WHERE timeline_name = ?
-        ORDER BY version DESC
-        """,
-        (timeline_name,),
-    ).fetchall()
+    total, kept, rows = _rows_to_prune(project_root, timeline_name, max(1, int(keep_n)))
     to_prune = [
         {"version": row["version"], "archived_timeline_name": row["archived_timeline_name"]}
-        for row in rows[keep_n:]
-        if not row["drt_export_path"]
+        for row in rows
     ]
-    return {"total": len(rows), "kept": min(keep_n, len(rows)), "to_prune": to_prune}
+    return {"total": total, "kept": kept, "to_prune": to_prune}
 
 
 def prune_archived_versions(
@@ -716,24 +776,13 @@ def prune_archived_versions(
 
     Older versions are exported to `<project>/_soul/timeline_versions/<timeline>/`
     as `.drt` files and then removed from the bin. The DB row is preserved and
-    its `drt_export_path` is populated, so rollback can re-import.
+    its `drt_export_path` is populated, so rollback can re-import. An archive is
+    deleted only when it is certain which timeline it is and its .drt opens with
+    the same clips; any other is left in the bin and listed in `not_pruned`.
     """
-    if keep_n < 1:
-        keep_n = 1
-
-    conn = timeline_brain_db.connect(project_root)
-    rows = conn.execute(
-        """
-        SELECT id, version, archived_timeline_name, drt_export_path
-        FROM timeline_versions
-        WHERE timeline_name = ?
-        ORDER BY version DESC
-        """,
-        (timeline_name,),
-    ).fetchall()
-
-    if len(rows) <= keep_n:
-        return {"success": True, "pruned": 0, "kept": len(rows)}
+    _total, kept, to_collapse = _rows_to_prune(project_root, timeline_name, max(1, int(keep_n)))
+    if not to_collapse:
+        return {"success": True, "pruned": 0, "kept": kept}
 
     media_pool = project.GetMediaPool()
     if media_pool is None:
@@ -744,53 +793,43 @@ def prune_archived_versions(
     )
     os.makedirs(export_dir, exist_ok=True)
 
-    to_collapse = list(rows[keep_n:])
     pruned: List[Dict[str, Any]] = []
+    not_pruned: List[Dict[str, Any]] = []
+    entries = timeline_identity.list_timelines(project)
     for row in to_collapse:
-        if row["drt_export_path"]:
-            # Already collapsed previously — nothing to do.
-            continue
         archived_name = row["archived_timeline_name"]
-        tl = _find_timeline_by_name(project, archived_name)
-        if tl is None:
-            logger.warning("Cannot find archived timeline '%s' to collapse", archived_name)
+        found = timeline_identity.find_recorded(entries, archived_name, row["archived_timeline_id"])
+        tl, problem, export_path = found.timeline, found.problem, None
+        if tl is not None:
+            export_path, problem = _export_archive(tl, archived_name, export_dir, row["id"])
+        if problem:
+            logger.warning("Archive '%s' was not pruned: %s", archived_name, problem)
+            not_pruned.append({"version": row["version"], "archived_name": archived_name, "reason": problem})
             continue
 
-        # The name is free text in Resolve; only its slug may be a file name.
-        export_path = os.path.join(export_dir, f"{_slugify(archived_name)}.drt")
-        if os.path.lexists(export_path):
-            export_path = os.path.join(export_dir, f"{_slugify(archived_name)}-{row['id']}.drt")
-        # ExportType.DRT is integer 1 in the Resolve API; passing the int avoids
-        # a runtime dependency on the constant lookup.
-        EXPORT_DRT = 1
-        try:
-            exported = export_through(export_path, lambda staged: tl.Export(staged, EXPORT_DRT))
-        except (OSError, OutputPathRefused) as exc:
-            logger.warning("Export(%s) failed: %s", export_path, exc)
-            continue
-        if not exported:
-            logger.warning("Export(%s) wrote no file", export_path)
-            continue
-
-        # Now remove the timeline from the bin. DeleteTimelines is a MediaPool
-        # method that takes a list; it used to be called on the Project, which
-        # has no such method, so nothing was ever removed. Its bool is
-        # unreliable, so the removal is read back by name.
-        try:
-            reported = bool(media_pool.DeleteTimelines([tl]))
-        except Exception as exc:
-            logger.warning("DeleteTimelines failed for '%s': %s", archived_name, exc)
-            reported = False
-        removed = _find_timeline_by_name(project, archived_name) is None
-        if reported != removed:
-            logger.warning("DeleteTimelines reported %s for '%s' but the bin read back %s",
-                           reported, archived_name, "removed" if removed else "still present")
-
+        # Recorded before the delete: an interruption between the two then
+        # leaves both copies, not an archive the chain has lost track of.
         with timeline_brain_db.transaction(project_root) as txn:
             txn.execute(
                 "UPDATE timeline_versions SET drt_export_path = ? WHERE id = ?",
                 (export_path, row["id"]),
             )
+
+        # Now remove the timeline from the bin. DeleteTimelines is a MediaPool
+        # method that takes a list; it used to be called on the Project, which
+        # has no such method, so nothing was ever removed. Its bool is
+        # unreliable, so the removal is read back.
+        try:
+            reported = bool(media_pool.DeleteTimelines([tl]))
+        except Exception as exc:
+            logger.warning("DeleteTimelines failed for '%s': %s", archived_name, exc)
+            reported = False
+        entries = timeline_identity.list_timelines(project)
+        removed = timeline_identity.find_recorded(
+            entries, archived_name, row["archived_timeline_id"]).timeline is None
+        if reported != removed:
+            logger.warning("DeleteTimelines reported %s for '%s' but the bin read back %s",
+                           reported, archived_name, "removed" if removed else "still present")
 
         pruned.append({
             "version": row["version"],
@@ -799,7 +838,33 @@ def prune_archived_versions(
             "deleted_from_bin": bool(removed),
         })
 
-    return {"success": True, "pruned": len(pruned), "kept": keep_n, "details": pruned}
+    return {"success": True, "pruned": len(pruned), "kept": kept, "details": pruned,
+            "not_pruned": not_pruned}
+
+
+def _export_archive(
+    tl: Any, archived_name: str, export_dir: str, row_id: int,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Export an archive and check the file. Returns (path, None) or (None, why not)."""
+    # The name is free text in Resolve; only its slug may be a file name.
+    export_path = os.path.join(export_dir, f"{_slugify(archived_name)}.drt")
+    if os.path.lexists(export_path):
+        export_path = os.path.join(export_dir, f"{_slugify(archived_name)}-{row_id}.drt")
+    # ExportType.DRT is integer 1 in the Resolve API; passing the int avoids
+    # a runtime dependency on the constant lookup.
+    EXPORT_DRT = 1
+    try:
+        if not export_through(export_path, lambda staged: tl.Export(staged, EXPORT_DRT)):
+            return None, "Resolve wrote no .drt"
+    except (OSError, OutputPathRefused) as exc:
+        return None, f"the .drt could not be written: {exc}"
+    problem = drt_problem(export_path, archived_name, live_item_counts(tl))
+    if problem:
+        # This call just wrote the file; left behind, it would block the next try.
+        with contextlib.suppress(OSError):
+            os.unlink(export_path)
+        return None, problem
+    return export_path, None
 
 
 def _slugify(value: str) -> str:

@@ -24,6 +24,7 @@ from unittest import mock
 from src.utils import destructive_hook, timeline_brain_db, timeline_versioning
 from src.utils.execution_lifecycle import classify_operation_risk
 from tests import test_write_enforcement_ratchet as ratchet
+from tests._fake_drt import write_drt
 
 
 class RatchetPatternTest(unittest.TestCase):
@@ -160,9 +161,11 @@ class _Timeline:
     def GetName(self):
         return self.name
 
+    def GetTrackCount(self, kind):
+        return 0
+
     def Export(self, path, kind):
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write("drt")
+        write_drt(path, self.name)
         return True
 
 

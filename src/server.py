@@ -1979,6 +1979,9 @@ _TIMELINE_PIN_EXEMPT = frozenset({
 #: read `timeline_name` as the name of the timeline they make.
 _TIMELINE_PIN_EXTRA = frozenset({
     ("media_pool", "append_to_timeline"),
+    ("project_settings", "insert_audio"),
+    ("project_settings", "apply_fairlight_preset"),
+    ("project_settings", "generate_speech"),
 })
 
 
@@ -28442,15 +28445,20 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
         cumulative metric delta.
       end_run(analysis_run_id?) -> {success, analysis_run_id, ended_at, summary}
         Close the active run (or a specific one). Aggregates brain_edits into
-        per-metric rollup in analysis_runs.summary_json.
+        per-metric rollup in analysis_runs.summary_json. Fails for a run that
+        was never opened.
       list_runs(limit?) -> {success, runs}
         Recent runs with their summaries, newest first.
       archive_current(reason?, analysis_run_id?) -> {success, timeline_name, archived_timeline_name, version, archive_bin, row_id}
-        Manually checkpoint the current timeline. If analysis_run_id is supplied
-        and that run already archived the current timeline, this is a no-op.
+        Manually checkpoint the current timeline. Always makes a new version;
+        analysis_run_id only records which run it belongs to.
       list_versions(timeline_name) -> [{version, archived_timeline_name, created_at, ...}]
         Version chain for `timeline_name`, oldest first. Includes any retention-
-        collapsed versions (drt_export_path populated).
+        collapsed versions (drt_export_path populated). Versions are numbered by
+        timeline name; timeline_id says which timeline each was taken from.
+      diff_versions(timeline_name, from_version, to_version) -> {added, removed, moved, trimmed, summary, warning?}
+        Structural diff between two archived versions. Fails when either version
+        does not exist.
       diff_timelines(from_timeline, to_timeline) -> {added, removed, moved, trimmed, summary}
         Structural diff between two LIVE timelines by name (read-only; no
         archived versions needed). Built for edit-engine variants — tighten/
@@ -28459,14 +28467,16 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
         Brain-edit history. Filter by timeline_name or analysis_run_id; defaults
         to the most recent 50 across the project.
       rollback(timeline_name, version, analysis_run_id?) -> {success, restored_timeline_name, archive_of_previous}
-        Restore an archived version. Archives current state first; restored copy
-        gets a "_rolled_back_<HHMMSS>" suffix.
-      prune(timeline_name, keep_n=10, confirm_token?) -> {success, pruned, kept, details}
+        Restore an archived version. A version that does not exist, or whose
+        archive is gone, is refused before anything is made. Archives current
+        state first; restored copy gets a "_rolled_back_<HHMMSS>" suffix.
+      prune(timeline_name, keep_n=10, confirm_token?) -> {success, pruned, kept, details, not_pruned}
         Collapse old versions to .drt exports under _soul/timeline_versions/<slug>/,
         delete the archived timeline from the bin, keep the DB row for rollback.
         HIGH: the first call returns a confirm_token and the versions it would
-        prune; repeat the call with that token to prune. A version whose .drt
-        export fails is left in the bin.
+        prune; repeat the call with that token to prune. An archive is deleted
+        only after its .drt opens with the same clip counts; any other stays in
+        the bin and is listed in not_pruned with the reason.
       registry() -> {entries, registry_path}
         Read the cross-project brain_edits registry that lives one level above
         each project root (analogous to analysis_registry.json).
@@ -28579,8 +28589,8 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
                 action="timeline_versioning.prune", params=p,
                 preview={"operation": "timeline_versioning.prune",
                          "warning": ("Deletes these archive copies from the Archive bin. "
-                                     "Each is exported to a .drt first, and rollback can "
-                                     "re-import it, but the bin copy is gone."),
+                                     "Each is exported to a .drt that is checked first, and "
+                                     "rollback can re-import it, but the bin copy is gone."),
                          "timeline_name": timeline_name,
                          "keep_n": keep_n,
                          "versions_to_prune": plan["to_prune"][:50]},

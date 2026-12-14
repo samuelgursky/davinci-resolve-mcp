@@ -253,8 +253,9 @@ cannot redirect your write. An unknown id, an ambiguous name or an id/name
 pair that disagree is refused before anything runs. Exceptions, where these
 keys keep their own meaning: `timeline.set_current` (selects by
 `timeline_id`) and the imports (`timeline_name` names the new timeline).
-`media_pool(action="append_to_timeline")` takes a pin too; the rest of
-`media_pool` does not (`create_timeline*` reads `timeline_name` as the new
+`media_pool(action="append_to_timeline")` and `project_settings`
+`insert_audio`, `apply_fairlight_preset` and `generate_speech` take a pin too;
+the rest of `media_pool` does not (`create_timeline*` reads `timeline_name` as the new
 timeline's name).
 
 **A pin is checked again before every write to the current timeline** (#382).
@@ -1910,28 +1911,35 @@ Key actions:
 - `begin_run(label?, initiator?, analysis_run_id?)` — open a multi-step run.
   Subsequent destructive calls auto-thread this run's ID, so a brain
   operation that touches 5 clips creates ONE archive + 5 logged edits
-  instead of 5 separate archives.
+  instead of 5 separate archives. A run left idle for the auto-run timeout
+  (90 seconds by default) closes at the next edit, counted from its first edit.
+  An `analysis_run_id` used again after that long, or reopened after `end_run`,
+  takes a new archive. On a networked server each client has its own open run.
 - `end_run(analysis_run_id?)` — close the run; aggregates brain_edits into
-  per-metric rollup in `analysis_runs.summary_json`.
+  per-metric rollup in `analysis_runs.summary_json`. Fails for a run that was
+  never opened.
 - `list_runs(limit?)` — recent runs newest first with their summaries.
 - `archive_current(reason?, analysis_run_id?)` — manual checkpoint of the
-  current timeline. Idempotent within an `analysis_run_id`. Also captures a
+  current timeline. Always makes a new version. Also captures a
   structural snapshot (every clip's placement, written to `timeline_clip_usage`)
   and a thumbnail (when the Color page has a current clip).
 - `list_versions(timeline_name)` — version chain, oldest first. Each row
   includes `archived_timeline_name`, `created_at`, `analysis_run_id`,
   `initiator`, `thumbnail_path`, and `drt_export_path` (set when the version
-  was retention-collapsed to disk).
+  was retention-collapsed to disk). Versions are numbered by timeline name; when
+  two timelines share a name, `timeline_id` says which one a version was taken from.
 - `diff_versions(timeline_name, from_version, to_version)` — structural diff
   between two snapshots: `{added, removed, moved, trimmed, summary}`. `trimmed`
   lists clips kept in place but re-trimmed (carries `out_frame_before`); `summary`
   has per-bucket counts plus `before_clip_count`/`after_clip_count`. Clips are
-  keyed by media_pool_item_id and timeline position.
+  keyed by media_pool_item_id and timeline position. `moved` pairs a placement
+  that went away with a new one of the same clip; a further use of a clip is only
+  `added`. A version that does not exist is an error.
 - `diff_timelines(from_timeline, to_timeline)` (v2.48.0+) — the same
   structural diff between two LIVE timelines by NAME, read-only, no archived
   snapshots needed. Built for edit-engine variants (tighten/selects produce
   new-name timelines with no shared version chain). For unrelated timelines
-  everything reports as added/removed.
+  everything reports as added/removed. A name two timelines share is refused.
 - `get_history(timeline_name?, analysis_run_id?, limit?)` — brain-edit rows
   with `edit_type`, `target_metric`, `before_value`, `after_value`, `delta`,
   `rationale`, and `initiator`. Filter by timeline or run; defaults to 50.
@@ -1941,12 +1949,15 @@ Key actions:
   addressable entity is a media_pool_item, not a timeline.
 - `rollback(timeline_name, version, analysis_run_id?)` — archive current first,
   then duplicate the archived version back as a new `<name>_rolled_back_<HHMMSS>`.
+  A version that does not exist, or whose archive is gone, is refused before
+  anything is made.
 - `prune(timeline_name, keep_n=10, confirm_token?)` — collapse old versions to
   `.drt` exports under `<project>/_soul/timeline_versions/<slug>/` and remove
   them from the bin. DB row preserved with `drt_export_path` populated for later
   rollback. Rated HIGH: safe mode blocks it, and the first call returns a
-  `confirm_token` with the versions it would prune. A version whose export
-  fails stays in the bin.
+  `confirm_token` with the versions it would prune. An archive is deleted only
+  when its recorded id still names it and its `.drt` opens with the same clip
+  counts; any other stays in the bin and is listed in `not_pruned` with the reason.
 - `registry()` — cross-project brain-edits registry that lives at the analysis
   base root (one level above each project_root). Mirrors `analysis_registry.json`.
 

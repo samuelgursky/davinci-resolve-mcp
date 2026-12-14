@@ -17,13 +17,15 @@ A *run* groups a sequence of destructive operations under a single ID so that:
    `brain_edits.initiator` column is populated from the active run.
 
 Process-level state: one current run per *project* per process, keyed by the
-project root's real path. A single process-wide run let a run opened in one
-project absorb the edits made after switching to another, stamping them with a
-run id that exists only in the first project's database. The MCP server and the
-dashboard are separate processes, each with their own current runs; that's
-intentional — a dashboard-initiated archive shouldn't get bundled into the
-brain's in-flight run. Calls that pass no project root read the run of the
-project touched most recently (the single-project behaviour).
+project root's real path. On a networked server each MCP client has its own, or
+one client's edits would count as covered by the archive another client took.
+A single process-wide run let a run opened in one project absorb the edits made
+after switching to another, stamping them with a run id that exists only in the
+first project's database. The MCP server and the dashboard are separate
+processes, each with their own current runs; that's intentional — a
+dashboard-initiated archive shouldn't get bundled into the brain's in-flight
+run. Calls that pass no project root read the run of the project touched most
+recently (the single-project behaviour).
 
 Threading: run state is guarded by a lock, but a run is logically
 single-threaded. If two requests overlap with different `begin_run` calls,
@@ -40,9 +42,9 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
-from src.utils import timeline_brain_db
+from src.utils import actor_identity, client_session, timeline_brain_db
 
 logger = logging.getLogger("resolve-mcp.analysis-runs")
 
@@ -51,15 +53,32 @@ _LOCK = threading.Lock()
 _RUNS: Dict[str, Dict[str, Optional[str]]] = {}
 # B3 — Auto-run idle tracking, per project. Bumped on every destructive call within a run.
 _LAST_DESTRUCTIVE_AT: Dict[str, float] = {}
-# The project most recently given a run or a destructive call, for root-less reads.
-_LAST_KEY: Optional[str] = None
+# The project each client most recently gave a run or a destructive call, for root-less reads.
+_LAST_KEY: Dict[str, str] = {}
+
+
+class _Checkpoint(NamedTuple):
+    """How far back a run's archives still cover its next edit."""
+    after_row: int  # version rows up to this one do not count
+    used_at: float
+
+
+# {(project key, run id): _Checkpoint}
+_CHECKPOINTS: Dict[Tuple[str, str], _Checkpoint] = {}
+
+
+def _client() -> str:
+    """The MCP client of this request on a networked server; "" in a one-client process."""
+    return (client_session.current_client_id() or "") if actor_identity.is_networked() else ""
 
 
 def _key(project_root: Optional[str]) -> Optional[str]:
     """The state key for a project root (realpath'd, so two spellings agree)."""
+    client = _client()
     if project_root:
-        return os.path.realpath(project_root)
-    return _LAST_KEY
+        root = os.path.realpath(project_root)
+        return f"{root}\n{client}" if client else root
+    return _LAST_KEY.get(client)
 
 
 def _active(key: Optional[str]) -> Dict[str, Optional[str]]:
@@ -70,14 +89,15 @@ def _active(key: Optional[str]) -> Dict[str, Optional[str]]:
 def _set_active(key: Optional[str], run_id: Optional[str], initiator: Optional[str] = None,
                 label: Optional[str] = None) -> None:
     """Caller holds _LOCK."""
-    global _LAST_KEY
     if not key:
         return
     if run_id is None:
         _RUNS.pop(key, None)
     else:
         _RUNS[key] = {"id": run_id, "initiator": initiator, "label": label}
-        _LAST_KEY = key
+        _LAST_KEY[_client()] = key
+
+
 _DEFAULT_AUTO_RUN_IDLE_TIMEOUT_S = 90.0
 
 
@@ -110,10 +130,12 @@ def begin_run(
             VALUES (?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 label = COALESCE(excluded.label, analysis_runs.label),
-                initiator = COALESCE(excluded.initiator, analysis_runs.initiator)
+                initiator = COALESCE(excluded.initiator, analysis_runs.initiator),
+                ended_at = NULL
             """,
             (run_id, label, initiator, started_at),
         )
+        last_row = _last_version_row(txn)
     key = _key(project_root)
     with _LOCK:
         # If an earlier run is still active in this project, log a warning — the
@@ -124,6 +146,12 @@ def begin_run(
                 "begin_run replacing previously-active run %s with %s (no end_run was called)",
                 previous, run_id,
             )
+        if key and previous != run_id:
+            # A run id that was used before covers none of the edits still to come.
+            _CHECKPOINTS[(key, run_id)] = _Checkpoint(last_row, time.time())
+        # The clock still holds the last edit of whatever came before, which
+        # would close this run at its first edit.
+        _LAST_DESTRUCTIVE_AT.pop(key, None)
         _set_active(key, run_id, initiator, label)
     return {
         "success": True,
@@ -143,15 +171,16 @@ def end_run(
     target_run_id: Optional[str] = analysis_run_id
     key = _key(project_root)
     with _LOCK:
-        active = _active(key).get("id")
         if target_run_id is None:
-            target_run_id = active
-        if active and active == target_run_id:
-            _set_active(key, None)
+            target_run_id = _active(key).get("id")
     if not target_run_id:
         return {"success": False, "error": "no active run; pass analysis_run_id to end a specific run"}
 
     conn = timeline_brain_db.connect(project_root)
+    if conn.execute("SELECT 1 FROM analysis_runs WHERE id = ?", (target_run_id,)).fetchone() is None:
+        _forget_active(project_root, target_run_id)
+        return {"success": False, "analysis_run_id": target_run_id,
+                "error": f"no run '{target_run_id}' was opened in this project"}
     edits = conn.execute(
         """
         SELECT edit_type, target_metric, before_value, after_value
@@ -174,6 +203,12 @@ def end_run(
             "UPDATE analysis_runs SET ended_at = ?, summary_json = ? WHERE id = ?",
             (ended_at, json.dumps(summary), target_run_id),
         )
+        last_row = _last_version_row(txn)
+    # Only now: a close that failed must leave the run open to be closed again.
+    _forget_active(project_root, target_run_id)
+    with _LOCK:
+        if key:
+            _CHECKPOINTS[(key, target_run_id)] = _Checkpoint(last_row, time.time())
 
     return {
         "success": True,
@@ -181,6 +216,48 @@ def end_run(
         "ended_at": ended_at,
         "summary": summary,
     }
+
+
+def _forget_active(project_root: str, run_id: str) -> None:
+    """Drop a closed run, also where another client of this project still has it open."""
+    root = os.path.realpath(project_root)
+    with _LOCK:
+        for key in [k for k, run in _RUNS.items() if run.get("id") == run_id]:
+            if key.split("\n")[0] == root:
+                del _RUNS[key]
+
+
+def _last_version_row(conn: Any) -> int:
+    return int(conn.execute("SELECT MAX(id) AS last FROM timeline_versions").fetchone()["last"] or 0)
+
+
+def archives_count_after(
+    project_root: str, analysis_run_id: str, *, idle_timeout_seconds: Optional[float] = None,
+) -> int:
+    """The last version row that no longer covers this run's next edit; 0 when none is too old.
+
+    A caller may pass the same run id for as long as it likes, and may reopen a
+    finished run. An archive taken in an earlier stretch of that run holds the
+    timeline as it was then, so each stretch takes its own: one starts when the
+    run is opened, and again when it has been idle for the auto-run timeout.
+    """
+    timeout = float(idle_timeout_seconds if idle_timeout_seconds is not None else _DEFAULT_AUTO_RUN_IDLE_TIMEOUT_S)
+    key, now = _key(project_root), time.time()
+    with _LOCK:
+        for stale in [k for k, seen in _CHECKPOINTS.items() if now - seen.used_at > timeout]:
+            del _CHECKPOINTS[stale]
+        seen = _CHECKPOINTS.get((key, analysis_run_id)) if key else None
+    if seen is None:
+        # Not seen lately by this process. Another may have archived for it moments ago.
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - timeout))
+        row = timeline_brain_db.connect(project_root).execute(
+            "SELECT MAX(id) AS last FROM timeline_versions WHERE analysis_run_id = ? AND created_at < ?",
+            (analysis_run_id, since)).fetchone()
+        seen = _Checkpoint(int(row["last"] or 0), now)
+    with _LOCK:
+        if key:
+            _CHECKPOINTS[(key, analysis_run_id)] = _Checkpoint(seen.after_row, now)
+    return seen.after_row
 
 
 def current_run_id(project_root: Optional[str] = None) -> Optional[str]:
@@ -227,12 +304,11 @@ def ensure_auto_run_for_destructive(
         except Exception as exc:  # never block the destructive call on close failure
             logger.warning("auto end_run for %s failed: %s", stale_id, exc)
 
-    global _LAST_KEY
     with _LOCK:
         open_id = _active(key).get("id")
         if open_id:
             _LAST_DESTRUCTIVE_AT[key] = now
-            _LAST_KEY = key
+            _LAST_KEY[_client()] = key
             return str(open_id)
 
     # Open a fresh auto-run.
@@ -300,11 +376,11 @@ def list_runs(project_root: str, *, limit: int = 50) -> List[Dict[str, Any]]:
 
 def _reset_for_test() -> None:
     """Tests only: clear every project's current run."""
-    global _LAST_KEY
     with _LOCK:
         _RUNS.clear()
         _LAST_DESTRUCTIVE_AT.clear()
-        _LAST_KEY = None
+        _LAST_KEY.clear()
+        _CHECKPOINTS.clear()
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────

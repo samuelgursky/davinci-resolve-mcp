@@ -31,7 +31,7 @@ from typing import Callable, Dict, Iterator, Optional, Set, Tuple
 
 logger = logging.getLogger("resolve-mcp.timeline-brain-db")
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 DB_FILENAME = "timeline_brain.sqlite"
 SOUL_DIRNAME = "_soul"
 
@@ -1007,6 +1007,18 @@ def _migrate_v15_events_span_index(conn: sqlite3.Connection) -> None:
     )
 
 
+@register_migration(16)
+def _migrate_v16_timeline_ids(conn: sqlite3.Connection) -> None:
+    """Record which timeline a version was taken from, and which one is its archive.
+
+    Two timelines can share a name, so the names alone cannot say. Rows from
+    before this column keep NULL and are matched by name, when only one has it.
+    """
+    for column in ("timeline_id", "archived_timeline_id"):
+        if not _column_exists(conn, "timeline_versions", column):
+            conn.execute(f"ALTER TABLE timeline_versions ADD COLUMN {column} TEXT")
+
+
 def latest_version(conn: sqlite3.Connection, timeline_name: str) -> Optional[int]:
     """Return the highest archived version number for `timeline_name`, or None."""
     row = conn.execute(
@@ -1018,12 +1030,24 @@ def latest_version(conn: sqlite3.Connection, timeline_name: str) -> Optional[int
     return int(row["v"])
 
 
-def run_archived_for_run(conn: sqlite3.Connection, timeline_name: str, analysis_run_id: str) -> bool:
-    """Has an archive already happened for this (timeline, run) pair?"""
+def run_archived_for_run(
+    conn: sqlite3.Connection,
+    timeline_name: str,
+    analysis_run_id: str,
+    *,
+    timeline_id: Optional[str] = None,
+    after_row: int = 0,
+) -> bool:
+    """Has an archive already happened for this (timeline, run) pair?
+
+    With a `timeline_id` the timeline is matched by id, since another one may
+    share its name. Rows up to `after_row` are too old to count.
+    """
     if not analysis_run_id:
         return False
     row = conn.execute(
-        "SELECT 1 FROM timeline_versions WHERE timeline_name = ? AND analysis_run_id = ? LIMIT 1",
-        (timeline_name, analysis_run_id),
+        f"SELECT 1 FROM timeline_versions WHERE {'timeline_id' if timeline_id else 'timeline_name'} = ? "
+        "AND analysis_run_id = ? AND id > ? LIMIT 1",
+        (timeline_id or timeline_name, analysis_run_id, after_row),
     ).fetchone()
     return row is not None

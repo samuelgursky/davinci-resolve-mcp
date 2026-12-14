@@ -555,12 +555,27 @@ MEDIA_POOL_CHANGE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
 #: Actions of non-timeline tools that change a timeline's cut. They archive
 #: the timeline they edit (and leave a brain_edits row) like a timeline tool's
 #: write, instead of the pool-change path (`media_pool`) or no archive at all
-#: (NON_TIMELINE_WRITE_TOOLS). Both write onto the current timeline, which is
+#: (NON_TIMELINE_WRITE_TOOLS). They write onto the current timeline, which is
 #: the one the archive copies.
 TIMELINE_EDITS_FROM_OTHER_TOOLS: FrozenSet[Tuple[str, str]] = frozenset({
     ("media_pool", "append_to_timeline"),
+    ("project_settings", "apply_fairlight_preset"),
     ("project_settings", "insert_audio"),
 })
+
+
+def _edits_timeline_from_other_tool(
+    tool_name: str, action: str, params: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if (tool_name, action) == ("project_settings", "generate_speech"):
+        # Generated speech goes to the media pool unless the settings place it.
+        params = params if isinstance(params, dict) else {}
+        for key in ("speech_generation_settings", "speechGenerationSettings", "settings"):
+            settings = params.get(key)
+            if settings is not None:
+                return isinstance(settings, dict) and bool(settings.get("AddToTimeline"))
+        return False
+    return (tool_name, action) in TIMELINE_EDITS_FROM_OTHER_TOOLS
 
 
 # ── Strict-mode allowlist ───────────────────────────────────────────────────
@@ -1011,7 +1026,9 @@ def register_timeline_lock_check(fn: Optional[_TimelineLockCheck]) -> None:
     _TIMELINE_LOCK_CHECK = fn
 
 
-def writes_current_timeline(tool_name: str, action: str) -> bool:
+def writes_current_timeline(
+    tool_name: str, action: str, params: Optional[Dict[str, Any]] = None,
+) -> bool:
     """True when this registered write changes the pinned or current timeline.
 
     The same split the wrapper makes before archiving: media-pool changes and
@@ -1021,10 +1038,10 @@ def writes_current_timeline(tool_name: str, action: str) -> bool:
     key = (tool_name, action)
     if key in LOCKED_TIMELINE_EXTRA_WRITES:
         return True
-    if (tool_name == "media_pool" and key not in TIMELINE_EDITS_FROM_OTHER_TOOLS) \
+    if _edits_timeline_from_other_tool(tool_name, action, params):
+        return True
+    if tool_name == "media_pool" or tool_name in NON_TIMELINE_WRITE_TOOLS \
             or key in MEDIA_POOL_CHANGE_ACTIONS:
-        return False
-    if tool_name in NON_TIMELINE_WRITE_TOOLS and key not in TIMELINE_EDITS_FROM_OTHER_TOOLS:
         return False
     return key not in NON_MUTATING_TIMELINE_ACTIONS
 
@@ -1043,7 +1060,7 @@ def _timeline_lock_block(tool_name: str, action: str,
             ids = [str(t) for t in raw] if isinstance(raw, (list, tuple)) else (
                 [str(raw)] if raw else [])
             return _TIMELINE_LOCK_CHECK(tool_name, action, params, timeline_ids=ids)
-        if not writes_current_timeline(tool_name, action):
+        if not writes_current_timeline(tool_name, action, params):
             return None
         return _TIMELINE_LOCK_CHECK(tool_name, action, params)
     except Exception as exc:  # the check must never break the write it guards
@@ -1331,6 +1348,13 @@ def _resolve_versioning_context() -> Optional[Tuple[Any, Any, str, Optional[str]
 # ── Action analysis_run_id source ────────────────────────────────────────────
 
 
+def _run_idle_timeout() -> float:
+    try:
+        return float(_read_preference("versioning_auto_run_idle_timeout_seconds", default=90))
+    except (TypeError, ValueError):
+        return 90.0
+
+
 def _extract_analysis_run_id(params: Optional[Dict[str, Any]], project_root: Optional[str] = None) -> str:
     """Resolve the analysis_run_id for this call.
 
@@ -1349,12 +1373,8 @@ def _extract_analysis_run_id(params: Optional[Dict[str, Any]], project_root: Opt
             return str(rid)
     if project_root:
         try:
-            timeout = float(_read_preference("versioning_auto_run_idle_timeout_seconds", default=90))
-        except Exception:
-            timeout = 90.0
-        try:
             return analysis_runs.ensure_auto_run_for_destructive(
-                project_root=project_root, idle_timeout_seconds=timeout,
+                project_root=project_root, idle_timeout_seconds=_run_idle_timeout(),
             )
         except Exception as exc:
             logger.debug("auto-run open failed; falling back to ephemeral id: %s", exc)
@@ -1866,7 +1886,13 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                         recognised=False,
                     )
 
-            if not is_destructive(tool_name, action, params):
+            # A notes-only edit takes no archive. It is still a write, so the
+            # lock, safe mode and the audit log apply to it like to any other.
+            notes_only = (
+                action in DESTRUCTIVE_ACTIONS_BY_TOOL.get(tool_name, frozenset())
+                and _payload_only_touches_no_archive_keys(tool_name, action, params)
+            )
+            if not notes_only and not is_destructive(tool_name, action, params):
                 return fn(action, params, *args, **kwargs)
 
             operation_id = f"op_{uuid.uuid4().hex[:12]}"
@@ -1938,16 +1964,18 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     recognised=risk_recognised,
                 )
 
+            edits_timeline = _edits_timeline_from_other_tool(tool_name, action, params)
             pool_change = (
-                (tool_name == "media_pool" and (tool_name, action) not in TIMELINE_EDITS_FROM_OTHER_TOOLS)
+                (tool_name == "media_pool" and not edits_timeline)
                 or (tool_name, action) in MEDIA_POOL_CHANGE_ACTIONS
             )
             if not pool_change and (
-                (tool_name in NON_TIMELINE_WRITE_TOOLS
-                 and (tool_name, action) not in TIMELINE_EDITS_FROM_OTHER_TOOLS)
+                notes_only
+                or (tool_name in NON_TIMELINE_WRITE_TOOLS and not edits_timeline)
                 or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS
             ):
-                skipped_reason = ("not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
+                skipped_reason = ("notes_only" if notes_only
+                                  else "not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
                                   else "source_timeline_unchanged")
                 result = _call_audited()
                 _audit_security_event(
@@ -2028,7 +2056,9 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                         "error": (
                             f"strict mode: '{tool_name}.{action}' refuses to run because the "
                             "version-on-mutate context (project_root) couldn't be resolved. "
-                            "Open a project in Resolve, or pass strict=false to override."
+                            "Open a project in Resolve and retry"
+                            + (", or leave out strict=true." if not is_strict_required(
+                                tool_name, action, {**(params or {}), "strict": None}) else ".")
                         ),
                     },
                     operation_id=operation_id,
@@ -2122,7 +2152,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
 
             archive_result: Dict[str, Any] = {"archived": False}
             archive_exc: Optional[Exception] = None
-            auto_save = bool(_read_preference(
+            auto_save = _coerce_bool(_read_preference(
                 "timeline_versioning_auto_save_after_archive", False,
             ))
             try:
@@ -2134,6 +2164,8 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     reason=f"{tool_name}.{action}",
                     initiator=initiator,
                     auto_save=auto_save,
+                    archives_after=analysis_runs.archives_count_after(
+                        project_root, run_id, idle_timeout_seconds=_run_idle_timeout()),
                 )
             except Exception as exc:
                 archive_exc = exc
