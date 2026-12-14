@@ -149,13 +149,21 @@ def tables_in_source(tree: ast.Module) -> Dict[str, Dict[str, Any]]:
     exactly the case the guards exist to refuse, so it must not be skipped.
     """
     found: Dict[str, Dict[str, Any]] = {}
+    plain = {id(node.value) for node in tree.body if isinstance(node, ast.Assign)}
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and id(node) not in plain
+                and "ActionTable" in (getattr(node.func, "id", None), getattr(node.func, "attr", None))):
+            raise ValueError(f"line {node.lineno}: an ActionTable must be a plain module-level "
+                             "`NAME = ActionTable(...)`, or the guards cannot see its actions")
     for node in tree.body:
         if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)):
             continue
         call = node.value
+        where = f"line {node.lineno}"
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "ActionTable":
+            raise ValueError(f"{where}: call ActionTable by its own name, not through a module")
         if not (isinstance(call.func, ast.Name) and call.func.id == "ActionTable"):
             continue
-        where = f"line {node.lineno}"
         if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
             raise ValueError(f"{where}: an ActionTable must be assigned to one module-level name")
         if len(call.args) != 2 or call.keywords:

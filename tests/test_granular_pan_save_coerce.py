@@ -48,6 +48,9 @@ class PM:
         self.calls += 1
         return self.result
 
+    def GetCurrentProject(self):
+        return Proj()
+
 
 class Proj:
     def GetName(self):

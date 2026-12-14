@@ -3,7 +3,7 @@
 from src.granular.common import *  # noqa: F401,F403
 from src.utils.page_lock import restoring_page
 from src.utils import project_switch
-from src.utils.project_cleanup import stop_render_before_close
+from src.utils.project_cleanup import save_project_if_safe, stop_render_before_close
 from src.utils.bool_params import coerce_bool
 from src.utils.output_paths import OutputPathRefused
 from src.utils.quick_export import run_quick_export
@@ -219,9 +219,15 @@ def save_project() -> str:
     # undefined module-level `project_manager`, so every path raised NameError
     # and the tool never saved.
     try:
-        if pm.SaveProject():
+        outcome = save_project_if_safe(pm)
+        if outcome["saved"]:
             logger.info(f"Project '{project_name}' saved")
             return f"Successfully saved project '{project_name}'"
+        if outcome["skipped"]:
+            return (f"Error: nothing was saved: {outcome['reason']}. If it holds work, save it by hand "
+                    "in Resolve first.")
+        if outcome["reason"]:
+            return f"Error saving project: {outcome['reason']}"
         return (f"Error: Resolve declined to save project '{project_name}' "
                 "(ProjectManager.SaveProject returned False)")
     except Exception as e:

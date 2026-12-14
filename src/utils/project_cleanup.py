@@ -40,8 +40,9 @@ def save_project_if_safe(pm: Any) -> Dict[str, Any]:
         it degrades the instance further.
 
     So the guard is not politeness, it is the difference between a no-op and a
-    dead unattended session. Skipping the save costs nothing: there is nothing
-    to save on a project that has never had a location.
+    dead unattended session. A skipped save is NOT proof that nothing can be lost:
+    the project can hold work that closing or switching away discards. Callers that
+    leave the project go through `project_switch`, which checks that it is empty.
 
     Returns ``{saved, skipped, project, reason}``.
     """

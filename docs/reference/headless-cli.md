@@ -383,14 +383,16 @@ the no-database wedge described below. So the first hang is not the end of it.
 
 **The rule:** never call `SaveProject()` in a headless session without first
 checking that the current project is not the never-saved `Untitled Project`.
-Check `GetCurrentProject().GetName()` and skip the save — there is nothing to
-save, and the call cannot succeed.
+Check `GetCurrentProject().GetName()` and skip the save: the
+call cannot succeed. That does not make the project safe to leave; closing it or
+loading another one discards whatever it holds.
 
 ```python
 project = pm.GetCurrentProject()
 if project is not None and project.GetName() != "Untitled Project":
     pm.SaveProject()          # safe: it has a location
-# else: nothing to save, and calling it headless blocks forever
+# else: it cannot be saved, and calling it headless blocks forever. If it is not
+# empty, do not close or switch away from it: have it saved by hand first.
 ```
 
 Name-matching is a blunt guard — a real project deliberately named

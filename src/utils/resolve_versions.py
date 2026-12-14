@@ -22,6 +22,8 @@ which is the honest instruction; a false `available` is how an agent ends up
 insisting a method exists.
 """
 
+import math
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # ── Version parsing ─────────────────────────────────────────────────────────
@@ -49,13 +51,18 @@ def parse_version(value: Any) -> Optional[Tuple[int, ...]]:
                 break
             if isinstance(item, int):
                 parts.append(item)
+            elif isinstance(item, float) and item.is_integer():  # the Lua bridge sends 21.0
+                parts.append(int(item))
             elif isinstance(item, str) and item.strip().isdigit():
                 parts.append(int(item.strip()))
             else:
                 break
         return tuple(parts) or None
-    if isinstance(value, (int, float)):
-        return (int(value),)
+    if isinstance(value, float):
+        # 21.1 is a version with a minor part, not 21.
+        return parse_version(repr(value)) if math.isfinite(value) and value >= 0 else None
+    if isinstance(value, int):
+        return (value,)
     if not isinstance(value, str):
         return None
 
@@ -328,26 +335,28 @@ UNKNOWN = "unknown"
 
 
 def gate_for(symbol: str) -> Optional[Dict[str, Any]]:
-    """The recorded gate for `symbol`, matched loosely. None if we have none.
+    """The recorded gate for `symbol`, or None if we have none.
 
-    Tried in order — exact, then bare method name, then substring — because the
-    registry now carries the same method on several classes (`SetName` is gated
-    on four). Iteration order decided which one a bare `"SetName"` lookup hit
-    when the registry was small enough for that not to matter; it now is not.
-    A bare name matching several classes only stays honest while their floors
-    agree, which `test_version_gate_drift` asserts.
+    Tried in order: the whole symbol, the name a ledger symbol starts with
+    ("Timeline.GetSelectedClips (note)"), then a bare method or option name.
+    Only whole names match. Part of a name used to, so "Project.SetRenderSettings"
+    was answered with the gate of one of its 21.0.4 options and reported missing.
+
+    The registry carries the same method on several classes (`SetName` is gated
+    on four). A bare name matching several classes only stays honest while their
+    floors agree, which `test_version_gate_drift` asserts.
     """
-    if not symbol:
+    needle = " ".join(str(symbol or "").split()).lower()
+    if not needle:
         return None
-    needle = symbol.strip().lower()
     if needle in _GATES_BY_SYMBOL:
         return _GATES_BY_SYMBOL[needle]
-    suffix = "." + needle
+    head = re.match(r"[\w.]+", needle)
+    if head and head.group() != needle and head.group() in _GATES_BY_SYMBOL:
+        return _GATES_BY_SYMBOL[head.group()]
     for key, gate in _GATES_BY_SYMBOL.items():
-        if key.endswith(suffix):
-            return gate
-    for key, gate in _GATES_BY_SYMBOL.items():
-        if needle in key or key in needle:
+        # "Class.Method" answers to Method; "Class.Method Option" to Option only.
+        if re.split(r"[ .]", key)[-1] == needle:
             return gate
     return None
 
@@ -423,13 +432,30 @@ def gates_unavailable_on(live_version: Any) -> List[Dict[str, Any]]:
 
 # ── Applying a recorded fact to the live build ──────────────────────────────
 
+def _nearest_measurement(stamps: Sequence[Any], live_version: Any) -> Any:
+    """Of several builds a fact was measured on, the one that says most about this one.
+
+    This build if it is among them, else the newest older one, else the oldest newer one.
+    """
+    readable = [(parse_version(stamp), stamp) for stamp in stamps if parse_version(stamp)]
+    if not readable:
+        return None
+    readable.sort(key=lambda pair: pair[0])
+    not_newer = [stamp for _, stamp in readable if at_least(live_version, stamp)]
+    return not_newer[-1] if not_newer else readable[0][1]
+
+
 def measurement_relevance(verified_on: Any, live_version: Any) -> Dict[str, Any]:
     """How much weight does a fact measured on `verified_on` carry here?
+
+    `verified_on` is one build, or a list when the fact was measured on several.
 
     Deliberately three-valued. A fact measured on an older build is not wrong,
     it is unconfirmed — and saying so is different from both "applies" and
     "does not apply".
     """
+    if isinstance(verified_on, (list, tuple)):
+        verified_on = _nearest_measurement(verified_on, live_version)
     result = compare_versions(verified_on, live_version)
     if result is None:
         return {
@@ -497,8 +523,16 @@ def annotate_facts(
             )
             if ledger_verified_on:
                 context["ledger_reviewed_on"] = ledger_verified_on
-        if gate_for(fact.get("symbol", "")) or fact.get("min_version"):
+        floor = fact.get("min_version")
+        if gate_for(fact.get("symbol", "")):
             context["availability"] = availability(fact.get("symbol", ""), live_version)
+        elif floor:
+            present = at_least(live_version, floor)
+            context["availability"] = {
+                "status": UNKNOWN if present is None else AVAILABLE if present else UNAVAILABLE,
+                "symbol": fact.get("symbol", ""),
+                "introduced_in": floor,
+            }
         annotated["version_context"] = context
         out.append(annotated)
     return out

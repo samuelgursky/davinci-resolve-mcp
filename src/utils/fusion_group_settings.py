@@ -7,8 +7,8 @@ flat regex. All structural scans here use balanced-brace matching.
 
 Public surface:
   parse_setting_file(path, group_name=None) -> dict
-      Inspect a .setting file and return the published-input summary for a
-      named (or first) GroupOperator.
+      Inspect a .setting file and return the published-input summary for the
+      GroupOperator with exactly this name, or the only one when none is given.
 
   splice_inputs_block(source_path, template_path, dest_path,
                       group_name=None) -> dict
@@ -26,6 +26,7 @@ Public surface:
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 from dataclasses import dataclass, field
@@ -71,6 +72,15 @@ _FIELD_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([\d.eE+-]+))')
 
 _WORD_RE = re.compile(r"\w*")
 _INPUT_HEAD_RE = re.compile(r"(Input\d+)\s*=\s*InstanceInput\s*\{")
+_QUOTED_RE = re.compile(r'"(?:[^"\\]|\\.)*"', re.DOTALL)
+# `Name = GroupOperator {` or `["Some Name"] = GroupOperator {`, the whole name each time.
+_GROUP_HEAD_RE = re.compile(r'(?:(?<!\w)(\w+)|\[\s*"([^"]*)"\s*\])\s*=\s*GroupOperator\s*\{')
+_INPUTS_OR_BRACE_RE = re.compile(r"(\bInputs\s*=\s*ordered\s*\(\s*\)\s*)?\{")
+
+
+def _without_text(content: str) -> str:
+    """`content` with every quoted string blanked, same length, so a brace in text is not structure."""
+    return _QUOTED_RE.sub(lambda m: '"' + " " * (len(m.group()) - 2) + '"', content)
 
 
 def _find_balanced_brace(text: str, open_index: int) -> int:
@@ -90,15 +100,16 @@ def _find_balanced_brace(text: str, open_index: int) -> int:
 def _iter_instance_input_blocks(inputs_inner: str) -> List[Tuple[str, str]]:
     """Yield (slot, body) pairs by walking InstanceInput heads + balanced braces."""
     blocks: List[Tuple[str, str]] = []
+    plain = _without_text(inputs_inner)
     pos = 0
     while True:
-        match = _INPUT_HEAD_RE.search(inputs_inner, pos)
+        match = _INPUT_HEAD_RE.search(plain, pos)
         if not match:
             break
         slot = match.group(1)
         open_brace = match.end() - 1
         try:
-            close_brace = _find_balanced_brace(inputs_inner, open_brace)
+            close_brace = _find_balanced_brace(plain, open_brace)
         except ValueError:
             break
         body = inputs_inner[open_brace + 1 : close_brace]
@@ -110,13 +121,14 @@ def _iter_instance_input_blocks(inputs_inner: str) -> List[Tuple[str, str]]:
 def _shallow_fields(body: str) -> Dict[str, Any]:
     """Extract top-level `key = value` fields, skipping nested braces."""
     fields: Dict[str, Any] = {}
+    plain = _without_text(body)
     i = 0
     n = len(body)
     while i < n:
-        ch = body[i]
+        ch = plain[i]
         if ch == "{":
             try:
-                close = _find_balanced_brace(body, i)
+                close = _find_balanced_brace(plain, i)
             except ValueError:
                 break
             i = close + 1
@@ -173,33 +185,56 @@ def _slot_key(slot: str) -> int:
         return 9999
 
 
+def _find_group(content: str, plain: str, group_name: Optional[str]) -> int:
+    """Index of the `{` that opens the group: the one with exactly this name, or the only one."""
+    groups: List[Tuple[str, int, bool]] = []  # name, open brace, inside another group
+    outer_end = -1
+    for match in _GROUP_HEAD_RE.finditer(plain):
+        part = 1 if match.group(1) is not None else 2
+        name = content[match.start(part):match.end(part)]
+        nested = match.start() < outer_end
+        if not nested:
+            outer_end = _find_balanced_brace(plain, match.end() - 1)
+        groups.append((name, match.end() - 1, nested))
+    if group_name:
+        found = [row for row in groups if row[0] == group_name]
+        if not found:
+            names = sorted({row[0] for row in groups})
+            wanted = group_name.casefold()
+            near = [n for n in names if wanted in n.casefold() or n.casefold() in wanted]
+            near = near or difflib.get_close_matches(group_name, names, n=5) or names
+            offer = f". Pass the exact name. In this file: {', '.join(near[:10])}" if near else ""
+            raise ValueError(f"GroupOperator {group_name!r} not found in .setting content{offer}")
+    else:
+        found = [row for row in groups if not row[2]]
+        if not found:
+            raise ValueError("No GroupOperator found in .setting content")
+    if len(found) > 1:
+        raise ValueError(
+            f"{len(found)} groups match in this .setting ({', '.join(row[0] for row in found[:10])}); "
+            "say which one with group_name (source_group_name or template_group_name for a splice)"
+            if not group_name else f"{len(found)} groups are named {group_name!r} in this .setting")
+    return found[0][1]
+
+
 def _group_inputs_span(
     content: str, group_name: Optional[str] = None
 ) -> Tuple[int, int, str]:
     """Return absolute (start, end_exclusive, inner) for the Inputs ordered block."""
-    if group_name:
-        pattern = re.compile(
-            rf"{re.escape(group_name)}\s*=\s*GroupOperator\s*\{{",
-            re.MULTILINE,
-        )
-        match = pattern.search(content)
-        if not match:
-            raise ValueError(f"GroupOperator {group_name!r} not found in .setting content")
-        group_open = match.end() - 1
-    else:
-        match = re.search(r"=\s*GroupOperator\s*\{", content)
-        if not match:
-            raise ValueError("No GroupOperator found in .setting content")
-        group_open = match.end() - 1
-
-    group_close = _find_balanced_brace(content, group_open)
-    group_body = content[group_open + 1 : group_close]
-    inputs_marker = re.search(r"Inputs\s*=\s*ordered\s*\(\s*\)\s*\{", group_body)
-    if not inputs_marker:
-        raise ValueError("GroupOperator has no Inputs = ordered() block")
-    abs_start = group_open + 1 + inputs_marker.start()
-    open_brace = group_open + 1 + inputs_marker.end() - 1
-    close_brace = _find_balanced_brace(content, open_brace)
+    plain = _without_text(content)
+    group_open = _find_group(content, plain, group_name)
+    group_close = _find_balanced_brace(plain, group_open)
+    pos = group_open + 1
+    while True:  # only the group's own Inputs: every other table in it is stepped over
+        marker = _INPUTS_OR_BRACE_RE.search(plain, pos, group_close)
+        if not marker:
+            raise ValueError("GroupOperator has no Inputs = ordered() block")
+        open_brace = marker.end() - 1
+        close_brace = _find_balanced_brace(plain, open_brace)
+        if marker.group(1):
+            break
+        pos = close_brace + 1
+    abs_start = marker.start()
     replace_end = close_brace + 1
     if replace_end < len(content) and content[replace_end] == ",":
         replace_end += 1

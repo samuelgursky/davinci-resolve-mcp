@@ -32,7 +32,7 @@ directions, and the right choice depends on which one you are up against:
 
 | what you need | format | why |
 | --- | --- | --- |
-| **Full fidelity**, media staying put | **DRT** | the only format that kept *everything*: transforms, colours, flags, item and timeline markers |
+| **Full fidelity**, media staying put | **DRT** | the only format that kept transforms, colours, flags and timeline markers. Do not count on it for markers on clips: a later measurement on 19.1.3.7 found them missing from the exported file |
 | **Iterative loop**, media staying put | **FCP7 XML** or AAF | no media duplication, controllable timeline name — DRT has neither |
 | **Media has MOVED** (real conform) | **FCP7 XML**, AAF, FCPXML 1.10 | the only three that relink. **DRT, OTIO and EDL all fail** |
 

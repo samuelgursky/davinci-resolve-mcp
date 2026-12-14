@@ -152,12 +152,32 @@ def load(project_dir: str, source: str = "auto") -> Dict[str, Any]:
             "install Resolve so its own stub exists, or set RESOLVE_SCRIPT_API "
             "to the Scripting directory."
         )
-    inventory = _inventory(path, os.path.getmtime(path))
+    shipped = os.path.join(project_dir, STUB_RELATIVE)
+    warning = {}
+    try:
+        inventory = _read_inventory(path)
+    except TypedApiError as exc:
+        # The installed file belongs to Resolve. A damaged one must not take the lookup down.
+        if source != "auto" or path == shipped or not os.path.isfile(shipped):
+            raise
+        warning = {"stub_warning": f"{exc} The shipped copy answered instead."}
+        path, inventory = shipped, _read_inventory(shipped)
     return {
         **inventory,
         "stub": path,
-        "stub_source": "installed" if path == installed_stub_path() else "shipped",
+        "stub_source": "shipped" if path == shipped else "installed",
+        **warning,
     }
+
+
+def _read_inventory(path: str) -> Dict[str, Any]:
+    """`_inventory`, with any failure to read or parse the file as a TypedApiError."""
+    try:
+        return _inventory(path, os.path.getmtime(path))
+    except TypedApiError:
+        raise
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise TypedApiError(f"The typed stub at {path} could not be read ({exc}).")
 
 
 @lru_cache(maxsize=4)
@@ -208,6 +228,10 @@ def _source_fingerprint(project_dir: str) -> str:
                 except OSError:
                     pass
     return f"{count}:{newest}"
+
+
+def _answered_by(inventory: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: inventory[key] for key in ("stub", "stub_source", "stub_warning") if key in inventory}
 
 
 def search(project_dir: str, pattern: str, *, kind: str = "all",
@@ -274,11 +298,10 @@ def search(project_dir: str, pattern: str, *, kind: str = "all",
         "pattern": pattern,
         "kind": kind,
         "total_matches": total,
-        "truncated": total > limit,
+        "truncated": max(len(methods), len(options)) > limit,
         "methods": methods[:limit],
         "option_types": options[:limit],
-        "stub": inventory["stub"],
-        "stub_source": inventory["stub_source"],
+        **_answered_by(inventory),
         "note": ("referenced_in_this_server is executable syntax only — a name that "
                  "appears solely in a docstring or comment is not counted."),
     }
@@ -294,8 +317,7 @@ def describe(project_dir: str, symbol: str, source: str = "auto") -> Dict[str, A
     if key in inventory["option_types"]:
         fields = inventory["option_types"][key]
         return {"symbol": key, "kind": "option_type", "field_count": len(fields),
-                "fields": fields, "stub": inventory["stub"],
-                "stub_source": inventory["stub_source"]}
+                "fields": fields, **_answered_by(inventory)}
 
     row = inventory["methods"].get(key)
     if row is None:
@@ -326,8 +348,7 @@ def describe(project_dir: str, symbol: str, source: str = "auto") -> Dict[str, A
         "description": row["description"],
         "referenced_in_this_server": bool(references),
         "source_files": references,
-        "stub": inventory["stub"],
-        "stub_source": inventory["stub_source"],
+        **_answered_by(inventory),
     }
 
 
@@ -335,8 +356,7 @@ def summary(project_dir: str, source: str = "auto") -> Dict[str, Any]:
     inventory = load(project_dir, source)
     field_total = sum(len(fields) for fields in inventory["option_types"].values())
     return {
-        "stub": inventory["stub"],
-        "stub_source": inventory["stub_source"],
+        **_answered_by(inventory),
         "methods": len(inventory["methods"]),
         "option_types": len(inventory["option_types"]),
         "option_fields": field_total,

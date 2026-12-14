@@ -21,29 +21,42 @@ Usage:
     # use clean[...] — coerced + defaulted
 
 Rule keys: ``type`` (int/str/float/bool), ``required``, ``default``, ``enum``,
-``min``, ``max``, ``non_empty`` (str), ``parent_dir_exists`` (str path).
+``min``, ``max``, ``non_empty`` (str), ``parent_dir_exists`` (str path; a leading
+``~`` is expanded in the cleaned value).
 """
+import math
 import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 def _coerce(name: str, value: Any, t: type) -> Tuple[Any, Optional[str]]:
     if t is bool:
-        if isinstance(value, bool):
-            return value, None
-        if isinstance(value, str):
-            return value.strip().lower() in ("1", "true", "yes", "on"), None
-        return bool(value), None
+        word = str(value).strip().lower() if isinstance(value, (bool, int, str)) else None
+        if word in ("1", "true", "yes", "on"):
+            return True, None
+        if word in ("0", "false", "no", "off"):
+            return False, None
+        return None, f"'{name}' must be true or false"
     if t is int:
-        try:
-            return int(value), None
-        except (TypeError, ValueError):
-            return None, f"'{name}' must be an integer"
+        # int() would read True as 1 and drop the fraction of 2.7.
+        if not isinstance(value, bool):
+            try:
+                number = int(value)
+                if not isinstance(value, float) or number == value:
+                    return number, None
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return None, f"'{name}' must be an integer"
     if t is float:
-        try:
-            return float(value), None
-        except (TypeError, ValueError):
-            return None, f"'{name}' must be a number"
+        # Every comparison with NaN is false, so it would pass any min/max.
+        if not isinstance(value, bool):
+            try:
+                number = float(value)
+                if math.isfinite(number):
+                    return number, None
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return None, f"'{name}' must be a number"
     if t is str:
         if not isinstance(value, str):
             return None, f"'{name}' must be a string"
@@ -88,7 +101,10 @@ def validate(
         if "max" in rule and val > rule["max"]:
             return f"'{name}' must be <= {rule['max']}", None
         if rule.get("parent_dir_exists"):
-            parent = os.path.dirname(os.path.expanduser(str(val)))
+            if "\0" in str(val):
+                return f"'{name}' must not contain a null character", None
+            val = os.path.expanduser(str(val))
+            parent = os.path.dirname(val)
             if parent and not os.path.isdir(parent):
                 return f"'{name}' target directory does not exist: {parent}", None
 

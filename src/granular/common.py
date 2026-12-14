@@ -824,7 +824,7 @@ def _build_append_clip_info_dict(root, ci, index, timeline_start_frame=None, tim
     }
     if mt is not None:
         out["mediaType"] = mt
-    if subtitle_append_guard.is_subtitle_item(mp_item):
+    if subtitle_append_guard.subtitle_state(mp_item) is not False:
         message = subtitle_append_guard.refusal_message(
             out, _resolve_version_string(), index=index,
         )

@@ -39,6 +39,25 @@ def _invalidate_analysis_registry_for_clip(project, clip, *, reason: str) -> Opt
     except Exception as exc:  # noqa: BLE001 — never break a Resolve mutation
         return {"success": False, "error": f"registry invalidation skipped: {type(exc).__name__}: {exc}"}
 
+def _reel_name_checked(clip, written: Dict[str, Any], result: Any) -> Dict[str, Any]:
+    """The result of a write, read back when it set Reel Name.
+
+    Resolve returns True and ignores a scripted Reel Name while the project derives reel
+    names from the file (issue #77). src/server.py checks its own writes the same way.
+    """
+    if not result or "Reel Name" not in written:
+        return {"success": bool(result)}
+    try:
+        actual = clip.GetClipProperty("Reel Name")
+    except Exception:
+        actual = None
+    if not isinstance(actual, str) or actual.strip() == str(written["Reel Name"]).strip():
+        return {"success": True}
+    return {"success": False, "verified": False,
+            "error": f"Resolve accepted the Reel Name but it reads back {actual!r}. The project setting "
+                     "that assists reel names from the file overrides it; turn that off and try again."}
+
+
 @mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
 @granular_destructive_op()
 def link_proxy_media(clip_name: str, proxy_file_path: str) -> str:
@@ -288,7 +307,7 @@ def set_clip_metadata(clip_id: str, metadata: Dict[str, str]) -> Dict[str, Any]:
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
     result = clip.SetMetadata(metadata)
-    return {"success": bool(result)}
+    return _reel_name_checked(clip, metadata, result)
 
 
 @mcp.tool()
@@ -644,7 +663,7 @@ def set_clip_property(clip_id: str, property_name: str, property_value: str,
     if before_tc is not None:
         return {"success": bool(result),
                 "start_tc": {"before": before_tc, "after": _start_tc_guard.current_start_tc(clip)}}
-    return {"success": bool(result)}
+    return _reel_name_checked(clip, {property_name: property_value}, result)
 
 
 @mcp.tool()

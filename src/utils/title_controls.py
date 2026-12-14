@@ -1,9 +1,22 @@
 """Locate literal text inputs without disconnecting native title animation."""
 
+import math
 import re
 
 TEXT_TOOLS = {'TextPlus', 'Text3D', 'sText', 'MultiText'}
 TEXT_MODIFIERS = {'StyledTextFollower': 'Text', 'PublishText': 'Value'}
+
+
+def _inputs_by_id(tool):
+    """{INPS_ID: input}. An input whose attributes cannot be read is left out."""
+    inputs = {(v.GetAttrs() or {}).get('INPS_ID'): v for v in (tool.GetInputList() or {}).values()}
+    inputs.pop(None, None)
+    return inputs
+
+
+def _whole(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value == int(value))
 
 
 def title_text_keys(tool):
@@ -13,13 +26,14 @@ def title_text_keys(tool):
         return ['StyledText']
     if reg != 'MultiText':
         return []
-    inputs = {v.GetAttrs().get('INPS_ID'): v for v in (tool.GetInputList() or {}).values()}
+    inputs = _inputs_by_id(tool)
     keys = sorted((k for k in inputs if isinstance(k,str) and re.fullmatch(r'TextValue\d+',k)),
                   key=lambda k:int(k[len('TextValue'):]))
     order = tool.GetInput('TextOrder')
     if isinstance(order,dict):
-        ordered = ['TextValue'+str(int(value)) for _,value in sorted(order.items())
-                   if isinstance(value,(int,float)) and value == int(value)]
+        # A Fusion table also carries entries such as '__flags', which are not positions.
+        ordered = ['TextValue'+str(int(value)) for _,value in sorted(
+                       (k, v) for k, v in order.items() if _whole(k) and _whole(v))]
         keys = list(dict.fromkeys([k for k in ordered if k in keys] + keys))
     # TextValueN is the list label, not the rendered text. Actual text controls
     # can be absent from GetInputList when another MultiText row is selected.
@@ -39,7 +53,7 @@ def title_text_targets(comp):
         if attrs.get('TOOLS_RegID') not in TEXT_TOOLS:
             continue
         if attrs.get('TOOLS_RegID') == 'MultiText':
-            inputs = {v.GetAttrs().get('INPS_ID'): v for v in (tool.GetInputList() or {}).values()}
+            inputs = _inputs_by_id(tool)
             for key in title_text_keys(tool):
                 inp = inputs.get(key)
                 if inp is None:
@@ -68,7 +82,7 @@ def title_text_targets(comp):
                 skipped.append({'owner': owner, 'reason': 'text modifier cycle'})
                 break
             visited.add(name)
-            inputs = {v.GetAttrs().get('INPS_ID'): v for v in (current.GetInputList() or {}).values()}
+            inputs = _inputs_by_id(current)
             inp = inputs.get(key)
             if not inp:
                 skipped.append({'owner': owner, 'reason': f'{name}.{key} unavailable'})

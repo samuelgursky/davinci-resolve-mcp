@@ -14,6 +14,15 @@ TITLE_TEXT_KEY_HINTS = (
 )
 
 
+#: The property names that hold a title's text, and the only ones written without being asked for.
+TITLE_TEXT_KEYS = ("Styled Text", "StyledText", "Text", "Rich Text", "Text+")
+_EXACT = {key.replace(" ", "").lower() for key in TITLE_TEXT_KEYS}
+
+
+def is_title_text_key(key: Any) -> bool:
+    return str(key).replace(" ", "").lower() in _EXACT
+
+
 def flatten_timeline_item_properties(props: Any) -> Dict[str, Any]:
     if props is None:
         return {}
@@ -43,7 +52,10 @@ def timeline_item_get_property_map(
 
 
 def candidate_title_property_keys(flat: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Prefer dict keys that may hold Text+ / generator rich text (not in public API docs)."""
+    """Properties that may hold Text+ / generator text (not in public API docs), exact names first.
+
+    A row with `exact` false only looks like text: offer it, never write to it unasked.
+    """
     candidates: List[Dict[str, Any]] = []
     for key, value in flat.items():
         if not isinstance(value, str):
@@ -62,8 +74,9 @@ def candidate_title_property_keys(flat: Dict[str, Any]) -> List[Dict[str, Any]]:
             score += 8
         if score > 0 or len(stripped) > 24:
             preview = stripped[:200] + ("…" if len(stripped) > 200 else "")
-            candidates.append({"key": key, "score": score, "value_preview": preview})
-    candidates.sort(key=lambda row: (-row["score"], row["key"]))
+            candidates.append({"key": key, "score": score, "exact": is_title_text_key(key),
+                               "value_preview": preview})
+    candidates.sort(key=lambda row: (not row["exact"], -row["score"], row["key"]))
     return candidates
 
 

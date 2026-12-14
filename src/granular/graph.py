@@ -2,7 +2,7 @@
 
 from src.granular.common import *  # noqa: F401,F403
 from src.utils.lut_paths import ensure_lut_in_master
-from src.utils import lut_files
+from src.utils import drx_readback, lut_files
 
 resolve = ResolveProxy()
 
@@ -206,8 +206,8 @@ def graph_apply_grade_from_drx(drx_path: str, grade_mode: int = 0, item_index: i
     graph = item.GetNodeGraph()
     if not graph:
         return {"error": "No node graph available"}
-    result = graph.ApplyGradeFromDRX(drx_path, grade_mode)
-    return {"success": bool(result)}
+    _, tl, _ = _get_timeline()
+    return drx_readback.apply_to_item(item, tl, lambda: graph.ApplyGradeFromDRX(drx_path, grade_mode))
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)

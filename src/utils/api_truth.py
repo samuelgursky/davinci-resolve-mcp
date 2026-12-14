@@ -109,11 +109,17 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "project that had only been created and loaded. Whatever "
                    "distinguishes the two (modification? an open timeline?) is "
                    "not established, so LoadProject-away cannot be depended on.",
-        "recommended": "CloseProject the target FIRST (that is what releases it), "
-                       "then LoadProject some named project so the session is not "
-                       "left on the unsaveable 'Untitled Project' fallback, then "
-                       "delete. Use src/utils/project_cleanup.py:delete_project_safely, "
-                       "which does exactly that.",
+        "recommended": "Use project_manager delete or safe_project_delete with "
+                       "close_current=true: it stops a running render, saves the open "
+                       "project, closes it, loads a named project and deletes with "
+                       "retries, and refuses when any of those fails. By hand, in "
+                       "this order: check Project.IsRenderingInProgress() and call "
+                       "StopRendering() until it reads False (closing a project that "
+                       "is rendering wedges the render engine); save it if the work "
+                       "matters, because CloseProject discards unsaved changes; "
+                       "CloseProject the target (that is what releases it); "
+                       "LoadProject a named project so the session is not left on the "
+                       "unsaveable 'Untitled Project'; then delete.",
         "tags": ["unreliable-return", "project", "flaky", "session-lock"],
         "submit": "bug",
         "verified_on": "DaVinci Resolve Studio 21.1.0.14",
@@ -186,14 +192,20 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "format that will NOT relink from the pool — with "
                    "importSourceClips=False its timeline rebuilds with correct "
                    "structure and every item OFFLINE, in both GUI and headless.",
-        "recommended": "For a repeatable loop use FCP7 XML or AAF with a UNIQUE "
-                       "timelineName per iteration plus importSourceClips=False "
-                       "and sourceClipsFolders=[root] — verified frame-exact over "
-                       "five consecutive imports with no media duplicated. Use DRT "
-                       "for one-shot hand-offs only. For OTIO, pass "
-                       "importSourceClips=True with a sourceClipsPath. See "
-                       "docs/guides/headless-edit-loop.md. For a consolidated Avid "
-                       "AAF specifically, do NOT expect this call (or Reconform "
+        "recommended": "Use timeline import_timeline_checked: it writes the requested "
+                       "name into an FCP7 XML before importing, and reports an "
+                       "existing timeline handed back as an import as an error. By "
+                       "hand, for a repeatable loop use FCP7 XML or AAF with a UNIQUE "
+                       "timelineName per iteration plus importSourceClips=False and "
+                       "sourceClipsFolders=[root] — verified frame-exact over five "
+                       "consecutive imports with no media duplicated. For FCP7 XML "
+                       "also change the <sequence><name> inside the file to that same "
+                       "name: the internal name wins over timelineName, and a stale "
+                       "one returns the EXISTING timeline (see the FCP7 internal "
+                       "sequence name entry). Use DRT for one-shot hand-offs only. "
+                       "For OTIO, pass importSourceClips=True with a sourceClipsPath. "
+                       "See docs/guides/headless-edit-loop.md. For a consolidated "
+                       "Avid AAF specifically, do NOT expect this call (or Reconform "
                        "from Bins, or the UI's 'Link to source camera files') to "
                        "conform it to camera originals — all three were measured "
                        "against a real turnover and all three fail, the UI option "
@@ -220,12 +232,16 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "frame-exact, while DRT relinked 0/3 (sourceClipsPath is not "
                    "valid for DRT, so it cannot be told where the media went), EDL "
                    "relinked 0/3, and OTIO's import returned None outright.",
-        "recommended": "Pick per job: DRT for full fidelity with media in place; "
-                       "FCP7 XML or AAF for an iterative loop or any conform where "
-                       "media may move; never DRT/OTIO/EDL for a relink. Note the "
-                       "cut stays frame-exact even when relinking fails, so a "
-                       "failed relink leaves a correct offline timeline rather "
-                       "than a wrong one. See docs/guides/headless-edit-loop.md.",
+        "recommended": "Pick per job: DRT for the closest copy with media in place, "
+                       "but do not count on it for markers on clips: a later "
+                       "measurement on 19.1.3.7 found timeline-item markers missing "
+                       "from the exported .drt (see the EXPORT_DRT marker entry), so "
+                       "read them with the marker API first and compare after the "
+                       "import; FCP7 XML or AAF for an iterative loop or any conform "
+                       "where media may move; never DRT/OTIO/EDL for a relink. Note "
+                       "the cut stays frame-exact even when relinking fails, so a "
+                       "failed relink leaves a correct offline timeline rather than a "
+                       "wrong one. See docs/guides/headless-edit-loop.md.",
         "tags": ["timeline", "export", "import", "interchange", "conform"],
     },
     {
@@ -675,13 +691,25 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "destination folders, at settle delays of 0.5s, 1.5s and 3.0s, "
                    "and with Resolve frontmost. Panel visibility is not readable "
                    "or settable from the scripting API, so a script cannot "
-                   "establish the precondition it depends on, nor distinguish this "
-                   "from a permissions or format failure.",
-        "recommended": "Treat False as 'the Gallery panel is probably closed' and "
-                       "say so in the error; ask the user to open Workspace > "
-                       "Gallery on the Color page. Do not retry formats hoping one "
-                       "sticks — when the panel is closed they all fail.",
-        "tags": ["gallery", "stills", "silent-failure", "ui-dependent"],
+                   "establish the precondition it depends on, nor distinguish "
+                   "this from a permissions or format failure. Panel-dependent, "
+                   "not mode-dependent: across four controlled 92-probe sweeps (2 "
+                   "GUI, 2 headless, 2026-08-01) it returned False and wrote "
+                   "nothing in all four, while Timeline.GrabStill() succeeded in "
+                   "all four. In one earlier GUI session it did work, returning "
+                   "True and writing 2 files. A headless session can never show "
+                   "the panel, so there it never works; a GUI session satisfies "
+                   "it only sometimes. Project.ExportCurrentFrameAsStill worked "
+                   "in all four runs in both modes.",
+        "recommended": "Treat False as 'the Gallery panel is probably closed' and say "
+                       "so in the error; ask the user to open Workspace > Gallery on "
+                       "the Color page. Do not retry formats hoping one sticks — when "
+                       "the panel is closed they all fail. Do not use it unattended "
+                       "in either mode: use Project.ExportCurrentFrameAsStill for "
+                       "pixels (verified in both modes, four for four) or drp "
+                       "extract_node_graphs for grades. If it must be used, verify "
+                       "the written files rather than trusting the return.",
+        "tags": ["gallery", "stills", "headless", "silent-failure", "unreliable-return", "ui-dependent"],
         "submit": "bug",
         "mitigation": ["_playhead_frame_full", "gallery_stills.grab_and_export"],
     },
@@ -877,8 +905,13 @@ API_TRUTH: List[Dict[str, Any]] = [
         "recommended": "Use the supported surface: timeline add_track with audioType "
                        "(create mono/stereo tracks), get_track_sub_type (query "
                        "format), convert_to_stereo (timeline-wide), and "
-                       "timeline_item get_source_audio_channel_mapping. Per-clip "
-                       "conversion is not possible. See issue #73.",
+                       "TimelineItem.GetSourceAudioChannelMapping (read). Before 21.1 "
+                       "per-clip conversion is not possible. The 21.1 typed stub "
+                       "lists MediaPoolItem.SetAudioMapping and "
+                       "TimelineItem.SetSourceAudioChannelMapping; this server does "
+                       "not call them and their effect has not been measured here, so "
+                       "treat a True as unproven until the mapping reads back. See "
+                       "issue #73.",
         "tags": ["missing-method", "audio", "channel"],
         "submit": "missing",
         "issue": 73,
@@ -997,18 +1030,21 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "straddles a cut (one neighbour ends inside its span, another "
                    "starts inside it) while a generator owns its span. "
                    "timeline.get_items reports `kind` on that basis.",
-        "recommended": "Automated QC of existing transitions IS possible and is "
-                       "the main practical need — enumerate GetItemListInTrack, "
-                       "treat any item whose GetProperty() is empty and whose "
-                       "GetMediaPoolItem() is None as a transition, and read its "
-                       "name, start and duration. Removal is scriptable via "
-                       "Timeline.DeleteClips. To CREATE one, either apply it in the "
-                       "Resolve UI, or author it offline and import: the advanced "
-                       "server's drp place_transition writes a cross dissolve at an "
-                       "abutting cut ({track, atFrame, durationFrames}) and it "
-                       "round-trips into Resolve 21.0.4.5 reading back at the "
-                       "expected centered range. On 21.1+ prefer "
-                       "TimelineItem.AddTransition, which takes the type, category, "
+        "recommended": "Automated QC of existing transitions IS possible and is the "
+                       "main practical need — call timeline get_items and take the "
+                       "rows whose kind is 'transition', with their name, start and "
+                       "duration. It decides by position: a transition straddles a "
+                       "cut. Empty GetProperty() plus no GetMediaPoolItem() does NOT "
+                       "identify one, because generators, titles and subtitles read "
+                       "exactly the same, and deleting on that test would remove "
+                       "them. Removal is scriptable with timeline delete_clips. To "
+                       "CREATE one, either apply it in the Resolve UI, or author it "
+                       "offline and import: the advanced server's drp "
+                       "place_transition writes a cross dissolve at an abutting cut "
+                       "({track, atFrame, durationFrames}) and it round-trips into "
+                       "Resolve 21.0.4.5 reading back at the expected centered range. "
+                       "On 21.1+ prefer timeline_item add_transition "
+                       "(TimelineItem.AddTransition), which takes the type, category, "
                        "edge, alignment and duration directly.",
         "tags": ["missing-method", "timeline", "transition"],
         "submit": "missing",
@@ -1036,9 +1072,14 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "rolled, moved to another time/track, or have its duration "
                    "changed once it is on the timeline. Verified via dir() on "
                    "Resolve 21.0.0 (getters only).",
-        "recommended": "Do edit-point adjustments in the Resolve UI, or rebuild the "
-                       "timeline from MediaPool.AppendToTimeline clipInfos with the "
-                       "desired startFrame/endFrame/recordFrame.",
+        "recommended": "To change which source frames an item shows, use timeline "
+                       "replace_source_range; to move material, timeline "
+                       "ripple_insert, overwrite_range and lift_range. They rebuild "
+                       "through MediaPool.AppendToTimeline and verify the result. "
+                       "Constant speed has a native call on 21.1+: timeline_item "
+                       "set_speed. A reporter measured SetPosition, MoveItems and "
+                       "SetLeftOffset working on 21.2.0.6 (see those entries); this "
+                       "server does not call them.",
         "tags": ["missing-method", "timeline", "edit", "trim"],
         "submit": "missing",
     },
@@ -1239,7 +1280,11 @@ API_TRUTH: List[Dict[str, Any]] = [
         "reality": "There is no method to split/cut/blade a clip at a given frame. "
                    "Verified absent on Timeline and TimelineItem (dir(), 21.0.0).",
         "recommended": "Split in the Resolve UI, or construct the cut up-front by "
-                       "appending two clipInfos with the desired in/out points.",
+                       "appending two clipInfos with the desired in/out points. Do "
+                       "not expect timeline overwrite_range or lift_range to cut "
+                       "inside an item: they remove whole items, and refuse one they "
+                       "only partly cover unless told to delete all of it. The 21.1 "
+                       "typed stub still lists no split method.",
         "tags": ["missing-method", "timeline", "edit"],
         "submit": "missing",
     },
@@ -1416,27 +1461,30 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "reading fixed offsets or assuming a (0,0) origin decodes a "
                    "reverse as SPEED 0 rather than -1. drp-format's own decoder "
                    "had both bugs and is fixed.",
-        "recommended": "Set clip speed/retime in the Resolve UI, or BUILD it by "
-                       "import: OTIO LinearTimeWarp and EDL M2 both construct "
-                       "constant retimes through ImportTimelineFromFile (measured "
-                       "— emission rules in reality above); xmeml does not, in any "
-                       "Time Remap shape. To READ a retime back, judge speed by "
-                       "the GetSourceStart/EndFrame span vs the record duration — "
-                       "a 0/0 read (xmeml-imported timelines) is UNKNOWN, never "
-                       "'no retime' — and cross-check with the Sm2TimeMap slope in "
-                       "a saved Project.db or the EXPORT_EDL M2 rate. Do NOT read "
-                       "speed with GetProperty (None), witness it via "
-                       "EXPORT_FCP_7_XML (degenerate), or judge it from "
-                       "GetLeftOffset/GetRightOffset — the 2.80.0 revision of this "
-                       "entry recommended that pair as the witness and it is blind "
-                       "by construction: it reads the warped domain (position / "
-                       "speed) and its span equals the record span at every speed. "
-                       "Keep it for PLACEMENT checks only. Reverse and "
-                       "varying-speed maps remain untested as import routes. And "
-                       "if you are importing a real Premiere XML that contains "
-                       "retimes, treat every retimed clip's source position as "
-                       "WRONG — placed at <in>, i.e. in / ratio — until it is "
-                       "checked against a reference; the lengths and the links "
+        "recommended": "On 21.1+ use timeline_item set_speed and get_speed for a "
+                       "constant speed (docs/reference/resolve211-speed-fades.md "
+                       "lists what was measured); a speed ramp has no API call, only "
+                       "the offline project_db set_speed_ramp. On older builds: set "
+                       "clip speed/retime in the Resolve UI, or BUILD it by import: "
+                       "OTIO LinearTimeWarp and EDL M2 both construct constant "
+                       "retimes through ImportTimelineFromFile (measured — emission "
+                       "rules in reality above); xmeml does not, in any Time Remap "
+                       "shape. To READ a retime back, judge speed by the "
+                       "GetSourceStart/EndFrame span vs the record duration — a 0/0 "
+                       "read (xmeml-imported timelines) is UNKNOWN, never 'no retime' "
+                       "— and cross-check with the Sm2TimeMap slope in a saved "
+                       "Project.db or the EXPORT_EDL M2 rate. Do NOT read speed with "
+                       "GetProperty (None), witness it via EXPORT_FCP_7_XML "
+                       "(degenerate), or judge it from GetLeftOffset/GetRightOffset — "
+                       "the 2.80.0 revision of this entry recommended that pair as "
+                       "the witness and it is blind by construction: it reads the "
+                       "warped domain (position / speed) and its span equals the "
+                       "record span at every speed. Keep it for PLACEMENT checks "
+                       "only. Reverse and varying-speed maps remain untested as "
+                       "import routes. And if you are importing a real Premiere XML "
+                       "that contains retimes, treat every retimed clip's source "
+                       "position as WRONG — placed at <in>, i.e. in / ratio — until "
+                       "it is checked against a reference; the lengths and the links "
                        "will look right.",
         "tags": ["missing-method", "timeline", "retime", "speed", "interchange",
                  "silent-failure", "unreliable-return"],
@@ -1477,14 +1525,16 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "methods require Resolve 20.2.2+; on 19.1.3 they are absent "
                    "(confirmed live 2026-08-06), so on older builds the "
                    "per-parameter gap really is the whole story.",
-        "recommended": "To reapply a known mix, save it once as a Fairlight preset "
-                       "in the UI and apply it per-timeline with "
+        "recommended": "To reapply a known mix, save it once as a Fairlight preset in "
+                       "the UI and apply it per-timeline with "
                        "ApplyFairlightPresetToCurrentTimeline (exposed as "
                        "resolve_control get_fairlight_presets + project_settings "
-                       "apply_fairlight_preset). Dial individual levels/pan/EQ/"
-                       "automation/FairlightFX in the Fairlight UI; beyond presets, "
-                       "only voice-isolation state and channel-mapping reads are "
-                       "scriptable.",
+                       "apply_fairlight_preset). On 21.1+ two more writes exist: "
+                       "timeline normalize_audio_level (clip level, through "
+                       "normalization) and timeline_item set_fades. Dial pan, EQ, "
+                       "automation, FairlightFX and exact fader levels in the "
+                       "Fairlight UI; on older builds only presets, voice-isolation "
+                       "state and channel-mapping reads are scriptable.",
         "tags": ["missing-method", "audio", "fairlight"],
         "submit": "missing",
     },
@@ -1559,44 +1609,18 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "with every readback agreeing. SetMarkInOut itself stores "
                    "whatever number it is given (10 reads back 10, 86410 reads "
                    "back 86410), so a script-written range can be in either space.",
-        "recommended": "Offset GetMarkInOut values by Timeline.GetStartFrame() before "
-                       "passing them to SetRenderSettings when they fall below the "
-                       "start frame (timeline_frame capture does this when it puts "
-                       "a user's range back). Verify a render range from the "
-                       "delivered frames, never from the settings call's return.",
+        "recommended": "Know which space a range is in before passing it on. A user's "
+                       "marks come back relative: add Timeline.GetStartFrame(). A "
+                       "range a script stored may already be absolute, and the "
+                       "numbers only settle it on a timeline shorter than its own "
+                       "start frame; on a longer one 90000 can be either. To find "
+                       "out, queue a throwaway job, read MarkIn/MarkOut from its "
+                       "GetRenderJobList entry and delete that job. timeline_frame "
+                       "capture handles this when it puts a user's range back. Verify "
+                       "a render range from the delivered frames, never from the "
+                       "settings call's return.",
         "tags": ["render", "silent-failure", "frame-space", "mark-range"],
         "submit": "bug",
-    },
-    {
-        "symbol": "SetRenderSettings ExportSubtitle / SubtitleFormat had no observable effect",
-        "object": "Project (render settings)",
-        "reality": "Queuing a render with {'ExportSubtitle': True, "
-                   "'SubtitleFormat': 'BurnIn'} returned success from "
-                   "SetRenderSettings and rendered without error, but the output "
-                   "contained NO subtitles in any form: no burned-in pixels (every "
-                   "frame of the region carrying 7 subtitle items was fully black "
-                   "and byte-identical), no embedded subtitle stream (ffprobe saw "
-                   "only video/audio/data), and no sidecar file. Observed on "
-                   "Studio 19.1.3.7, 2026-08-06, on a timeline whose subtitle "
-                   "track held 7 generated caption items. "
-                   "NOT YET DISTINGUISHED: whether Resolve ignores these keys, or "
-                   "whether burn-in has an unmet precondition (a Deliver-page "
-                   "toggle, a subtitle track enabled for output, or a format that "
-                   "supports it). Both are consistent with what was seen, so this "
-                   "is recorded as an observation rather than asserted as a "
-                   "Resolve bug. Note the related confirmed trap: SetRenderSettings "
-                   "applies on top of whatever state the Deliver page holds "
-                   "(issue #123), so an inherited preset can override a key that "
-                   "was passed.",
-        "recommended": "Do not trust a render's subtitle settings from the "
-                       "settings_success boolean. VERIFY the artifact: ffprobe the "
-                       "output for a subtitle stream, check for a sidecar file, or "
-                       "sample frames for burned-in pixels. If subtitles must be "
-                       "burned in, confirm the result before delivering.",
-        "tags": ["render", "subtitle", "silent-failure", "unverified-cause",
-                 "deliver"],
-        "submit": "bug",
-        "issue": 123,
     },
     {
         "symbol": "Proxy / optimized-media generation",
@@ -1617,8 +1641,13 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "positioning) is the only programmatic placement. The standard "
                    "edit modes — insert (ripple), overwrite, replace, fit-to-fill, "
                    "place-on-top — have no API. Verified via dir() (21.0.0).",
-        "recommended": "Position clips with AppendToTimeline clipInfo recordFrame, "
-                       "or perform insert/overwrite/replace edits in the Resolve UI.",
+        "recommended": "Use this server's edits, which build the result from "
+                       "AppendToTimeline and verify it: timeline ripple_insert "
+                       "(insert), overwrite_range (overwrite), replace_source_range "
+                       "(replace) and lift_range with ripple. None of them can cut "
+                       "inside an existing item. Fit-to-fill has no call: do it in "
+                       "the Resolve UI, or append the range and, on 21.1+, set its "
+                       "speed with timeline_item set_speed and read the length back.",
         "tags": ["missing-method", "timeline", "edit"],
         "submit": "missing",
     },
@@ -1640,16 +1669,15 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "('Render Cache Color/Fusion Output' menu actions) and "
                    "Graph.SetNodeCacheMode. Render in Place is the permanent, "
                    "media-producing bake; the render cache is the transient one.",
-        "recommended": "If the goal is only to reduce playback/render load, use "
-                       "the render cache — exposed as timeline_item "
-                       "get_color_cache/set_color_cache/get_fusion_cache/"
-                       "set_fusion_cache and the Color-page graph node cache_mode "
-                       "(no new media, fully reversible). If you genuinely need a "
-                       "baked media file, render the clip's in/out range from the "
-                       "Deliver page (proj.AddRenderJob with MarkIn/MarkOut) and "
-                       "relink/append the result yourself, or run Render in Place "
-                       "from the Resolve UI. There is no one-call API equivalent. "
-                       "See issue #86.",
+        "recommended": "If the goal is only to reduce playback/render load, use the "
+                       "render cache — exposed as timeline_item_color "
+                       "get_color_cache/set_color_cache/get_fusion_cache/set_fusion_cache "
+                       "and the Color-page graph node cache_mode (no new media, fully "
+                       "reversible). If you genuinely need a baked media file, render "
+                       "the clip's in/out range from the Deliver page "
+                       "(proj.AddRenderJob with MarkIn/MarkOut) and relink/append the "
+                       "result yourself, or run Render in Place from the Resolve UI. "
+                       "There is no one-call API equivalent. See issue #86.",
         "tags": ["missing-method", "timeline", "render", "cache", "render-in-place", "bake"],
         "submit": "missing",
         "issue": 86,
@@ -1803,7 +1831,9 @@ API_TRUTH: List[Dict[str, Any]] = [
         "submit": "bug",
         "issue": 335,
         "mitigation": ["subtitle_append_guard"],
-        "verified_on": "Reported on Studio 21.1.2.10 (Windows) and free 21.0.3.7 (macOS); not re-measured here",
+        "verified_on": ["Studio 21.1.2.10 (Windows)", "free 21.0.3.7 (macOS)"],
+        "measured": "Reported on Studio 21.1.2.10 (Windows) and free 21.0.3.7 "
+                    "(macOS); not re-measured here",
     },
     {
         "symbol": "Timeline.DeleteGaps",
@@ -1822,7 +1852,9 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "placement that built that timeline.",
         "tags": ["timeline", "edit"],
         "issue": 336,
-        "verified_on": "Withdrawn on the reporter's re-measurement, Studio 21.1.2.10 (Windows); not re-measured here",
+        "verified_on": "Studio 21.1.2.10 (Windows)",
+        "measured": "Withdrawn on the reporter's re-measurement, Studio 21.1.2.10 "
+                    "(Windows); not re-measured here",
     },
     {
         "symbol": "MediaPool.AddToPhotoAlbum",
@@ -1846,7 +1878,10 @@ API_TRUTH: List[Dict[str, Any]] = [
         "tags": ["silent-failure", "media-pool", "missing-method"],
         "submit": "bug",
         "issue": 336,
-        "verified_on": "dir() on Studio 19.1.3.7; the None result is the reporter's measurement on 21.1.2.10 and 21.2.0.6 (Windows) and was not re-measured here",
+        "verified_on": ["Studio 19.1.3.7", "Studio 21.1.2.10 (Windows)", "Studio 21.2.0.6 (Windows)"],
+        "measured": "dir() on Studio 19.1.3.7; the None result is the reporter's "
+                    "measurement on 21.1.2.10 and 21.2.0.6 (Windows) and was not "
+                    "re-measured here",
     },
     {
         "symbol": "Timeline.ExportFrame",
@@ -1867,7 +1902,9 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "addresses a clip's own frames.",
         "tags": ["timeline", "export"],
         "issue": 336,
-        "verified_on": "Withdrawn on the reporter's re-measurement, Studio 21.1.2.10 (Windows); not re-measured here",
+        "verified_on": "Studio 21.1.2.10 (Windows)",
+        "measured": "Withdrawn on the reporter's re-measurement, Studio 21.1.2.10 "
+                    "(Windows); not re-measured here",
     },
     {
         "symbol": "TimelineItem.SetPosition / Timeline.MoveItems",
@@ -1904,7 +1941,11 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "first timeline.",
         "tags": ["timeline", "edit"],
         "issue": 336,
-        "verified_on": "Withdrawn on the reporter's re-measurement, Studio 21.2.0.6 (Windows), dict and bare-int forms; the 21.1.2.10 result was not repeated on a consistent timeline, and nothing was re-measured here",
+        "verified_on": "Studio 21.2.0.6 (Windows)",
+        "measured": "Withdrawn on the reporter's re-measurement, Studio 21.2.0.6 "
+                    "(Windows), dict and bare-int forms; the 21.1.2.10 result was "
+                    "not repeated on a consistent timeline, and nothing was "
+                    "re-measured here",
     },
     {
         "symbol": "TimelineItem.SetLeftOffset",
@@ -1937,7 +1978,9 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "outside the timeline's range does to later calls.",
         "tags": ["timeline", "edit", "trim"],
         "issue": 336,
-        "verified_on": "Narrowed on the reporter's re-measurement, Studio 21.2.0.6 (Windows); not re-measured here",
+        "verified_on": "Studio 21.2.0.6 (Windows)",
+        "measured": "Narrowed on the reporter's re-measurement, Studio 21.2.0.6 "
+                    "(Windows); not re-measured here",
     },
     {
         "symbol": "TimelineItem.AddMarker at relative frame 0",
@@ -1963,7 +2006,9 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "and read back.",
         "tags": ["timeline", "marker"],
         "issue": 336,
-        "verified_on": "Withdrawn on the reporter's re-measurement, Studio 21.2.0.6 (Windows); not re-measured here",
+        "verified_on": "Studio 21.2.0.6 (Windows)",
+        "measured": "Withdrawn on the reporter's re-measurement, Studio 21.2.0.6 "
+                    "(Windows); not re-measured here",
     },
     {
         "symbol": "Media Pool folder rename",
@@ -1975,8 +2020,13 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "created, deleted, and moved, but their names cannot be "
                    "changed through the API. Verified via dir() on Resolve "
                    "21.0.0.",
-        "recommended": "Delete and recreate the folder with the desired name, "
-                       "or rename in the Resolve UI.",
+        "recommended": "Rename in the Resolve UI. From a script: create the new "
+                       "folder (media_pool add_subfolder), move everything over "
+                       "(media_pool move_clips and move_folders), check that the old "
+                       "one is empty (folder get_clips and get_subfolders), and only "
+                       "then remove it with media_pool delete_folders. Never delete "
+                       "first: deleting a folder deletes every clip in it and takes "
+                       "those clips off the timelines.",
         "tags": ["missing-method", "media-pool", "folder"],
         "submit": "missing",
     },
@@ -2196,11 +2246,14 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "count/ids). Verified on Resolve 19.1.3: applying a "
                    "positions-only-modified copy of a clip's own grade back to it "
                    "is a layout no-op.",
-        "recommended": "To programmatically re-layout a clip's node graph "
-                       "(Cleanup Node Graph has no API), reset the grade first, "
-                       "then apply the re-positioned .drx: grab still → rewrite "
-                       "node x/y → ResetAllGrades → ApplyGradeFromDRX. Grade "
-                       "values round-trip byte-identically via the lossless Body "
+        "recommended": "To programmatically re-layout a clip's node graph (Cleanup "
+                       "Node Graph has no API), save a way back first with "
+                       "timeline_item_color add_version, because the reset below "
+                       "destroys the grade if the apply then fails. Then reset the "
+                       "grade (graph reset_all_grades), and apply the re-positioned "
+                       ".drx (graph apply_grade_from_drx): grab still → rewrite node "
+                       "x/y → ResetAllGrades → ApplyGradeFromDRX. Grade values "
+                       "round-trip byte-identically via the lossless Body "
                        "pass-through.",
         "tags": ["silent-failure", "color", "node-graph", "layout", "drx"],
     },
@@ -2322,8 +2375,10 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "out_of_range, any frame outside the timeline.",
         "tags": ["timeline", "marker", "readback", "silent-failure"],
         "issue": 415,
-        "verified_on": "Placement: Studio 21.0.0.48 (PR #66). Unvalidated storage: reporter, Studio 21.2.1 (macOS); not re-measured here",
+        "verified_on": ["Studio 21.0.0.48", "Studio 21.2.1 (macOS)"],
         "mitigation": ["_timeline_marker_out_of_range"],
+        "measured": "Placement: Studio 21.0.0.48 (PR #66). Unvalidated storage: "
+                    "reporter, Studio 21.2.1 (macOS); not re-measured here",
     },
     {
         "symbol": "Timeline.GetEndFrame (exclusive bound)",
@@ -3063,13 +3118,13 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "a TargetDir that does not exist is accepted. CustomName has "
                    "no direct readback: it is only visible folded into "
                    "OutputFilename.",
-        "recommended": "To preserve a user's output folder across work that has "
-                       "to change it: in single-clip mode, queue a job, read "
-                       "TargetDir off its entry, delete the job, and write "
-                       "TargetDir back afterwards. Leave CustomName alone "
-                       "wherever possible — it can be neither read nor cleared; "
-                       "render into a private folder and take the file that "
-                       "appears instead of naming it.",
+        "recommended": "To preserve a user's output folder across work that has to "
+                       "change it: in single-clip mode, queue a job, read TargetDir "
+                       "off its entry, delete that one job by the id AddRenderJob "
+                       "returned (render delete_job), and write TargetDir back "
+                       "afterwards. Leave CustomName alone wherever possible — it can "
+                       "be neither read nor cleared; render into a private folder and "
+                       "take the file that appears instead of naming it.",
         "tags": ["render", "deliver", "readback", "unsupported"],
         "submit": "missing",
         "issue": 270,
@@ -3120,13 +3175,16 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "call was interrupted, SaveProject began returning None "
                    "instantly on that instance. On a named project it is fine in "
                    "both modes.",
-        "recommended": "Guard it: only call SaveProject when "
-                       "GetCurrentProject().GetName() != 'Untitled Project'. "
-                       "There is nothing to save on the default project and the "
-                       "call cannot succeed, so skipping it loses nothing. Do NOT "
-                       "reach for headless to dodge the GUI's save dialog — "
-                       "headless turns that dialog into an unbounded hang that no "
-                       "human can clear.",
+        "recommended": "Use project_manager save, which does not make the call on a "
+                       "project that cannot be saved. By hand: only call SaveProject "
+                       "when GetCurrentProject().GetName() != 'Untitled Project'. "
+                       "Skipping the call is not the same as having nothing to lose: "
+                       "an 'Untitled Project' can hold timelines and media, and "
+                       "CreateProject, LoadProject and CloseProject all discard them. "
+                       "If it is not empty, stop and have it saved by hand in the "
+                       "Resolve window. Do NOT reach for headless to dodge the GUI's "
+                       "save dialog — headless turns that dialog into an unbounded "
+                       "hang that no human can clear.",
         "tags": ["project", "modal", "headless", "hang", "silent-failure", "unreliable-return"],
         "submit": "bug",
         "mitigation": ["save_project_if_safe"],
@@ -3149,37 +3207,6 @@ API_TRUTH: List[Dict[str, Any]] = [
         "mitigation": ["runtime_mode", "resolve_runtime.is_headless"],
     },
     {
-        "symbol": "GalleryStillAlbum.ExportStills",
-        "object": "GalleryStillAlbum",
-        "signature": "(galleryStills, folderPath, filePrefix, format) -> bool",
-        "reality": "PANEL-dependent, not mode-dependent — and the distinction "
-                   "took three revisions of this entry to pin down, so the "
-                   "evidence is recorded rather than summarised. Across four "
-                   "controlled 92-probe sweeps (2 GUI, 2 headless, 2026-08-01) it "
-                   "returned False and wrote nothing in ALL FOUR, while "
-                   "Timeline.GrabStill() succeeded in all four — so it is not "
-                   "being handed an empty still. In one earlier GUI session it "
-                   "DID work, returning True and writing 2 files. The variable "
-                   "that differed is not the mode: it is whether the Gallery "
-                   "panel was visible on the Color page, which depends on the "
-                   "restored workspace layout and which the harness does not "
-                   "control. A headless session can never satisfy it, so in "
-                   "practice the call never works headless; a GUI session "
-                   "satisfies it only sometimes. "
-                   "Project.ExportCurrentFrameAsStill worked in all four runs in "
-                   "both modes.",
-        "recommended": "Do not use ExportStills unattended in either mode — a "
-                       "GUI session is not sufficient, only a GUI session with "
-                       "the Gallery panel open. Use "
-                       "Project.ExportCurrentFrameAsStill for pixels (verified in "
-                       "both modes, four for four) or drp.extract_node_graphs for "
-                       "grades. If ExportStills must be used, have the user open "
-                       "Workspace > Gallery first and verify the written files "
-                       "rather than trusting the return.",
-        "tags": ["gallery", "stills", "headless", "unreliable-return"],
-        "submit": "bug",
-    },
-    {
         "symbol": "MediaPool.AppendToTimeline (null-id timeline items)",
         "object": "MediaPool",
         "signature": "([{clipInfo}, ...]) -> [TimelineItem]",
@@ -3190,32 +3217,18 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "this). The item may not actually exist on the timeline. A "
                    "session that trusted the non-empty return and deleted the "
                    "sources lost 26 clips (Portugal timeline, 2026-08-19).",
-        "recommended": "Never treat AppendToTimeline's return as proof of "
-                       "placement. Re-enumerate the track and match on record "
-                       "frame + duration before any dependent delete; never "
-                       "shift items by duplicate-then-delete into occupied "
-                       "spans — use timeline.ripple_insert, which rebuilds the "
-                       "tail into free space and verifies by readback.",
+        "recommended": "Never treat AppendToTimeline's return as proof of placement. "
+                       "Note the ids on the track before the append, re-enumerate it "
+                       "afterwards, and accept only an item whose id is new and whose "
+                       "record frame and duration match, before any dependent delete: "
+                       "a clip that was already there can have the same frame and "
+                       "length; never shift items by duplicate-then-delete into "
+                       "occupied spans — use timeline.ripple_insert, which rebuilds "
+                       "the tail into free space and verifies by readback.",
         "tags": ["editorial", "silent-failure", "unreliable-return", "timeline"],
         "submit": "bug",
         "mitigation": ["_append_and_recover_timeline_item duplicate_verified gate",
                        "_timeline_ripple_insert_impl"],
-    },
-    {
-        "symbol": "TimelineItem.SetCDL (write-only — no GetCDL anywhere)",
-        "object": "TimelineItem",
-        "signature": "({NodeIndex, Slope, Offset, Power, Saturation}) -> Bool",
-        "reality": "SetCDL writes a node's CDL but no object exposes a read: "
-                   "no GetCDL on TimelineItem or Graph in the API reference, "
-                   "and dir() on a live Graph confirms (Studio 19.1.3.7). A "
-                   "grade applied via SetCDL cannot be read back, diffed, or "
-                   "verified through the API.",
-        "recommended": "Track intended CDL values in the caller, or read the "
-                       "actual grade by exporting a DRX still and decoding it "
-                       "(this repo's drx tool decodes 100% of DRX params — "
-                       "slope/offset/power/sat included).",
-        "tags": ["color", "missing-method", "readback"],
-        "submit": "missing",
     },
     {
         "symbol": "Graph.SetNodeEnabled (write-only — no GetNodeEnabled)",
@@ -3297,13 +3310,13 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "render is running — even project creation can start "
                    "returning None behind the quit-confirm dialog "
                    "(reproduced live on Studio 19.1.3.7, 2026-08-29).",
-        "recommended": "Never close or delete a project while "
-                       "IsRenderingInProgress is True — StopRendering first, "
-                       "wait for False, then close. Once wedged, only a "
-                       "manual quit (confirming the dialog) or force-quit "
-                       "clears it; treat a True that persists at 0% CPU with "
-                       "a static output file as stuck rather than rendering. "
-                       "Poll GetRenderJobStatus for completion instead of "
+        "recommended": "Never close or delete a project while IsRenderingInProgress "
+                       "is True — StopRendering first, wait for False, then close "
+                       "(project_manager close with stop_render=true, or render "
+                       "stop). Once wedged, only a manual quit (confirming the "
+                       "dialog) or force-quit clears it; treat a True that persists "
+                       "at 0% CPU with a static output file as stuck rather than "
+                       "rendering. Poll GetRenderJobStatus for completion instead of "
                        "IsRenderingInProgress, which this failure poisons.",
         "tags": ["render", "silent-failure", "unreliable-return"],
         "submit": "bug",
@@ -3417,20 +3430,25 @@ API_TRUTH: List[Dict[str, Any]] = [
         "symbol": "TimelineItem.SetCDL (write-only, no GetCDL)",
         "object": "TimelineItem",
         "signature": "({NodeIndex, Slope, Offset, Power, Saturation}) -> bool",
-        "reality": "There is no GetCDL, so applied CDL values cannot be read "
-                   "back; the bool is the only signal and it returns False "
-                   "with no reason (missing node, still/generator item, values "
-                   "silently rejected). NodeIndex is 1-based (README line 6) "
-                   "and must not exceed Graph.GetNumNodes() — note "
-                   "TimelineItem.GetNumNodes is deprecated; the count lives on "
-                   "item.GetNodeGraph().",
-        "recommended": "Read item.GetNodeGraph().GetNumNodes() before SetCDL "
-                       "and diagnose a False against the node count and clip "
-                       "type. Prove the applied look with a rendered frame "
-                       "(gallery_stills grab_and_export or "
-                       "Project.ExportCurrentFrameAsStill), not the return "
-                       "value.",
-        "tags": ["color", "cdl", "readback", "silent-failure"],
+        "reality": "SetCDL writes a node's CDL but no object exposes a read: "
+                   "there is no GetCDL on TimelineItem or Graph in the API "
+                   "reference, and dir() on a live Graph confirms it (Studio "
+                   "19.1.3.7). Applied CDL values therefore cannot be read back, "
+                   "diffed or verified through the API; the bool is the only "
+                   "signal and it returns False with no reason (missing node, "
+                   "still/generator item, values silently rejected). NodeIndex is "
+                   "1-based (README line 6) and must not exceed "
+                   "Graph.GetNumNodes() — note TimelineItem.GetNumNodes is "
+                   "deprecated; the count lives on item.GetNodeGraph().",
+        "recommended": "Read item.GetNodeGraph().GetNumNodes() before SetCDL and "
+                       "diagnose a False against the node count and clip type. Prove "
+                       "the applied look with a rendered frame (gallery_stills "
+                       "grab_and_export or Project.ExportCurrentFrameAsStill), not "
+                       "the return value. To read the actual values, track them in "
+                       "the caller or export a DRX still and decode it with the "
+                       "advanced drx tool (slope, offset, power and saturation "
+                       "included).",
+        "tags": ["color", "cdl", "missing-method", "readback", "silent-failure"],
         "submit": "missing",
         "mitigation": ["_cdl_node_preflight", "_cdl_failure_diagnosis"],
     },
@@ -3487,64 +3505,62 @@ API_TRUTH: List[Dict[str, Any]] = [
         "object": "Timeline",
         "signature": "(filePath, EXPORT_DRT) -> bool",
         "reality": "Measured on a Studio 19.1.3.7 export of a 229-clip reel "
-                   "(E139). A SeqContainer clip (Sm2TiVideoClip / "
-                   "Sm2TiAudioClip) carries its record window as <Start> and "
-                   "<Duration> (frames, absolute), its SOURCE in-point as <In> "
-                   "(frames) — written EMPTY (<In/>) on every audio clip and on "
-                   "generator tails — <MediaFilePath>, <MediaStartTime> "
-                   "(seconds), <MediaFrameRate> as a 16-hex blob = one "
-                   "little-endian IEEE double + 8 pad bytes (24.0 = "
-                   "0000000000003840…), and <MediaTimemapBA>: tag byte 0x02 + "
-                   "one double (the media length in seconds) on a 100% clip, a "
-                   "keyed Sm2TimeMap opening 00000001… on a retimed clip and on "
-                   "generators — its KeyframesBA is the protobuf point form on "
-                   "that hand-conformed export, while every retime Resolve "
-                   "19.1.3.7 MAKES itself (XMEML import, UI speed change, EDL "
-                   "M2 freeze, speed ramp) writes the KEYED-DICT form (E144: "
+                   "(E139). A SeqContainer clip (Sm2TiVideoClip / Sm2TiAudioClip) "
+                   "carries its record window as <Start> and <Duration> (frames, "
+                   "absolute), its SOURCE in-point as <In> (frames) — written "
+                   "EMPTY (<In/>) on every audio clip and on generator tails — "
+                   "<MediaFilePath>, <MediaStartTime> (seconds), <MediaFrameRate> "
+                   "as a 16-hex blob = one little-endian IEEE double + 8 pad "
+                   "bytes (24.0 = 0000000000003840…), and <MediaTimemapBA>: tag "
+                   "byte 0x02 + one double (the media length in seconds) on a "
+                   "100% clip, a keyed Sm2TimeMap opening 00000001… on a retimed "
+                   "clip and on generators — its KeyframesBA is the protobuf "
+                   "point form on that hand-conformed export, while every retime "
+                   "Resolve 19.1.3.7 MAKES itself (XMEML import, UI speed change, "
+                   "EDL M2 freeze, speed ramp) writes the KEYED-DICT form (E144: "
                    "keyframes {interp,YOut,YIn,Y,XOut,XIn,X} under keys "
                    "'0','1',…; keyframe 0 at X=0 is the origin and its Y the "
-                   "source second the map starts on — 4.0 on a real ramp); "
-                   "both decode with the DRP library's decodeTimemap: "
-                   "the keyframe slope is the speed (0.79999 on all four "
-                   "retimed clips of a real reel = Premiere's 80 for the same "
-                   "cuts, srcOut = In + round(Duration × 0.8) matching "
-                   "Premiere's frame for frame), XMax 60000 with a zero slope "
-                   "is the freeze sentinel — a FREEZE at the source second the "
-                   "flat map holds, even when <In> is present: an XMEML import "
-                   "of a 100% clip came back with that flat map at Y=0 and In "
-                   "24, and its render is static at the source's frame 0 "
-                   "(E144, inter-frame change 0.02 vs 0.42 in the source) — "
-                   "Resolve's XMEML importer froze the clip silently; a "
-                   "negative slope is a reverse (a reversed tail leader). On a "
-                   "retimed clip <In> is RECORD-domain (E143): the map spans the "
-                   "whole source stretched by 1/speed and the clip windows into "
-                   "that, so the first source frame shown is In × speed — two "
-                   "timelines of the same reel carried the same 80% map with In "
-                   "52682 (bridge-authored: source 42145, Premiere's frame) and "
-                   "In 42145 (hand conform: source 33716, 8,429 frames early). An "
-                   "Sm2TiTransition sits in the same <Items> "
-                   "list as the clips with <Start>/<Duration> (its span), "
-                   "<PrettyType> (Cross Dissolve), <AlignmentType> and "
-                   "<Position>: type 2 centres the span on the cut, type 3 ends "
-                   "it at the cut (11/11 witnessed against the clip edges; the "
-                   "one-sided 8-frame fade-in is type 3 / Position 1). The "
-                   "container carries NO frame rate, start or resolution — they "
-                   "live in the pool folder's embedded Sm2Sequence: <FrameRate> "
-                   "(LE double blob), <MediaExtents> = two LE doubles, record "
-                   "start SECONDS then duration SECONDS (7192.0 → frame 172608 "
-                   "= 01:59:52:00 at 24), <Resolution> = two big-endian uint64, "
-                   "width then height.",
-        "recommended": "Read record timing from Start/Duration, source in from "
-                       "In (null when empty — do not fake 0 silently), fps and "
-                       "start from the pool sequence (frames = round(seconds × "
-                       "fps)); decode a keyed timemap to its speed (E140) and "
-                       "report a map the decoder cannot read as speed null "
-                       "rather than 100%. The "
+                   "source second the map starts on — 4.0 on a real ramp); both "
+                   "decode with the DRP library's decodeTimemap: the keyframe "
+                   "slope is the speed (0.79999 on all four retimed clips of a "
+                   "real reel = Premiere's 80 for the same cuts, source span "
+                   "round(Duration × 0.8) matching Premiere's frame for frame), "
+                   "XMax 60000 with a zero slope is the freeze sentinel — a "
+                   "FREEZE at the source second the flat map holds, even when "
+                   "<In> is present: an XMEML import of a 100% clip came back "
+                   "with that flat map at Y=0 and In 24, and its render is static "
+                   "at the source's frame 0 (E144, inter-frame change 0.02 vs "
+                   "0.42 in the source) — Resolve's XMEML importer froze the clip "
+                   "silently; a negative slope is a reverse (a reversed tail "
+                   "leader). On a retimed clip <In> is RECORD-domain (E143): the "
+                   "map spans the whole source stretched by 1/speed and the clip "
+                   "windows into that, so the first source frame shown is In × "
+                   "speed — two timelines of the same reel carried the same 80% "
+                   "map with In 52682 (bridge-authored: source 42145, Premiere's "
+                   "frame) and In 42145 (hand conform: source 33716, 8,429 frames "
+                   "early). An Sm2TiTransition sits in the same <Items> list as "
+                   "the clips with <Start>/<Duration> (its span), <PrettyType> "
+                   "(Cross Dissolve), <AlignmentType> and <Position>: type 2 "
+                   "centres the span on the cut, type 3 ends it at the cut (11/11 "
+                   "witnessed against the clip edges; the one-sided 8-frame "
+                   "fade-in is type 3 / Position 1). The container carries NO "
+                   "frame rate, start or resolution — they live in the pool "
+                   "folder's embedded Sm2Sequence: <FrameRate> (LE double blob), "
+                   "<MediaExtents> = two LE doubles, record start SECONDS then "
+                   "duration SECONDS (7192.0 → frame 172608 = 01:59:52:00 at 24), "
+                   "<Resolution> = two big-endian uint64, width then height.",
+        "recommended": "Read record timing from Start/Duration, source in from In "
+                       "(null when empty — do not fake 0 silently; on a retimed clip "
+                       "In is in record frames, so the first source frame is round(In "
+                       "× speed) and the end round((In + Duration) × speed)), fps and "
+                       "start from the pool sequence (frames = round(seconds × fps)); "
+                       "decode a keyed timemap to its speed (E140) and report a map "
+                       "the decoder cannot read as speed null rather than 100%. The "
                        "parser exposes these and editorial.parse_interchange "
                        "{format:'drt', content: PATH} walks one timeline into "
                        "normalized events so two timeline versions diff through "
-                       "turnover_changelist (v19 vs v20 of a real reel: "
-                       "identical, 229 of 229 retained).",
+                       "turnover_changelist (v19 vs v20 of a real reel: identical, "
+                       "229 of 229 retained).",
         "tags": ["timeline", "export", "drt", "interchange"],
         "submit": "missing",
         "mitigation": ["editorial.parse_interchange drt", "drt.parse"],
@@ -3765,10 +3781,13 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "its scratch project; the restore landed on a transient "
                    "\"Untitled Project\" that is not in the project list "
                    "either).",
-        "recommended": "SaveProject() before any CreateProject/LoadProject "
-                       "switch when the current project may be unsaved, and "
-                       "stop unless it returns True. Every server action that "
-                       "leaves the open project does this.",
+        "recommended": "Save before any switch, and stop unless the save returned "
+                       "True; project_manager create, load and close do this. Do not "
+                       "call SaveProject() on a never-saved 'Untitled Project': it "
+                       "cannot succeed, and headless it never returns. If that "
+                       "project holds anything, stop and have it saved by hand; leave "
+                       "it only when it is empty. Every server action that leaves the "
+                       "open project does this.",
         "tags": ["project", "lifecycle", "silent-failure", "headless"],
         "submit": "missing",
         "mitigation": ["project_manager.create", "project_manager.load", "project_manager.save"],
@@ -3812,18 +3831,25 @@ API_TRUTH: List[Dict[str, Any]] = [
         "symbol": "Project.SetRenderSettings ExportSubtitle/SubtitleFormat (inert on 19.x)",
         "object": "Project",
         "signature": "({'ExportSubtitle': bool, 'SubtitleFormat': str}) -> bool",
-        "reality": "On Studio 19.1.3.7 the subtitle-delivery keys documented "
-                   "in the Resolve 21 API reference are accepted and fully "
-                   "inert: SetRenderSettings returns True for all three "
-                   "SubtitleFormat modes ('BurnIn', 'SeparateFile', "
-                   "'EmbeddedCaptions'), and the renders carry no burned-in "
-                   "pixels (frame-extract verified), no sidecar subtitle "
-                   "file, and no embedded caption track (stream-probe "
-                   "verified) — with the subtitle cues readback-verified on "
-                   "the timeline and the subtitle track enabled. Quirk: "
-                   "ExportSubtitle alone returns False; the pair returns "
-                   "True. All three outputs are stream-identical to a "
-                   "no-subtitle render.",
+        "reality": "On Studio 19.1.3.7 the subtitle-delivery keys documented in "
+                   "the Resolve 21 API reference are accepted and fully inert: "
+                   "SetRenderSettings returns True for all three SubtitleFormat "
+                   "modes ('BurnIn', 'SeparateFile', 'EmbeddedCaptions'), and the "
+                   "renders carry no burned-in pixels (frame-extract verified), "
+                   "no sidecar subtitle file, and no embedded caption track "
+                   "(stream-probe verified) — with the subtitle cues "
+                   "readback-verified on the timeline and the subtitle track "
+                   "enabled. Quirk: ExportSubtitle alone returns False; the pair "
+                   "returns True. All three outputs are stream-identical to a "
+                   "no-subtitle render. An earlier run on the same build "
+                   "(2026-08-06, 7 generated caption items, BurnIn) saw the same: "
+                   "success reported, every captioned frame byte-identical to "
+                   "black, no subtitle stream and no sidecar. Whether Resolve "
+                   "ignores the keys or burn-in has an unmet precondition (a "
+                   "Deliver-page toggle, a format that supports it) was NOT "
+                   "distinguished. Related trap: SetRenderSettings applies on top "
+                   "of whatever state the Deliver page holds (issue #123), so an "
+                   "inherited preset can override a key that was passed.",
         "recommended": "Do not trust a True return for subtitle delivery on "
                        "a pre-21 host — verify the output (extract a frame "
                        "for burn-in, list the target directory for a "
@@ -3831,9 +3857,10 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "19.x subtitle export requires the UI render page. "
                        "render.set_settings warns when these keys are set on "
                        "a pre-21 host.",
-        "tags": ["render", "subtitle", "burn-in", "silent-failure", "version-gated"],
+        "tags": ["render", "subtitle", "burn-in", "silent-failure", "version-gated", "unverified-cause", "deliver"],
         "submit": "bug",
         "mitigation": ["render.set_settings warnings"],
+        "issue": 123,
     },
     {
         "symbol": "Resolve.ValidateDCTL is sensitive to source layout",
@@ -3932,17 +3959,16 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "ProjectManager.GetProjectLastModifiedTime cannot serve as a "
                    "'has this project been saved' guard: it returned None even for "
                    "saved projects on the same build.",
-        "recommended": "Before ANY project-settings-preset write on 21.1, call "
-                       "ProjectManager.SaveProject() on the current project and "
-                       "require it to return True; never mutate presets on a "
-                       "project created in this session that has not been saved. "
-                       "Do not read the True returns, a clean integrity_check, or "
-                       "the absence of an error as evidence the project survived "
-                       "— the only proof is closing it and reloading it. A "
-                       "wrapper must not save silently on the caller's behalf "
-                       "(the first save is the caller's decision), so it should "
-                       "require an explicit assertion that the project has been "
-                       "saved, and refuse without one. If the project already "
+        "recommended": "Before ANY project-settings-preset write on 21.1, save the "
+                       "current project (project_manager save) and require it to "
+                       "return True; never mutate presets on a project created in "
+                       "this session that has not been saved. Do not read the True "
+                       "returns, a clean integrity_check, or the absence of an error "
+                       "as evidence the project survived — the only proof is closing "
+                       "it and reloading it. A wrapper must not save silently on the "
+                       "caller's behalf (the first save is the caller's decision), so "
+                       "it should require an explicit assertion that the project has "
+                       "been saved, and refuse without one. If the project already "
                        "holds work, back it up (export a .drp) before the first "
                        "preset write.",
         "tags": ["destructive", "unrecoverable", "project", "order-dependent",
@@ -3964,10 +3990,10 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "GetVersionNameList is unchanged across the call - so the "
                    "overwritten grade cannot be recovered.",
         "recommended": "Never call this on clips carrying hand-work. Prove the "
-                       "targets are uniform first by exporting each one's LUT "
-                       "(Color page) and comparing bytes. If the prior grade has "
-                       "any value, call TimelineItem.AddVersion() first - the "
-                       "copy will not make a restore point for you.",
+                       "targets are uniform first by exporting each one's LUT (Color "
+                       "page) and comparing bytes. If the prior grade has any value, "
+                       "call TimelineItem.AddVersion() first (timeline_item_color "
+                       "add_version) - the copy will not make a restore point for you.",
         "tags": ["destructive", "unrecoverable", "grade", "no-version"],
         "destroys_prior_work": True,
         "verified_on": "DaVinci Resolve Studio 21.1.0.14",
@@ -3988,9 +4014,10 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "typed stubs. Code calling it raises AttributeError, and any "
                    "wrapper that swallows that reports success for a grade it "
                    "never applied.",
-        "recommended": "Use Graph.ApplyGradeFromDRX(path, gradeMode) against a "
-                       "'.drx' (gradeMode 0=no keyframes, 1=source-timecode "
-                       "aligned, 2=start-frame aligned).",
+        "recommended": "Use graph apply_grade_from_drx, which calls "
+                       "Graph.ApplyGradeFromDRX(path, gradeMode) against a '.drx' "
+                       "(gradeMode 0=no keyframes, 1=source-timecode aligned, "
+                       "2=start-frame aligned).",
         "tags": ["missing-method", "grade"],
         "verified_on": "DaVinci Resolve Studio 21.1.0.14",
     },
@@ -4533,6 +4560,9 @@ ACTION_SYMBOLS: Dict[Tuple[str, str], List[str]] = {
     ],
     ("timeline_item_color", "safe_apply_drx"): [
         "Graph.ApplyGradeFromDRX (timeline graph, empty pTrackVer)",
+        "Graph.ApplyGradeFromDRX (grade lands in another graph)",
+    ],
+    ("timeline_item_color", "apply_trace_plan"): [
         "Graph.ApplyGradeFromDRX (grade lands in another graph)",
     ],
     ("timeline", "duplicate"): ["Timeline.DuplicateTimeline"],

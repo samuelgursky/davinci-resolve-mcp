@@ -33,19 +33,35 @@ function onPath(bin) {
   return ok;
 }
 
-function nodeModuleAvailable(name) {
+// A native module can be installed and still not run, most often because it was built for another
+// Node. sharp fails while loading; better-sqlite3 only when a database is opened.
+const NATIVE_CHECKS = {
+  sharp: () => require('sharp'),
+  'better-sqlite3': () => new (require('better-sqlite3'))(':memory:').close(),
+};
+
+/** null when the module is usable, 'missing' when it is not installed, else the load error. */
+function moduleProblem(name) {
   const key = `mod:${name}`;
   if (cache.has(key)) return cache.get(key);
-  let ok = false;
+  let problem = null;
   try {
     require.resolve(name);
-    ok = true;
   } catch {
-    ok = false;
+    problem = 'missing';
   }
-  cache.set(key, ok);
-  return ok;
+  if (!problem && NATIVE_CHECKS[name]) {
+    try {
+      NATIVE_CHECKS[name]();
+    } catch (err) {
+      problem = String((err && err.message) || err);
+    }
+  }
+  cache.set(key, problem);
+  return problem;
 }
+
+const nodeModuleAvailable = (name) => moduleProblem(name) === null;
 
 // The directory holding this package's package.json and node_modules. In a
 // managed install it is inside the Python checkout; from npx it is the npx
@@ -125,7 +141,10 @@ export const hasPg = () => nodeModuleAvailable('pg');
  */
 export function requireBetterSqlite3(featureLabel = 'This feature') {
   try {
-    return createRequire(import.meta.url)('better-sqlite3');
+    const Database = require('better-sqlite3');
+    const problem = moduleProblem('better-sqlite3');
+    if (problem) throw new Error(problem);
+    return Database;
   } catch (err) {
     const msg = String(err && err.message);
     if (/NODE_MODULE_VERSION/.test(msg)) {
@@ -158,8 +177,13 @@ export function capabilities() {
     ffmpeg: { available: ff, enables: 'audio (split/trim/convert)', install: 'brew install ffmpeg / apt install ffmpeg / choco install ffmpeg' },
   };
   for (const [name, spec] of Object.entries(OPTIONAL_DEPS)) {
+    const problem = moduleProblem(name);
     optional[name] = {
       available: available[name],
+      ...(problem && problem !== 'missing'
+        ? { problem: `installed but does not load under ${process.version}: ${problem.replace(/\s+/g, ' ').slice(0, 400)} ` +
+            `Rebuild it with this Node: npm rebuild --prefix "${PACKAGE_ROOT}" ${name}` }
+        : {}),
       enables: spec.enables.join('; '),
       install: installCommand(name),
       ...(spec.without ? { without: spec.without } : {}),

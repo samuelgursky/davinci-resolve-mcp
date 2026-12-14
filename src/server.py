@@ -4657,7 +4657,7 @@ def _payload_has_subtitle_clipinfo(payload) -> bool:
     if not isinstance(rows, list):
         return False
     for row in rows:
-        if isinstance(row, dict) and subtitle_append_guard.is_subtitle_item(row.get("mediaPoolItem")):
+        if isinstance(row, dict) and subtitle_append_guard.subtitle_state(row.get("mediaPoolItem")) is not False:
             return True
     return False
 
@@ -5340,8 +5340,12 @@ def _find_appended_timeline_item_summary(
     duration: int,
     source_media_pool_item,
     source_timeline_item_id: Optional[str] = None,
+    present_before=(),
 ):
     """Recover an appended item's id by scanning the target track after append.
+
+    `present_before`: the items on that track before the append. An identical clip
+    that was already there is not the new one.
 
     Resolve can occasionally return a thin object from AppendToTimeline that
     lacks GetUniqueId/GetName even though the edit succeeded. The timeline track
@@ -5352,10 +5356,11 @@ def _find_appended_timeline_item_summary(
         items = tl.GetItemListInTrack(track_type, target_track_index) or []
     except Exception:
         return None
+    old_ids = {_safe_timeline_item_id(item) for item in present_before} - {None, ""}
     matches = []
     for item in items:
         item_id = _safe_timeline_item_id(item)
-        if source_timeline_item_id and item_id == source_timeline_item_id:
+        if (source_timeline_item_id and item_id == source_timeline_item_id) or item_id in old_ids:
             continue
         try:
             start = _frame_int(item.GetStart())
@@ -6311,6 +6316,10 @@ def _append_and_recover_timeline_item(
     if ierr:
         return None, None, ierr
     try:
+        present_before = tl.GetItemListInTrack(track_type, dest_track) or []
+    except Exception:
+        present_before = []
+    try:
         out = _guarded_append(mp, tl, [info])
     except _TimelineChanged as exc:
         return None, None, exc.error
@@ -6331,6 +6340,7 @@ def _append_and_recover_timeline_item(
             duration=int(info["endFrame"]) - int(info["startFrame"]),
             source_media_pool_item=info["mediaPoolItem"],
             source_timeline_item_id=source_timeline_item_id,
+            present_before=present_before,
         )
         if recovered and recovered.get("timeline_item_id"):
             ser = recovered
@@ -6984,6 +6994,13 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
                             code="SLIP_APPEND_FAILED", category="api_error", state=report)
             # 2. grade and sizing onto the temporary copy
             steps["grades_to_temp"] = _copy_grades_checked(item, temp_item, resolve)
+            if not steps["grades_to_temp"]["success"]:
+                report["temp_removed"] = bool(
+                    _timeline_delete_clips_verified(tl, [temp_item], False, resolve=resolve))
+                report["temp_track_removed"] = bool(tl.DeleteTrack("video", temp_index))
+                return _err("The grade could not be copied to the new range, so the original was kept",
+                            code="SLIP_GRADE_COPY_FAILED", category="api_error", retryable=True,
+                            remediation="Open the Color page and try again.", state=report)
             steps["props_to_temp"] = _copy_duplicate_item_state(item, temp_item, list(_SLIP_COPY_GROUPS))
             # 3. the original goes
             if locked:
@@ -7013,6 +7030,17 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
             # 5. grade and sizing onto the final copy
             steps["grades_to_final"] = _copy_grades_checked(temp_item, final_item, resolve)
             steps["props_to_final"] = _copy_duplicate_item_state(temp_item, final_item, list(_SLIP_COPY_GROUPS))
+            if not steps["grades_to_final"]["success"]:
+                return _err(
+                    "The new range is in place but its grade could not be copied. The temporary copy on "
+                    f"video track {temp_index} still carries the grade, so it was left there.",
+                    code="SLIP_GRADE_COPY_FAILED", category="api_error", retryable=False,
+                    remediation="Copy the grade from the temporary copy to the new item on the Color page, "
+                                "then delete the temporary track.",
+                    state={**report, "timeline_item_id": _safe_timeline_item_id(final_item),
+                           "recovery": {"temp_track": temp_index,
+                                        "temp_item_id": _safe_timeline_item_id(temp_item)}},
+                )
             # 6. the temporary copy and its track go
             steps["temp_removed"] = bool(_timeline_delete_clips_verified(tl, [temp_item], False, resolve=resolve))
             steps["temp_track_removed"] = bool(tl.DeleteTrack("video", temp_index))
@@ -7037,9 +7065,6 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
         warnings.append(f"Source start reads {final_source}, not {source_start}.")
     if mismatches:
         warnings.append(f"Properties that did not come back: {sorted(mismatches)}.")
-    for step in ("grades_to_temp", "grades_to_final"):
-        if not steps[step]["success"]:
-            warnings.append(f"CopyGrades failed at {step}; check the grade on the new item.")
     if not steps.get("temp_removed") or not steps.get("temp_track_removed"):
         warnings.append(f"The temporary copy or its track (video {temp_index}) was not removed.")
     if unlocked and not report.get("track_relocked"):
@@ -8096,6 +8121,7 @@ def _timeline_get_title_text(tl, p: Dict[str, Any]) -> Dict[str, Any]:
         return err
     property_key = p.get("property_key") or p.get("key")
     keys: List[str] = []
+    guesses: List[str] = []
     if property_key:
         keys.append(str(property_key))
     else:
@@ -8103,26 +8129,28 @@ def _timeline_get_title_text(tl, p: Dict[str, Any]) -> Dict[str, Any]:
         if exc_text and not flat:
             return _err(f"GetProperty failed: {exc_text}")
         for row in _candidate_title_property_keys(flat):
-            if row["key"] not in keys:
-                keys.append(row["key"])
-        if not keys:
+            (keys if row["exact"] else guesses).append(row["key"])
+        if not keys and not guesses:
             keys = ["Styled Text", "StyledText", "Text", "Rich Text"]
     values: List[Dict[str, Any]] = []
-    text = None
-    text_key = None
-    for key in keys:
-        rec: Dict[str, Any] = {"property_key": key}
-        try:
-            value = item.GetProperty(key)
-        except Exception as exc:
-            rec["error"] = str(exc)
+
+    def first_text(names):
+        found = (None, None)
+        for key in names:
+            rec: Dict[str, Any] = {"property_key": key}
+            try:
+                value = item.GetProperty(key)
+            except Exception as exc:
+                rec["error"] = str(exc)
+                values.append(rec)
+                continue
+            rec["value"] = _ser(value)
             values.append(rec)
-            continue
-        rec["value"] = _ser(value)
-        values.append(rec)
-        if text is None and isinstance(value, str) and value.strip():
-            text = value
-            text_key = key
+            if found[0] is None and isinstance(value, str) and value.strip():
+                found = (value, key)
+        return found
+
+    text, text_key = first_text(keys)
     source = "property" if text is not None else None
     if text is None:
         # SetProperty/GetProperty title keys are not exposed on every build
@@ -8146,6 +8174,11 @@ def _timeline_get_title_text(tl, p: Dict[str, Any]) -> Dict[str, Any]:
                         break
         except Exception as exc:
             values.append({"fusion_comp_error": str(exc)})
+    if guesses:
+        # These only look like text; one answers only when nothing better did.
+        guess = first_text(guesses)
+        if text is None and guess[0] is not None:
+            (text, text_key), source = guess, "property_guess"
     return {
         "success": text is not None,
         "timeline_item_id": _safe_timeline_item_id(item),
@@ -8178,6 +8211,7 @@ def _timeline_set_title_text(tl, p: Dict[str, Any]) -> Dict[str, Any]:
         payload_modes = [(_plain_to_minimal_styled_xml(text), "minimal_xml"), (text, "plain")]
 
     keys: List[str] = []
+    offered: List[Dict[str, Any]] = []
     if property_key:
         keys.append(str(property_key))
     if try_heuristic_keys:
@@ -8185,9 +8219,10 @@ def _timeline_set_title_text(tl, p: Dict[str, Any]) -> Dict[str, Any]:
         if exc_text and not flat:
             return _err(f"GetProperty failed: {exc_text}")
         for row in _candidate_title_property_keys(flat):
-            k = row["key"]
-            if k not in keys:
-                keys.append(k)
+            if not row["exact"]:
+                offered.append(row)
+            elif row["key"] not in keys:
+                keys.append(row["key"])
     if not keys:
         keys = ["Styled Text", "StyledText", "Text", "Rich Text"]
 
@@ -8258,6 +8293,7 @@ def _timeline_set_title_text(tl, p: Dict[str, Any]) -> Dict[str, Any]:
         "literal title text input; run title_property_scan, copy a real key from `properties`, "
         "and pass `property_key` (see `attempts` for diagnostics).",
         "attempts": attempts,
+        **({"text_key_candidates": offered} if offered else {}),
     }
 
 
@@ -11275,13 +11311,15 @@ def _audio_write_limitation(written: Dict[str, Any]) -> Optional[Dict[str, Any]]
         "keys": hit,
         "reason": "no_api_write_path",
         "explanation": (
-            "Resolve's scripting API cannot set audio clip or track level, pan, "
-            "EQ, or automation. SetProperty writes the video transform only: "
+            "Resolve's scripting API has no direct setter for audio clip or track "
+            "level, pan, EQ, or automation. SetProperty writes the video transform only: "
             "'Volume'/'Level'/'Gain' return False, and 'Pan' is the video "
             "transform key: writing it moves the picture and leaves the audio "
             "pan unchanged, so it is refused before any write."
         ),
         "workarounds": [
+            "On Resolve 21.1+ two writes do exist: timeline normalize_audio_level "
+            "sets clip level by normalization, and timeline_item set_fades sets fades.",
             "Bake the level into a rendered copy of the source (ffmpeg "
             "volume=NdB, plus afade / atrim for fades and trims) and import "
             "that — the level is then part of the file.",
@@ -15607,6 +15645,10 @@ async def _publish_clip_metadata_from_analysis(
                 except Exception as exc:
                     metadata_ok = False
                     row.setdefault("write_errors", []).append({"field": field, "error": str(exc)})
+            silent = _verify_writeback(clip, writes) if metadata_ok else None
+            if silent:
+                metadata_ok = False
+                row.setdefault("write_errors", []).append({"field": silent["key"], "error": silent["error"]})
             for key, value in provenance.items():
                 try:
                     third_party_ok = bool(clip.SetThirdPartyMetadata(key, value)) and third_party_ok
@@ -16241,7 +16283,8 @@ def _copy_metadata(root, p: Dict[str, Any]):
         third_party_ok = True
         for key, value in third_party.items():
             third_party_ok = bool(target.SetThirdPartyMetadata(key, value)) and third_party_ok
-        results.append({"clip_id": target_id, "success": ok and third_party_ok})
+        silent = _verify_writeback(target, metadata) if ok else None
+        results.append({"clip_id": target_id, "success": ok and third_party_ok, **(silent or {})})
     return {"success": all(row.get("success") for row in results), "results": results}
 
 
@@ -20480,7 +20523,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
       ignore_mcp_update() -> {success, version, update, decision}
       snooze_mcp_update(hours?) -> {success, version, update, decision}
       clear_mcp_update_preferences() -> {success, version, update, decision}
-      api_truth(query?, resolve_version?) -> {verified_on, count, facts, live_version?}
+      api_truth(query?, resolve_version?, limit?=10) -> {verified_on, count, facts, truncated, more_symbols?, live_version?}
         — look up behaviorally-verified facts about quirky/unreliable Resolve API
         behavior (no connection needed; never connects). When a build is already
         connected or resolve_version is passed, each fact carries a
@@ -20663,16 +20706,25 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             return _err(str(exc), code="TYPED_API_QUERY", category="invalid_input")
     elif action == "api_truth":
         facts = lookup_api_truth(p.get("query"))
+        # The whole ledger is several hundred kilobytes: send some, name the rest.
+        err, clean = _validate_params(p, {"limit": {"type": int, "min": 1, "default": 10}})
+        if err:
+            return _err(err, category="invalid_input")
+        count, more = len(facts), [fact["symbol"] for fact in facts[clean["limit"]:]]
+        facts = facts[:clean["limit"]]
         live_version = p.get("resolve_version")
         if not live_version:
             live_version = (_connected_build() or (None, None))[1]
         result = {
             "verified_on": _API_TRUTH_VERIFIED_ON,
-            "count": len(facts),
+            "count": count,
+            "truncated": bool(more),
             "facts": _resolve_versions.annotate_facts(
                 facts, live_version, ledger_verified_on=_API_TRUTH_VERIFIED_ON
             ),
         }
+        if more:
+            result["more_symbols"] = more
         if live_version:
             result["live_version"] = str(live_version)
             unavailable = _resolve_versions.gates_unavailable_on(live_version)
@@ -30421,7 +30473,9 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       title_property_scan(clip_id|timeline_item_id|timeline_item) -> {properties, text_key_candidates, fusion_comp_count, ...}
         — Undocumented generator/Text+ GetProperty map on an item (keys are not in public API docs).
       set_title_text(clip_id|..., text, property_key?, as_styled_xml?, try_plain_first?, try_heuristic_keys?, readback?) -> {success, property_key?, attempts}
-        — SetProperty on a heuristic or explicit key; tries plain string then minimal styled XML unless as_styled_xml=True.
+        — SetProperty on property_key or a known text field (Styled Text, StyledText, Text, Rich Text, Text+); tries plain
+        string then minimal styled XML unless as_styled_xml=True. Fields that only look like text are never written unasked:
+        they come back in text_key_candidates on failure.
         MultiText fallback was validated only on Resolve Studio 21.1.0.17 / Windows.
         # example: action_help(name='<action_name>')
       bulk_set_title_text(ops, ...) -> {results, op_count}  — list of set_title_text payloads (same params per op).
@@ -33365,11 +33419,25 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
 
     applied: List[Dict[str, Any]] = []
     failed: List[Dict[str, Any]] = []
+
+    def timeline_graph():
+        try:
+            return _graph_fingerprint(tl.GetNodeGraph())
+        except Exception:
+            return None
+
+    # ApplyGradeFromDRX returns True even when the grade lands in the clip's color group or on
+    # the timeline (api_truth). A clip in a group is checked one by one, the timeline once.
+    timeline_before, wrong_graph = timeline_graph(), False
     try:
         for r in to_apply:
             item = r["_item"]
             rec = {k: v for k, v in r.items() if not k.startswith("_")}
             ok = False
+            if wrong_graph:
+                failed.append({**rec, "status": "failed", "reason": "not_attempted",
+                               "error": "stopped after a grade landed in another graph"})
+                continue
             try:
                 if version_name:
                     # AddVersion switches the item to the NEW version, so the apply
@@ -33408,8 +33476,19 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
                 if not _has_method(graph, "ApplyGradeFromDRX"):
                     rec["error"] = "item graph does not expose ApplyGradeFromDRX"
                 else:
-                    ok = bool(graph.ApplyGradeFromDRX(r["drx_path"], grade_mode))
-                    if not ok:
+                    group = item.GetColorGroup() if _has_method(item, "GetColorGroup") else None
+                    if group:
+                        landed = _apply_drx_with_readback(
+                            graph, "item", r["drx_path"], grade_mode,
+                            _drx_candidate_graphs("item", item=item, tl=tl, group=group))
+                        ok = landed["success"]
+                        wrong_graph = landed["verification"]["contradiction"]
+                    else:
+                        ok = bool(graph.ApplyGradeFromDRX(r["drx_path"], grade_mode))
+                    if wrong_graph:
+                        rec.update(reason="wrong_graph", changed_graphs=landed["changed_graphs"],
+                                   error=landed["error"]["message"])
+                    elif not ok:
                         rec["error"] = "ApplyGradeFromDRX returned False"
             except Exception as exc:
                 rec["error"] = str(exc)
@@ -33421,11 +33500,16 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
                 page["restored"] = bool(resolve.OpenPage(page["before"]))
             except Exception as exc:
                 page["restore_error"] = str(exc)
+    timeline_after = timeline_graph()
+    timeline_changed = None not in (timeline_before, timeline_after) and timeline_before != timeline_after
     summary.update({"applied": len(applied), "failed": len(failed)})
     skipped = [r for r in public if r["status"] != "apply"]
     report_path = _trace_report(p, plan, "apply", {"summary": summary, "applied": applied, "failed": failed, "skipped": skipped})
     return {
-        "success": not failed,
+        "success": not failed and not timeline_changed,
+        **({"warning": "The timeline's own grade changed during this run, so at least one clip's grade landed "
+                       "on the whole timeline. Set the Node Editor to Clip and restore the timeline grade."}
+           if timeline_changed else {}),
         "timeline": live_name,
         "plan_source": plan.get("source"),
         "report_path": report_path,
@@ -35245,7 +35329,7 @@ def _find_fusion_group(comp, group_name: str):
     tool = comp.FindTool(group_name)
     if tool:
         attrs = tool.GetAttrs() or {}
-        if attrs.get("TOOLS_RegID") == "GroupOperator":
+        if attrs.get("TOOLS_RegID") == "GroupOperator" and attrs.get("TOOLS_Name") == group_name:
             return tool
     tool_list = comp.GetToolList(False, "GroupOperator") or {}
     for idx in tool_list:
@@ -36197,19 +36281,26 @@ def _fusion_set_text_plus(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _fusion_keyframe_frames(inp) -> List[float]:
-    """Frame positions currently keyed on `inp`, as a sorted list.
+def _fusion_read_keyframes(inp, *, may_be_empty: bool = False) -> Optional[List[float]]:
+    """Frame positions currently keyed on `inp`, sorted, or None when they cannot be read.
+
+    `may_be_empty`: the only key was just deleted, so None from Fusion can mean no keys.
 
     Fusion's `GetKeyFrames()` returns {1-based index: frame_position}; the
     frames are the VALUES, not the keys. Frames come back as floats.
     """
     try:
         kfs = inp.GetKeyFrames()
+        if kfs is None:
+            # An input with no spline has no keys; one that still has a spline was not read.
+            return [] if may_be_empty or _fusion_input_spline(inp) is None else None
+        return sorted(float(frame) for frame in kfs.values())
     except Exception:
-        return []
-    if not kfs:
-        return []
-    return sorted(float(frame) for frame in kfs.values())
+        return None
+
+
+def _fusion_keyframe_frames(inp) -> List[float]:
+    return _fusion_read_keyframes(inp) or []
 
 
 #: Modifier names callers use -> the registry ID `Tool.AddModifier` wants.
@@ -36319,8 +36410,14 @@ def _fusion_remove_stray_keys(inp, stray: List[float]) -> Dict[str, Any]:
                 spline.DeleteKeyFrames(frame)
             except Exception:
                 pass
-    remaining = [f for f in _fusion_keyframe_frames(inp)
-                 if any(abs(f - s) < 1e-6 for s in stray)]
+    keyed = _fusion_read_keyframes(inp)
+    if keyed is None:
+        return _ok(
+            removed_stray_keys=[],
+            warning=(f"Attaching the spline also keyed frame(s) {stray} with the old value, and the keys "
+                     "could not be read back after removing them; check the curve in Fusion."),
+        )
+    remaining = [f for f in keyed if any(abs(f - s) < 1e-6 for s in stray)]
     removed = [s for s in stray if not any(abs(s - f) < 1e-6 for f in remaining)]
     if not remaining:
         return _ok(removed_stray_keys=removed)
@@ -36381,7 +36478,13 @@ def _fusion_delete_keyframe(tool, p: Dict[str, Any]) -> Dict[str, Any]:
             state={"tool_name": tool_name, "input_name": input_name},
         )
 
-    before = _fusion_keyframe_frames(inp)
+    before = _fusion_read_keyframes(inp)
+    if before is None:
+        return _err(
+            f"The keyframes of '{tool_name}.{input_name}' could not be read; nothing was deleted",
+            code="FUSION_KEYFRAMES_UNREADABLE", category="resolve_api_failed",
+            state={"tool_name": tool_name, "input_name": input_name, "time": time},
+        )
     if not any(abs(frame - time) < 1e-6 for frame in before):
         return _err(
             f"No keyframe at frame {time:g} on '{tool_name}.{input_name}'",
@@ -36399,7 +36502,16 @@ def _fusion_delete_keyframe(tool, p: Dict[str, Any]) -> Dict[str, Any]:
             state={"tool_name": tool_name, "input_name": input_name, "time": time},
         )
 
-    after = _fusion_keyframe_frames(inp)
+    after = _fusion_read_keyframes(inp, may_be_empty=len(before) == 1)
+    if after is None:
+        return _err(
+            f"DeleteKeyFrames({time:g}) ran, but the keyframes of '{tool_name}.{input_name}' could not be "
+            "read back, so whether it is gone is unknown",
+            code="FUSION_DELETE_KEYFRAME_UNVERIFIED", category="resolve_api_failed",
+            remediation="Read them with get_keyframes before trying again.",
+            state={"tool_name": tool_name, "input_name": input_name,
+                   "time": time, "keyframes_before": before},
+        )
     if any(abs(frame - time) < 1e-6 for frame in after):
         return _err(
             f"DeleteKeyFrames({time:g}) returned without error but the keyframe "
@@ -36498,6 +36610,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       bulk_set_expressions(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, expression
       group_settings_export(group_name, path, overwrite?, include_advisory?) -> {path, published_inputs, input_count}
       group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?) -> {dest_path, summary}
+        — group names match exactly; needed when a file holds more than one group.
         Replace a source .setting's `Inputs = ordered() { ... }` block with the matching block from template_path.
         Both files are read; neither GroupOperator is loaded into Resolve. Inner tools and outer structure are preserved.
       group_settings_load(group_name, settings_path, backup_path?, undo_name?) -> {settings_path, backup_path}

@@ -742,7 +742,8 @@ clears it in one click; headless nothing can.
 project = pm.GetCurrentProject()
 if project is not None and project.GetName() != "Untitled Project":
     pm.SaveProject()      # safe: it has a location
-# else: nothing to save, and headless this call blocks forever
+# else: it cannot be saved, and headless this call blocks forever. If it is not
+# empty, do not close or switch away from it: have it saved by hand first.
 ```
 
 `src/utils/project_cleanup.py:save_project_if_safe(pm)` does exactly this — use
@@ -1015,8 +1016,10 @@ Key actions:
 - `check_version_support(symbol?, resolve_version?)` — is one named symbol on
   this build? Without `symbol`, the same missing-surface list `get_version`
   carries. No connection needed when `resolve_version` is passed
-- `api_truth(query?)` — look up behaviorally-verified facts about quirky/unreliable
-  Resolve API behavior (no connection needed); filter by substring
+- `api_truth(query?, limit?)` — look up behaviorally-verified facts about
+  quirky/unreliable Resolve API behavior (no connection needed); filter by
+  substring. Returns the first 10 facts; when `truncated` is true, `more_symbols`
+  names the rest, so query for one of those or pass a higher `limit`
 - `verification_stats` — readback-verification tally (verified/contradicted/
   unverified) since server start (no connection needed)
 - `report_issue(kind, title, summary, …)` — when the user says "send this as a
@@ -2197,8 +2200,10 @@ Key actions:
 - `title_property_scan(clip_id|timeline_item_id|timeline_item)` — inspect
   undocumented Edit-page title/generator `TimelineItem.GetProperty()` keys
 - `set_title_text(clip_id|..., text, property_key?, as_styled_xml?, try_plain_first?, try_heuristic_keys?, readback?)`
-  / `bulk_set_title_text(ops, ...)` — update title text via explicit or scanned
-  keys when the current Resolve build accepts the `SetProperty()` write
+  / `bulk_set_title_text(ops, ...)` — update title text. Writes only the known
+  text fields (`Styled Text`, `StyledText`, `Text`, `Rich Text`, `Text+`) or the
+  `property_key` you pass, then the clip's Fusion text tool. Fields that only
+  look like text come back in `text_key_candidates`; name one to write to it
 - `export(path, type, subtype?)` — type: `"AAF"`, `"EDL"`, `"FCPXML"`, `"DRT"`, etc.
 - `insert_generator(name)`, `insert_title(name)`, `insert_fusion_title(name)`
 - `get_mark_in_out`, `set_mark_in_out(mark_in, mark_out, type?)`
@@ -2466,6 +2471,11 @@ boundary helpers: `grade_capabilities`, `probe_grade_item`,
 support map, and `docs/guides/color-decision-guide.md` for the practical distinction
 between direct API color controls and opaque full-grade artifacts.
 
+`apply_trace_plan` checks where each grade landed on clips in a color group, and
+compares the timeline's own graph before and after the run. A grade that landed in
+another graph fails that clip (`reason: wrong_graph`) and stops the batch; the
+clips after it are reported as `not_attempted`.
+
 The grade writers are rated and archive the timeline before they run (once per
 analysis run) with a `brain_edits` row: `bulk_match_to_hero`, `safe_copy_grade`,
 `safe_apply_drx` and `timeline.apply_look_to_items` are HIGH, so safe mode blocks
@@ -2650,7 +2660,9 @@ Key actions:
 - `group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?)` —
   replace one `.setting` file's `Inputs = ordered() { ... }` block with the
   matching block from another, preserving inner tools and outer structure;
-  balanced-brace parser handles nested `UserControls`
+  balanced-brace parser handles nested `UserControls`. Group names must match
+  exactly; a near match is named in the error, and a file with several groups
+  needs the name
 - `group_settings_load(group_name, settings_path, backup_path?, undo_name?)` —
   apply a `.setting` to a live group with an auto backup and an undo wrap so
   Ctrl+Z reverses the change; the file must be plain data (see above)

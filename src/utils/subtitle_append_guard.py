@@ -50,6 +50,31 @@ def is_subtitle_item(item: Any) -> bool:
     return value.strip().casefold() == "subtitle"
 
 
+def subtitle_state(item: Any) -> Optional[bool]:
+    """True for a subtitle, False for anything else, None when nothing says which.
+
+    Resolve answers False or None, without raising, for a read that failed. That is not
+    "not a subtitle", so the file name settles it. A readable Type costs the one read it
+    always did.
+    """
+    getter = getattr(item, "GetClipProperty", None)
+    if not callable(getter):
+        return False
+
+    def read(key: str) -> str:
+        try:
+            value = getter(key)
+        except Exception:
+            return ""
+        return value.strip().casefold() if isinstance(value, str) else ""
+
+    kind = read("Type")
+    if kind:
+        return kind == "subtitle"
+    path = read("File Path")
+    return path.endswith((".srt", ".vtt")) if path else None
+
+
 def refuses(version: Any) -> bool:
     """True when this version must not receive a subtitle clipInfo.
 
@@ -75,20 +100,24 @@ def refusal_message(payload: Any, version: Any, index: Optional[int] = None) -> 
         if not isinstance(row, dict):
             continue
         item = row.get("mediaPoolItem")
-        if item is not None and is_subtitle_item(item):
-            hits.append(i)
-    if not hits or not refuses(version):
+        state = False if item is None else subtitle_state(item)
+        if state is True and refuses(version):
+            hits.append((i, "is a subtitle MediaPoolItem"))
+        elif state is None and at_least(version, FLOOR) is True:
+            hits.append((i, "is a MediaPoolItem whose Type and File Path cannot be read, so it may be a subtitle"))
+    if not hits:
         return None
-    shown = hits[0] if index is None else index
+    shown, what = hits[0]
+    shown = shown if index is None else index
     if at_least(version, FLOOR) is None:
         return (
-            f"clip_infos[{shown}] is a subtitle MediaPoolItem, and the connected "
+            f"clip_infos[{shown}] {what}, and the connected "
             "Resolve version could not be read. AppendToTimeline with a clipInfo "
             "for that item aborts Resolve on Studio 21.1.2.10 (Sm2MpObject.cpp:546) "
             "and on free 21.0.3.7 (issue #335), so the call is refused."
         )
     return (
-        f"clip_infos[{shown}] is a subtitle MediaPoolItem. On Resolve {version}, "
+        f"clip_infos[{shown}] {what}. On Resolve {version}, "
         "AppendToTimeline with a clipInfo for that item is refused: it aborts "
         "Resolve on Studio 21.1.2.10 (Sm2MpObject.cpp:546) and on free 21.0.3.7 "
         "(issue #335)."
