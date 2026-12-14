@@ -28,8 +28,10 @@ import os
 import threading
 import time
 from contextlib import contextmanager
+from typing import Any, Dict, Tuple
 
 from src.utils.private_state import open_private, shared_temp_path
+from src.utils import screen_notes
 from src.utils.resolve_gate import ResolveGateBusy, default_timeout
 
 logger = logging.getLogger("resolve-mcp.page-lock")
@@ -134,8 +136,26 @@ def _read_page(resolve):
     return page if isinstance(page, str) and page else None
 
 
+def describe_restore(outcome: Dict[str, Any]) -> str:
+    """One sentence on a page that restore_page did not put back."""
+    page = outcome["target"]
+    if outcome.get("left"):
+        return (f"Resolve is on the {outcome['page']!r} page, not back on {page!r}: the page was changed "
+                "while this call ran, so it was left there.")
+    return (f"Resolve is not back on the {page!r} page (it reads {outcome['page']!r}): the switch failed "
+            f"after {outcome['attempts']} attempt(s) ({outcome['error']}). Restore it with "
+            f"resolve_control(action='open_page', params={{'page': {page!r}}}).")
+
+
+def _put_back(resolve, page, *, what, moved_to):
+    """restore_page for a guard, which has no answer of its own to report in."""
+    outcome = restore_page(resolve, page, what=what, moved_to=moved_to)
+    if not outcome["restored"]:
+        screen_notes.note(describe_restore(outcome))
+
+
 def restore_page(resolve, page, *, what, attempts=PAGE_RESTORE_ATTEMPTS,
-                 delay=PAGE_RESTORE_DELAY):
+                 delay=PAGE_RESTORE_DELAY, moved_to: Tuple[str, ...] = ()):
     """Put Resolve back on `page` and PROVE it got there. Logged, never raised.
 
     Every caller runs this in a `finally`, after the work the user asked for,
@@ -146,7 +166,10 @@ def restore_page(resolve, page, *, what, attempts=PAGE_RESTORE_ATTEMPTS,
 
     Already on `page` is a success with zero attempts: nothing is switched.
 
-    Returns {target, restored, page, attempts[, error]}: `page` is the last
+    `moved_to` names the pages this server's own calls opened. On any other page
+    the user switched meanwhile, and the page stays as it is (`left`: True).
+
+    Returns {target, restored, page, attempts[, error, left]}: `page` is the last
     page read back (None when unreadable), `attempts` the OpenPage calls made.
     OpenPage's own True is accepted only when GetCurrentPage cannot be read at
     all; a readable page that is not the target is a failure whatever OpenPage
@@ -155,6 +178,10 @@ def restore_page(resolve, page, *, what, attempts=PAGE_RESTORE_ATTEMPTS,
     outcome = {"target": page, "restored": False, "page": None, "attempts": 0}
     try:
         with page_lock():
+            current = _read_page(resolve) if moved_to else None
+            if current is not None and current != page and current not in moved_to:
+                outcome.update(page=current, left=True, error="the page was changed meanwhile")
+                return outcome
             error = _restore_attempts(resolve, page, outcome, attempts, delay)
     except PageLockBusy as exc:
         error = str(exc)
@@ -194,7 +221,7 @@ def _restore_attempts(resolve, page, outcome, attempts, delay):
 
 
 @contextmanager
-def restoring_page(resolve, *, what):
+def restoring_page(resolve, *, what, moved_to: Tuple[str, ...] = ("deliver",)):
     """Put Resolve back on the page it was on when the block began.
 
     For calls that move the page as a side effect. Several of the render calls
@@ -207,6 +234,7 @@ def restoring_page(resolve, *, what):
     The page is read BEFORE the block runs, which is the whole contract. If it
     cannot be read, nothing is restored, so a skipped restore can never move
     the user somewhere they were not. Yields the page that will be restored.
+    `moved_to`: the pages the block itself opens, see restore_page.
     """
     original = _read_page(resolve) if resolve is not None else None
     with page_lock():
@@ -214,7 +242,7 @@ def restoring_page(resolve, *, what):
             yield original
         finally:
             if original:
-                restore_page(resolve, original, what=what)
+                _put_back(resolve, original, what=what, moved_to=moved_to)
 
 
 @contextmanager
@@ -247,7 +275,7 @@ def color_page_for_thumbnails(resolve):
             yield on_color
         finally:
             if original and original != "color":
-                restore_page(resolve, original, what="a Color-page read")
+                _put_back(resolve, original, what="a Color-page read", moved_to=("color",))
 
 
 @contextmanager
@@ -294,4 +322,4 @@ def edit_page_for_timeline_edits(resolve):
             # OpenPage refused, and restoring then would flip a page the user is
             # still on.
             if original and original != "edit" and on_edit:
-                restore_page(resolve, original, what="an Edit-page edit")
+                _put_back(resolve, original, what="an Edit-page edit", moved_to=("edit",))

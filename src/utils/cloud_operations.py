@@ -10,6 +10,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from src.utils import project_switch
+from src.utils.enum_settings import Constant, enum_settings
 from src.utils.resolve_probe import has_method
 
 logger = logging.getLogger("davinci-resolve-mcp.cloud_operations")
@@ -40,20 +41,20 @@ def _build_cloud_settings(
     """
     settings: Dict[Any, Any] = {}
     if project_name is not None:
-        settings[resolve_obj.CLOUD_SETTING_PROJECT_NAME] = project_name
+        settings["CLOUD_SETTING_PROJECT_NAME"] = project_name
     if project_media_path is not None:
-        settings[resolve_obj.CLOUD_SETTING_PROJECT_MEDIA_PATH] = project_media_path
+        settings["CLOUD_SETTING_PROJECT_MEDIA_PATH"] = project_media_path
     if is_collab is not None:
-        settings[resolve_obj.CLOUD_SETTING_IS_COLLAB] = bool(is_collab)
+        settings["CLOUD_SETTING_IS_COLLAB"] = bool(is_collab)
     if sync_mode is not None:
         suffix = _SYNC_MODE_SUFFIXES.get(str(sync_mode).strip().lower())
         if not suffix:
             valid = sorted(set(_SYNC_MODE_SUFFIXES.keys()))
             return None, {"error": f"Unknown sync_mode '{sync_mode}'. Valid: {valid}"}
-        settings[resolve_obj.CLOUD_SETTING_SYNC_MODE] = getattr(resolve_obj, f"CLOUD_SYNC_{suffix}")
+        settings["CLOUD_SETTING_SYNC_MODE"] = Constant(f"CLOUD_SYNC_{suffix}")
     if is_camera_access is not None:
-        settings[resolve_obj.CLOUD_SETTING_IS_CAMERA_ACCESS] = bool(is_camera_access)
-    return settings, None
+        settings["CLOUD_SETTING_IS_CAMERA_ACCESS"] = bool(is_camera_access)
+    return enum_settings(resolve_obj, settings)
 
 
 def _project_manager(resolve_obj, method_name: str):

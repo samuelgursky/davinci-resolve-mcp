@@ -2,6 +2,9 @@
 
 from src.granular.common import *  # noqa: F401,F403
 from src.utils.multicam import build_multicam_setup_plan, project_frame_rate
+from src.utils.clip_info_tracks import MAX_NEW_TIMELINE_TRACKS
+from src.granular.compound import compound, counted
+from src.granular.targets import folder_ids_by_names
 from src.utils.resolve_writes import set_current_timeline, describe_switch_failure
 
 resolve = ResolveProxy()
@@ -10,6 +13,9 @@ resolve = ResolveProxy()
 def _ensure_timeline_tracks_for_multicam(timeline, track_type: str, needed: int, audio_type: str = "stereo"):
     needed = max(0, int(needed or 0))
     added = 0
+    if needed > MAX_NEW_TIMELINE_TRACKS:
+        return {"success": False, "error": f"The angles need {needed} {track_type} tracks; "
+                                           f"at most {MAX_NEW_TIMELINE_TRACKS} are added. No track was added."}
     try:
         current = int(timeline.GetTrackCount(track_type) or 0)
     except Exception as exc:
@@ -26,7 +32,10 @@ def _ensure_timeline_tracks_for_multicam(timeline, track_type: str, needed: int,
             return {"success": False, "error": f"AddTrack({track_type}) failed: {exc}"}
         if not ok:
             return {"success": False, "error": f"AddTrack({track_type}) returned false at track {current + 1}"}
-        current += 1
+        before, current = current, int(timeline.GetTrackCount(track_type) or 0)
+        if current <= before:
+            return {"success": False, "error": f"AddTrack({track_type}) returned true but the timeline "
+                                               f"still has {current} {track_type} tracks"}
         added += 1
     return {"success": True, "existing": current - added, "added": added, "count": current}
 
@@ -126,7 +135,7 @@ def list_media_pool_clips() -> List[Dict[str, Any]]:
     for clip in clips:
         result.append({
             "name": clip.GetName(),
-            "duration": clip.GetDuration(),
+            "duration": clip.GetClipProperty("Duration"),
             "fps": clip.GetClipProperty("FPS")
         })
     
@@ -177,6 +186,7 @@ def import_media(
 
 
 @mcp.tool()
+@granular_destructive_op()
 def append_to_timeline(
     clip_ids: Optional[List[str]] = None,
     clip_infos: Optional[List[Dict[str, Any]]] = None,
@@ -243,6 +253,7 @@ def append_to_timeline(
 
 
 @mcp.tool()
+@granular_destructive_op()
 def setup_multicam_timeline(
     name: str = "Multicam Setup",
     clip_ids: Optional[List[str]] = None,
@@ -372,6 +383,7 @@ def setup_multicam_timeline(
 
 
 @mcp.tool()
+@granular_destructive_op()
 def auto_sync_audio(
     clip_ids: List[str],
     sync_mode: Optional[str] = None,
@@ -423,7 +435,10 @@ def add_subfolder(folder_name: str) -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-    folder = mp.AddSubFolder(mp.GetCurrentFolder(), folder_name)
+    current = mp.GetCurrentFolder()
+    if not current:
+        return {"error": "Failed to get the current Media Pool folder"}
+    folder = mp.AddSubFolder(current, folder_name)
     if folder:
         return {"success": True, "folder_name": folder.GetName(), "unique_id": folder.GetUniqueId()}
     return {"success": False, "error": f"Failed to create subfolder '{folder_name}'"}
@@ -461,24 +476,16 @@ def import_timeline_from_file(file_path: str, import_options: Optional[Dict[str,
 
 @mcp.tool()
 @granular_destructive_op()
-def delete_timelines_by_id(timeline_ids: List[str]) -> Dict[str, Any]:
+def delete_timelines_by_id(timeline_ids: List[str], confirm_token: Optional[str] = None) -> Dict[str, Any]:
     """Delete timelines by their unique IDs.
 
     Args:
-        timeline_ids: List of timeline unique IDs to delete.
+        timeline_ids: List of timeline unique IDs to delete. Every id must resolve: one
+            that matches no timeline fails the call and nothing is deleted.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
-    project, mp, err = _get_mp()
-    if err:
-        return err
-    timelines = []
-    for i in range(1, project.GetTimelineCount() + 1):
-        tl = project.GetTimelineByIndex(i)
-        if tl and tl.GetUniqueId() in timeline_ids:
-            timelines.append(tl)
-    if not timelines:
-        return {"error": "No matching timelines found"}
-    result = mp.DeleteTimelines(timelines)
-    return {"success": bool(result), "deleted_count": len(timelines)}
+    return counted(compound("media_pool", "delete_timelines", {"timeline_ids": timeline_ids}, confirm_token),
+                   "deleted_count", len(set(timeline_ids)))
 
 
 @mcp.tool()
@@ -501,12 +508,13 @@ def set_current_media_pool_folder(folder_path: str) -> Dict[str, Any]:
 
 @mcp.tool()
 @granular_destructive_op()
-def delete_media_pool_clips(clip_ids: List[str]) -> Dict[str, Any]:
+def delete_media_pool_clips(clip_ids: List[str], confirm_token: Optional[str] = None) -> Dict[str, Any]:
     """Delete clips from the Media Pool by their unique IDs.
 
     Args:
         clip_ids: List of clip unique IDs to delete. Every id must resolve: one
             that matches no clip fails the call and nothing is deleted.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
     _, mp, err = _get_mp()
     if err:
@@ -514,8 +522,8 @@ def delete_media_pool_clips(clip_ids: List[str]) -> Dict[str, Any]:
     clips, clips_err = _clips_from_ids(mp.GetRootFolder(), clip_ids, verb="deleted", distinct=True)
     if clips_err:
         return clips_err
-    result = mp.DeleteClips(clips)
-    return {"success": bool(result), "deleted_count": len(clips)}
+    return counted(compound("media_pool", "delete_clips", {"clip_ids": [c.GetUniqueId() for c in clips]}, confirm_token),
+                   "deleted_count", len(clips))
 
 
 @mcp.tool()
@@ -534,21 +542,23 @@ def import_folder_from_file(file_path: str) -> Dict[str, Any]:
 
 @mcp.tool()
 @granular_destructive_op()
-def delete_media_pool_folders(folder_names: List[str]) -> Dict[str, Any]:
-    """Delete folders from the current Media Pool location.
+def delete_media_pool_folders(folder_names: List[str], confirm_token: Optional[str] = None) -> Dict[str, Any]:
+    """Delete Media Pool folders and every clip in them.
 
     Args:
-        folder_names: List of folder names to delete.
+        folder_names: Folder names, or paths from Master (e.g. 'Master/Day 1/Cam A'). Searched in
+            the whole Media Pool. A name that matches no folder, or more than one, fails the
+            call and nothing is changed.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
     _, mp, err = _get_mp()
     if err:
         return err
-    current = mp.GetCurrentFolder()
-    folders = [sub for sub in (current.GetSubFolderList() or []) if sub.GetName() in folder_names]
-    if not folders:
-        return {"error": "No matching folders found"}
-    result = mp.DeleteFolders(folders)
-    return {"success": bool(result), "deleted_count": len(folders)}
+    ids, refused = folder_ids_by_names(mp, folder_names)
+    if refused:
+        return refused
+    return counted(compound("media_pool", "delete_folders", {"folder_ids": ids}, confirm_token),
+                   "deleted_count", len(ids))
 
 
 @mcp.tool()
@@ -570,7 +580,7 @@ def move_clips_to_folder(clip_ids: List[str], target_folder_path: str) -> Dict[s
     if not target:
         return {"error": f"Target folder '{target_folder_path}' not found"}
     result = mp.MoveClips(clips, target)
-    return {"success": bool(result), "moved_count": len(clips)}
+    return {"success": bool(result), "moved_count": len(clips) if result else 0}
 
 
 @mcp.tool()
@@ -578,21 +588,19 @@ def move_media_pool_folders(folder_names: List[str], target_folder_path: str) ->
     """Move folders to a different Media Pool location.
 
     Args:
-        folder_names: List of folder names to move.
+        folder_names: Folder names, or paths from Master (e.g. 'Master/Day 1/Cam A'). Searched in
+            the whole Media Pool. A name that matches no folder, or more than one, fails the
+            call and nothing is changed.
         target_folder_path: Path to target folder.
     """
     _, mp, err = _get_mp()
     if err:
         return err
-    current = mp.GetCurrentFolder()
-    folders = [sub for sub in (current.GetSubFolderList() or []) if sub.GetName() in folder_names]
-    if not folders:
-        return {"error": "No matching folders found"}
-    target = _navigate_to_folder(mp, target_folder_path)
-    if not target:
-        return {"error": f"Target folder '{target_folder_path}' not found"}
-    result = mp.MoveFolders(folders, target)
-    return {"success": bool(result), "moved_count": len(folders)}
+    ids, refused = folder_ids_by_names(mp, folder_names)
+    if refused:
+        return refused
+    return counted(compound("media_pool", "move_folders", {"folder_ids": ids, "target_path": target_folder_path}),
+                   "moved_count", len(ids))
 
 
 @mcp.tool()
@@ -614,24 +622,22 @@ def get_clip_matte_list(clip_id: str) -> Dict[str, Any]:
 
 @mcp.tool()
 def get_timeline_matte_list(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
-    """Get list of timeline mattes for a timeline item.
+    """Get the timeline mattes in the Media Pool folder that is open in Resolve.
+
+    Resolve keeps timeline mattes per folder, not per timeline item.
 
     Args:
-        item_index: 0-based index of the item in the track. Default: 0.
-        track_type: 'video' or 'audio'. Default: 'video'.
-        track_index: 1-based track index. Default: 1.
+        item_index, track_type, track_index: Ignored; kept so older callers still work.
     """
-    project, mp, err = _get_mp()
+    _, mp, err = _get_mp()
     if err:
         return err
-    tl = project.GetCurrentTimeline()
-    if not tl:
-        return {"error": "No current timeline"}
-    items = tl.GetItemListInTrack(track_type, track_index)
-    if not items or item_index < 0 or item_index >= len(items):  # reject negatives (EX5)
-        return {"error": f"No item at index {item_index}"}
-    mattes = mp.GetTimelineMatteList(items[item_index])
-    return {"mattes": mattes if mattes else []}
+    folder = mp.GetCurrentFolder()
+    if not folder:
+        return {"error": "Failed to get the current Media Pool folder"}
+    mattes = mp.GetTimelineMatteList(folder) or []
+    return {"folder": folder.GetName(),
+            "mattes": [{"name": m.GetName(), "unique_id": m.GetUniqueId()} for m in mattes]}
 
 
 @mcp.tool()
@@ -655,7 +661,7 @@ def delete_clip_mattes(clip_id: str, matte_paths: List[str]) -> Dict[str, Any]:
 
 @mcp.tool()
 def export_media_pool_metadata(file_path: str, overwrite: bool = False) -> Dict[str, Any]:
-    """Export metadata of clips in the current Media Pool folder to a CSV file.
+    """Export metadata of every clip in the Media Pool to a CSV file.
 
     Args:
         file_path: Absolute path for the exported CSV file.

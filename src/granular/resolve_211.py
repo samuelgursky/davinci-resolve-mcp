@@ -68,7 +68,8 @@ def get_media_pool_item_transcription(clip_id: str, use_nested_clip_transcriptio
     _, proj = get_current_project()
     if proj is None:
         return {"error": "No project currently open"}
-    clip = _find_clip_by_id(proj.GetMediaPool().GetRootFolder(), clip_id)
+    mp = proj.GetMediaPool()
+    clip = _find_clip_by_id(mp.GetRootFolder(), clip_id) if mp else None
     if clip is None:
         return {"error": "Media Pool item not found"}
     missing = _requires_method(clip, "GetTranscription", "21.1")
@@ -189,7 +190,8 @@ def get_timeline_item_use_timeline_for_output_blanking(track_type: str = "video"
     return {"use_timeline": item.GetUseTimelineForOutputBlanking()}
 
 
-@mcp.tool(annotations=WRITE_TOOL)
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def set_timeline_item_speed(options: dict, track_type: str = "video", track_index: int = 1, item_index: int = 0) -> dict:
     """Set native 21.1 Percentage, PitchCorrection, StretchKeyframesToFit and/or RippleTimeline. Percentage 0 freezes; RippleTimeline defaults false."""
     error = validate_edit_options("set_speed", options)
@@ -206,7 +208,8 @@ def set_timeline_item_speed(options: dict, track_type: str = "video", track_inde
     return {"success": bool(item.SetSpeed(dict(options)))}
 
 
-@mcp.tool(annotations=WRITE_TOOL)
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def set_timeline_item_fades(options: dict, track_type: str = "video", track_index: int = 1, item_index: int = 0) -> dict:
     """Set native 21.1 FadeIn and/or FadeOut as non-negative integer frame durations. Omitted fields remain native defaults/current state."""
     error = validate_edit_options("set_fades", options)
@@ -249,6 +252,8 @@ def create_multicam_clip(clip_ids: list[str], options: dict | None = None) -> di
     if p is None:
         return {"error": "No project currently open"}
     mp = p.GetMediaPool()
+    if not mp:
+        return {"error": "Failed to get MediaPool"}
     missing = _requires_method(mp, "CreateMulticamClip", "21.1")
     if missing:
         return missing

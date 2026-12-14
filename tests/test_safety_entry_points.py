@@ -293,7 +293,9 @@ class GranularTwinsOfGatedCompoundActions(unittest.TestCase):
              mock.patch.object(dh, "_audit_log_path", lambda: os.path.join(tmp, "a.jsonl")), \
              mock.patch.object(dh, "_safe_mode_enabled", lambda: False), \
              mock.patch.object(dh, "_TIMELINE_LOCK_CHECK", None), \
-             mock.patch.object(graph, "_get_timeline_item", return_value=(item, None)):
+             mock.patch.object(server, "_confirm_token_required", lambda: False), \
+             mock.patch.object(server, "_refuse_empty_track_grade", return_value=None), \
+             mock.patch.object(server, "_get_item", return_value=(mock.Mock(), item, None)):
             result = graph.graph_apply_grade_from_drx(drx_path="/x.drx", grade_mode=1)
         self.assertTrue(result["success"])
         node_graph.ApplyGradeFromDRX.assert_called_once_with("/x.drx", 1)

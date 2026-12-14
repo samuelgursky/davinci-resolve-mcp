@@ -48,6 +48,9 @@ for p in [current_dir, project_dir]:
 from src.utils.resolve211_encryption import encrypt_dctl
 from src.utils.slate_analysis import analyze as _run_slate_analysis
 from src.utils import resolve_ai_jobs as _resolve_ai_jobs
+from src.utils import whole_set as _whole_set
+from src.utils import screen_notes as _screen_notes
+from src.utils.studio_only import studio_refusal
 from src.utils import app_control
 from src.utils import project_cleanup
 from src.utils.project_cleanup import UNSAVED_DEFAULT_PROJECT, save_project_if_safe
@@ -110,6 +113,7 @@ from src.utils.page_lock import (
     open_page_serialized as _open_page_serialized,
     restore_page as _restore_page,
     restoring_page as _restoring_page,
+    describe_restore as _describe_page_restore,
     page_lock as _page_lock,
 )
 from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
@@ -2234,16 +2238,28 @@ class _CallScope:
             if switched and current is not None:
                 # Restore state the call may have half-changed.
                 try:
-                    if not proj.SetCurrentTimeline(current):
-                        logger.warning("Could not restore the current timeline after a failed pin")
+                    back = _resolve_writes.set_current_timeline(proj, current)[0]
                 except Exception:
-                    logger.warning("Could not restore the current timeline after a failed pin")
+                    back = False
+                if not back:
+                    self._note_timeline(current)
             return _err(
                 f"Could not make timeline {target.GetName()!r} current to act on it",
                 code="TIMELINE_PIN_FAILED", category="resolve_api_failed",
             )
         self.pin = (proj, current, target)
         return None
+
+    @staticmethod
+    def _note_timeline(original):
+        """Say it in the answer: an image or a list has no envelope to carry restore_failed."""
+        logger.warning("Could not restore the current timeline after a pinned call")
+        try:
+            name = original.GetName()
+        except Exception:
+            name = None
+        _screen_notes.note(f"The current timeline was not switched back to {name!r}. "
+                           "Switch to it with timeline(action='set_current').")
 
     def restore(self):
         """Give the caller back their current timeline. Safe to call twice."""
@@ -2271,6 +2287,8 @@ class _CallScope:
                 except Exception as exc:
                     self.restore_failed = True
                     logger.warning("Could not restore the current timeline after a pinned call: %s", exc)
+                if getattr(self, "restore_failed", False):
+                    self._note_timeline(original)
         self.restored = restored
 
     def report(self, result):
@@ -2363,13 +2381,18 @@ def _guard_missing_params(fn, tool_name=None):
     else:
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
+            with _screen_notes.collecting() as notes:
+                return _guarded_call(notes, *args, **kwargs)
+
+        def _guarded_call(notes, *args, **kwargs):
             action = _guarded_action_name(args, kwargs)
             scope = _CallScope(tool_name, action, args, kwargs)
             try:
                 args, kwargs = scope.args, scope.kwargs
                 params = _guarded_params(args, kwargs)
                 if scope.error is not None:
-                    return _build_operation_envelope(tool_name, action, params, scope.error, duration_ms=0)
+                    return _build_operation_envelope(
+                        tool_name, action, params, _screen_notes.attach(scope.error, notes), duration_ms=0)
                 lifecycle = _execution_lifecycle.get_lifecycle_pipeline()
                 ctx = _execution_lifecycle.ToolCallContext(
                     tool_name=tool_name,
@@ -2378,7 +2401,10 @@ def _guard_missing_params(fn, tool_name=None):
                 )
                 decision = lifecycle.run_before(ctx)
                 if decision and not decision.proceed and decision.short_circuit_result is not None:
-                    return _build_operation_envelope(tool_name, action, params, decision.short_circuit_result, duration_ms=0)
+                    scope.restore()
+                    return _build_operation_envelope(
+                        tool_name, action, params,
+                        _screen_notes.attach(decision.short_circuit_result, notes), duration_ms=0)
 
                 t0 = time.perf_counter()
                 try:
@@ -2398,6 +2424,8 @@ def _guard_missing_params(fn, tool_name=None):
                     scope.restore()
                 duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
                 result = scope.report(result)
+                if scope.outer:
+                    result = _screen_notes.attach(result, notes)
                 enveloped = _build_operation_envelope(
                     tool_name, action, params, result, duration_ms=duration_ms)
                 enveloped = scope.annotate(enveloped)
@@ -2405,6 +2433,7 @@ def _guard_missing_params(fn, tool_name=None):
                 _record_execution_step(tool_name, action, params, result, enveloped, duration_ms)
                 return enveloped
             finally:
+                scope.restore()  # also when a check raised or ended the call early
                 scope.close()
 
     wrapper.__wrapped_by_missing_param_guard__ = True
@@ -2498,6 +2527,10 @@ def _run_ai_job(label: str, params: Dict[str, Any], proj, key: str, fn, finish=N
     build has that status (21.2+). Without it, a job still running is reported as such.
     `finish(result)` may add what can only be read once the work is done.
     """
+    if key in ("transcribe", "subtitles"):
+        refused = studio_refusal(get_resolve(), "Speech recognition")
+        if refused:
+            return _err(refused, code="STUDIO_ONLY", category="precondition", retryable=False)
     job = _resolve_ai_jobs.AIJob(proj, key, finish)
 
     def _start():
@@ -4621,6 +4654,8 @@ def _normalize_record_frame(
                 f"or pass an absolute frame >= {start}."
             )
         return rf, None
+    if rf < 0:
+        return None, _err(f"clip_infos[{index}] record_frame {rf} is before the start of the timeline.")
     if start in (None, 0):
         return rf, None
     if mode == "auto":
@@ -6843,7 +6878,7 @@ def _copy_grades_checked(source_item, target_item, resolve=None) -> Dict[str, An
         except Exception:
             page = None
         if page and page != "color":
-            with _restoring_page(resolve, what="CopyGrades on the Color page"):
+            with _restoring_page(resolve, what="CopyGrades on the Color page", moved_to=("color",)):
                 out["color_page_opened"] = bool(_open_page_serialized(resolve, "color"))
                 if out["color_page_opened"]:
                     out["success"] = _attempt()
@@ -9391,6 +9426,7 @@ def _timeline_thumbnail_contact_sheet(proj, tl, p: Dict[str, Any]) -> Dict[str, 
     )
     if not root.get("success"):
         return root
+    seeked: List[str] = []
     original_timecode = None
     try:
         original_timecode = tl.GetCurrentTimecode()
@@ -9413,6 +9449,7 @@ def _timeline_thumbnail_contact_sheet(proj, tl, p: Dict[str, Any]) -> Dict[str, 
                     # A refused playhead move means the thumbnail below is the
                     # frame the playhead was ALREADY on -- a sheet of the wrong
                     # frames, labelled with the frames that were asked for.
+                    seeked.append(timecode)
                     if not tl.SetCurrentTimecode(timecode):
                         sample["error"] = (
                             f"Playhead would not move to {timecode}; no thumbnail was "
@@ -9443,7 +9480,7 @@ def _timeline_thumbnail_contact_sheet(proj, tl, p: Dict[str, Any]) -> Dict[str, 
                     sample["error"] = str(exc)
                 sampled.append(sample)
         finally:
-            _restore_playhead(tl, original_timecode, what="the contact sheet")
+            _put_playhead_back(tl, original_timecode, what="the contact sheet", moved_to=seeked)
     sheet_samples = [sample for sample in sampled if sample.get("thumbnail_rgb")]
     if not sheet_samples:
         return {"success": False, "samples": sampled, "error": "No thumbnails could be sampled"}
@@ -17964,6 +18001,14 @@ def _playhead_seek(tl, p: Dict[str, Any]) -> Tuple[Optional[str], Optional[Dict[
     return original, None
 
 
+def _seek_targets(tl, p: Dict[str, Any]) -> List[str]:
+    """The timecode _playhead_seek asked for, as a list; empty when it moved nothing."""
+    timecode = p.get("timecode")
+    if timecode is None and p.get("frame") is not None:
+        timecode, _ = _timeline_frame_id_to_timecode(tl, int(p["frame"]))
+    return [_playhead_absolute_timecode(tl, timecode)] if timecode is not None else []
+
+
 def _playhead_thumbnail_settled(tl, attempts: int = 12, delay: float = 0.3):
     """Read the thumbnail, giving Resolve time to catch up first.
 
@@ -18024,7 +18069,7 @@ def _playhead_frame_preview(tl, p: Dict[str, Any]):
                 width, height, raw = _box_downscale_rgb(width, height, raw, int(max_width))
             return Image(data=_rgb_to_png_bytes(width, height, raw), format="png")
         finally:
-            _restore_playhead(tl, original_tc, what="the thumbnail capture")
+            _put_playhead_back(tl, original_tc, what="the thumbnail capture", moved_to=_seek_targets(tl, p))
 
 
 def _render_job_completed(status: Optional[Dict[str, Any]]) -> bool:
@@ -18304,10 +18349,10 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
     # and left the project on jpg. Refuse before ANY render setting changes.
     if not _render_format_codec_restorable(original_fc):
         if original_page and original_page != "deliver":
-            try:
-                _restore_page(resolve, original_page, what="the refused render capture")
-            except Exception:
-                pass
+            page = _restore_page(resolve, original_page, what="the refused render capture",
+                                 moved_to=("deliver",))
+            if not page["restored"]:
+                _screen_notes.note(_describe_page_restore(page))
         return _err(
             "quality='render' needs the project's current render format and codec "
             "so it can put them back after the capture, and "
@@ -18632,14 +18677,9 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
         # Last, and checked: the render calls pull Resolve onto Deliver. The
         # switch back is read back, and reported when it does not take.
         if original_page and original_page != "deliver":
-            page = _restore_page(resolve, original_page, what="the render capture")
+            page = _restore_page(resolve, original_page, what="the render capture", moved_to=("deliver",))
             if not page["restored"]:
-                teardown.append(
-                    f"Resolve is not back on the {original_page!r} page (it reads "
-                    f"{page['page']!r}): the switch failed after {page['attempts']} "
-                    f"attempt(s) ({page['error']}). Restore it with "
-                    f"resolve_control(action='open_page', params={{'page': {original_page!r}}})."
-                )
+                teardown.append(_describe_page_restore(page))
 
 
 def _playhead_frame_full(proj, tl, p: Dict[str, Any]):
@@ -18745,7 +18785,7 @@ def _playhead_frame_full(proj, tl, p: Dict[str, Any]):
                     album.DeleteStills([still])
                 except Exception:
                     pass
-            _restore_playhead(tl, original_tc, what="the still capture")
+            _put_playhead_back(tl, original_tc, what="the still capture", moved_to=_seek_targets(tl, p))
             try:
                 for name in os.listdir(folder):
                     if name.startswith(prefix):
@@ -18898,23 +18938,20 @@ def _playhead_frame_export(proj, tl, p: Dict[str, Any], teardown: Optional[List[
             remediation="Open the Edit or Color page (the Media and Fusion pages report no "
                         "timeline playhead), or use quality='render'.",
         )
+    base = _resolve_safe_dir(os.path.join(tempfile.gettempdir(), "resolve-frame-captures"))
+    folder = os.path.join(base, f"{STILL_STAGING_PREFIX}{_uuid.uuid4().hex}")
     moved = False
     if target is not None and _timeline_frame_of(tl, target) != _timeline_frame_of(tl, original_tc):
         landed, seek_err = _seek_and_confirm(tl, target)
         if seek_err:
             if not _restore_playhead(tl, original_tc, what="a refused export-still seek"):
-                teardown.append(
-                    f"The playhead was not put back to {original_tc}. Restore it with "
-                    f"timeline_markers(action='set_current_timecode', params={{'timecode': {original_tc!r}}})."
-                )
+                teardown.append(_playhead_left_text(tl, original_tc))
             return seek_err
         moved = True
         at_tc = landed
     else:
         at_tc = original_tc
 
-    base = _resolve_safe_dir(os.path.join(tempfile.gettempdir(), "resolve-frame-captures"))
-    folder = os.path.join(base, f"{STILL_STAGING_PREFIX}{_uuid.uuid4().hex}")
     try:
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, f"frame.{fmt}")
@@ -18995,11 +19032,8 @@ def _playhead_frame_export(proj, tl, p: Dict[str, Any], teardown: Optional[List[
                 os.rmdir(base)
         except OSError:
             pass
-        if moved and not _restore_playhead(tl, original_tc, what="the export-still capture"):
-            teardown.append(
-                f"The playhead was not put back to {original_tc}. Restore it with "
-                f"timeline_markers(action='set_current_timecode', params={{'timecode': {original_tc!r}}})."
-            )
+        if moved and not _restore_playhead(tl, original_tc, what="the export-still capture", moved_to=[at_tc]):
+            teardown.append(_playhead_left_text(tl, original_tc))
 
 
 # quality -> capture route. "frame" exports the viewer's processed frame with
@@ -19095,7 +19129,7 @@ def _playhead_frame_capture(p: Dict[str, Any]):
         else:
             result = _playhead_frame_render(proj, tl, p, teardown)
     finally:
-        if original_tl is not None:
+        if original_tl is not None and not _user_opened_another_timeline(proj, tl):
             # Best-effort by necessity: this runs in a finally, so raising or
             # returning here would replace the caller's real result (or its real
             # exception) with a restore failure. It is logged, and reported
@@ -19207,11 +19241,39 @@ def _capture_with_teardown(result, teardown: List[str]):
     return [result, {"warnings": list(teardown)}]
 
 
-def _restore_playhead(tl, timecode, *, what: str) -> bool:
+def _user_opened_another_timeline(proj, ours) -> bool:
+    """True when the current timeline is not the one this call made current. It stays then."""
+    try:
+        now, mine = proj.GetCurrentTimeline().GetUniqueId(), ours.GetUniqueId()
+    except Exception:
+        return False
+    return now != mine
+
+
+def _playhead_left_text(tl, timecode) -> str:
+    """One sentence on a playhead that did not go back to `timecode`."""
+    try:
+        now = tl.GetCurrentTimecode()
+    except Exception:
+        now = None
+    return (f"The playhead was not put back to {timecode}"
+            + (f"; it reads {now}" if isinstance(now, str) and now else "")
+            + ". Restore it with timeline_markers(action='set_current_timecode', "
+              f"params={{'timecode': {timecode!r}}}).")
+
+
+def _put_playhead_back(tl, timecode, *, what: str, moved_to=()) -> None:
+    """_restore_playhead for a caller with no warnings of its own: the tool's answer says it."""
+    if not _restore_playhead(tl, timecode, what=what, moved_to=moved_to):
+        _screen_notes.note(_playhead_left_text(tl, timecode))
+
+
+def _restore_playhead(tl, timecode, *, what: str, moved_to=()) -> bool:
     """Put the playhead back after a capture. Logged, never raised.
 
     Returns False when the restore did not take, True otherwise (including when
-    there was no timecode to restore).
+    there was no timecode to restore). `moved_to` lists the timecodes the capture
+    asked for: a playhead anywhere else was moved by the user and stays there.
 
     Deliberately fire-and-forget on the CALLER's behalf: every use of this runs
     in a `finally`, so raising or returning an error would replace the caller's
@@ -19222,6 +19284,16 @@ def _restore_playhead(tl, timecode, *, what: str) -> bool:
     """
     if not timecode:
         return True
+    if moved_to:
+        try:
+            now = tl.GetCurrentTimecode()
+        except Exception:
+            now = None
+        if isinstance(now, str) and now and not any(
+                _same_timecode_label(now, tc) or _timeline_frame_of(tl, now) == _timeline_frame_of(tl, tc)
+                for tc in (timecode, *moved_to)):
+            logger.info("left the playhead at %s after %s: it was moved meanwhile", now, what)
+            return False
     try:
         moved = tl.SetCurrentTimecode(timecode)
     except Exception as exc:
@@ -22299,9 +22371,11 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
                         except Exception as exc:
                             moved, restored["current_timecode_error"] = False, str(exc)
                         now_at = tl.GetCurrentTimecode() if moved else None
-                        if now_at and now_at != state["current_timecode"]:
+                        if moved and now_at != state["current_timecode"]:
                             moved = False
-                            restored["current_timecode_error"] = f"the playhead is at {now_at}"
+                            restored["current_timecode_error"] = (
+                                f"the playhead is at {now_at}" if now_at else
+                                "the playhead could not be read back, so where it is now is unknown")
                         if moved:
                             restored["current_timecode"] = state["current_timecode"]
                         else:
@@ -26013,8 +26087,10 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
             tl = proj.GetTimelineByIndex(i)
             if tl and tl.GetUniqueId() in ids:
                 timelines.append(tl)
-        if not timelines:
-            return _err("No timelines found")
+        missing = _whole_set.missing_ids(ids, timelines)
+        if missing:
+            return _err(_whole_set.not_found_text(missing, "Timeline(s)"), code="TIMELINE_NOT_FOUND",
+                        category="invalid_input")
         bound = _frozen_targets(_confirm_targets.timeline(x) for x in timelines)
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
@@ -30959,6 +31035,10 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                 for it in (tl.GetItemListInTrack(tt, ti) or []):
                     if it.GetUniqueId() in ids_set:
                         found.append(it)
+        missing = _whole_set.missing_ids(p["clip_ids"], found)
+        if missing:
+            return _err(_whole_set.not_found_text(missing, "Timeline item(s)"), code="CLIP_NOT_FOUND",
+                        category="invalid_input")
         locked = _timeline_locked_tracks(tl, _items_tracks(found))
         if locked:
             return _track_locked_refusal(locked, "DeleteClips")
@@ -30991,6 +31071,10 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                 for it in (tl.GetItemListInTrack(tt, ti) or []):
                     if it.GetUniqueId() in ids_set:
                         found.append(it)
+        missing = _whole_set.missing_ids(p["clip_ids"], found)
+        if missing:
+            return _err(_whole_set.not_found_text(missing, "Timeline item(s)"), code="CLIP_NOT_FOUND",
+                        category="invalid_input")
         return {"success": bool(tl.SetClipsLinked(found, p["linked"]))}
     elif action == "duplicate":
         # Resolve makes the copy current. Callers duplicate to keep a backup and
@@ -31970,6 +32054,10 @@ def timeline_ai(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                     for it in (tl.GetItemListInTrack(tt, ti) or []):
                         if it.GetUniqueId() in clip_ids:
                             items.append(it)
+            missing = _whole_set.missing_ids(clip_ids, items)
+            if missing:
+                return _err(_whole_set.not_found_text(missing, "Video item(s)"), code="CLIP_NOT_FOUND",
+                            category="invalid_input")
         analysis_type = p.get("analysis_type")
         return _run_maybe_background(
             "timeline_ai.analyze_dolby_vision", p,
@@ -33586,10 +33674,10 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
             (applied if ok else failed).append(rec)
     finally:
         if page["switched"]:
-            try:
-                page["restored"] = bool(resolve.OpenPage(page["before"]))
-            except Exception as exc:
-                page["restore_error"] = str(exc)
+            back = _restore_page(resolve, page["before"], what="applying the grades", moved_to=("color",))
+            page["restored"] = back["restored"]
+            if not back["restored"]:
+                page["restore_error"] = back["error"]
     summary.update({"applied": len(applied), "failed": len(failed)})
     skipped = [r for r in public if r["status"] != "apply"]
     report_path = _trace_report(p, plan, "apply", {"summary": summary, "applied": applied, "failed": failed, "skipped": skipped})

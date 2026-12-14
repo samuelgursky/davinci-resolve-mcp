@@ -1,6 +1,9 @@
 """Folder-oriented tools for media pool folders."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.granular.compound import compound
+from src.granular.targets import folder_by_name
+from src.utils.studio_only import studio_refusal
 from src.utils import slate_analysis as _slate_analysis
 
 resolve = ResolveProxy()
@@ -10,7 +13,8 @@ def export_folder(folder_name: str, export_path: str, export_type: str = "DRB", 
     """Export a folder to a DRB file or other format.
     
     Args:
-        folder_name: Name of the folder to export
+        folder_name: Name of the folder to export. A path from
+            Master ('Master/Day 1/Cam A') when the name is not unique
         export_path: Path to save the exported file
         export_type: Export format (DRB is default and currently the only supported option)
         overwrite: Replace an existing file. Default: False.
@@ -23,22 +27,9 @@ def export_folder(folder_name: str, export_path: str, export_type: str = "DRB", 
     if not media_pool:
         return "Error: Failed to get Media Pool"
     
-    # Find the folder by name
-    target_folder = None
-    root_folder = media_pool.GetRootFolder()
-    
-    if folder_name.lower() == "root" or folder_name.lower() == "master":
-        target_folder = root_folder
-    else:
-        # Search for the folder by name
-        folders = get_all_media_pool_folders(media_pool)
-        for folder in folders:
-            if folder.GetName() == folder_name:
-                target_folder = folder
-                break
-    
-    if not target_folder:
-        return f"Error: Folder '{folder_name}' not found in Media Pool"
+    target_folder, problem = folder_by_name(media_pool, folder_name)
+    if problem:
+        return f"Error: {problem}"
     
     # Export the folder
     try:
@@ -61,7 +52,8 @@ def transcribe_folder_audio(folder_name: str, use_speaker_detection: Optional[bo
     (Project Settings > Subtitles), not a per-call argument.
 
     Args:
-        folder_name: Name of the folder containing clips to transcribe
+        folder_name: Name of the folder containing clips to transcribe. A path from
+            Master ('Master/Day 1/Cam A') when the name is not unique
         use_speaker_detection: Optional (Resolve 21+). Enable speaker detection.
             If omitted, the project's setting is used.
     """
@@ -73,23 +65,13 @@ def transcribe_folder_audio(folder_name: str, use_speaker_detection: Optional[bo
     if not media_pool:
         return "Error: Failed to get Media Pool"
     
-    # Find the folder by name
-    target_folder = None
-    root_folder = media_pool.GetRootFolder()
+    target_folder, problem = folder_by_name(media_pool, folder_name)
+    if problem:
+        return f"Error: {problem}"
     
-    if folder_name.lower() == "root" or folder_name.lower() == "master":
-        target_folder = root_folder
-    else:
-        # Search for the folder by name
-        folders = get_all_media_pool_folders(media_pool)
-        for folder in folders:
-            if folder.GetName() == folder_name:
-                target_folder = folder
-                break
-    
-    if not target_folder:
-        return f"Error: Folder '{folder_name}' not found in Media Pool"
-    
+    refused = studio_refusal(resolve, "Audio transcription")
+    if refused:
+        return f"Error: {refused}"
     # Transcribe audio in the folder.
     # Resolve 21's signature is TranscribeAudio(useSpeakerDetection=None); pass the
     # bool only when supplied so older Resolve builds (no arg) keep working.
@@ -112,7 +94,8 @@ def clear_folder_transcription(folder_name: str) -> str:
     """Clear audio transcription for all clips in a folder.
     
     Args:
-        folder_name: Name of the folder to clear transcriptions from
+        folder_name: Name of the folder to clear transcriptions from. A path from
+            Master ('Master/Day 1/Cam A') when the name is not unique
     """
     pm, current_project = get_current_project()
     if not current_project:
@@ -122,22 +105,9 @@ def clear_folder_transcription(folder_name: str) -> str:
     if not media_pool:
         return "Error: Failed to get Media Pool"
     
-    # Find the folder by name
-    target_folder = None
-    root_folder = media_pool.GetRootFolder()
-    
-    if folder_name.lower() == "root" or folder_name.lower() == "master":
-        target_folder = root_folder
-    else:
-        # Search for the folder by name
-        folders = get_all_media_pool_folders(media_pool)
-        for folder in folders:
-            if folder.GetName() == folder_name:
-                target_folder = folder
-                break
-    
-    if not target_folder:
-        return f"Error: Folder '{folder_name}' not found in Media Pool"
+    target_folder, problem = folder_by_name(media_pool, folder_name)
+    if problem:
+        return f"Error: {problem}"
     
     # Clear transcription for the folder
     try:
@@ -160,12 +130,9 @@ def get_folder_clip_list(folder_path: str = "") -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-    if folder_path:
-        folder = _navigate_to_folder(mp, folder_path)
-        if not folder:
-            return {"error": f"Folder '{folder_path}' not found"}
-    else:
-        folder = mp.GetCurrentFolder()
+    folder, err = _resolve_folder(mp, folder_path)
+    if err:
+        return err
     clips = folder.GetClipList()
     if clips:
         return {"folder": folder.GetName(), "clips": [{"name": c.GetName(), "unique_id": c.GetUniqueId()} for c in clips]}
@@ -182,12 +149,9 @@ def get_folder_subfolder_list(folder_path: str = "") -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-    if folder_path:
-        folder = _navigate_to_folder(mp, folder_path)
-        if not folder:
-            return {"error": f"Folder '{folder_path}' not found"}
-    else:
-        folder = mp.GetCurrentFolder()
+    folder, err = _resolve_folder(mp, folder_path)
+    if err:
+        return err
     subs = folder.GetSubFolderList()
     if subs:
         return {"folder": folder.GetName(), "subfolders": [{"name": s.GetName(), "unique_id": s.GetUniqueId()} for s in subs]}
@@ -204,12 +168,9 @@ def get_folder_is_stale(folder_path: str = "") -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-    if folder_path:
-        folder = _navigate_to_folder(mp, folder_path)
-        if not folder:
-            return {"error": f"Folder '{folder_path}' not found"}
-    else:
-        folder = mp.GetCurrentFolder()
+    folder, err = _resolve_folder(mp, folder_path)
+    if err:
+        return err
     return {"folder": folder.GetName(), "is_stale": bool(folder.GetIsFolderStale())}
 
 
@@ -223,12 +184,9 @@ def get_folder_unique_id(folder_path: str = "") -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-    if folder_path:
-        folder = _navigate_to_folder(mp, folder_path)
-        if not folder:
-            return {"error": f"Folder '{folder_path}' not found"}
-    else:
-        folder = mp.GetCurrentFolder()
+    folder, err = _resolve_folder(mp, folder_path)
+    if err:
+        return err
     return {"folder": folder.GetName(), "unique_id": folder.GetUniqueId()}
 
 
@@ -244,12 +202,9 @@ def folder_export(file_path: str, folder_path: str = "", overwrite: bool = False
     _, mp, err = _get_mp()
     if err:
         return err
-    if folder_path:
-        folder = _navigate_to_folder(mp, folder_path)
-        if not folder:
-            return {"error": f"Folder '{folder_path}' not found"}
-    else:
-        folder = mp.GetCurrentFolder()
+    folder, err = _resolve_folder(mp, folder_path)
+    if err:
+        return err
     result, refused = native_export(file_path, folder.Export, field="file_path", overwrite=overwrite)
     return refused or {"success": result, "file_path": file_path}
 
@@ -264,12 +219,12 @@ def folder_transcribe_audio(folder_path: str = "") -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-    if folder_path:
-        folder = _navigate_to_folder(mp, folder_path)
-        if not folder:
-            return {"error": f"Folder '{folder_path}' not found"}
-    else:
-        folder = mp.GetCurrentFolder()
+    folder, err = _resolve_folder(mp, folder_path)
+    if err:
+        return err
+    refused = studio_refusal(resolve, "Audio transcription")
+    if refused:
+        return {"success": False, "error": refused, "code": "STUDIO_ONLY"}
     result = folder.TranscribeAudio()
     return {"success": bool(result)}
 
@@ -285,12 +240,9 @@ def folder_clear_transcription(folder_path: str = "") -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-    if folder_path:
-        folder = _navigate_to_folder(mp, folder_path)
-        if not folder:
-            return {"error": f"Folder '{folder_path}' not found"}
-    else:
-        folder = mp.GetCurrentFolder()
+    folder, err = _resolve_folder(mp, folder_path)
+    if err:
+        return err
     result = folder.ClearTranscription()
     return {"success": bool(result)}
 
@@ -302,7 +254,8 @@ def _resolve_folder(mp, folder_path):
         if not folder:
             return None, {"error": f"Folder '{folder_path}' not found"}
         return folder, None
-    return mp.GetCurrentFolder(), None
+    folder = mp.GetCurrentFolder()
+    return (folder, None) if folder else (None, {"error": "Failed to get the current Media Pool folder"})
 
 
 _MARKER_COLORS = [
@@ -397,7 +350,9 @@ def folder_analyze_for_slate(folder_path: str = "", marker_color: str = "Blue") 
 
 @mcp.tool()
 @granular_destructive_op()
-def folder_remove_motion_blur(folder_path: str = "", deblur_option: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def folder_remove_motion_blur(folder_path: str = "", deblur_option: Optional[Dict[str, Any]] = None,
+                              confirm_token: Optional[str] = None,
+                              override_governance: bool = False) -> Dict[str, Any]:
     """Render motion-deblurred copies of all clips in a folder (Resolve 21+).
 
     Creates NEW media files; source media is not modified.
@@ -406,28 +361,9 @@ def folder_remove_motion_blur(folder_path: str = "", deblur_option: Optional[Dic
         folder_path: Path from root. Empty for current folder.
         deblur_option: Settings dict (FileName, Format, Codec, EncodingProfile,
             UseExtremeMode, UseMarkInMarkOut, RenderAtSourceRes, UseMoreGpuMemory).
+        confirm_token: Token from this tool's own confirmation_required response.
+        override_governance: Run this once even when the AI governance limits set for the server block it.
     """
-    _, mp, err = _get_mp()
-    if err:
-        return err
-    folder, err = _resolve_folder(mp, folder_path)
-    if err:
-        return err
-    missing = _requires_method(folder, "RemoveMotionBlur", "21.0")
-    if missing:
-        return missing
-    result = folder.RemoveMotionBlur(deblur_option or {})
-    # A missing Extras pack comes back as an error STRING, which is truthy and
-    # also iterable — the loop below would walk it character by character and
-    # report success. Normalize before either.
-    ok, message = _ai_result(result)
-    if not ok:
-        return {"success": False, "error": message} if message else {"success": False}
-    created = []
-    for pair in (result or []):
-        try:
-            orig, new = pair
-            created.append({"original": orig.GetName(), "new": new.GetName(), "new_id": new.GetUniqueId()})
-        except Exception:
-            continue
-    return {"success": True, "created": created}
+    return compound("folder", "remove_motion_blur",
+                    {"path": folder_path or None, "deblur_option": deblur_option,
+                     "override_governance": override_governance or None}, confirm_token)

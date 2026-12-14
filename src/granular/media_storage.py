@@ -106,12 +106,14 @@ def add_items_to_media_pool_from_storage(
 
 
 @mcp.tool()
-def add_clip_mattes_to_media_pool(media_pool_item_id: str, matte_paths: List[str]) -> Dict[str, Any]:
+def add_clip_mattes_to_media_pool(media_pool_item_id: str, matte_paths: List[str],
+                                  stereo_eye: Optional[str] = None) -> Dict[str, Any]:
     """Add clip mattes from Media Storage to a MediaPoolItem.
 
     Args:
         media_pool_item_id: The unique ID of the MediaPoolItem.
         matte_paths: List of absolute file paths for the matte files.
+        stereo_eye: 'left' or 'right', for a stereo clip only.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -120,41 +122,28 @@ def add_clip_mattes_to_media_pool(media_pool_item_id: str, matte_paths: List[str
     if not ms:
         return {"error": "Failed to get MediaStorage"}
 
-    # Find the media pool item by ID
-    project = resolve.GetProjectManager().GetCurrentProject()
-    if not project:
-        return {"error": "No project currently open"}
-    mp = project.GetMediaPool()
-    root = mp.GetRootFolder()
-
-    # Search for clip by ID
-    def find_clip_by_id(folder, target_id):
-        for clip in (folder.GetClipList() or []):
-            if clip.GetUniqueId() == target_id:
-                return clip
-        for sub in (folder.GetSubFolderList() or []):
-            found = find_clip_by_id(sub, target_id)
-            if found:
-                return found
-        return None
-
-    clip = find_clip_by_id(root, media_pool_item_id)
+    if stereo_eye not in (None, "left", "right"):
+        return {"error": "stereo_eye must be 'left' or 'right'"}
+    _, mp, err = _get_mp()
+    if err:
+        return err
+    clip = _find_clip_by_id(mp.GetRootFolder(), media_pool_item_id)
     if not clip:
         return {"error": f"MediaPoolItem with ID {media_pool_item_id} not found"}
 
-    result = ms.AddClipMattesToMediaPool(clip, matte_paths, root)
+    result = ms.AddClipMattesToMediaPool(clip, matte_paths, *([stereo_eye] if stereo_eye else []))
     return {"success": bool(result)}
 
 
 @mcp.tool()
 def add_timeline_mattes_to_media_pool(timeline_item_index: int, matte_paths: List[str], track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
-    """Add timeline mattes from Media Storage to a timeline item.
+    """Add timeline mattes from Media Storage to the Media Pool folder that is open in Resolve.
+
+    Resolve keeps timeline mattes per folder, not per timeline item.
 
     Args:
-        timeline_item_index: 0-based index of the item in the track.
+        timeline_item_index, track_type, track_index: Ignored; kept so older callers still work.
         matte_paths: List of absolute file paths for the matte files.
-        track_type: Track type ('video' or 'audio'). Default: 'video'.
-        track_index: 1-based track index. Default: 1.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -162,18 +151,5 @@ def add_timeline_mattes_to_media_pool(timeline_item_index: int, matte_paths: Lis
     ms = resolve.GetMediaStorage()
     if not ms:
         return {"error": "Failed to get MediaStorage"}
-
-    project = resolve.GetProjectManager().GetCurrentProject()
-    if not project:
-        return {"error": "No project currently open"}
-    timeline = project.GetCurrentTimeline()
-    if not timeline:
-        return {"error": "No current timeline"}
-
-    items = timeline.GetItemListInTrack(track_type, track_index)
-    if not items or timeline_item_index < 0 or timeline_item_index >= len(items):  # reject negatives (EX5)
-        return {"error": f"Timeline item at index {timeline_item_index} not found"}
-
-    item = items[timeline_item_index]
-    result = ms.AddTimelineMattesToMediaPool(item, matte_paths)
-    return {"success": bool(result)}
+    added = ms.AddTimelineMattesToMediaPool(matte_paths) or []
+    return {"success": bool(added), "added_count": len(added)}

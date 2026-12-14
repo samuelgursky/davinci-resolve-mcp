@@ -3,59 +3,50 @@
 from src.granular.common import *  # noqa: F401,F403
 from src.utils import slate_analysis as _slate_analysis
 from src.utils import start_tc_guard as _start_tc_guard
+from src.granular.compound import compound
+from src.granular.targets import clip_by_name, every_color, reel_name_ignored
+from src.utils.studio_only import studio_refusal
 from src.utils.media_analysis import mark_registry_stale_for_clip as _mark_analysis_registry_stale
 
 resolve = ResolveProxy()
 
 
-def _invalidate_analysis_registry_for_clip(project, clip, *, reason: str) -> Optional[Dict[str, Any]]:
-    """Best-effort: mark cached analysis stale after a Resolve clip replace.
-
-    Called from replace_clip / replace_media_pool_clip / preserve_sub_clip
-    after the Resolve API confirms the mutation. Failures here must NEVER
-    block the Resolve mutation — we return the result for diagnostics but
-    swallow exceptions so registry trouble does not corrupt the user's edit.
-    """
-    if project is None or clip is None:
-        return None
-    try:
-        project_name = project.GetName() if _has_method(project, "GetName") else None
-        project_id = project.GetUniqueId() if _has_method(project, "GetUniqueId") else None
-        clip_id = clip.GetUniqueId() if _has_method(clip, "GetUniqueId") else None
-        media_id = clip.GetMediaId() if _has_method(clip, "GetMediaId") else None
-        source_file = None
+def _analysis_identity(project, clip) -> Dict[str, Any]:
+    """What the analysis registry knows this clip by. Read it BEFORE the clip is replaced:
+    afterwards the clip answers with the new file's path and media id."""
+    def read(obj, method, *args):
         try:
-            source_file = clip.GetClipProperty("File Path") if _has_method(clip, "GetClipProperty") else None
+            return getattr(obj, method)(*args) if obj is not None and _has_method(obj, method) else None
         except Exception:
-            source_file = None
-        return _mark_analysis_registry_stale(
-            project_name=project_name,
-            project_id=project_id,
-            clip_id=clip_id,
-            media_id=media_id,
-            source_file=source_file,
-            reason=reason,
-        )
-    except Exception as exc:  # noqa: BLE001 — never break a Resolve mutation
+            return None
+    return {
+        "project_name": read(project, "GetName"),
+        "project_id": read(project, "GetUniqueId"),
+        "clip_id": read(clip, "GetUniqueId"),
+        "media_id": read(clip, "GetMediaId"),
+        "source_file": read(clip, "GetClipProperty", "File Path"),
+    }
+
+
+def _invalidate_analysis_registry(identity: Dict[str, Any], *, reason: str) -> Dict[str, Any]:
+    """Best-effort: mark the replaced file's cached analysis stale.
+
+    Failures here must never turn a replace that happened into an error, so they
+    come back in the result instead.
+    """
+    try:
+        return _mark_analysis_registry_stale(**identity, reason=reason)
+    except Exception as exc:  # noqa: BLE001
         return {"success": False, "error": f"registry invalidation skipped: {type(exc).__name__}: {exc}"}
 
-def _reel_name_checked(clip, written: Dict[str, Any], result: Any) -> Dict[str, Any]:
-    """The result of a write, read back when it set Reel Name.
 
-    Resolve returns True and ignores a scripted Reel Name while the project derives reel
-    names from the file (issue #77). src/server.py checks its own writes the same way.
-    """
-    if not result or "Reel Name" not in written:
-        return {"success": bool(result)}
-    try:
-        actual = clip.GetClipProperty("Reel Name")
-    except Exception:
-        actual = None
-    if not isinstance(actual, str) or actual.strip() == str(written["Reel Name"]).strip():
-        return {"success": True}
-    return {"success": False, "verified": False,
-            "error": f"Resolve accepted the Reel Name but it reads back {actual!r}. The project setting "
-                     "that assists reel names from the file overrides it; turn that off and try again."}
+def _replace(project, clip, action: str, path: str, reason: str, confirm_token: Optional[str]) -> Dict[str, Any]:
+    """The compound replace, plus forgetting the analysis of the file that was there."""
+    identity = _analysis_identity(project, clip)
+    answer = compound("media_pool_item", action, {"clip_id": identity["clip_id"], "path": path}, confirm_token)
+    if answer.get("success"):
+        answer["analysis_registry_invalidation"] = _invalidate_analysis_registry(identity, reason=reason)
+    return answer
 
 
 @mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
@@ -75,17 +66,9 @@ def link_proxy_media(clip_name: str, proxy_file_path: str) -> str:
     if not media_pool:
         return "Error: Failed to get Media Pool"
     
-    # Find the clip by name (lazy walk; stops at the first match)
-    clips = iter_all_media_pool_clips(media_pool)
-    target_clip = None
-
-    for clip in clips:
-        if clip.GetName() == clip_name:
-            target_clip = clip
-            break
-    
-    if not target_clip:
-        return f"Error: Clip '{clip_name}' not found in Media Pool"
+    target_clip, problem = clip_by_name(media_pool, clip_name)
+    if problem:
+        return f"Error: {problem}"
     
     # Check if file exists
     if not os.path.exists(proxy_file_path):
@@ -117,17 +100,9 @@ def unlink_proxy_media(clip_name: str) -> str:
     if not media_pool:
         return "Error: Failed to get Media Pool"
     
-    # Find the clip by name (lazy walk; stops at the first match)
-    clips = iter_all_media_pool_clips(media_pool)
-    target_clip = None
-
-    for clip in clips:
-        if clip.GetName() == clip_name:
-            target_clip = clip
-            break
-    
-    if not target_clip:
-        return f"Error: Clip '{clip_name}' not found in Media Pool"
+    target_clip, problem = clip_by_name(media_pool, clip_name)
+    if problem:
+        return f"Error: {problem}"
     
     try:
         result = target_clip.UnlinkProxyMedia()
@@ -141,12 +116,14 @@ def unlink_proxy_media(clip_name: str) -> str:
 
 @mcp.tool()
 @granular_destructive_op()
-def replace_clip(clip_name: str, replacement_path: str) -> str:
+def replace_clip(clip_name: str, replacement_path: str,
+                 confirm_token: Optional[str] = None) -> Union[str, Dict[str, Any]]:
     """Replace a clip with another media file.
     
     Args:
         clip_name: Name of the clip to be replaced
         replacement_path: Path to the replacement media file
+        confirm_token: Token from this tool's own confirmation_required response.
     """
     pm, current_project = get_current_project()
     if not current_project:
@@ -156,33 +133,20 @@ def replace_clip(clip_name: str, replacement_path: str) -> str:
     if not media_pool:
         return "Error: Failed to get Media Pool"
     
-    # Find the clip by name (lazy walk; stops at the first match)
-    clips = iter_all_media_pool_clips(media_pool)
-    target_clip = None
-
-    for clip in clips:
-        if clip.GetName() == clip_name:
-            target_clip = clip
-            break
-    
-    if not target_clip:
-        return f"Error: Clip '{clip_name}' not found in Media Pool"
+    target_clip, problem = clip_by_name(media_pool, clip_name)
+    if problem:
+        return f"Error: {problem}"
     
     # Check if file exists
     if not os.path.exists(replacement_path):
         return f"Error: Replacement file '{replacement_path}' does not exist"
     
-    try:
-        result = target_clip.ReplaceClip(replacement_path)
-        if result:
-            _invalidate_analysis_registry_for_clip(
-                current_project, target_clip, reason="replace_clip"
-            )
-            return f"Successfully replaced clip '{clip_name}' with '{replacement_path}'"
-        else:
-            return f"Failed to replace clip '{clip_name}'"
-    except Exception as e:
-        return f"Error replacing clip: {str(e)}"
+    answer = _replace(current_project, target_clip, "replace_clip", replacement_path, "replace_clip", confirm_token)
+    if answer.get("success"):
+        return f"Successfully replaced clip '{clip_name}' with '{replacement_path}'"
+    if "status" in answer:
+        return answer
+    return f"Failed to replace clip '{clip_name}'" + (f": {answer['error']}" if answer.get("error") else "")
 
 
 @mcp.tool()
@@ -205,18 +169,13 @@ def transcribe_audio(clip_name: str, use_speaker_detection: Optional[bool] = Non
     if not media_pool:
         return "Error: Failed to get Media Pool"
     
-    # Find the clip by name (lazy walk; stops at the first match)
-    clips = iter_all_media_pool_clips(media_pool)
-    target_clip = None
-
-    for clip in clips:
-        if clip.GetName() == clip_name:
-            target_clip = clip
-            break
+    target_clip, problem = clip_by_name(media_pool, clip_name)
+    if problem:
+        return f"Error: {problem}"
     
-    if not target_clip:
-        return f"Error: Clip '{clip_name}' not found in Media Pool"
-    
+    refused = studio_refusal(resolve, "Audio transcription")
+    if refused:
+        return f"Error: {refused}"
     # Resolve 21's signature is TranscribeAudio(useSpeakerDetection=None); pass the
     # bool only when supplied so older Resolve builds (no arg) keep working.
     try:
@@ -248,17 +207,9 @@ def clear_transcription(clip_name: str) -> str:
     if not media_pool:
         return "Error: Failed to get Media Pool"
     
-    # Find the clip by name (lazy walk; stops at the first match)
-    clips = iter_all_media_pool_clips(media_pool)
-    target_clip = None
-
-    for clip in clips:
-        if clip.GetName() == clip_name:
-            target_clip = clip
-            break
-    
-    if not target_clip:
-        return f"Error: Clip '{clip_name}' not found in Media Pool"
+    target_clip, problem = clip_by_name(media_pool, clip_name)
+    if problem:
+        return f"Error: {problem}"
     
     try:
         result = target_clip.ClearTranscription()
@@ -307,7 +258,8 @@ def set_clip_metadata(clip_id: str, metadata: Dict[str, str]) -> Dict[str, Any]:
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
     result = clip.SetMetadata(metadata)
-    return _reel_name_checked(clip, metadata, result)
+    ignored = reel_name_ignored(clip, metadata) if result else None
+    return ignored or {"success": bool(result)}
 
 
 @mcp.tool()
@@ -477,7 +429,7 @@ def delete_clip_markers_by_color(clip_id: str, color: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.DeleteMarkersByColor(color)
+    result = clip.DeleteMarkersByColor(every_color(color))
     return {"success": bool(result)}
 
 
@@ -569,7 +521,7 @@ def clear_clip_flags(clip_id: str, color: str = "") -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.ClearFlags(color)
+    result = clip.ClearFlags(every_color(color))
     return {"success": bool(result)}
 
 
@@ -663,7 +615,8 @@ def set_clip_property(clip_id: str, property_name: str, property_value: str,
     if before_tc is not None:
         return {"success": bool(result),
                 "start_tc": {"before": before_tc, "after": _start_tc_guard.current_start_tc(clip)}}
-    return _reel_name_checked(clip, {property_name: property_value}, result)
+    ignored = reel_name_ignored(clip, {property_name: property_value}) if result else None
+    return ignored or {"success": bool(result)}
 
 
 @mcp.tool()
@@ -709,7 +662,8 @@ def set_media_pool_clip_name(clip_id: str, new_name: str) -> Dict[str, Any]:
     return {"success": bool(result), "name": new_name}
 
 
-@mcp.tool()
+@mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def link_clip_proxy_media(clip_id: str, proxy_path: str) -> Dict[str, Any]:
     """Link proxy media to a clip.
 
@@ -727,25 +681,19 @@ def link_clip_proxy_media(clip_id: str, proxy_path: str) -> Dict[str, Any]:
     return {"success": bool(result)}
 
 
-@mcp.tool()
-def link_clip_full_resolution_media(clip_id: str, full_res_media_path: str) -> Dict[str, Any]:
+@mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
+@granular_destructive_op()
+def link_clip_full_resolution_media(clip_id: str, full_res_media_path: str,
+                                    confirm_token: Optional[str] = None) -> Dict[str, Any]:
     """Link full resolution media to a proxy clip.
 
     Args:
         clip_id: Unique ID of the clip.
         full_res_media_path: Absolute path to the full resolution media file.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
-    _, mp, err = _get_mp()
-    if err:
-        return err
-    clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
-    if not clip:
-        return {"error": f"Clip {clip_id} not found"}
-    missing = _requires_method(clip, "LinkFullResolutionMedia", "20.0")
-    if missing:
-        return missing
-    result = clip.LinkFullResolutionMedia(full_res_media_path)
-    return {"success": bool(result)}
+    return compound("media_pool_item", "link_full_resolution_media",
+                    {"clip_id": clip_id, "path": full_res_media_path}, confirm_token)
 
 
 @mcp.tool()
@@ -768,12 +716,14 @@ def unlink_clip_proxy_media(clip_id: str) -> Dict[str, Any]:
 
 @mcp.tool()
 @granular_destructive_op()
-def replace_media_pool_clip(clip_id: str, new_file_path: str) -> Dict[str, Any]:
+def replace_media_pool_clip(clip_id: str, new_file_path: str,
+                            confirm_token: Optional[str] = None) -> Dict[str, Any]:
     """Replace a clip with a new media file.
 
     Args:
         clip_id: Unique ID of the clip to replace.
         new_file_path: Absolute path to the new media file.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
     project, mp, err = _get_mp()
     if err:
@@ -781,25 +731,19 @@ def replace_media_pool_clip(clip_id: str, new_file_path: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.ReplaceClip(new_file_path)
-    response: Dict[str, Any] = {"success": bool(result)}
-    if result:
-        registry = _invalidate_analysis_registry_for_clip(
-            project, clip, reason="replace_media_pool_clip"
-        )
-        if registry is not None:
-            response["analysis_registry_invalidation"] = registry
-    return response
+    return _replace(project, clip, "replace_clip", new_file_path, "replace_media_pool_clip", confirm_token)
 
 
 @mcp.tool()
 @granular_destructive_op()
-def replace_media_pool_clip_preserve_sub_clip(clip_id: str, file_path: str) -> Dict[str, Any]:
+def replace_media_pool_clip_preserve_sub_clip(clip_id: str, file_path: str,
+                                              confirm_token: Optional[str] = None) -> Dict[str, Any]:
     """Replace a clip's underlying media while preserving subclip extents.
 
     Args:
         clip_id: Unique ID of the clip to replace.
         file_path: Absolute path to the replacement media file.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
     project, mp, err = _get_mp()
     if err:
@@ -807,18 +751,7 @@ def replace_media_pool_clip_preserve_sub_clip(clip_id: str, file_path: str) -> D
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    missing = _requires_method(clip, "ReplaceClipPreserveSubClip", "20.0")
-    if missing:
-        return missing
-    result = clip.ReplaceClipPreserveSubClip(file_path)
-    response: Dict[str, Any] = {"success": bool(result)}
-    if result:
-        registry = _invalidate_analysis_registry_for_clip(
-            project, clip, reason="replace_media_pool_clip_preserve_sub_clip"
-        )
-        if registry is not None:
-            response["analysis_registry_invalidation"] = registry
-    return response
+    return _replace(project, clip, "replace_clip_preserve_sub_clip", file_path, "replace_media_pool_clip_preserve_sub_clip", confirm_token)
 
 
 @mcp.tool()
@@ -847,21 +780,10 @@ def get_clip_unique_id_by_name(clip_name: str) -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-
-    def search(folder):
-        for clip in (folder.GetClipList() or []):
-            if clip.GetName() == clip_name:
-                return clip
-        for sub in (folder.GetSubFolderList() or []):
-            found = search(sub)
-            if found:
-                return found
-        return None
-
-    clip = search(mp.GetRootFolder())
-    if clip:
-        return {"name": clip.GetName(), "unique_id": clip.GetUniqueId()}
-    return {"error": f"Clip '{clip_name}' not found"}
+    clip, problem = clip_by_name(mp, clip_name)
+    if problem:
+        return {"error": problem}
+    return {"name": clip.GetName(), "unique_id": clip.GetUniqueId()}
 
 
 @mcp.tool()
@@ -877,6 +799,9 @@ def transcribe_clip_audio(clip_id: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
+    refused = studio_refusal(resolve, "Audio transcription")
+    if refused:
+        return {"success": False, "error": refused, "code": "STUDIO_ONLY"}
     result = clip.TranscribeAudio()
     return {"success": bool(result)}
 
@@ -1063,7 +988,9 @@ def analyze_clip_for_slate(clip_id: str, marker_color: str = "Blue") -> Dict[str
 
 @mcp.tool()
 @granular_destructive_op()
-def remove_clip_motion_blur(clip_id: str, deblur_option: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def remove_clip_motion_blur(clip_id: str, deblur_option: Optional[Dict[str, Any]] = None,
+                            confirm_token: Optional[str] = None,
+                            override_governance: bool = False) -> Dict[str, Any]:
     """Render a motion-deblurred copy of a clip (Resolve 21+).
 
     Creates a NEW media file; the source clip is not modified.
@@ -1072,23 +999,12 @@ def remove_clip_motion_blur(clip_id: str, deblur_option: Optional[Dict[str, Any]
         clip_id: Unique ID of the clip.
         deblur_option: Settings dict (FileName, Format, Codec, EncodingProfile,
             UseExtremeMode, UseMarkInMarkOut, RenderAtSourceRes, UseMoreGpuMemory).
+        confirm_token: Token from this tool's own confirmation_required response.
+        override_governance: Run this once even when the AI governance limits set for the server block it.
     """
-    _, mp, err = _get_mp()
-    if err:
-        return err
-    clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
-    if not clip:
-        return {"error": f"Clip {clip_id} not found"}
-    missing = _requires_method(clip, "RemoveMotionBlur", "21.0")
-    if missing:
-        return missing
-    new_clip = clip.RemoveMotionBlur(deblur_option or {})
-    # An error string is truthy, so a bare `if not new_clip` let a missing
-    # Extras pack through to .GetName() and raised AttributeError.
-    ok, message = _ai_result(new_clip)
-    if not ok:
-        return {"success": False, "error": message} if message else {"success": False}
-    return {"success": True, "new": new_clip.GetName(), "new_id": new_clip.GetUniqueId()}
+    return compound("media_pool_item", "remove_motion_blur",
+                    {"clip_id": clip_id, "deblur_option": deblur_option,
+                     "override_governance": override_governance or None}, confirm_token)
 
 
 @mcp.tool()

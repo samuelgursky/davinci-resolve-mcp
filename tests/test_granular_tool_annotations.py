@@ -117,7 +117,6 @@ class NamespacePrefixesAreStripped(unittest.TestCase):
             "timeline.py:timeline_grab_all_stills",
             "timeline.py:timeline_grab_still",
             "timeline.py:timeline_update_marker_custom_data",
-            "timeline_item.py:ti_finalize_take",
             "timeline_item.py:ti_regenerate_magic_mask",
             "timeline_item.py:ti_select_take",
             "timeline_item.py:ti_smart_reframe",

@@ -223,8 +223,11 @@ class ConfirmFromCommandLineTest(unittest.TestCase):
         timeline = self.proj.GetCurrentTimeline.return_value
         timeline.GetUniqueId.return_value = "tl-1"
         timeline.GetName.return_value = "TL"
-        self.proj.GetTimelineCount.return_value = 1
-        self.proj.GetTimelineByIndex.return_value = timeline
+        other = mock.MagicMock(name="timeline 2")
+        other.GetUniqueId.return_value = "tl-2"
+        other.GetName.return_value = "TL 2"
+        self.proj.GetTimelineCount.return_value = 2
+        self.proj.GetTimelineByIndex.side_effect = lambda index: (timeline, other)[index - 1]
         self.required = True
         self.safe_mode = False
 

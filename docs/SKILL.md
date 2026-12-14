@@ -250,6 +250,12 @@ tool — did it happen, was it verified, what changed:
   `restored_current`, or `restore_failed: true` if the caller's timeline could
   not be made current again.
 
+**Your screen comes back, or the answer says so.** A call that has to switch the
+page, the playhead or the current timeline puts them back when it ends, also when
+a check stops it early. Where you moved one of them yourself in the meantime, it
+stays where you put it. `not_restored` (a list of sentences; `warnings` beside an
+image) is present only when something is not back where it was: pass it on.
+
 A failed call (an `{"error": {...}}` body) also comes back with MCP
 `isError: true`, so hooks and retry policies that follow the spec see the
 failure without parsing the body.
@@ -519,8 +525,8 @@ This skill document covers the **compound server** (the default). Each compound
 tool accepts an `action` string and an optional `params` object.
 
 **Granular writes are enforced, not archived.** Every destructive-hinted granular
-tool (deletes, clears, resets, replaces, sets, loads — 142 of the 390) runs
-through `granular_destructive_op`: while `destructive.safe_mode` is on, a
+tool (deletes, clears, resets, replaces, sets, loads) and every twin of a
+compound action rated MEDIUM (166 of the 390) runs through `granular_destructive_op`: while `destructive.safe_mode` is on, a
 HIGH-risk call is refused unless that call passes `allow_risky_operation: true`
 (a parameter the hook adds to each hooked tool's schema), and every call writes
 a row to the security audit log. Risk is read from the verb — `delete`/`remove`/
@@ -536,7 +542,13 @@ safety. Use the compound server when you want the archive.
 A granular tool is never a way round a gate its compound twin is behind: one
 whose action the compound server rates HIGH or CRITICAL carries the hook at that
 rating (`graph_apply_grade_from_drx`, `ti_update_sidecar`,
-`timeline_convert_to_stereo`, ...). Granular writes that land on a timeline also
+`timeline_convert_to_stereo`, ...). Where the compound action asks for
+confirmation first, the granular tool does too: it answers
+`confirmation_required` with a `confirm_token`, and runs when called again with
+that token (deleting tracks, Media Pool clips, bins or timelines, replacing a clip,
+applying a DRX, resetting grades, motion blur removal, speech generation, ...).
+A name that fits more than one clip, bin or timeline is refused with the ids or
+paths to choose from. Granular writes that land on a timeline also
 meet another client's timeline lock, including `delete_timelines_by_id` (checked
 against the ids it names) and the native 21.1 timeline writers. The granular
 tools are served only by `src/server.py --full`, which installs the safety layer;
@@ -1381,7 +1393,8 @@ has started (issue #446). Pass `background=true` and poll
 own status says the job ended, with that status in `resolve_status`. `job_status`
 never waits for Resolve: while another call is using it, you get the last known state.
 Without `background`, `finished: false` means it is still running; do not start it
-again.
+again. On the free edition transcription and subtitles are refused with `STUDIO_ONLY`:
+there the call opens a dialog that blocks every later call until somebody closes it.
 
 **`media_pool_item_markers`** — Markers and flags on clips in the Media Pool.
 All actions require a `clip_id`.
@@ -2127,7 +2140,9 @@ Key actions:
   instead of walking tracks by hand. Filters may be passed inline or as a
   `filters` dict; a mistyped filter name is rejected rather than silently
   matching everything. Returns `{clips, match_count, total_clips}`.
-- `delete_clips(clip_ids, ripple?)` — IDs are unique IDs from `get_items`.
+- `delete_clips(clip_ids, ripple?)` — IDs are unique IDs from `get_items`. One id
+  that is not on the timeline fails the whole call with `CLIP_NOT_FOUND`, as it
+  does for `set_clips_linked` and `timeline_ai analyze_dolby_vision`.
   Two verified quirks (see `api_truth`): the call can return `success: false`
   on the first attempt with valid IDs — re-list and retry once before failing;
   and deleting a video item does NOT delete its linked audio — pass the linked

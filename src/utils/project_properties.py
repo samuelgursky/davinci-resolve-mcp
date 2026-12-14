@@ -222,12 +222,12 @@ def get_timeline_format_settings(project_obj) -> Dict[str, Any]:
         for prop in format_properties:
             settings[prop] = get_project_property(project_obj, prop)
         
-        # Add frame rate details
-        if "timelineFrameRate" in settings:
-            fps = settings["timelineFrameRate"]
-            
-            # 29.97 runs with and without drop frame; Resolve marks drop frame as "29.97 DF".
-            settings["isDropFrame"] = isinstance(fps, str) and fps.strip().upper().endswith("DF")
+        # 29.97 and 59.94 both exist in drop and non-drop form. Resolve marks drop frame on the rate
+        # itself ("29.97 DF") or in its own setting; without either the answer is unknown.
+        fps = settings.get("timelineFrameRate")
+        drop = str(project_obj.GetSetting("timelineDropFrameTimecode") or "").strip().lower()
+        settings["isDropFrame"] = (True if isinstance(fps, str) and fps.strip().upper().endswith("DF")
+                                   else {"1": True, "true": True, "0": False, "false": False}.get(drop))
         
         # Add resolution name if standard
         if "timelineResolutionWidth" in settings and "timelineResolutionHeight" in settings:

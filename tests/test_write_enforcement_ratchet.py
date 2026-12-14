@@ -364,12 +364,23 @@ class GranularWriteEnforcementTest(unittest.TestCase):
                                   "add @granular_destructive_op() inside @mcp.tool(), or "
                                   "add it to the backlog with a reason")
 
-    def test_hooked_tools_are_exactly_the_destructive_hinted_ones(self) -> None:
-        """The hook is not free — it adds a parameter and an audit row — so a plain
-        write or a reader must not carry it either."""
+    @staticmethod
+    def _twin_is_medium(tool: str) -> bool:
+        ratings = destructive_hook._established_compound_ratings()
+        return ratings.get(destructive_hook._granular_action_name(tool)) == RiskLevel.MEDIUM.value
+
+    def test_a_plain_write_or_a_reader_carries_no_hook(self) -> None:
+        """The hook is not free: it adds a parameter and an audit row. It belongs on
+        what is hinted destructive and on the twins of medium-risk compound actions."""
         extra = sorted(tool for tool, (explicit, _c, _g, enforced, _i) in self.tools.items()
-                       if enforced and not _is_destructive(tool, explicit))
-        self.assertEqual(extra, [], "hooked but not hinted destructive")
+                       if enforced and not _is_destructive(tool, explicit) and not self._twin_is_medium(tool))
+        self.assertEqual(extra, [], "hooked, but neither hinted destructive nor rated medium")
+
+    def test_granular_twin_of_a_medium_risk_action_is_hooked(self) -> None:
+        """The compound call is audited and stops at another client's timeline lock."""
+        missing = sorted(tool for tool, (_e, _c, _g, enforced, _i) in self.tools.items()
+                         if not enforced and self._twin_is_medium(tool))
+        self.assertEqual(missing, [])
 
     def test_granular_twin_of_a_safe_mode_blocked_action_is_hooked(self) -> None:
         """Safe mode must not be escapable by calling the granular twin.

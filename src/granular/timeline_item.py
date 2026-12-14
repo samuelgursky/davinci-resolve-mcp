@@ -4,6 +4,16 @@ from src.granular.common import *  # noqa: F401,F403
 from src.utils.property_values import coerce_property_value
 from src.utils.clip_colors import clip_color_refusal
 from src.utils import fusion_input_policy
+from src.granular.targets import every_color
+
+
+#: Resolve takes these properties as numbers (resolve_scripting_api.txt, TimelineItem properties).
+_COMPOSITE_MODES = {
+    "Normal": 0, "Add": 1, "Subtract": 2, "Difference": 3, "Multiply": 4, "Screen": 5, "Overlay": 6,
+    "Hardlight": 7, "Softlight": 8, "Darken": 9, "Lighten": 10, "ColorDodge": 11, "ColorBurn": 12,
+    "Exclusion": 13, "Hue": 14, "Saturation": 15, "Color": 16,
+}
+_RETIME_PROCESSES = {"NearestFrame": 1, "FrameBlend": 2, "OpticalFlow": 3}
 
 
 def _keyframe_api_missing(timeline_item, method_name):
@@ -35,6 +45,14 @@ def _item_type(item, method="GetType"):
         return ""
     value = getter()
     return value.lower() if isinstance(value, str) else ""
+
+
+def _is_video(item):
+    """True for an item found on a video track, unless Resolve says it is something else.
+
+    GetType arrived in 21.1. Before that the track it was found on is the only answer.
+    """
+    return _item_type(item) == "video" or not callable(getattr(item, "GetType", None))
 
 
 def _has_audio_type(item):
@@ -98,6 +116,8 @@ def get_timeline_item_properties(timeline_item_id: str) -> Dict[str, Any]:
             if timeline_item:
                 break
         
+        on_video = timeline_item is not None
+        
         # If not found, search audio tracks
         if not timeline_item:
             for track_index in range(1, audio_track_count + 1):
@@ -117,14 +137,14 @@ def get_timeline_item_properties(timeline_item_id: str) -> Dict[str, Any]:
         properties = {
             "id": timeline_item_id,
             "name": timeline_item.GetName(),
-            "type": timeline_item.GetType(),
+            "type": _item_type(timeline_item) or ("video" if on_video else "audio"),
             "start_frame": timeline_item.GetStart(),
             "end_frame": timeline_item.GetEnd(),
             "duration": timeline_item.GetDuration()
         }
         
         # Get additional properties if it's a video item
-        if _item_type(timeline_item) == "video":
+        if on_video and _is_video(timeline_item):
             # Transform properties
             properties["transform"] = {
                 "position": {
@@ -134,7 +154,7 @@ def get_timeline_item_properties(timeline_item_id: str) -> Dict[str, Any]:
                 "zoom": timeline_item.GetProperty("ZoomX"),  # ZoomX/ZoomY can be different for non-uniform scaling
                 "zoom_x": timeline_item.GetProperty("ZoomX"),
                 "zoom_y": timeline_item.GetProperty("ZoomY"),
-                "rotation": timeline_item.GetProperty("Rotation"),
+                "rotation": timeline_item.GetProperty("RotationAngle"),
                 "anchor_point": {
                     "x": timeline_item.GetProperty("AnchorPointX"),
                     "y": timeline_item.GetProperty("AnchorPointY")
@@ -177,7 +197,7 @@ def get_timeline_item_properties(timeline_item_id: str) -> Dict[str, Any]:
             }
         
         # Audio-specific properties
-        if _has_audio_type(timeline_item):
+        if not on_video or _has_audio_type(timeline_item):
             properties["audio"] = {
                 "volume": timeline_item.GetProperty("Volume"),
                 "pan": timeline_item.GetProperty("Pan"),
@@ -299,11 +319,13 @@ def set_timeline_item_transform(timeline_item_id: str,
         if not timeline_item:
             return f"Error: Video timeline item with ID '{timeline_item_id}' not found"
         
-        if _item_type(timeline_item) != "video":
+        if not _is_video(timeline_item):
             return f"Error: Timeline item with ID '{timeline_item_id}' is not a video item"
         
         # Set the property
-        result = timeline_item.SetProperty(property_name, property_value)
+        # 'Rotation' is this tool's name for it; Resolve's key is 'RotationAngle'.
+        key = "RotationAngle" if property_name == "Rotation" else property_name
+        result = timeline_item.SetProperty(key, property_value)
         if result:
             return f"Successfully set {property_name} to {property_value} for timeline item '{timeline_item.GetName()}'"
         else:
@@ -322,7 +344,7 @@ def set_timeline_item_crop(timeline_item_id: str,
     Args:
         timeline_item_id: The ID of the timeline item to modify
         crop_type: The type of crop to set. Options: 'Left', 'Right', 'Top', 'Bottom'
-        crop_value: The value to set for the crop (typically 0.0 to 1.0)
+        crop_value: The crop in pixels, from 0 to the width (Left, Right) or height (Top, Bottom)
     """
     pm, current_project = get_current_project()
     if not current_project:
@@ -360,7 +382,7 @@ def set_timeline_item_crop(timeline_item_id: str,
         if not timeline_item:
             return f"Error: Video timeline item with ID '{timeline_item_id}' not found"
         
-        if _item_type(timeline_item) != "video":
+        if not _is_video(timeline_item):
             return f"Error: Timeline item with ID '{timeline_item_id}' is not a video item"
         
         # Set the property
@@ -383,7 +405,7 @@ def set_timeline_item_composite(timeline_item_id: str,
     Args:
         timeline_item_id: The ID of the timeline item to modify
         composite_mode: Optional composite mode to set (e.g., 'Normal', 'Add', 'Multiply')
-        opacity: Optional opacity value to set (0.0 to 1.0)
+        opacity: Optional opacity value to set (0.0 to 1.0). get_timeline_item_properties reads it back as Resolve's 0 to 100
     """
     pm, current_project = get_current_project()
     if not current_project:
@@ -406,6 +428,8 @@ def set_timeline_item_composite(timeline_item_id: str,
     
     if composite_mode and composite_mode not in valid_composite_modes:
         return f"Error: Invalid composite mode. Must be one of: {', '.join(valid_composite_modes)}"
+    if composite_mode and composite_mode not in _COMPOSITE_MODES:
+        return f"Error: Resolve's scripting API has no composite mode '{composite_mode}'. Nothing was changed."
     
     if opacity is not None and (opacity < 0.0 or opacity > 1.0):
         return "Error: Opacity must be between 0.0 and 1.0"
@@ -430,20 +454,20 @@ def set_timeline_item_composite(timeline_item_id: str,
         if not timeline_item:
             return f"Error: Video timeline item with ID '{timeline_item_id}' not found"
         
-        if _item_type(timeline_item) != "video":
+        if not _is_video(timeline_item):
             return f"Error: Timeline item with ID '{timeline_item_id}' is not a video item"
         
         success = True
         
         # Set composite mode if specified
         if composite_mode:
-            result = timeline_item.SetProperty("CompositeMode", composite_mode)
+            result = timeline_item.SetProperty("CompositeMode", _COMPOSITE_MODES[composite_mode])
             if not result:
                 success = False
         
         # Set opacity if specified
         if opacity is not None:
-            result = timeline_item.SetProperty("Opacity", opacity)
+            result = timeline_item.SetProperty("Opacity", opacity * 100.0)
             if not result:
                 success = False
         
@@ -470,7 +494,7 @@ def set_timeline_item_retime(timeline_item_id: str,
     
     Args:
         timeline_item_id: The ID of the timeline item to modify
-        speed: Optional speed factor (e.g., 0.5 for 50%, 2.0 for 200%)
+        speed: Optional speed factor (e.g., 0.5 for 50%, 2.0 for 200%). Needs Resolve 21.1+
         process: Optional retime process. Options: 'NearestFrame', 'FrameBlend', 'OpticalFlow'
     """
     pm, current_project = get_current_project()
@@ -512,17 +536,23 @@ def set_timeline_item_retime(timeline_item_id: str,
         if not timeline_item:
             return f"Error: Video timeline item with ID '{timeline_item_id}' not found"
         
+        if speed is not None:
+            missing = _requires_method(timeline_item, "SetSpeed", "21.1")
+            if missing:
+                return (f"Error: {missing['error']}. Older builds have no scripting call for clip speed. "
+                        "Nothing was changed.")
+        
         success = True
         
         # Set speed if specified
         if speed is not None:
-            result = timeline_item.SetProperty("Speed", speed)
+            result = timeline_item.SetSpeed({"Percentage": speed * 100.0})
             if not result:
                 success = False
         
         # Set retime process if specified
         if process:
-            result = timeline_item.SetProperty("RetimeProcess", process)
+            result = timeline_item.SetProperty("RetimeProcess", _RETIME_PROCESSES[process])
             if not result:
                 success = False
         
@@ -593,7 +623,7 @@ def set_timeline_item_stabilization(timeline_item_id: str,
         if not timeline_item:
             return f"Error: Video timeline item with ID '{timeline_item_id}' not found"
         
-        if _item_type(timeline_item) != "video":
+        if not _is_video(timeline_item):
             return f"Error: Timeline item with ID '{timeline_item_id}' is not a video item"
         
         success = True
@@ -992,6 +1022,7 @@ def add_keyframe(timeline_item_id: str, property_name: str, frame: int, value: f
 
 
 @mcp.tool()
+@granular_destructive_op()
 def modify_keyframe(timeline_item_id: str, property_name: str, frame: int, new_value: Optional[float] = None, new_frame: Optional[int] = None) -> str:
     """Modify an existing keyframe by changing its value or frame position.
     
@@ -1344,7 +1375,7 @@ def enable_keyframes(timeline_item_id: str, keyframe_mode: str = "All") -> str:
         if not timeline_item:
             return f"Error: Video timeline item with ID '{timeline_item_id}' not found"
         
-        if _item_type(timeline_item) != "video":
+        if not _is_video(timeline_item):
             return f"Error: Timeline item with ID '{timeline_item_id}' is not a video item"
         
         # Set the keyframe mode
@@ -1514,7 +1545,7 @@ def ti_delete_markers_by_color(color: str, item_index: int = 0, track_type: str 
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.DeleteMarkersByColor(color))}
+    return {"success": bool(item.DeleteMarkersByColor(every_color(color)))}
 
 
 @mcp.tool()
@@ -1629,7 +1660,7 @@ def ti_clear_flags(color: str = "", item_index: int = 0, track_type: str = "vide
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.ClearFlags(color))}
+    return {"success": bool(item.ClearFlags(every_color(color)))}
 
 
 @mcp.tool()
@@ -1819,6 +1850,7 @@ def ti_get_fusion_comp_info(item_index: int = 0, track_type: str = "video", trac
 
 
 @mcp.tool()
+@granular_destructive_op()
 def ti_add_version(version_name: str, version_type: int = 0, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Add a new color version to a timeline item.
 
@@ -1933,8 +1965,8 @@ def ti_add_take(media_pool_item_id: str, start_frame: int = 0, end_frame: int = 
 
     Args:
         media_pool_item_id: Unique ID of the MediaPoolItem to use as take.
-        start_frame: Start frame. Default: 0.
-        end_frame: End frame. Default: 0.
+        start_frame: First source frame.
+        end_frame: Last source frame. Leave both at 0 for the whole clip.
         item_index: 0-based item index. Default: 0.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
@@ -1946,7 +1978,7 @@ def ti_add_take(media_pool_item_id: str, start_frame: int = 0, end_frame: int = 
     mpi = _find_clip_by_id(mp.GetRootFolder(), media_pool_item_id)
     if not mpi:
         return {"error": f"MediaPoolItem {media_pool_item_id} not found"}
-    return {"success": bool(item.AddTake(mpi, start_frame, end_frame))}
+    return {"success": bool(item.AddTake(mpi, *((start_frame, end_frame) if start_frame or end_frame else ())))}
 
 
 @mcp.tool()
@@ -1962,9 +1994,12 @@ def ti_get_takes_info(item_index: int = 0, track_type: str = "video", track_inde
     count = item.GetTakesCount()
     selected = item.GetSelectedTakeIndex()
     takes = []
-    for i in range(count):
-        take = item.GetTakeByIndex(i + 1)
-        takes.append(take if take else {})
+    for i in range(count or 0):
+        take = dict(item.GetTakeByIndex(i + 1) or {})
+        clip = take.get("mediaPoolItem")
+        if clip is not None:
+            take["mediaPoolItem"] = {"name": clip.GetName(), "unique_id": clip.GetUniqueId()}
+        takes.append(take)
     return {"takes_count": count, "selected_take_index": selected, "takes": takes}
 
 
@@ -1997,7 +2032,8 @@ def ti_delete_take(take_index: int, item_index: int = 0, track_type: str = "vide
     return {"success": bool(item.DeleteTakeByIndex(take_index))}
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def ti_finalize_take(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Finalize the selected take.
 
@@ -2095,11 +2131,14 @@ def ti_copy_grades(
         }
     from src.utils.confirm_tokens import timeline_ref as _timeline_ref
     tl_ref = _timeline_ref(tl)
+    # Positions shift when the timeline is edited, so the token holds for these clips only.
+    clips = [item.GetUniqueId() for item in (source, *targets)]
     if confirm_token is None and CONFIRM_TOKENS.required():
         return CONFIRM_TOKENS.issue(
             action="ti_copy_grades",
             params=gate_params,
             target_timeline=tl_ref,
+            bound_state=clips,
             preview={
                 "operation": "ti_copy_grades",
                 "warning": "Replaces the entire node graph on every target item.",
@@ -2109,7 +2148,7 @@ def ti_copy_grades(
             },
         )
     blocked = CONFIRM_TOKENS.consume(action="ti_copy_grades", params={
-        **gate_params, "confirm_token": confirm_token}, target_timeline=tl_ref)
+        **gate_params, "confirm_token": confirm_token}, target_timeline=tl_ref, bound_state=clips)
     if blocked:
         return blocked
     return {"success": bool(source.CopyGrades(targets)),
@@ -2201,6 +2240,7 @@ def ti_load_burn_in_preset(preset_name: str, item_index: int = 0, track_type: st
 
 
 @mcp.tool()
+@granular_destructive_op()
 def ti_create_magic_mask(mode: str = "F", item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Create a Magic Mask on a timeline item.
 
@@ -2232,6 +2272,7 @@ def ti_create_magic_mask(mode: str = "F", item_index: int = 0, track_type: str =
 
 
 @mcp.tool()
+@granular_destructive_op()
 def ti_regenerate_magic_mask(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Regenerate Magic Mask on a timeline item.
 
@@ -2245,6 +2286,7 @@ def ti_regenerate_magic_mask(item_index: int = 0, track_type: str = "video", tra
 
 
 @mcp.tool()
+@granular_destructive_op()
 def ti_stabilize(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Stabilize a timeline item.
 
@@ -2258,6 +2300,7 @@ def ti_stabilize(item_index: int = 0, track_type: str = "video", track_index: in
 
 
 @mcp.tool()
+@granular_destructive_op()
 def ti_smart_reframe(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Apply Smart Reframe to a timeline item.
 
@@ -2515,9 +2558,21 @@ def ti_get_media_pool_item(item_index: int = 0, track_type: str = "video", track
     return {"media_pool_item": None}
 
 
+def _fusion_cache_state(value) -> str:
+    """'enabled', 'disabled', 'auto' or 'unknown', from the text or number Resolve gives."""
+    if isinstance(value, bool):
+        return "enabled" if value else "disabled"
+    states = {"1": "enabled", "on": "enabled", "enabled": "enabled", "0": "disabled", "off": "disabled",
+              "disabled": "disabled", "-1": "auto", "auto": "auto"}
+    return states.get(str(value).strip().lower(), "unknown")
+
+
 @mcp.tool()
 def ti_get_cache_status(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Get cache status for a timeline item.
+
+    `fusion_output_cache` is 'enabled', 'disabled', 'auto' or 'unknown'; the boolean beside it
+    is true only for 'enabled'.
 
     Args:
         item_index: 0-based item index. Default: 0.
@@ -2525,9 +2580,11 @@ def ti_get_cache_status(item_index: int = 0, track_type: str = "video", track_in
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
+    fusion = _fusion_cache_state(item.GetIsFusionOutputCacheEnabled())
     return {
         "color_output_cache_enabled": bool(item.GetIsColorOutputCacheEnabled()),
-        "fusion_output_cache_enabled": bool(item.GetIsFusionOutputCacheEnabled())
+        "fusion_output_cache_enabled": fusion == "enabled",
+        "fusion_output_cache": fusion,
     }
 
 

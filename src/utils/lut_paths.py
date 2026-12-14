@@ -10,6 +10,8 @@ the same behavior on Studio 21.0.2.) These helpers relocate a user-dir LUT into
 a namespaced subfolder of the master dir so SetLUT can resolve it.
 """
 
+import filecmp
+import hashlib
 import os
 import platform
 import shutil
@@ -90,6 +92,14 @@ def ensure_lut_in_master(lut_path: str) -> Optional[str]:
         return None
     dst_dir = os.path.join(master, MASTER_LUT_RELOCATE_SUBDIR)
     dst = os.path.join(dst_dir, base)
+    if os.path.isfile(dst) and not same_file(src, dst) and not filecmp.cmp(src, dst, shallow=False):
+        # Grades elsewhere point at the LUT already staged under this name, so a
+        # different one gets a name of its own, made from its content.
+        with open(src, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()[:10]
+        stem, ext = os.path.splitext(base)
+        base = f"{stem}-{digest}{ext}"
+        dst = os.path.join(dst_dir, base)
     if not same_file(src, dst):
         try:
             os.makedirs(dst_dir, exist_ok=True)

@@ -114,7 +114,7 @@ def _plan_of(kind):
 #: (tool, action) -> (param overrides, list of patch factories taking tmp)
 CASES = {
     ("timeline", "delete_track"): ({}, []),
-    ("timeline", "delete_clips"): ({}, []),
+    ("timeline", "delete_clips"): ({"clip_ids": ["item-1"]}, []),
     ("timeline", "apply_cuts"): (
         {"cuts": [{"action": "ripple_delete", "span": {"start": 0, "end": 5}, "kind": "filler"}]}, []),
     ("timeline", "ripple_insert"): (
@@ -437,6 +437,8 @@ class NoHandRolledTokenTestGuard(unittest.TestCase):
         ("src/cli.py", 'token = result["confirm_token"]'),
         ("src/utils/color_grade_live_probe.py", 'token = result.get("confirm_token")'),
         ("src/utils/extension_authoring_live_probe.py", 'token = first.get("confirm_token")'),
+        # Hands the caller's value on as it is; the compound handler decides.
+        ("src/granular/compound.py", 'params["confirm_token"] = confirm_token'),
         # media_analysis deepen: a cost estimate confirmed by an equality check
         # against a token derived from the shots; a blank value just re-previews.
         ("src/server.py", 'confirm_token=p.get("confirm_token") or p.get("confirmToken"),'),

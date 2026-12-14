@@ -466,7 +466,8 @@ class McpSchema(unittest.TestCase):
                 advertised = set(self.tools[name].inputSchema["properties"])
                 with self.subTest(tool=name):
                     self.assertEqual(advertised, original | {dh.GRANULAR_OVERRIDE_PARAM})
-                    self.assertTrue(self.tools[name].annotations.destructiveHint)
+                    if fn.__granular_destructive__[1] != "medium":
+                        self.assertTrue(self.tools[name].annotations.destructiveHint)
         self.assertGreater(hooked, 100, "the hook is not on the tools FastMCP registered")
 
     def test_the_module_scan_asks_for_no_connection(self):

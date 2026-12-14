@@ -988,6 +988,11 @@ GRANULAR_TIMELINE_WRITES_ELSEWHERE: FrozenSet[str] = frozenset({
     "set_timeline_item_use_timeline_for_output_blanking",
     "normalize_timeline_audio_level",
     "auto_align_timeline_clips",
+    "set_timeline_item_speed",
+    "set_timeline_item_fades",
+    "append_to_timeline",
+    "setup_multicam_timeline",
+    "insert_audio_to_current_track",
 })
 
 #: Granular writes that name the timelines they change: tool -> id-list param.

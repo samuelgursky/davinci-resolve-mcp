@@ -195,21 +195,13 @@ class TracePlanTest(unittest.TestCase):
 
 
 class GranularDrxTest(unittest.TestCase):
-    def _apply(self, clip):
-        tl = mock.Mock()
-        tl.GetNodeGraph.return_value = Graph()
-        with mock.patch.object(granular_graph, "_get_timeline_item", return_value=(clip, None)), \
-             mock.patch.object(granular_graph, "_get_timeline", return_value=(None, tl, None)):
-            return granular_graph.graph_apply_grade_from_drx.__wrapped__("/x.drx")
-
-    def test_a_grade_in_the_group_is_not_success(self):
-        pre = Graph()
-        out = self._apply(GradedClip("one", Graph(lands_on=pre), color_group(pre)))
-        self.assertFalse(out["success"])
-        self.assertEqual(out["changed_graphs"], ["color_group_pre"])
-
-    def test_control_a_grade_on_the_clip(self):
-        self.assertEqual(self._apply(GradedClip("one", Graph(), color_group(Graph()))), {"success": True})
+    def test_the_tool_runs_the_checked_action(self):
+        """The compound action reads every graph back (test_drx_apply_readback)."""
+        with mock.patch.object(granular_graph, "compound", return_value={"success": True}) as compound:
+            granular_graph.graph_apply_grade_from_drx.__wrapped__("/x.drx", item_index=2)
+        tool, action, params, _token = compound.call_args.args
+        self.assertEqual((tool, action), ("graph", "apply_grade_from_drx"))
+        self.assertEqual((params["path"], params["item_index"]), ("/x.drx", 2))
 
 
 class ReelNameTest(unittest.TestCase):
@@ -252,7 +244,7 @@ class ReelNameTest(unittest.TestCase):
                     continue
                 attributes = {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
                 names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-                if "SetMetadata" in attributes and not names & {"_verify_writeback", "_reel_name_checked"}:
+                if "SetMetadata" in attributes and not names & {"_verify_writeback", "reel_name_ignored"}:
                     missing.append(f"{name}: {node.name}")
         self.assertEqual(missing, [])
 

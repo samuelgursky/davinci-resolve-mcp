@@ -1,10 +1,12 @@
 """Project, render, cache, cloud, and project-property tools."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.granular.compound import compound
 from src.utils.page_lock import restoring_page
 from src.utils import project_switch
 from src.utils.project_cleanup import save_project_if_safe, stop_render_before_close
 from src.utils.bool_params import coerce_bool
+from src.utils.cloud_operations import load_cloud_project as open_cloud_project
 from src.utils.output_paths import OutputPathRefused
 from src.utils.quick_export import run_quick_export
 from src.utils.render_settings import coerce_bools
@@ -247,6 +249,8 @@ def close_project() -> str:
     if resolve is None:
         return "Error: Not connected to DaVinci Resolve"
     pm = resolve.GetProjectManager()
+    if not pm:
+        return "Error: Failed to get Project Manager"
     result = project_switch.close_open_project(pm)
     if not result.ok:
         return f"Error: {result.text}"
@@ -500,7 +504,7 @@ def load_cloud_project_tool(
         project_media_path: required.
         sync_mode: 'none', 'proxy_only', or 'proxy_and_orig'.
     """
-    return load_cloud_project(get_resolve(), project_name=project_name,
+    return open_cloud_project(get_resolve(), project_name=project_name,
                               project_media_path=project_media_path, sync_mode=sync_mode)
 
 
@@ -777,6 +781,8 @@ def archive_project(project_name: str, archive_path: str, archive_src_media: boo
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     archive_path, refused = confined_output(archive_path, field="archive_path", overwrite=overwrite)
     if refused:
         return refused
@@ -801,6 +807,8 @@ def delete_project(project_name: str, close_current: bool = False) -> Dict[str, 
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     # DeleteProject is flaky (silently returns False when the target is/was
     # current, transient first-attempt failures); route through the retry+switch
     # guard (#19).
@@ -822,6 +830,8 @@ def create_project_folder(folder_name: str) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     result = pm.CreateFolder(folder_name)
     return {"success": bool(result), "folder_name": folder_name}
 
@@ -838,6 +848,8 @@ def delete_project_folder(folder_name: str) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     result = pm.DeleteFolder(folder_name)
     return {"success": bool(result), "folder_name": folder_name}
 
@@ -849,6 +861,8 @@ def get_project_folder_list() -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     folders = pm.GetFolderListInCurrentFolder()
     return {"folders": folders if folders else []}
 
@@ -860,6 +874,8 @@ def goto_root_project_folder() -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     return _added(project_switch.change_folder(pm, lambda: pm.GotoRootFolder()))
 
 
@@ -870,6 +886,8 @@ def goto_parent_project_folder() -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     return _added(project_switch.change_folder(pm, lambda: pm.GotoParentFolder()))
 
 
@@ -880,6 +898,8 @@ def get_current_project_folder() -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     folder = pm.GetCurrentFolder()
     return {"current_folder": folder}
 
@@ -895,6 +915,8 @@ def open_project_folder(folder_name: str) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     return _added(project_switch.change_folder(pm, lambda: pm.OpenFolder(folder_name)), folder_name=folder_name)
 
 
@@ -912,6 +934,8 @@ def import_project_from_file(file_path: str) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     result = project_switch.add_project(pm, lambda: pm.ImportProject(file_path), f"import {file_path!r}")
     return _added(result, file_path=file_path, open_project=result.name)
 
@@ -931,6 +955,8 @@ def export_project_to_file(project_name: str, file_path: str, with_stills_and_lu
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     result, refused = native_export(
         file_path, lambda staged: pm.ExportProject(project_name, staged, with_stills_and_luts),
         field="file_path", overwrite=overwrite)
@@ -951,6 +977,8 @@ def restore_project(file_path: str) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     result = project_switch.add_project(pm, lambda: pm.RestoreProject(file_path), f"restore {file_path!r}")
     return _added(result, file_path=file_path, open_project=result.name)
 
@@ -962,6 +990,8 @@ def get_current_database() -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     db = pm.GetCurrentDatabase()
     return db if db else {"error": "Failed to get current database"}
 
@@ -973,6 +1003,8 @@ def get_database_list() -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     dbs = pm.GetDatabaseList()
     return {"databases": dbs if dbs else []}
 
@@ -992,6 +1024,8 @@ def set_current_database(db_info: Dict[str, str]) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    if not pm:
+        return {"error": "Failed to get ProjectManager"}
     return _added(project_switch.switch_database(pm, db_info), database=db_info)
 
 
@@ -1006,7 +1040,7 @@ def set_project_name(name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.SetName(name)
@@ -1023,7 +1057,7 @@ def get_timeline_by_index(index: int) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     tl = project.GetTimelineByIndex(index)
@@ -1038,7 +1072,7 @@ def get_project_preset_list() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     presets = project.GetPresetList()
@@ -1056,7 +1090,7 @@ def set_project_preset(preset_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.SetPreset(preset_name)
@@ -1074,7 +1108,7 @@ def delete_render_job(job_id: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.DeleteRenderJob(job_id)
@@ -1087,7 +1121,7 @@ def get_render_job_list() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     jobs = project.GetRenderJobList()
@@ -1114,7 +1148,7 @@ def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mod
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     try:
@@ -1130,7 +1164,7 @@ def stop_rendering() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     stopped = stop_render_before_close(project)
@@ -1146,7 +1180,7 @@ def is_rendering_in_progress() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.IsRenderingInProgress()
@@ -1164,7 +1198,7 @@ def load_render_preset(preset_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.LoadRenderPreset(preset_name)
@@ -1181,7 +1215,7 @@ def save_as_new_render_preset(preset_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.SaveAsNewRenderPreset(preset_name)
@@ -1199,7 +1233,7 @@ def delete_render_preset(preset_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.DeleteRenderPreset(preset_name)
@@ -1247,7 +1281,7 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.SetRenderSettings(settings)
@@ -1264,7 +1298,7 @@ def get_render_job_status(job_id: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     status = project.GetRenderJobStatus(job_id)
@@ -1277,7 +1311,7 @@ def get_render_formats() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     formats = project.GetRenderFormats()
@@ -1294,7 +1328,7 @@ def get_render_codecs(format_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     # GetRenderCodecs needs the format *id*; GetRenderFormats returns
@@ -1310,7 +1344,7 @@ def get_current_render_format_and_codec() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.GetCurrentRenderFormatAndCodec()
@@ -1330,7 +1364,7 @@ def set_current_render_format_and_codec(format_name: str, codec_name: str) -> Di
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     # Both arguments must be *ids*. The display names Resolve shows in the UI are
@@ -1354,7 +1388,7 @@ def get_current_render_mode() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     # The getter itself switches Resolve to the Deliver page (api_truth
@@ -1375,7 +1409,7 @@ def set_current_render_mode(mode: int) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.SetCurrentRenderMode(mode)
@@ -1393,7 +1427,7 @@ def get_render_resolutions(format_name: str, codec_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     # Ids, not the names Resolve shows; see set_current_render_format_and_codec.
@@ -1409,7 +1443,7 @@ def refresh_lut_list() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.RefreshLUTList()
@@ -1422,28 +1456,27 @@ def get_project_unique_id() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     uid = project.GetUniqueId()
     return {"unique_id": uid}
 
 
-@mcp.tool()
-def insert_audio_to_current_track(file_path: str) -> Dict[str, Any]:
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
+def insert_audio_to_current_track(file_path: str, start_offset_in_samples: int = 0,
+                                  duration_in_samples: int = 0) -> Dict[str, Any]:
     """Insert audio file to current track at playhead position.
 
     Args:
         file_path: Absolute path to the audio file.
+        start_offset_in_samples: First sample of the file to use. Default: 0.
+        duration_in_samples: How many samples to insert. Default: 0, which leaves the length to Resolve.
     """
-    resolve = get_resolve()
-    if resolve is None:
-        return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
-    if not project:
-        return {"error": "No project currently open"}
-    result = project.InsertAudioToCurrentTrackAtPlayhead(file_path)
-    return {"success": bool(result), "file_path": file_path}
+    answer = compound("project_settings", "insert_audio", {
+        "media_path": file_path, "start_offset": start_offset_in_samples, "duration": duration_in_samples})
+    return {**answer, "file_path": file_path}
 
 
 @mcp.tool()
@@ -1457,7 +1490,7 @@ def load_burn_in_preset(preset_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.LoadBurnInPreset(preset_name)
@@ -1475,7 +1508,7 @@ def export_current_frame_as_still(file_path: str, overwrite: bool = False) -> Di
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result, refused = native_export(
@@ -1489,7 +1522,7 @@ def get_color_groups_list() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     groups = project.GetColorGroupsList()
@@ -1508,7 +1541,7 @@ def add_color_group(group_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     result = project.AddColorGroup(group_name)
@@ -1526,7 +1559,7 @@ def delete_color_group(group_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     # Find the group by name
@@ -1556,7 +1589,7 @@ def rename_color_group(group_name: str, new_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     groups = project.GetColorGroupsList() or []
@@ -1576,7 +1609,7 @@ def apply_fairlight_preset_to_current_timeline(preset_name: str) -> Dict[str, An
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     missing = _requires_method(project, "ApplyFairlightPresetToCurrentTimeline", "20.2.2")
@@ -1592,7 +1625,7 @@ def get_quick_export_render_presets() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     presets = project.GetQuickExportRenderPresets()
@@ -1652,7 +1685,7 @@ def render_with_quick_export(
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     param_dict: Dict[str, Any] = {}
@@ -1677,7 +1710,7 @@ def add_render_job() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
     job_id = project.AddRenderJob()
@@ -1699,31 +1732,19 @@ def load_cloud_project(project_name: str, project_media_path: str, sync_mode: st
         project_media_path: Local path for project media cache.
         sync_mode: Sync mode - 'proxy' or 'full' (default: 'proxy').
     """
-    resolve = get_resolve()
-    if resolve is None:
-        return {"error": "Not connected to DaVinci Resolve"}
-    pm = resolve.GetProjectManager()
-    if not pm:
-        return {"error": "Failed to get ProjectManager"}
-    cloud_settings = {
-        resolve.CLOUD_SETTING_PROJECT_NAME: project_name,
-        resolve.CLOUD_SETTING_PROJECT_MEDIA_PATH: project_media_path,
-        resolve.CLOUD_SETTING_SYNC_MODE: sync_mode,
-    }
-    result = project_switch.switch_project(
-        pm, lambda: pm.LoadCloudProject(cloud_settings), "load the cloud project")
-    if result.ok:
-        return {"success": True, "project_name": result.name, **result.note()}
-    return {"success": False, "error": f"{result.text} Check cloud settings and connectivity."
-            if result.code == "PROJECT_SWITCH_FAILED" else result.text}
+    modes = {"proxy": "proxy_only", "full": "proxy_and_orig"}
+    return open_cloud_project(get_resolve(), project_name=project_name, project_media_path=project_media_path,
+                              sync_mode=modes.get(sync_mode, sync_mode))
 
 
 @mcp.tool()
+@granular_destructive_op()
 def generate_speech(text_input: str, voice_model: str = "", timecode: str = "",
                     add_to_timeline: bool = False, audio_track: Optional[int] = None,
-                    custom_voice_file: str = "", speed: Optional[int] = None,
-                    variation: Optional[int] = None, pitch: Optional[int] = None,
-                    generation_id: Optional[int] = None, filename: str = "") -> Dict[str, Any]:
+                    custom_voice_file: str = "", speed: Optional[float] = None,
+                    variation: Optional[float] = None, pitch: Optional[float] = None,
+                    generation_id: Optional[int] = None, filename: str = "",
+                    confirm_token: Optional[str] = None, override_governance: bool = False) -> Dict[str, Any]:
     """Generate AI text-to-speech audio and add it to the media pool (Resolve 21+).
 
     Requires the AI Speech Generator Extra. Creates a NEW audio MediaPoolItem; if
@@ -1741,13 +1762,9 @@ def generate_speech(text_input: str, voice_model: str = "", timecode: str = "",
         pitch: Voice pitch.
         generation_id: Generation ID.
         filename: Output filename.
+        confirm_token: Token from this tool's own confirmation_required response.
+        override_governance: Run this once even when the AI governance limits set for the server block it.
     """
-    pm, current_project = get_current_project()
-    if not current_project:
-        return {"error": "No project currently open"}
-    missing = _requires_method(current_project, "GenerateSpeech", "21.0")
-    if missing:
-        return missing
     if not text_input:
         return {"error": "text_input is required"}
     settings: Dict[str, Any] = {"TextInput": text_input}
@@ -1769,14 +1786,9 @@ def generate_speech(text_input: str, voice_model: str = "", timecode: str = "",
         settings["AddToTimeline"] = True
         if audio_track is not None:
             settings["AudioTrack"] = audio_track
-    new_item = current_project.GenerateSpeech(settings, timecode or "")
-    # Without the AI Speech Generator Extra this returns the reason as a STRING,
-    # which is truthy — the old check passed it through to .GetName().
-    ok, message = _ai_result(new_item)
-    if not ok:
-        return {"success": False,
-                "error": message or "GenerateSpeech returned no media item"}
-    return {"success": True, "new": new_item.GetName(), "new_id": new_item.GetUniqueId()}
+    return compound("project_settings", "generate_speech",
+                    {"settings": settings, "timecode": timecode or None,
+                     "override_governance": override_governance or None}, confirm_token)
 
 
 @mcp.tool()

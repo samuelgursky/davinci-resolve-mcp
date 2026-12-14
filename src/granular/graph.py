@@ -1,8 +1,9 @@
 """Color page graph, LUT, and color-group tools."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.granular.compound import compound
 from src.utils.lut_paths import ensure_lut_in_master
-from src.utils import drx_readback, lut_files
+from src.utils import lut_files
 
 resolve = ResolveProxy()
 
@@ -49,7 +50,7 @@ def graph_set_lut(node_index: int, lut_path: str, item_index: int = 0, track_typ
         relocated = ensure_lut_in_master(lut_path)
         if relocated:
             try:
-                project = resolve.GetProjectManager().GetCurrentProject()
+                project = current_project_of(resolve)
                 if project:
                     project.RefreshLUTList()
             except Exception:
@@ -190,7 +191,7 @@ def graph_set_node_enabled(node_index: int, is_enabled: bool, item_index: int = 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
 @granular_destructive_op()
-def graph_apply_grade_from_drx(drx_path: str, grade_mode: int = 0, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
+def graph_apply_grade_from_drx(drx_path: str, grade_mode: int = 0, item_index: int = 0, track_type: str = "video", track_index: int = 1, confirm_token: Optional[str] = None) -> Dict[str, Any]:
     """Apply a grade from a .drx file to a timeline item's graph.
 
     Args:
@@ -199,15 +200,11 @@ def graph_apply_grade_from_drx(drx_path: str, grade_mode: int = 0, item_index: i
         item_index: 0-based timeline item index. Default: 0.
         track_type: 'video' or 'audio'. Default: 'video'.
         track_index: 1-based track index. Default: 1.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
-    item, err = _get_timeline_item(track_type, track_index, item_index)
-    if err:
-        return err
-    graph = item.GetNodeGraph()
-    if not graph:
-        return {"error": "No node graph available"}
-    _, tl, _ = _get_timeline()
-    return drx_readback.apply_to_item(item, tl, lambda: graph.ApplyGradeFromDRX(drx_path, grade_mode))
+    return compound("graph", "apply_grade_from_drx",
+                    {"source": "item", "item_index": item_index, "track_type": track_type, "track_index": track_index,
+                     "path": drx_path, "grade_mode": grade_mode}, confirm_token)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -232,22 +229,17 @@ def graph_apply_arri_cdl_lut(item_index: int = 0, track_type: str = "video", tra
 
 @mcp.tool()
 @granular_destructive_op()
-def graph_reset_all_grades(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
+def graph_reset_all_grades(item_index: int = 0, track_type: str = "video", track_index: int = 1, confirm_token: Optional[str] = None) -> Dict[str, Any]:
     """Reset all grades on a timeline item's graph.
 
     Args:
         item_index: 0-based timeline item index. Default: 0.
         track_type: 'video' or 'audio'. Default: 'video'.
         track_index: 1-based track index. Default: 1.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
-    item, err = _get_timeline_item(track_type, track_index, item_index)
-    if err:
-        return err
-    graph = item.GetNodeGraph()
-    if not graph:
-        return {"error": "No node graph available"}
-    result = graph.ResetAllGrades()
-    return {"success": bool(result)}
+    return compound("graph", "reset_all_grades",
+                    {"source": "item", "item_index": item_index, "track_type": track_type, "track_index": track_index}, confirm_token)
 
 
 @mcp.tool()
@@ -260,7 +252,7 @@ def get_color_group_clips(group_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     groups = project.GetColorGroupsList()
@@ -288,7 +280,7 @@ def get_color_group_pre_clip_node_graph(group_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     groups = project.GetColorGroupsList()
@@ -316,7 +308,7 @@ def get_color_group_post_clip_node_graph(group_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     groups = project.GetColorGroupsList()

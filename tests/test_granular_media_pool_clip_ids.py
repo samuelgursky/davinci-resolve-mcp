@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 import src.granular.media_pool as gmp
+import src.server as server
 from src.utils import destructive_hook as dh
 
 
@@ -129,7 +130,10 @@ class _GranularCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def _call(self, mp, tool, **kwargs):
-        with mock.patch.object(gmp, "_get_mp", return_value=(mock.Mock(), mp, None)):
+        # The delete runs through the compound handler; its confirmation has its own tests.
+        with mock.patch.object(gmp, "_get_mp", return_value=(mock.Mock(), mp, None)), \
+             mock.patch.object(server, "_get_mp", return_value=(mock.Mock(), mock.Mock(), mp, None)), \
+             mock.patch.object(server, "_confirm_token_required", lambda: False):
             return getattr(gmp, tool)(**kwargs)
 
 
@@ -229,8 +233,8 @@ class FalsyAppendTest(_GranularCase):
                 mp, top, nested, _ = _tree()
                 mp = FalsyAppendMP(mp.GetRootFolder(), answer)
                 out = self._call(mp, "append_to_timeline", clip_ids=["clip-top", "clip-nested"])
-                self.assertEqual(out, {"success": False,
-                                       "error": "Failed to append clip_ids to timeline"})
+                self.assertEqual((out["success"], out["error"]),
+                                 (False, "Failed to append clip_ids to timeline"))
                 self.assertEqual(mp.calls, [("AppendToTimeline", [top, nested])])
 
 

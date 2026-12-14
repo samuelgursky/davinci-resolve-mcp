@@ -417,6 +417,9 @@ class ConfirmTokenStore:
                     "the params change."
                 ),
             )
+        moved = self._binding_refusal(action, rec, target_timeline, target_project)
+        if moved is not None:
+            return moved
         expected_state = rec.get("state_fingerprint")
         if expected_state is not None and expected_state != _state_fingerprint(bound_state):
             changes = confirm_targets.describe_change(rec.get("frozen_targets"), bound_state)
@@ -432,7 +435,7 @@ class ConfirmTokenStore:
                 ),
                 state={"stage": "confirm_token validation", **({"changes": changes[:50]} if changes else {})},
             )
-        return self._binding_refusal(action, rec, target_timeline, target_project)
+        return None
 
     def redeemable(
         self,

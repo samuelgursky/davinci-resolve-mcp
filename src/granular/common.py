@@ -33,6 +33,7 @@ from src.utils.app_control import (
 )
 from src.utils.cdl import check_cdl_payload, normalize_cdl_payload
 from src.utils.destructive_hook import granular_destructive_op
+from src.utils.enum_settings import Constant, enum_settings
 from src.utils.confirm_tokens import (
     ConfirmTokenStore,
     gate_required_from,
@@ -41,7 +42,6 @@ from src.utils.confirm_tokens import (
 from src.utils.cloud_operations import (
     create_cloud_project,
     import_cloud_project,
-    load_cloud_project,
     restore_cloud_project,
 )
 from src.utils import output_paths as _output_paths
@@ -556,6 +556,11 @@ def get_current_project():
     proj = pm.GetCurrentProject()
     return pm, proj
 
+def current_project_of(resolve_obj):
+    """The open project, or None. Either object on the way can be missing."""
+    pm = resolve_obj.GetProjectManager() if resolve_obj is not None else None
+    return pm.GetCurrentProject() if pm else None
+
 def iter_all_media_pool_clips(media_pool):
     """Yield every clip in the media pool, walking subfolders lazily.
 
@@ -595,18 +600,18 @@ def get_all_media_pool_folders(media_pool):
     def process_folder(folder):
         folders.append(folder)
         
-        sub_folders = folder.GetSubFolderList()
-        for sub_folder in sub_folders:
+        for sub_folder in (folder.GetSubFolderList() or []):
             process_folder(sub_folder)
     
-    process_folder(root_folder)
+    if root_folder:
+        process_folder(root_folder)
     return folders
 
 def _get_mp():
     resolve = get_resolve()
     if resolve is None:
         return None, None, {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return None, None, {"error": "No project currently open"}
     mp = project.GetMediaPool()
@@ -615,6 +620,8 @@ def _get_mp():
     return project, mp, None
 
 def _find_clip_by_id(folder, target_id):
+    if not folder:
+        return None
     for clip in (folder.GetClipList() or []):
         if clip.GetUniqueId() == target_id:
             return clip
@@ -672,28 +679,28 @@ def _build_subtitle_settings(resolve_obj, language=None, preset=None,
         if not suffix:
             valid = sorted(set(_SUBTITLE_LANGUAGE_SUFFIXES.keys()))
             return None, {"error": f"Unknown language '{language}'. Valid: {valid}"}
-        settings[resolve_obj.SUBTITLE_LANGUAGE] = getattr(resolve_obj, f"AUTO_CAPTION_{suffix}")
+        settings["SUBTITLE_LANGUAGE"] = Constant(f"AUTO_CAPTION_{suffix}")
     if preset is not None:
         suffix = _SUBTITLE_PRESET_SUFFIXES.get(str(preset).strip().lower())
         if not suffix:
             valid = sorted(set(_SUBTITLE_PRESET_SUFFIXES.keys()))
             return None, {"error": f"Unknown preset '{preset}'. Valid: {valid}"}
-        settings[resolve_obj.SUBTITLE_CAPTION_PRESET] = getattr(resolve_obj, f"AUTO_CAPTION_{suffix}")
+        settings["SUBTITLE_CAPTION_PRESET"] = Constant(f"AUTO_CAPTION_{suffix}")
     if chars_per_line is not None:
-        if not isinstance(chars_per_line, int) or not (1 <= chars_per_line <= 60):
+        if not isinstance(chars_per_line, int) or isinstance(chars_per_line, bool) or not (1 <= chars_per_line <= 60):
             return None, {"error": "chars_per_line must be an integer between 1 and 60"}
-        settings[resolve_obj.SUBTITLE_CHARS_PER_LINE] = chars_per_line
+        settings["SUBTITLE_CHARS_PER_LINE"] = chars_per_line
     if line_break is not None:
         suffix = _SUBTITLE_LINE_BREAK_SUFFIXES.get(str(line_break).strip().lower())
         if not suffix:
             valid = sorted(set(_SUBTITLE_LINE_BREAK_SUFFIXES.keys()))
             return None, {"error": f"Unknown line_break '{line_break}'. Valid: {valid}"}
-        settings[resolve_obj.SUBTITLE_LINE_BREAK] = getattr(resolve_obj, f"AUTO_CAPTION_{suffix}")
+        settings["SUBTITLE_LINE_BREAK"] = Constant(f"AUTO_CAPTION_{suffix}")
     if gap is not None:
-        if not isinstance(gap, int) or not (0 <= gap <= 10):
+        if not isinstance(gap, int) or isinstance(gap, bool) or not (0 <= gap <= 10):
             return None, {"error": "gap must be an integer between 0 and 10"}
-        settings[resolve_obj.SUBTITLE_GAP] = gap
-    return settings, None
+        settings["SUBTITLE_GAP"] = gap
+    return enum_settings(resolve_obj, settings)
 
 
 def _frame_int(value):
@@ -751,6 +758,10 @@ def _normalize_record_frame(ci, index, timeline_start_frame=None):
                 )
             }
         return rf, None
+    if rf < 0:
+        return None, {
+            "error": f"clip_infos[{index}] record_frame {rf} is before the start of the timeline."
+        }
     if start in (None, 0):
         return rf, None
     if mode == "auto":
@@ -801,6 +812,13 @@ def _build_append_clip_info_dict(root, ci, index, timeline_start_frame=None, tim
     rf, rf_err = _normalize_record_frame(ci, index, timeline_start_frame)
     if rf_err:
         return None, rf_err
+    if (timeline is not None and _frame_int(timeline_start_frame) is None
+            and str(ci.get("recordFrameMode", ci.get("record_frame_mode")) or "relative").strip().lower()
+            not in ("absolute", "timeline_absolute")):
+        return None, {
+            "error": f"clip_infos[{index}]: the timeline start frame cannot be read, so a relative "
+                     "record_frame has no position. Try again, or pass record_frame_mode='absolute'."
+        }
     ti = ci.get("trackIndex", ci.get("track_index"))
     if ti is None:
         return None, {"error": f"clip_infos[{index}] requires track_index/trackIndex"}
@@ -861,22 +879,23 @@ def _build_audio_sync_settings(resolve_obj, sync_mode=None, channel_number=None,
         if not suffix:
             valid = sorted(_AUDIO_SYNC_MODE_SUFFIXES.keys())
             return None, {"error": f"Unknown sync_mode '{sync_mode}'. Valid: {valid}"}
-        settings[resolve_obj.AUDIO_SYNC_MODE] = getattr(resolve_obj, f"AUDIO_SYNC_{suffix}")
+        settings["AUDIO_SYNC_MODE"] = Constant(f"AUDIO_SYNC_{suffix}")
     if channel_number is not None:
         if isinstance(channel_number, str):
             special = _AUDIO_SYNC_CHANNEL_SPECIAL.get(channel_number.strip().lower())
             if not special:
                 return None, {"error": f"Unknown channel_number '{channel_number}'. Use an int >= 1 or 'automatic'/'mix'."}
-            settings[resolve_obj.AUDIO_SYNC_CHANNEL_NUMBER] = getattr(resolve_obj, f"AUDIO_SYNC_{special}")
-        elif isinstance(channel_number, int):
-            settings[resolve_obj.AUDIO_SYNC_CHANNEL_NUMBER] = channel_number
+            settings["AUDIO_SYNC_CHANNEL_NUMBER"] = Constant(f"AUDIO_SYNC_{special}")
+        elif isinstance(channel_number, int) and not isinstance(channel_number, bool) and (
+                channel_number >= 1 or channel_number in (-1, -2)):
+            settings["AUDIO_SYNC_CHANNEL_NUMBER"] = channel_number
         else:
-            return None, {"error": f"channel_number must be int >= 1 or 'automatic'/'mix', got {type(channel_number).__name__}"}
+            return None, {"error": f"channel_number must be int >= 1 or 'automatic'/'mix', got {channel_number!r}"}
     if retain_embedded_audio is not None:
-        settings[resolve_obj.AUDIO_SYNC_RETAIN_EMBEDDED_AUDIO] = bool(retain_embedded_audio)
+        settings["AUDIO_SYNC_RETAIN_EMBEDDED_AUDIO"] = bool(retain_embedded_audio)
     if retain_video_metadata is not None:
-        settings[resolve_obj.AUDIO_SYNC_RETAIN_VIDEO_METADATA] = bool(retain_video_metadata)
-    return settings, None
+        settings["AUDIO_SYNC_RETAIN_VIDEO_METADATA"] = bool(retain_video_metadata)
+    return enum_settings(resolve_obj, settings)
 
 
 def _build_create_clip_info_dict(root, ci, index, timeline_start_frame=None):
@@ -913,6 +932,8 @@ def _build_create_clip_info_dict(root, ci, index, timeline_start_frame=None):
 
 def _find_clips_by_ids(folder, ids_set):
     found = []
+    if not folder:
+        return found
     for clip in (folder.GetClipList() or []):
         if clip.GetUniqueId() in ids_set:
             found.append(clip)
@@ -922,6 +943,8 @@ def _find_clips_by_ids(folder, ids_set):
 
 def _navigate_to_folder(mp, folder_path):
     root = mp.GetRootFolder()
+    if not root:
+        return None
     if not folder_path or folder_path in ("Master", "/", ""):
         return root
     parts = folder_path.strip("/").split("/")
@@ -943,7 +966,7 @@ def _get_timeline():
     resolve = get_resolve()
     if resolve is None:
         return None, None, {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return None, None, {"error": "No project currently open"}
     tl = project.GetCurrentTimeline()
