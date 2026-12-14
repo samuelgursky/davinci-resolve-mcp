@@ -7,23 +7,25 @@
  * skip-not-fake on unreadable, and a per-field pass/fail (an empty/green report is the lie).
  *
  *   deliverable_qc        — ffprobe a rendered file vs its spec → pass/fail PER FIELD
- *   loudness_qc           — ffmpeg ebur128 integrated LUFS + true-peak dBTP + LRA vs target
+ *   loudness_qc           — ffmpeg ebur128 integrated LUFS + true-peak dBTP + LRA vs target, every audio stream
  *   reframe_blanking_check — letterbox/pillarbox + active-picture bounds + illegal edge pixels
  *   conform_completeness  — all clips online, handles present, duration == reference (frame-exact)
  *   re_delivery_diff      — old vs new render: frame-count Δ, duration Δ, spec drift, sampled changes
  *
  * Deps: ffmpeg/ffprobe (peer) for the file tools; sharp for reframe_blanking on a PNG.
+ * Every report has a `verdict` (see verdict.mjs): what could not be checked is `unknown`, not a pass.
  * The comparison cores are PURE (probe → check) so they unit-test without media. No Resolve, no LLM.
  */
-import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { callerRegex } from './caller-regex.mjs';
 import { hostBasename } from './host-path.mjs';
 import { probeMedia } from './ffprobe-media.mjs';
 import { requireFfmpeg, optionalDepMessage } from './capabilities.mjs';
+import { conclude } from './verdict.mjs';
+import { runEbur128, chosenStreams, shortfall } from './loudness-measure.mjs';
 
 const require = createRequire(import.meta.url);
-const { ffmpegInput } = require('../vendor/local-media.js');
+const { localMediaInput } = require('../vendor/local-media.js');
 
 // ── deliverable_qc ─────────────────────────────────────────────────────
 const eq = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
@@ -69,15 +71,24 @@ export function checkDeliverable(probe, spec = {}, opts = {}) {
     if (s.pixFmt != null) add('video.pixFmt', s.pixFmt, v.pixFmt, eq(s.pixFmt, v.pixFmt));
   }
   if (spec.audio) {
-    const a0 = (probe.audio && probe.audio[0]) || {};
-    const totalCh = (probe.audio || []).reduce((n, a) => n + (a.channels || 0), 0);
+    const streams = probe.audio || [];
+    const totalCh = streams.reduce((n, a) => n + (a.channels || 0), 0);
     const s = spec.audio;
-    if (s.streams != null) add('audio.streams', s.streams, (probe.audio || []).length, Number(s.streams) === (probe.audio || []).length);
+    // One expected value holds for every stream; a list names one value per stream.
+    const addEach = (key, same) => {
+      const want = s[key];
+      if (want == null) return;
+      const got = streams.map((a) => a[key]);
+      const fits = Array.isArray(want) ? want.length === got.length && got.every((v, i) => same(want[i], v)) : got.every((v) => same(want, v));
+      add(`audio.${key}`, want, got.length === 1 ? got[0] : got, got.length > 0 && fits, got.length > 1 ? 'one value per audio stream' : undefined);
+    };
+    const eqNumber = (a, b) => Number(a) === Number(b);
+    if (s.streams != null) add('audio.streams', s.streams, streams.length, Number(s.streams) === streams.length);
     if (s.channels != null) add('audio.channels', s.channels, totalCh, Number(s.channels) === totalCh, 'total across streams');
-    if (s.channelLayout != null) add('audio.channelLayout', s.channelLayout, a0.channelLayout, eq(s.channelLayout, a0.channelLayout));
-    if (s.sampleRate != null) add('audio.sampleRate', s.sampleRate, a0.sampleRate, Number(s.sampleRate) === Number(a0.sampleRate));
-    if (s.codec != null) add('audio.codec', s.codec, a0.codec, eq(s.codec, a0.codec));
-    if (s.bitDepth != null) add('audio.bitDepth', s.bitDepth, a0.bitDepth, Number(s.bitDepth) === Number(a0.bitDepth));
+    addEach('channelLayout', eq);
+    addEach('sampleRate', eqNumber);
+    addEach('codec', eq);
+    addEach('bitDepth', eqNumber);
   }
   if (spec.container != null) add('container', spec.container, probe.format.container, eq(spec.container, probe.format.container));
   if (spec.durationSeconds != null) {
@@ -95,8 +106,8 @@ export function checkDeliverable(probe, spec = {}, opts = {}) {
     add('filename', spec.filenameRegex, opts.filename, re ? re.test(opts.filename) : false, re ? undefined : 'invalid regex');
   }
 
-  const failed = fields.filter((f) => !f.pass);
-  return { pass: failed.length === 0, fieldCount: fields.length, failedCount: failed.length, fields, failed: failed.map((f) => f.field) };
+  const result = conclude(fields);
+  return { ...result, fieldCount: fields.length, failedCount: result.failed.length, fields };
 }
 
 /** deliverable_qc: probe a file + check it against a spec. */
@@ -164,33 +175,46 @@ export function parseEbur128(stderr) {
 }
 
 /**
- * loudness_qc: measure integrated LUFS + true-peak + LRA and check vs a per-deliverable target.
+ * loudness_qc: measure integrated LUFS + true-peak + LRA of every audio stream and check each
+ * against a per-deliverable target. `measured` is the stream with the most channels.
  * @param {string} file
- * @param {{integrated?:number, integratedTol?:number, truePeakMax?:number, lraMax?:number, ffmpeg?:string}} target
+ * @param {{integrated?:number, integratedTol?:number, truePeakMax?:number, lraMax?:number, streams?:number[]}} target
+ *   `streams` names the audio streams to check, counted from 0, when the others are stems or
+ *   other mixes with targets of their own.
+ * @param {{probe?:Function, spawn?:Function}} [opts] test seams; a tool call cannot reach them
  */
-export function loudnessQc(file, target = {}) {
-  const input = ffmpegInput(file, 'file');
-  requireFfmpeg();
-  const ffmpeg = target.ffmpeg || 'ffmpeg';
-  const r = spawnSync(ffmpeg, ['-nostdin', '-nostats', ...input, '-af', 'ebur128=peak=true', '-f', 'null', '-'], {
-    encoding: 'utf8',
-    timeout: 120000,
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  const stderr = r.stderr || '';
-  const measured = parseEbur128(stderr);
-  if (measured.integratedLufs == null) throw new Error(`loudness_qc: could not measure loudness on '${file}' (no audio? ffmpeg ebur128 produced no summary)`);
+export function loudnessQc(file, target = {}, opts = {}) {
+  localMediaInput(file, 'file');
+  if (!opts.spawn) requireFfmpeg();
+  const probe = (opts.probe || probeMedia)(file);
+  if (!probe) throw new Error(`loudness_qc: could not probe '${file}' (unreadable/not media — skip-not-fake)`);
+  const audio = probe.audio || [];
+  if (!audio.length) throw new Error(`loudness_qc: '${file}' has no audio stream`);
+
+  const chosen = chosenStreams(target.streams, audio.length, file);
+  // Left and right (or the six of a 5.1) as streams of their own: the mix is louder than any one of them.
+  const splitMix = target.streams == null && chosen.length > 1 && chosen.filter((n) => audio[n].channels === 1).length > 1;
   const checks = [];
-  const add = (field, expected, actual, pass) => checks.push({ field, expected, actual, pass });
-  if (target.integrated != null) {
-    const tol = target.integratedTol ?? 1.0;
-    add('integratedLufs', `${target.integrated} ±${tol}`, measured.integratedLufs, Math.abs(measured.integratedLufs - target.integrated) <= tol);
-  }
-  if (target.truePeakMax != null)
-    add('truePeakDbtp', `≤ ${target.truePeakMax}`, measured.truePeakDbtp, measured.truePeakDbtp != null && measured.truePeakDbtp <= target.truePeakMax);
-  if (target.lraMax != null) add('lra', `≤ ${target.lraMax}`, measured.lra, measured.lra != null && measured.lra <= target.lraMax);
-  const failed = checks.filter((c) => !c.pass);
-  return { file, measured, pass: failed.length === 0, checks, failed: failed.map((c) => c.field), gate: 'review' };
+  const streams = chosen.map((n) => {
+    const run = runEbur128(file, n, { seconds: probe.format.duration, spawn: opts.spawn });
+    const measured = parseEbur128(run.stderr);
+    if (measured.integratedLufs == null) throw new Error(`loudness_qc: could not measure loudness of audio stream ${n} of '${file}' (ffmpeg ebur128 produced no summary)`);
+    const missing = shortfall(run.seconds, audio[n].duration);
+    const partOfMix = splitMix && audio[n].channels === 1;
+    const add = (field, expected, actual, pass) => checks.push({ stream: n, field, expected, actual, pass: actual == null ? null : pass });
+    // Only a whole measurement of a whole mix can be graded; a peak that is already too high stays so.
+    const gradeable = !missing && !partOfMix;
+    if (target.integrated != null) {
+      const tol = target.integratedTol ?? 1.0;
+      add('integratedLufs', `${target.integrated} ±${tol}`, measured.integratedLufs, gradeable ? Math.abs(measured.integratedLufs - target.integrated) <= tol : null);
+    }
+    if (target.truePeakMax != null) add('truePeakDbtp', `≤ ${target.truePeakMax}`, measured.truePeakDbtp, measured.truePeakDbtp > target.truePeakMax ? false : missing ? null : true);
+    if (target.lraMax != null) add('lra', `≤ ${target.lraMax}`, measured.lra, gradeable ? measured.lra <= target.lraMax : null);
+    const note = missing || (partOfMix ? 'one channel of a mix split over several streams: its own loudness is not the loudness of the mix' : null);
+    return { stream: n, channels: audio[n].channels, channelLayout: audio[n].channelLayout, measured, ...(note ? { note } : {}) };
+  });
+  const main = streams.reduce((best, s) => (s.channels > best.channels ? s : best));
+  return { file, measured: main.measured, streams, ...conclude(checks), checks, gate: 'review' };
 }
 
 // ── reframe_blanking_check ─────────────────────────────────────────────
@@ -215,7 +239,7 @@ export async function reframeBlankingCheck(pngPath, opts = {}) {
   const barFrac = opts.barFraction ?? 0.98; // a row/col is a bar if ≥98% of its pixels are black
   let data, ch, W, H;
   try {
-    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest' }).raw().toBuffer({ resolveWithObject: true });
+    const out = await sharp(pngPath).resize(maxSide, maxSide, { fit: 'inside', kernel: 'nearest', withoutEnlargement: true }).raw().toBuffer({ resolveWithObject: true });
     data = out.data;
     ch = out.info.channels;
     W = out.info.width;
@@ -245,20 +269,31 @@ export async function reframeBlankingCheck(pngPath, opts = {}) {
   const activeW = Math.max(0, W - left - right);
   const activeH = Math.max(0, H - top - bottom);
   const activeAspect = activeH ? +(activeW / activeH).toFixed(4) : 0;
-  // Illegal edge pixels: a frame edge that is neither fully blanked nor part of the active
-  // picture bound cleanly (a 1px bright seam in the blanking) — report the brightest edge px.
   let edgeMax = 0;
-  const scan = (i) => {
-    edgeMax = Math.max(edgeMax, data[i], data[i + 1], data[i + 2]);
-  };
-  for (let x = 0; x < W; x++) {
-    scan((0 * W + x) * ch);
-    scan(((H - 1) * W + x) * ch);
-  }
+  let blankingMax = 0;
   for (let y = 0; y < H; y++) {
-    scan((y * W + 0) * ch);
-    scan((y * W + (W - 1)) * ch);
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * ch;
+      const v = Math.max(data[i], data[i + 1], data[i + 2]);
+      if (y === 0 || x === 0 || y === H - 1 || x === W - 1) edgeMax = Math.max(edgeMax, v);
+      if (y < top || y >= H - bottom || x < left || x >= W - right) blankingMax = Math.max(blankingMax, v);
+    }
   }
+  // A bright line outside a bar hides the bar from the count above: up to three lit lines and then
+  // a run of black is a seam in the blanking, not picture.
+  const seamBeforeBar = (lineBlack, size) => {
+    let lit = 0;
+    while (lit < 3 && lit < size && !lineBlack(lit)) lit++;
+    if (!lit) return false;
+    const run = Math.max(3, Math.ceil(size * 0.02));
+    for (let n = lit; n < lit + run; n++) if (n >= size || !lineBlack(n)) return false;
+    return true;
+  };
+  const seam =
+    seamBeforeBar(rowBlack, H) ||
+    seamBeforeBar((n) => rowBlack(H - 1 - n), H) ||
+    seamBeforeBar(colBlack, W) ||
+    seamBeforeBar((n) => colBlack(W - 1 - n), W);
   return {
     frameSize: { w: W, h: H },
     bars: { top: +(top / H).toFixed(4), bottom: +(bottom / H).toFixed(4), left: +(left / W).toFixed(4), right: +(right / W).toFixed(4) },
@@ -267,7 +302,8 @@ export async function reframeBlankingCheck(pngPath, opts = {}) {
     letterboxed: top + bottom > 0,
     pillarboxed: left + right > 0,
     edgeMaxLuma: edgeMax,
-    illegalEdge: edgeMax > blk && top === 0 && bottom === 0 && left === 0 && right === 0 ? false : edgeMax > blk && (top || bottom || left || right) > 0,
+blankingMaxLuma: blankingMax,
+    illegalEdge: blankingMax > blk || seam,
   };
 }
 
@@ -281,20 +317,26 @@ export async function reframeBlankingCheck(pngPath, opts = {}) {
 export function conformCompleteness(timeline, opts = {}) {
   const clips = timeline.clips || [];
   const minHandle = opts.minHandle ?? 0;
-  const offline = clips.filter((c) => c.online === false).map((c) => c.id);
-  const shortHandles = clips.filter((c) => minHandle > 0 && ((c.handleIn ?? Infinity) < minHandle || (c.handleOut ?? Infinity) < minHandle)).map((c) => c.id);
-  const checks = [];
-  checks.push({ field: 'all_online', pass: offline.length === 0, offline });
-  if (minHandle > 0) checks.push({ field: 'handles', pass: shortHandles.length === 0, minHandle, shortHandles });
+  const ids = (test) => clips.flatMap((c, i) => (test(c) ? [c.id ?? i] : []));
+  const offline = ids((c) => c.online === false);
+  const onlineUnknown = ids((c) => c.online !== true && c.online !== false);
+  // false when something is wrong, null when something was not told, true otherwise.
+  const judge = (wrong, untold) => (wrong.length ? false : untold.length || !clips.length ? null : true);
+  const checks = [{ field: 'all_online', pass: judge(offline, onlineUnknown), offline, ...(onlineUnknown.length ? { unknown: onlineUnknown } : {}) }];
+  if (minHandle > 0) {
+    const short = (n) => n != null && !(n >= minHandle);
+    const shortHandles = ids((c) => short(c.handleIn) || short(c.handleOut));
+    const handlesUnknown = ids((c) => c.handleIn == null || c.handleOut == null);
+    checks.push({ field: 'handles', pass: judge(shortHandles, handlesUnknown), minHandle, shortHandles, ...(handlesUnknown.length ? { unknown: handlesUnknown } : {}) });
+  }
   if (opts.referenceFrames != null)
     checks.push({
       field: 'duration_frame_exact',
-      pass: Number(timeline.timelineFrames) === Number(opts.referenceFrames),
+      pass: timeline.timelineFrames == null ? null : Number(timeline.timelineFrames) === Number(opts.referenceFrames),
       expected: opts.referenceFrames,
       actual: timeline.timelineFrames ?? null,
     });
-  const failed = checks.filter((c) => !c.pass);
-  return { pass: failed.length === 0, clipCount: clips.length, checks, failed: failed.map((c) => c.field), gate: 'review' };
+  return { ...conclude(checks), clipCount: clips.length, checks, gate: 'review' };
 }
 
 // ── re_delivery_diff ───────────────────────────────────────────────────
@@ -312,12 +354,20 @@ export function compareRenders(oldP, newP) {
   for (const k of ['codec', 'profile', 'width', 'height', 'fps', 'scan', 'colorPrimaries', 'colorTransfer', 'colorMatrix', 'bitDepth', 'pixFmt'])
     cmp(`video.${k}`, ov[k], nv[k]);
   cmp('container', oldP.format.container, newP.format.container);
-  const oa = (oldP.audio || [])[0] || {},
-    na = (newP.audio || [])[0] || {};
-  for (const k of ['codec', 'channels', 'channelLayout', 'sampleRate']) cmp(`audio.${k}`, oa[k], na[k]);
-  const frameDelta = (nv.frameCount || 0) - (ov.frameCount || 0);
-  const durationDelta = +(newP.format.duration - oldP.format.duration).toFixed(4);
-  return { frameDelta, durationDelta, specDrift: drift, specDriftCount: drift.length, sameLength: frameDelta === 0 };
+  const oldAudio = oldP.audio || [],
+    newAudio = newP.audio || [];
+  cmp('audio.streams', oldAudio.length, newAudio.length);
+  for (let i = 0; i < Math.min(oldAudio.length, newAudio.length); i++) {
+    const label = i ? `audio[${i}]` : 'audio';
+    for (const k of ['codec', 'channels', 'channelLayout', 'sampleRate', 'bitDepth']) cmp(`${label}.${k}`, oldAudio[i][k], newAudio[i][k]);
+  }
+  // Sound alone has no frames to count, so there the running time is the length.
+  const framesKnown = ov.frameCount > 0 && nv.frameCount > 0;
+  const timesKnown = oldP.format.duration > 0 && newP.format.duration > 0;
+  const frameDelta = framesKnown ? nv.frameCount - ov.frameCount : null;
+  const durationDelta = timesKnown ? +(newP.format.duration - oldP.format.duration).toFixed(4) : null;
+  const sameLength = framesKnown ? frameDelta === 0 : timesKnown ? Math.abs(durationDelta) < 0.001 : null;
+  return { frameDelta, durationDelta, specDrift: drift, specDriftCount: drift.length, sameLength };
 }
 
 export function reDeliveryDiff(oldFile, newFile, opts = {}) {

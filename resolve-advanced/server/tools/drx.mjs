@@ -199,9 +199,9 @@ const authorLookSchema = z.object({
 });
 
 const carryLookSchema = z.object({
-  look: z.object({ name: z.string(), version: z.number(), sourceHash: z.string().optional(), drxPath: z.string() }).describe('An authored look manifest'),
+  look: z.object({ name: z.string(), version: z.number(), sourceHash: z.string().optional(), which: z.enum(['post', 'pre']).optional(), drxPath: z.string() }).describe('An authored look manifest'),
   targets: z.array(z.union([z.string(), z.object({ group: z.string(), episode: z.string().optional() })])),
-  gradeMode: z.string().optional(),
+  gradeMode: z.union([z.number().int().min(0).max(2), z.literal('group')]).optional().describe('Keyframe alignment for ApplyGradeFromDRX: 0 (default), 1 or 2'),
 });
 
 const scopeReadSchema = z.object({

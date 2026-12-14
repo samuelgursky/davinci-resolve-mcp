@@ -79,6 +79,7 @@ export function probeMedia(file, opts = {}) {
     channels: a.channels || 0,
     channelLayout: a.channel_layout || 'unknown',
     sampleRate: Number(a.sample_rate) || 0,
+    duration: Number(a.duration) || null,
     bitDepth: a.bits_per_raw_sample ? Number(a.bits_per_raw_sample) : a.bits_per_sample || null,
   }));
   // Timecode: format tag, then any stream tag (camera TC usually rides a data/video stream tag).

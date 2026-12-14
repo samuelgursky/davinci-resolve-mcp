@@ -280,9 +280,9 @@ test('guard: every ffmpeg and ffprobe call in server/ and vendor/ goes through t
   walk(path.join(ROOT, 'vendor'));
   assert.deepEqual(bad, []);
   assert.deepEqual(users.sort(), [
-    'server/deliverable-qc.mjs',
     'server/extract-frames.mjs',
     'server/ffprobe-media.mjs',
+    'server/loudness-measure.mjs',
     'server/qc-sampler.mjs',
     'vendor/audio/format-converter.js',
     'vendor/audio/split.js',

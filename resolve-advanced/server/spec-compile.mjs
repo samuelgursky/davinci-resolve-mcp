@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { upsertEntity, ENTITY_KINDS } from './project-db.mjs';
+import { allOrNothing, upsertEntity, ENTITY_KINDS } from './project-db.mjs';
 import { optionalDepMessage } from './capabilities.mjs';
 
 const require = createRequire(import.meta.url);
@@ -78,7 +78,12 @@ const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)
  */
 export function resolveDeliverableInherits(cfg) {
   if (!isObj(cfg) || !Array.isArray(cfg.deliverables)) return cfg;
-  const byId = new Map(cfg.deliverables.filter((d) => d && d.id).map((d) => [d.id, d]));
+  const byId = new Map();
+  for (const d of cfg.deliverables) {
+    if (!d?.id) continue;
+    if (byId.has(d.id)) throw new Error(`two deliverables have the id '${d.id}'; each needs its own`);
+    byId.set(d.id, d);
+  }
   const memo = new Map(),
     visiting = new Set();
   const resolveItem = (d) => {
@@ -176,18 +181,20 @@ export function compileSpecs(db, specs, opts = {}) {
   }
   for (const s of specs) resolve(s.slug);
 
-  for (const slug of order) {
-    const s = bySlug.get(slug);
-    upsertEntity(db, {
-      slug,
-      kind: s.kind,
-      parentSlug: s.parent || null,
-      resolveRef: s.resolveRef || null,
-      raw: s.config || {},
-      resolved: resolved.get(slug),
-      now,
-    });
-  }
+  allOrNothing(db, () => {
+    for (const slug of order) {
+      const s = bySlug.get(slug);
+      upsertEntity(db, {
+        slug,
+        kind: s.kind,
+        parentSlug: s.parent || null,
+        resolveRef: s.resolveRef || null,
+        raw: s.config || {},
+        resolved: resolved.get(slug),
+        now,
+      });
+    }
+  });
   return { compiled: order, order };
 }
 

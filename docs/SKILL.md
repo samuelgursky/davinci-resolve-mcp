@@ -1161,10 +1161,12 @@ lifecycle, settings, database, preset, and archive boundary helpers:
 
 Health check and declarative spec (v2.28.0+):
 
-- `lint` — graded project health pre-flight returning `{ok, counts, issues}`.
+- `lint` — graded project health pre-flight returning `{ok, complete, not_checked,
+  counts, issues}`. It does not look at media: `not_checked` names `offline_media`,
+  so run `timeline(action="detect_missing_media")` before calling a project clean.
   Issues (error / warning / info) cover: no project, no current timeline, mixed
   frame rates across timelines, empty timeline, render format unset, color
-  science unmanaged, offline media, and unanalyzed clips. Composed from existing
+  science unmanaged. Composed from existing
   probes; safe read-only.
 - `diff_to_spec(spec_path | spec)` — preview drift between a declarative spec and
   the live project WITHOUT mutating. Returns `{actions, diff, change_count}`.
@@ -1793,6 +1795,8 @@ first.
   and tails catch fades, slates and handles); ordered by **first appearance** so
   the sheet reads in the direction the film does. Grouping is reel-name-else-
   folder — a stated proxy for lighting setup, which Resolve does not expose.
+  `source_frame` counts in the clip's own rate, is null when that rate is not
+  known, and assumes normal forward speed; `timeline_frame` is exact.
 - `first_impression(op=start|record|lock|get|list|diff, …)` — the editor is the
   only person who gets to be a first-time audience, and that perception is
   destroyed by the second viewing. Captures timestamped reactions during a first
@@ -1850,7 +1854,10 @@ first.
   as complete and the gap surfaces after work has started. `picture_lock` records
   a fingerprint of the cut and `check_lock` reports drift; the fingerprint hashes
   the **edit points**, not just counts and totals, so shots redistributed inside
-  an unchanged runtime — exactly what a trim pass produces — still trip it.
+  an unchanged runtime — exactly what a trim pass produces — still trip it. So do
+  a replaced shot and a slip, which leave the edit points alone. A lock made by an
+  older version did not record sources: `sources_drifted` is null for it, and
+  locking again covers them.
 - **All audits accept `include_report=true`** for a Markdown rendering (what
   changed, what was deliberately left alone, what could not be verified, what
   needs a human). Off by default because rendering costs tokens on every call;

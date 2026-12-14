@@ -7,33 +7,22 @@
  *                {name, version, approvedBy, sourceHash, drxPath, nodeCount}
  *   carryLook  — plan applying a versioned look onto target groups (per-target apply plan)
  *
- * PURE + deterministic (hash of the decoded body = the look's identity; no timestamps baked in).
+ * PURE + deterministic (hash of the grade body = the look's identity; no timestamps baked in).
  * No Resolve — carryLook emits a PLAN the live server applies (safe_apply_drx at group scope).
  */
 import crypto from 'node:crypto';
 import { transferGrade } from './grade-transfer.mjs';
-import { drxTool } from './tools/drx.mjs';
 import { provenanceLabel } from './node-provenance.mjs';
 
 /**
- * Canonical, UUID-independent identity of a grade: sorted per-node numeric params. The DRX
- * wrapper embeds a fresh UUID per write, so hashing raw content is NOT stable — this hashes the
- * decoded GRADE VALUES so the same look re-authored yields the same identity.
+ * The identity of a grade: a hash of its <Body> as stored. The envelope around it gets a new id on
+ * every write; the body is copied byte for byte. Hashing decoded values instead gave two looks one
+ * identity when they differed in what is not a number: a LUT, a curve, a plug-in.
  */
-async function gradeIdentityHash(content) {
-  const parsed = await drxTool.handler({ action: 'parse', args: { content } });
-  const canon = (parsed.nodes || []).map((n) =>
-    (n.correctors || [])
-      .map((c) =>
-        (c.parameters || [])
-          .filter((p) => typeof p.value === 'number')
-          .map((p) => `${p.name}=${p.value.toFixed(6)}`)
-          .sort()
-          .join(','),
-      )
-      .join('|'),
-  );
-  return crypto.createHash('sha256').update(JSON.stringify(canon)).digest('hex').slice(0, 16);
+function gradeIdentityHash(content) {
+  const body = content.match(/<Body>([0-9a-fA-F]+)<\/Body>/);
+  if (!body) throw new Error('authorLook: the grade has no <Body>');
+  return crypto.createHash('sha256').update(body[1].toLowerCase()).digest('hex').slice(0, 16);
 }
 
 /**
@@ -47,15 +36,14 @@ export async function authorLook(source, meta = {}) {
   if (!meta.outPath) throw new Error('authorLook: meta.outPath required');
   const label = provenanceLabel('grade_transfer', { source: `look:${meta.name} v${meta.version}`, version: meta.version });
   const r = await transferGrade(source, { outPath: meta.outPath, label });
-  // The look's IDENTITY = a hash of its decoded grade VALUES (deterministic; survives re-authoring
-  // despite the wrapper's per-write UUID).
-  const sourceHash = await gradeIdentityHash(r.content || '');
+  const sourceHash = gradeIdentityHash(r.content || '');
   return {
     manifest: {
       name: meta.name,
       version: meta.version,
       approvedBy: meta.approvedBy || null,
       sourceHash,
+      which: source.which || 'post',
       drxPath: r.outPath,
       nodeCount: r.nodeCount,
       bodyBytes: r.bodyBytes,
@@ -66,24 +54,39 @@ export async function authorLook(source, meta = {}) {
 }
 
 /**
+ * What carryLook may send to timeline_item_color.safe_apply_drx. tests/test_runner_apply_contract.py
+ * checks that the live server reads each of them.
+ */
+export const CARRY_ARG_KEYS = ['path', 'source', 'group_name', 'grade_mode'];
+
+/**
  * Plan carrying a versioned look onto target groups. Emits the apply plan (Node can't apply).
- * @param {object} lookManifest an authorLook() manifest
+ * @param {object} lookManifest an authorLook() manifest; its `which` says pre- or post-clip
  * @param {Array<string|{group:string, episode?:string}>} targets group names (or {group, episode})
- * @param {{gradeMode?:string}} [opts]
+ * @param {{gradeMode?:number}} [opts] ApplyGradeFromDRX's keyframe alignment, 0-2 (default 0)
  */
 export function carryLook(lookManifest, targets = [], opts = {}) {
   if (!lookManifest || !lookManifest.drxPath) throw new Error('carryLook: a look manifest with drxPath is required');
-  const gradeMode = opts.gradeMode || 'group';
+  const { gradeMode } = opts;
+  // 'group' was the only other value this took; the graph is named by `source` now.
+  if (gradeMode != null && gradeMode !== 'group' && ![0, 1, 2].includes(gradeMode)) {
+    throw new Error(`carryLook: gradeMode must be 0, 1 or 2, got ${JSON.stringify(gradeMode)}`);
+  }
   const plan = targets.map((t) => {
-    const group = typeof t === 'string' ? t : t.group;
+    const group = typeof t === 'string' ? t : t?.group;
+    if (!group) throw new Error('carryLook: every target needs a group name');
     return {
       action: 'timeline_item_color.safe_apply_drx',
       args: {
-        drxPath: lookManifest.drxPath,
-        group,
-        gradeMode,
+        path: lookManifest.drxPath,
+        source: lookManifest.which === 'pre' ? 'color_group_pre' : 'color_group_post',
+        group_name: group,
+        ...(Number.isInteger(gradeMode) ? { grade_mode: gradeMode } : {}),
+      },
+      context: {
         episode: typeof t === 'object' ? t.episode || null : null,
         provenance: `${lookManifest.name} v${lookManifest.version} (${lookManifest.sourceHash})`,
+        note: 'The call also looks up a clip of the open timeline (track_type, track_index, item_index; by default the first on V1), and that track must have one. The path must be under the system temp directory unless require_temp_path is false.',
       },
     };
   });

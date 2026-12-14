@@ -18,6 +18,7 @@ settings override the named preset), marker idempotency, and error accumulation.
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -112,12 +113,35 @@ class SpecError(Exception):
 
 
 # ── Loading & validation ─────────────────────────────────────────────────────
+def _list_of(raw: Any, name: str) -> List[Any]:
+    """`raw` as a list. A plain string is refused: iterating it would give one entry per letter."""
+    if not raw:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise SpecError(f"`{name}` must be a list, got {type(raw).__name__}.")
+    return list(raw)
+
+
+def _fps(raw: Any, timeline: str) -> Optional[float]:
+    if raw is None:
+        return None
+    try:
+        fps = float(raw)
+    except (TypeError, ValueError):
+        fps = math.nan
+    if not math.isfinite(fps) or fps <= 0:
+        raise SpecError(f"Timeline '{timeline}': `fps` must be a frame rate, got {raw!r}.")
+    return fps
+
+
 def _parse_hooks(raw: Any) -> List[Hook]:
     hooks: List[Hook] = []
     if not raw:
         return hooks
+    if not isinstance(raw, dict):
+        raise SpecError("`hooks` must be a mapping with `before` and/or `after` lists.")
     for when in ("before", "after"):
-        for entry in (raw.get(when) or []) if isinstance(raw, dict) else []:
+        for entry in _list_of(raw.get(when), f"hooks.{when}"):
             if isinstance(entry, str):
                 hooks.append(Hook(when=when, command=entry))
             elif isinstance(entry, dict) and entry.get("command"):
@@ -147,7 +171,7 @@ def spec_from_dict(data: Dict[str, Any]) -> Spec:
         raise SpecError("`settings` must be a mapping.")
 
     bins: List[str] = []
-    for raw_bin in data.get("bins") or []:
+    for raw_bin in _list_of(data.get("bins"), "bins"):
         if isinstance(raw_bin, str) and raw_bin.strip():
             bin_path = raw_bin.strip().strip("/")
         elif isinstance(raw_bin, dict) and raw_bin.get("path"):
@@ -161,14 +185,17 @@ def spec_from_dict(data: Dict[str, Any]) -> Spec:
         bins.append(bin_path)
 
     timelines: List[TimelineSpec] = []
-    for raw_tl in (data.get("timelines") or []):
+    for raw_tl in _list_of(data.get("timelines"), "timelines"):
         if not isinstance(raw_tl, dict) or not raw_tl.get("name"):
             raise SpecError(f"Each timeline needs a `name`: {raw_tl!r}")
+        tl_settings = raw_tl.get("settings") or {}
+        if not isinstance(tl_settings, dict):
+            raise SpecError(f"Timeline '{raw_tl['name']}': `settings` must be a mapping.")
         timelines.append(TimelineSpec(
             name=str(raw_tl["name"]),
-            fps=float(raw_tl["fps"]) if raw_tl.get("fps") is not None else None,
-            settings=dict(raw_tl.get("settings") or {}),
-            markers=list(raw_tl.get("markers") or []),
+            fps=_fps(raw_tl.get("fps"), str(raw_tl["name"])),
+            settings=dict(tl_settings),
+            markers=_list_of(raw_tl.get("markers"), "markers"),
         ))
 
     return Spec(
@@ -228,6 +255,8 @@ def _norm_setting_value(value: Any) -> str:
     try:
         f = float(s)
     except (TypeError, ValueError):
+        return s
+    if not math.isfinite(f):
         return s
     return str(int(f)) if f == int(f) else repr(f)
 

@@ -11,6 +11,7 @@
 
 import { z } from 'zod';
 import { audioFairlight } from '../libs.mjs';
+import { coverageClips, loudnessMeasurements } from '../audio-plan-input.mjs';
 
 const selectSchema = z.object({ contentType: z.string().describe('documentary | narrative | podcast | social |...') });
 const planSchema = z.object({
@@ -19,11 +20,11 @@ const planSchema = z.object({
   opts: z.object({}).passthrough().optional(),
 });
 const coverageSchema = z.object({
-  clips: z.array(z.object({}).passthrough()).describe('Timeline audio clips: [{ start, duration, track,... }]'),
+  clips: z.array(z.object({}).passthrough()).describe('Timeline audio clips, in seconds: [{ start, duration, track }], or [{ startTime, endTime, trackIndex, trackName }]'),
   opts: z.object({}).passthrough().optional(),
 });
 const loudnessSchema = z.object({
-  measurements: z.object({}).passthrough().describe('Measured loudness: { integratedLUFS, truePeak, lra,... }'),
+  measurements: z.object({}).passthrough().describe('Measured loudness: { integratedLUFS, truePeak?, lra? }; the names loudness_qc reports are read too'),
   targetLUFS: z.number().describe('Target integrated LUFS (e.g. -23 EBU R128, -24 ATSC, -14 streaming)'),
 });
 
@@ -53,11 +54,11 @@ export const audioPlanTool = {
     }
     if (action === 'analyze_coverage') {
       const p = coverageSchema.parse(args);
-      return af.analyzeAudioCoverage(p.clips, p.opts || {});
+      return af.analyzeAudioCoverage(coverageClips(p.clips), p.opts || {});
     }
     if (action === 'check_loudness') {
       const p = loudnessSchema.parse(args);
-      return af.checkLoudness(p.measurements, p.targetLUFS);
+      return af.checkLoudness(loudnessMeasurements(p.measurements), p.targetLUFS);
     }
     throw new Error(`Unknown audio_plan action: ${action}`);
   },

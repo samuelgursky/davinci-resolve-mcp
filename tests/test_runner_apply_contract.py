@@ -134,6 +134,24 @@ class RunnerApplyContractTest(unittest.TestCase):
         self.assertNotIn("fairlight", self.live)
         self.assertNotIn("offline_ref", self.live)
 
+    def test_every_key_a_carried_look_sends_is_read_by_the_apply(self):
+        script = (
+            f"import({json.dumps((ROOT / 'resolve-advanced' / 'server' / 'season-look.mjs').as_uri())})"
+            ".then((m) => process.stdout.write(JSON.stringify(m.CARRY_ARG_KEYS)))"
+        )
+        proc = subprocess.run(
+            [NODE, "--input-type=module", "-e", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, timeout=60, check=False, cwd=str(ROOT / "resolve-advanced"))
+        self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+        handler = self.live["_safe_apply_drx"] + self.live["_color_graph_from_params"]
+        for key in json.loads(proc.stdout):
+            with self.subTest(argument=key):
+                self.assertTrue(_reads_key(handler, key))
+        # The names it used to send, which the handler ignores.
+        for key in ("drxPath", "group", "gradeMode"):
+            self.assertFalse(_reads_key(handler, key))
+
     def test_add_job_is_not_what_the_deliver_stage_names(self):
         # It takes no settings: naming it for a deliverable queues the wrong render.
         self.assertNotIn("render.add_job", [entry["action"] for entry in self.declared])

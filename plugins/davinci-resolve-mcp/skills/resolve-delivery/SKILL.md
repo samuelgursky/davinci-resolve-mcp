@@ -96,7 +96,10 @@ Report-only, **`gate: review` — never auto-pass-clear.** Run these on the fini
 file, not the timeline:
 
 - `deliverable_qc` — ffprobe a render vs its spec → pass/fail **per field**.
-- `loudness_qc` — ebur128 LUFS / true-peak / LRA.
+- `loudness_qc` — ebur128 LUFS / true-peak / LRA of every audio stream. When the
+  others are stems or another mix, name the ones to grade: `target.streams: [0]`
+  (counted from 0). Left and right as two mono streams come back `unknown` for
+  loudness: neither is the loudness of the mix.
 - `reframe_blanking_check` — pillar/letterbox/blanking vs expected framing.
 - `conform_completeness` — every intended shot present in the delivered cut.
 - `re_delivery_diff` — what changed between two delivery versions.
@@ -108,6 +111,11 @@ file, not the timeline:
   `deliverable_qc` spec plus a `loudness_qc` target. Anything it cannot map is
   listed in `unmapped[]` rather than dropped, so an unrecognized codec surfaces
   instead of quietly producing a spec with no codec check in it.
+
+The checks answer with a `verdict`: `verified`, `contradicted`, or `unknown` when
+nothing was checked or something asked for could not be (an empty spec or
+manifest, a clip whose media state was not given). `pass` is true only for
+`verified`; report an `unknown` as not checked, never as a pass.
 
 Two things that bite when hand-writing specs, both handled by the projections:
 

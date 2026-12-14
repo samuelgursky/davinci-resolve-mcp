@@ -29,7 +29,7 @@ const deliverableQcSchema = z.object({
 
 const loudnessQcSchema = z.object({
   file: z.string().describe('Rendered media file to measure'),
-  target: z.object({}).passthrough().describe('{ integrated, integratedTol, truePeakMax, lraMax }'),
+  target: z.object({}).passthrough().describe('{ integrated, integratedTol, truePeakMax, lraMax, streams? }. streams: audio stream numbers to check, counted from 0 (default all)'),
 });
 
 const reframeSchema = z.object({
@@ -87,7 +87,7 @@ export const deliverableTool = {
     're_delivery_diff', 'render_manifest', 'expand_deliverable', 'spec_from_authored',
   ],
   description:
-    'Deliverable QC / compliance (Cluster D) — the #1 reject-preventer. MEASURE/report-only (gate: review — never auto-pass-clear). Actions: deliverable_qc (ffprobe a render vs its spec → pass/fail per field: codec/raster/fps/scan/color tags/audio layout/naming/duration), loudness_qc (ebur128 integrated LUFS + true-peak dBTP + LRA vs target), reframe_blanking_check (letterbox/pillarbox + active-picture bounds + illegal edge pixels), conform_completeness (all online, handles, duration == reference frame-exact), re_delivery_diff (old vs new render: frame/duration Δ + spec drift), render_manifest (build checksums+frame-counts / reconcile actual outputs), expand_deliverable (model texted/textless/stems/slate/leader entities + rules), spec_from_authored (authored deliverable vocabulary — codec display names, "1920x1080", "-16 LUFS", naming templates — into a deliverable_qc spec + loudness_qc target, reporting anything it could not map). Needs ffmpeg/ffprobe on PATH for the file actions.',
+    'Deliverable QC / compliance (Cluster D) — the #1 reject-preventer. MEASURE/report-only (gate: review — never auto-pass-clear). Each check answers with a verdict: verified, contradicted, or unknown when nothing was checked or something asked for could not be; pass is true only for verified. Actions: deliverable_qc (ffprobe a render vs its spec → pass/fail per field: codec/raster/fps/scan/color tags/audio layout/naming/duration), loudness_qc (ebur128 integrated LUFS + true-peak dBTP + LRA vs target, every audio stream), reframe_blanking_check (letterbox/pillarbox + active-picture bounds + illegal edge pixels), conform_completeness (all online, handles, duration == reference frame-exact), re_delivery_diff (old vs new render: frame/duration Δ + spec drift), render_manifest (build checksums+frame-counts / reconcile actual outputs), expand_deliverable (model texted/textless/stems/slate/leader entities + rules), spec_from_authored (authored deliverable vocabulary — codec display names, "1920x1080", "-16 LUFS", naming templates — into a deliverable_qc spec + loudness_qc target, reporting anything it could not map). Needs ffmpeg/ffprobe on PATH for the file actions.',
   async handler({ action, args }) {
     if (action === 'deliverable_qc') {
       const p = deliverableQcSchema.parse(args);

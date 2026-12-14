@@ -127,10 +127,13 @@ provenance with **no Resolve running**. It is report-only —
 **`gate: review`, never auto-pass-clear.**
 
 - **`deliverable`** — `deliverable_qc` (ffprobe a render vs its spec → pass/fail
-  **per field**), `loudness_qc` (ebur128 LUFS/true-peak/LRA),
+  **per field**), `loudness_qc` (ebur128 LUFS/true-peak/LRA of every audio stream,
+  or of those in `target.streams`),
   `reframe_blanking_check`, `conform_completeness` (every intended shot present),
   `re_delivery_diff`, `render_manifest` (build/reconcile), `expand_deliverable`
-  (texted/textless/stems/slate/leader entities).
+  (texted/textless/stems/slate/leader entities). The checks answer with a
+  `verdict`: `verified`, `contradicted`, or `unknown` when nothing was checked or
+  something asked for could not be. `pass` is true only for `verified`.
 - **`media`** (front-end / AE) — `ingest_verify` (hash seal/verify/dupes),
   `media_inventory` (fps/codec/colorspace/TC + card gaps), `sync` (picture↔sound
   TC + drift/MOS), `relink_manifest`, `rename_plan` (**refuses camera

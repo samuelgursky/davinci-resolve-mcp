@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (run_id TEXT PRIMARY KEY, episode_slug 
 CREATE INDEX IF NOT EXISTS idx_runs_episode ON pipeline_runs(episode_slug);
 
 CREATE TABLE IF NOT EXISTS run_stages (run_id TEXT, stage_index INTEGER, stage TEXT, gate TEXT, status TEXT,
- tool TEXT, config_hash TEXT, result_json TEXT, ran_at TEXT,
+ tool TEXT, config_hash TEXT, result_json TEXT, ran_at TEXT, config_json TEXT,
  PRIMARY KEY (run_id, stage_index));
 
 CREATE TABLE IF NOT EXISTS provenance_events (event_id TEXT PRIMARY KEY, run_id TEXT, episode_slug TEXT, stage TEXT, tool TEXT,
@@ -107,8 +107,15 @@ export function openProjectDb(dbPath) {
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
   db.exec(SCHEMA);
+  // A DB from before a stage kept its planned settings. Its rows read NULL, which the runner
+  // takes as "not recorded" (see executeStage).
+  const columns = db.prepare('PRAGMA table_info(run_stages)').all().map((c) => c.name);
+  if (!columns.includes('config_json')) db.exec('ALTER TABLE run_stages ADD COLUMN config_json TEXT');
   return db;
 }
+
+/** Run `fn` so that either all it writes to the pipeline DB is kept, or none. */
+export const allOrNothing = (db, fn) => db.transaction(fn)();
 
 // ── entities ─────────────────────────────────────────────────────────────────
 /** Upsert a resolved entity. `resolved` = inheritance-merged config; `raw` = authored. */
@@ -175,10 +182,11 @@ export function ancestry(db, slug) {
 }
 
 // ── runs ─────────────────────────────────────────────────────────────────────
+/** A new run every time: planning the same spec again must not take the place of a run with results. */
 export function createRun(db, { episodeSlug, profile = null, specHash = null, now = null }) {
-  const run_id = sha1(`${episodeSlug}:${profile ?? ''}:${specHash ?? ''}:${now ?? ''}`).slice(0, 20);
+  const run_id = sha1(`${episodeSlug}:${profile ?? ''}:${specHash ?? ''}:${now ?? ''}:${crypto.randomUUID()}`).slice(0, 20);
   db.prepare(
-    `INSERT OR REPLACE INTO pipeline_runs (run_id, episode_slug, profile, status, spec_hash, created_at, updated_at)
+    `INSERT INTO pipeline_runs (run_id, episode_slug, profile, status, spec_hash, created_at, updated_at)
  VALUES (?,?,?,?,?,?,?)`,
   ).run(run_id, episodeSlug, profile, 'planned', specHash, now, now);
   return run_id;
@@ -188,12 +196,17 @@ export function setRunStatus(db, runId, status, now = null) {
   db.prepare('UPDATE pipeline_runs SET status = ?, updated_at = ? WHERE run_id = ?').run(status, now, runId);
 }
 
-export function upsertRunStage(db, { runId, stageIndex, stage, gate = null, status, tool = null, config = null, result = null, now = null }) {
+/**
+ * Write a stage row. `config` is the settings the stage runs with: left out, the stored ones stay;
+ * given, null included, it is stored.
+ */
+export function upsertRunStage(db, { runId, stageIndex, stage, gate = null, status, tool = null, config, result = null, now = null }) {
+  const keep = config === undefined;
   db.prepare(
-    `INSERT INTO run_stages (run_id, stage_index, stage, gate, status, tool, config_hash, result_json, ran_at)
- VALUES (@run_id,@stage_index,@stage,@gate,@status,@tool,@config_hash,@result_json,@ran_at)
+    `INSERT INTO run_stages (run_id, stage_index, stage, gate, status, tool, config_hash, config_json, result_json, ran_at)
+ VALUES (@run_id,@stage_index,@stage,@gate,@status,@tool,@config_hash,@config_json,@result_json,@ran_at)
  ON CONFLICT(run_id, stage_index) DO UPDATE SET stage=@stage, gate=@gate, status=@status, tool=@tool,
- config_hash=@config_hash, result_json=@result_json, ran_at=@ran_at`,
+ ${keep ? '' : 'config_hash=@config_hash, config_json=@config_json,'} result_json=@result_json, ran_at=@ran_at`,
   ).run({
     run_id: runId,
     stage_index: stageIndex,
@@ -202,9 +215,15 @@ export function upsertRunStage(db, { runId, stageIndex, stage, gate = null, stat
     status,
     tool,
     config_hash: config == null ? null : hashConfig(config),
+    config_json: keep ? null : JSON.stringify(config),
     result_json: result == null ? null : JSON.stringify(result),
     ran_at: now,
   });
+}
+
+/** Forget the settings a stage was planned with, so that it takes the spec's current ones. */
+export function forgetStageConfig(db, runId, stageIndex) {
+  db.prepare('UPDATE run_stages SET config_hash = NULL, config_json = NULL WHERE run_id = ? AND stage_index = ?').run(runId, stageIndex);
 }
 
 export function getRun(db, runId) {
@@ -218,7 +237,8 @@ export function getRun(db, runId) {
 }
 
 export function listRuns(db, episodeSlug) {
-  return db.prepare('SELECT * FROM pipeline_runs WHERE episode_slug = ? ORDER BY created_at DESC').all(episodeSlug);
+  // In the order they were made: created_at is the caller's, and may be missing or the same.
+  return db.prepare('SELECT * FROM pipeline_runs WHERE episode_slug = ? ORDER BY rowid DESC').all(episodeSlug);
 }
 
 // ── provenance ───────────────────────────────────────────────────────────────

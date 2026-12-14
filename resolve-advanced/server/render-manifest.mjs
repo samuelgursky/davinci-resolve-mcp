@@ -14,23 +14,30 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { probeMedia } from './ffprobe-media.mjs';
 import { hasFfprobe } from './capabilities.mjs';
+import { conclude } from './verdict.mjs';
 
 const CHUNK = 4 * 1024 * 1024;
 
 /** sha256 of a file, read in chunks: a master does not fit in one Buffer. Asserts bytes>0. */
-export function checksumFile(file) {
+export function checksumFile(file, { chunkBytes = CHUNK } = {}) {
   const st = fs.statSync(file);
   if (!st.size) throw new Error(`checksum: '${file}' is 0 bytes (empty-green silent-lie guard)`);
   const h = crypto.createHash('sha256');
   const fd = fs.openSync(file, 'r');
   try {
-    const chunk = Buffer.allocUnsafe(Math.min(CHUNK, st.size));
+    const chunk = Buffer.allocUnsafe(Math.min(chunkBytes, st.size));
     let n;
     while ((n = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) h.update(chunk.subarray(0, n));
   } finally {
     fs.closeSync(fd);
   }
   return { sha256: h.digest('hex'), size: st.size };
+}
+
+/** What is missing when a manifest holds fewer (or more) entries than it was written with, or null. */
+export function lostEntries(manifest, entries) {
+  const have = (entries || []).length;
+  return Number.isInteger(manifest.count) && manifest.count !== have ? `the manifest says ${manifest.count} file(s) and lists ${have}` : null;
 }
 
 /**
@@ -102,10 +109,14 @@ export function reconcileManifest(manifest, opts = {}) {
     if (status === 'present') withoutBaseline.push(m.name);
     results.push({ name: m.name, path: m.path, status, pass: status === 'present' });
   }
+  const lost = lostEntries(manifest, manifest.outputs);
+  if (lost) results.push({ name: lost, status: 'manifest_incomplete', pass: false });
   const failed = results.filter((r) => !r.pass);
+  const { pass, verdict } = conclude(results);
   return {
-    // A manifest that expects nothing proves nothing.
-    pass: results.length > 0 && failed.length === 0,
+    // A manifest that expects nothing proves nothing: that is `unknown`.
+    pass,
+    verdict,
     reconciled: results.length,
     failedCount: failed.length,
     withoutBaseline,

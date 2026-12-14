@@ -72,7 +72,7 @@ export const audioTool = {
     'split', 'trim', 'convert',
   ],
   description:
-    'Offline audio ops via system ffmpeg/ffprobe (must be on PATH — not bundled, FFmpeg is GPL; `brew install ffmpeg`). Actions: split (on silence/TC/intervals; opts: mode, timecodes, interval, silenceThreshold dB -120–0, silenceMinDuration seconds, prefix, codec), trim (tail-trim; opts in seconds: startTime, endTime, duration, fadeIn, fadeOut, preRoll), convert (format). Numeric options must be numbers in range, and unknown split/trim options are refused. align/loudness/QC not yet vendored.',
+    'Offline audio ops via system ffmpeg/ffprobe (must be on PATH — not bundled, FFmpeg is GPL; `brew install ffmpeg`). Actions: split (on silence/TC/intervals; opts: mode, timecodes, interval, silenceThreshold dB -120–0, silenceMinDuration seconds, prefix, codec), trim (tail-trim from the head of the file, or from opts.startTime; opts in seconds: startTime, endTime, duration, fadeIn, fadeOut, preRoll — passing preRoll finds the 2-pop and starts that long after it), convert (format). Numeric options must be numbers in range, and unknown split/trim options are refused. align/loudness/QC not yet vendored.',
   async handler({ action, args }) {
     if (action === 'split') {
       const p = splitSchema.parse(args);

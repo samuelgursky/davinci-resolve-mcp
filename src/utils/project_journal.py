@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from src.utils.log_paths import append_line
@@ -124,7 +125,7 @@ KIND_PICTURE_LOCK = "picture_lock"
 
 
 def timeline_fingerprint(items: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Shape-of-the-cut signature: item count, total duration, and edit points.
+    """Signature of the cut: item count, total duration, edit points and source frames.
 
     It answers one question — "has this been re-cut since we locked" — and it
     has to answer it correctly, so the edit points themselves are hashed rather
@@ -132,26 +133,36 @@ def timeline_fingerprint(items: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     most: shots redistributed inside an unchanged runtime, which is exactly what
     a trim pass produces and exactly the change that breaks a conform.
 
+    `sources_hash` adds which media each item shows and from which of its frames,
+    so a replaced shot and a slip count as well: the edit points stay put and the
+    picture does not. Media is known by its Media Pool id, else by file name
+    alone, so moving or relinking the files is not a recut.
+
     Still deliberately blind to everything that is *not* the cut. A grade, a
     marker, a rename, a track change: none of these trip it, because none of
     them cost anything downstream.
     """
     boundaries: List[tuple] = []
+    sources: List[tuple] = []
     total = 0
     for item in items:
         start, end = item.get("timeline_start_frame"), item.get("timeline_end_frame")
         if start is None or end is None:
             continue
         boundaries.append((int(start), int(end)))
+        name = re.split(r"[\\/]", str(item.get("media_path") or ""))[-1]
+        sources.append((int(start), int(end), str(item.get("media_ref") or name),
+                        int(item.get("source_start_frame") or 0)))
         total += max(0, int(end) - int(start))
-    boundaries.sort()
-    digest = hashlib.sha1(
-        json.dumps(boundaries, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:16]
+
+    def digest(rows: List[tuple]) -> str:
+        return hashlib.sha1(json.dumps(sorted(rows), separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
     return {
         "item_count": len(boundaries),
         "total_frames": total,
-        "edit_points_hash": digest,
+        "edit_points_hash": digest(boundaries),
+        "sources_hash": digest(sources),
     }
 
 
@@ -183,25 +194,35 @@ def check_picture_lock(project_root: str, *, timeline_name: str,
     locked = locks[-1]
     was = locked.get("data") or {}
     now = timeline_fingerprint(items)
-    drifted = any(
+    moved = any(
         was.get(key) != now[key]
         for key in ("item_count", "total_frames", "edit_points_hash")
     )
+    # A lock recorded before sources were part of it cannot answer for them.
+    sources_drifted = was["sources_hash"] != now["sources_hash"] if was.get("sources_hash") else None
+    drifted = moved or bool(sources_drifted)
     return {
         "locked": True,
         "drifted": drifted,
+        "sources_drifted": sources_drifted,
         "locked_fingerprint": was,
         "current_fingerprint": now,
         "locked_at": locked.get("timestamp"),
         "note": (
-            f"{timeline_name!r} was locked at {was.get('item_count')} items / "
-            f"{was.get('total_frames')} frames and is now {now['item_count']} / "
-            f"{now['total_frames']}. **This has been re-cut since picture lock.** "
+            (f"{timeline_name!r} was locked at {was.get('item_count')} items / "
+             f"{was.get('total_frames')} frames and is now {now['item_count']} / "
+             f"{now['total_frames']}. " if moved else
+             f"{timeline_name!r} has the edit points it was locked with, but a shot now shows "
+             "other source media or other frames of it (a replacement or a slip). ")
+            + "**This has been re-cut since picture lock.** "
             "Conform, colour and sound all key off the locked cut; changes after it "
             "are the expensive kind. Confirm the recut is intended and tell "
             "downstream."
             if drifted else
             f"{timeline_name!r} matches its picture lock — the cut has not moved."
+            + (" The lock is an older one, and source media and in-points were not recorded "
+               "in it, so a replaced or slipped shot would not show. Lock again to cover them."
+               if sources_drifted is None else "")
         ),
     }
 

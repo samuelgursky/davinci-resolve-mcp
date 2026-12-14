@@ -19,7 +19,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { callerRegex } from './caller-regex.mjs';
-import { checksumFile } from './render-manifest.mjs';
+import { checksumFile, lostEntries } from './render-manifest.mjs';
+import { copyPath } from './safe-path.mjs';
+import { conclude } from './verdict.mjs';
 
 // ── ingest_verify ──────────────────────────────────────────────────────
 /** Seal a set of files into a hash manifest (MHL-like). Asserts every file has bytes>0. */
@@ -41,44 +43,70 @@ export function sealFiles(files, opts = {}) {
 
 /** Verify files against a prior seal. Reports ok/missing/changed per file + copy-completeness. */
 export function verifyFiles(manifest, opts = {}) {
+  if (!manifest || typeof manifest !== 'object') throw new Error('ingest_verify: verify needs the manifest a seal returned');
   const results = [];
   for (const e of manifest.files || []) {
-    const p = opts.baseDir ? path.join(opts.baseDir, e.name) : e.path;
-    if (!fs.existsSync(p)) {
-      results.push({ name: e.name, status: 'missing', pass: false });
+    const bad = (status, extra) => results.push({ name: e.name, status, pass: false, ...extra });
+    const p = opts.baseDir ? path.resolve(opts.baseDir, String(e.name)) : e.path;
+    if (opts.baseDir && !copyPath(opts.baseDir, p)) {
+      bad('outside_base_dir', { note: 'the name, or a link there, leads out of baseDir, so this is not a copy inside it' });
       continue;
     }
-    const { sha256, size } = checksumFile(p);
-    const ok = sha256 === e.sha256 && size === e.size;
-    results.push({ name: e.name, status: ok ? 'ok' : 'changed', pass: ok, ...(ok ? {} : { expectedSha: e.sha256, actualSha: sha256 }) });
+    if (!fs.existsSync(p)) {
+      bad('missing');
+      continue;
+    }
+    let actual;
+    try {
+      if (!fs.statSync(p).size) {
+        bad('empty');
+        continue;
+      }
+      actual = checksumFile(p);
+    } catch (err) {
+      bad('unreadable', { reason: err.message });
+      continue;
+    }
+    const ok = actual.sha256 === e.sha256 && actual.size === e.size;
+    results.push({ name: e.name, status: ok ? 'ok' : 'changed', pass: ok, ...(ok ? {} : { expectedSha: e.sha256, actualSha: actual.sha256 }) });
   }
   const compared = results.length;
   // Asked for at seal time and not there: no checksum exists to compare with.
   const unsealed = manifest.missing || [];
   for (const p of unsealed) results.push({ name: path.basename(p), status: 'not_sealed', pass: false });
-  const failed = results.filter((r) => !r.pass);
+  const expected = results.length;
+  const lost = lostEntries(manifest, manifest.files);
+  if (lost) results.push({ name: lost, status: 'manifest_incomplete', pass: false });
+  const { pass, verdict } = conclude(results);
   return {
-    pass: failed.length === 0,
+    pass,
+    verdict,
     verified: compared,
-    expected: results.length,
-    complete: unsealed.length === 0,
+    expected,
+    complete: compared > 0 && unsealed.length === 0 && !lost,
     results,
-    failed: failed.map((r) => r.name),
+    failed: results.filter((r) => !r.pass).map((r) => r.name),
   };
 }
 
 /** Find duplicate CONTENT (same hash, any name) across a file set. */
 export function findDupesByHash(files) {
   const byHash = new Map();
+  const missing = [];
+  let checked = 0;
   for (const f of files) {
     const p = typeof f === 'string' ? f : f.path;
-    if (!fs.existsSync(p)) continue;
+    if (!fs.existsSync(p)) {
+      missing.push(p);
+      continue;
+    }
+    checked++;
     const { sha256 } = checksumFile(p);
     if (!byHash.has(sha256)) byHash.set(sha256, []);
     byHash.get(sha256).push(path.basename(p));
   }
   const dupes = [...byHash.entries()].filter(([, names]) => names.length > 1).map(([sha256, names]) => ({ sha256, names }));
-  return { dupeGroups: dupes.length, dupes };
+  return { dupeGroups: dupes.length, dupes, checked, missing };
 }
 
 export function ingestVerify(mode, args = {}) {
@@ -125,6 +153,9 @@ export function relinkManifest(offlinePaths, pathMap = [], opts = {}) {
     // in it (`D:\\media\\new/A001C001.mov`). The rest follows the style of the
     // root it is being moved under.
     let rest = src.slice(m.from.length);
+    const endsInSeparator = /[\\/]$/;
+    if (endsInSeparator.test(m.to)) rest = rest.replace(/^[\\/]/, '');
+    else if (rest && endsInSeparator.test(m.from)) rest = m.from.slice(-1) + rest;
     const toWindows = m.to.includes('\\') && !m.to.includes('/');
     // A drive letter or UNC prefix says Windows even when someone has mixed the separators.
     const fromWindows = /^[A-Za-z]:[\\/]/.test(src) || src.startsWith('\\\\') || (src.includes('\\') && !src.includes('/'));
@@ -222,16 +253,22 @@ export function projectHygiene(project = {}) {
   const dupes = [...byHash.entries()].filter(([, ids]) => ids.length > 1).map(([key, ids]) => ({ key, ids }));
   const mixedFpsTimelines = (project.timelines || [])
     .filter((t) => {
-      const fpsSet = new Set([...(t.clipFps || [])]);
-      if (t.fps != null) for (const f of t.clipFps || []) if (f !== t.fps) fpsSet.add(f);
-      return fpsSet.size > 1;
+      // Two decimals: 23.98, 23.976 and 24000/1001 are one rate written three ways.
+      const rates = [t.fps, ...(t.clipFps || [])].filter((f) => f != null);
+      return new Set(rates.map((f) => Number(f).toFixed(2))).size > 1;
     })
     .map((t) => t.name);
   const emptyBins = (project.bins || []).filter((b) => (b.clipCount ?? 0) === 0).map((b) => b.name);
   const unlabeledVersions = (project.versions || []).filter((v) => !v.label).map((v) => v.name);
+  const onlineUnknown = clips.filter((c) => c.online !== true && c.online !== false).map((c) => c.id);
   const findings = { offlineClips, dupes, mixedFpsTimelines, emptyBins, unlabeledVersions };
   const issueCount = offlineClips.length + dupes.length + mixedFpsTimelines.length + emptyBins.length + unlabeledVersions.length;
-  return { clean: issueCount === 0, issueCount, findings, gate: 'review' };
+  const looked = ['clips', 'timelines', 'bins', 'versions'].filter((k) => project[k]?.length);
+  const { pass, verdict } = conclude([
+    ...looked.map((field) => ({ field, pass: issueCount === 0 })),
+    ...(onlineUnknown.length ? [{ field: 'online', pass: null }] : []),
+  ]);
+  return { clean: pass, verdict, issueCount, findings, ...(onlineUnknown.length ? { onlineUnknown } : {}), gate: 'review' };
 }
 
 // ── turnover_package ───────────────────────────────────────────────────

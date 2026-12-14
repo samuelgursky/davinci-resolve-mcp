@@ -16,6 +16,7 @@ import { compileSpecs, loadYamlDir } from '../spec-compile.mjs';
 import { reconcile, driftReport } from '../readback.mjs';
 import { CATALOG, listCatalog, getDescriptor } from '../tool-catalog.mjs';
 import { planRun, executeStage, approveGate, markStageApplied } from '../runner.mjs';
+import { judgeStageResult, withPlannedSettings } from '../stage-result.mjs';
 import { drxTool } from './drx.mjs';
 import { resolveOutputPath } from '../output-root.mjs';
 
@@ -28,11 +29,12 @@ const need = (v, name) => {
 function makeExecutor(toolArgs) {
   return async (stage) => {
     const id = (toolArgs && toolArgs.tool) || stage.tools[0];
-    const desc = getDescriptor(id);
-    if (!desc) throw new Error(`stage '${stage.stage}': no catalog tool '${id}' (choose from ${stage.tools.join('|')})`);
+    const desc = stage.tools.includes(id) ? getDescriptor(id) : null;
+    if (!desc) throw new Error(`stage '${stage.stage}' cannot run '${id}' (choose from ${stage.tools.join('|')})`);
     if (!toolArgs || !toolArgs.args) throw new Error(`stage '${stage.stage}' (${id}) needs toolArgs.args (e.g. {clips, outDir}) — the agent supplies inputs`);
-    const out = await drxTool.handler({ action: desc.action, args: toolArgs.args });
-    return { tool: id, action: desc.action, ...out };
+    const { args, settings } = withPlannedSettings(id, stage.config, toolArgs.args);
+    const out = await drxTool.handler({ action: desc.action, args });
+    return { tool: id, action: desc.action, settings, ...judgeStageResult(id, out, args), ...out };
   };
 }
 
@@ -46,7 +48,7 @@ export const pipelineTool = {
     'approve_gate', 'mark_applied', 'readback', 'drift', 'get_run', 'list_runs', 'provenance',
   ],
   description:
-    "DB-as-truth pipeline foundation (canonical SQLite project DB). Actions: compile (YAML dir or inline specs → resolved entity tree w/ type→series→episode→deliverable inheritance + validation), list_entities, get_entity, ancestry, catalog (agent-routable tool descriptors + when_to_use/not_for), plan (build a run from an episode's resolved pipeline:), execute_stage (deterministic stages dispatch to the drx tool with agent-supplied inputs; Resolve-apply stages return a plan — Node can't drive Resolve), approve_gate, mark_applied, readback (record decoded actual + detect intent↔actual drift), get_run, list_runs, provenance, drift. Pass `now` (ISO) — this runtime has no clock.",
+    "DB-as-truth pipeline foundation (canonical SQLite project DB). Actions: compile (YAML dir or inline specs → resolved entity tree w/ type→series→episode→deliverable inheritance + validation), list_entities, get_entity, ancestry, catalog (agent-routable tool descriptors + when_to_use/not_for), plan (a new run from an episode's resolved pipeline:, under `profile` if given; the run keeps those settings, so plan again after changing the spec), execute_stage (deterministic stages run one of the stage's own drx tools with agent-supplied inputs and the planned settings; status is 'done' only when the result is right, else 'contradicted' or 'unknown', and the stage can be executed again; Resolve-apply stages return a plan — Node can't drive Resolve), approve_gate, mark_applied (a planned Resolve-apply stage, with `result`: what the live calls answered), readback (record decoded actual + detect intent↔actual drift), get_run, list_runs, provenance, drift. Pass `now` (ISO) — this runtime has no clock.",
   async handler({ action, args = {} }) {
     // The DB is created or reused, so an existing file is accepted, but only
     // inside an output root; openProjectDb then refuses one without the

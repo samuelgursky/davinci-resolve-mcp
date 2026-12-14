@@ -208,9 +208,9 @@ test('carryLook plans a group apply per target with provenance', async () => {
   const { manifest } = await authorLook({ content }, { name: 'HostLook', version: 2, outPath: path.join(dir, 'l.drx') });
   const plan = carryLook(manifest, ['Host', { group: 'Guest', episode: 'E052' }]);
   assert.equal(plan.targetCount, 2);
-  assert.equal(plan.plan[0].args.group, 'Host');
-  assert.equal(plan.plan[1].args.episode, 'E052');
-  assert.match(plan.plan[0].args.provenance, /HostLook v2/);
+  assert.equal(plan.plan[0].args.group_name, 'Host');
+  assert.equal(plan.plan[1].context.episode, 'E052');
+  assert.match(plan.plan[0].context.provenance, /HostLook v2/);
 });
 
 test('drx author_look + carry_look dispatch end to end', async () => {

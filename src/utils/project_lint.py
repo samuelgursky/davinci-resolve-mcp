@@ -25,6 +25,9 @@ from typing import Any, Dict, List
 
 SEVERITIES = ("error", "warning", "info")
 
+# Checks that need a count somebody gathered: (name in the report, key in the state).
+_COUNTED = (("offline_media", "offline_media_count"), ("unanalyzed_clips", "unanalyzed_clip_count"))
+
 
 @dataclass
 class Issue:
@@ -101,6 +104,12 @@ def lint_state(state: Dict[str, Any]) -> List[Issue]:
             detail="Set a managed/ACES mode if a color-managed pipeline is expected.",
         ))
 
+    if state.get("offline_media_count") is None:
+        issues.append(Issue(
+            "warning", "offline_media_not_checked",
+            "Whether any media is offline was not checked.",
+            detail="Run timeline(action='detect_missing_media') on each timeline that matters.",
+        ))
     offline = int(state.get("offline_media_count") or 0)
     if offline > 0:
         issues.append(Issue(
@@ -121,11 +130,20 @@ def lint_state(state: Dict[str, Any]) -> List[Issue]:
 
 
 def lint_report(state: Dict[str, Any]) -> Dict[str, Any]:
-    """Graded report envelope: counts + ok flag + serialized issues."""
+    """Graded report envelope: counts + ok flag + serialized issues.
+
+    `ok` says that nothing looked at is an error. `not_checked` names what was not
+    looked at, and `complete` is false while that list has anything in it.
+    """
     issues = lint_state(state)
     counts = {sev: sum(1 for i in issues if i.severity == sev) for sev in SEVERITIES}
+    not_checked = [] if not (state or {}).get("project") else [
+        name for name, key in _COUNTED if (state or {}).get(key) is None
+    ]
     return {
         "ok": counts["error"] == 0,
+        "complete": not not_checked,
+        "not_checked": not_checked,
         "counts": counts,
         "issues": [i.to_dict() for i in issues],
     }

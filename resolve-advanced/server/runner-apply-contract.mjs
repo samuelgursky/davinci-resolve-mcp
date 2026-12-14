@@ -61,8 +61,11 @@ function timelinePath(c) {
   return trimmed && !trimmed.startsWith('<') ? trimmed : null;
 }
 
+/** The authored groups: `grade.groups` is either the list itself or a block holding it. */
+const authoredGroups = (c) => (Array.isArray(c) ? c : c?.taxonomy ?? c?.groups ?? null);
+
 function groupNames(c) {
-  const groups = c?.taxonomy ?? c?.groups ?? null;
+  const groups = authoredGroups(c);
   if (!Array.isArray(groups)) return [];
   const names = groups
     .map((g) => (typeof g === 'string' ? g : g && typeof g === 'object' ? g.name : null))
@@ -128,7 +131,7 @@ export const APPLY_CONTRACT = {
             'project_settings.add_color_group',
             'live',
             'Needs `name`, one call per group. The plan lists no group names.',
-            { groups: c?.taxonomy ?? c?.groups ?? null },
+            { groups: authoredGroups(c) },
           ),
         ];
     return [

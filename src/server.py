@@ -23555,8 +23555,9 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
       safe_set_current_database(db_info, dry_run?, allow_switch?) -> {success}
       preset_lifecycle_probe() -> {project_presets, render_presets, layout_presets, ...}
       project_boundary_report() -> {capabilities, project_manager, settings, database, presets, cloud}
-      lint() -> {ok, counts, issues} — graded project health pre-flight (no project, no
-        current timeline, mixed fps, empty timeline, render/color-science unset, offline media).
+      lint() -> {ok, complete, not_checked, counts, issues} — graded project health pre-flight (no
+        project, no current timeline, mixed fps, empty timeline, render/color-science unset).
+        Offline media is in not_checked: run timeline detect_missing_media for that.
       diff_to_spec(spec_path|spec) -> {actions, diff, change_count} — preview drift vs a
         declarative spec WITHOUT mutating. Spec is YAML/JSON: {project, color_preset?, settings?,
         timelines:[{name,fps?,settings?,markers?}], hooks?}.

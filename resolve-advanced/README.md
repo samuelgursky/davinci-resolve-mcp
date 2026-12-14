@@ -172,7 +172,9 @@ Each dispatches on an `action`. Highlights:
   (texted/textless/stems/slate/leader entities), `spec_from_authored` (authored deliverable vocabulary —
   codec display names, `"1920x1080"`, `"-16 LUFS"`, naming templates — into a `deliverable_qc` spec plus a
   `loudness_qc` target, reporting anything it could not map). Report-only (`gate: review` — never
-  auto-pass-clear).
+  auto-pass-clear): each check answers with a `verdict` of `verified`, `contradicted`, or `unknown` when
+  nothing was checked or something asked for could not be, and `pass` is true only for `verified`.
+  `loudness_qc` checks every audio stream unless `target.streams` names some (counted from 0).
 - **`media`** — media front-end / AE: `ingest_verify` (hash seal/verify/dupes-by-hash), `media_inventory`
   (fps/codec/colorspace/TC + card gaps), `sync` (TC picture↔sound + drift/MOS), `relink_manifest`,
   `rename_plan` (refuses camera originals) / `reel_normalize`, `turnover_package`, `project_hygiene`.
@@ -228,7 +230,11 @@ A canonical local **SQLite project DB** is the source of truth; **YAML authoring
 (4-layer inheritance: type → series → episode → deliverable, with validation); a **runner** reads the
 resolved `pipeline:` and executes stages with gates + provenance; **readback** records decoded actual
 state and flags intent↔actual **drift**. Deterministic stages run in Node; Resolve-apply stages emit an
-action plan for the live agent (Node can't drive Resolve). Actions: `compile`, `list_entities`,
+action plan for the live agent (Node can't drive Resolve). `plan` always makes a new run, which keeps
+the settings and `profile` it was planned with; plan again after changing the spec. A stage is `done`
+only when its own tool's result is right, otherwise `contradicted` or `unknown`, and it can be executed
+again. `mark_applied` takes a Resolve-apply stage whose plan was handed out, with `result`: what the
+live calls answered. Actions: `compile`, `list_entities`,
 `get_entity`, `ancestry`, `catalog`, `plan`, `execute_stage`, `approve_gate`, `mark_applied`,
 `readback`, `get_run`, `list_runs`, `provenance`, `drift`.
 

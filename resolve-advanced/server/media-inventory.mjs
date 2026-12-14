@@ -62,6 +62,7 @@ function tcOnClock(tc, fps, clockFps, clockDrops) {
 export function framesToTc(frames, fps) {
   if (!fps) return null;
   const fpsI = Math.round(fps);
+  if (frames < 0) return `-${framesToTc(-frames, fps)}`;
   const f = frames % fpsI;
   const totalSec = Math.floor(frames / fpsI);
   const s = totalSec % 60;
@@ -154,6 +155,22 @@ export function mediaInventory(files, opts = {}) {
   };
 }
 
+/** The rate a clip really runs at: 23.976, 29.97 and 59.94 are short for n × 1000/1001. */
+function exactRate(fps) {
+  const nominal = Math.round(fps);
+  return Math.abs(fps - nominal) < 0.005 ? nominal : (nominal * 1000) / 1001;
+}
+
+/** Frames from tcStart to tcEnd, or null when tcEnd does not say. An end before the start is the next day. */
+function framesTo(c, start) {
+  const end = tcToFrames(c.tcEnd, c.fps);
+  if (end == null) return null;
+  if (end >= start) return end - start;
+  const day = tcToFrames(dropsFrames(c.tcEnd, c.fps) ? '24:00:00;00' : '24:00:00:00', c.fps);
+  const len = end - start + day;
+  return len < day / 2 ? len : null;
+}
+
 // ── sync (TC-based) ────────────────────────────────────────────────────
 /**
  * Pair picture↔sound by timecode overlap; per-take offset + long-take drift + MOS flags. PURE.
@@ -170,8 +187,9 @@ export function syncByTC(clips, opts = {}) {
   const spanOf = (c, base = c) => {
     const start = tcToFrames(c.tcStart, c.fps);
     if (start == null) return null;
-    const len = c.durationFrames ?? (c.tcEnd ? tcToFrames(c.tcEnd, c.fps) - start : null);
-    const k = Math.round(base.fps) / Math.round(c.fps);
+    const len = c.durationFrames ?? framesTo(c, start);
+    // Lengths are running time, so they convert by the true rates; 30 and 29.97 are not the same.
+    const k = exactRate(base.fps) / exactRate(c.fps);
     const at = (n) => (k === 1 ? n : Math.round(n * k));
     const onBase = tcOnClock(c.tcStart, c.fps, base.fps, dropsFrames(base.tcStart, base.fps));
     return { start: onBase, end: len != null ? onBase + at(len) : null, len: len != null ? at(len) : null };
@@ -181,8 +199,9 @@ export function syncByTC(clips, opts = {}) {
   const usedSound = new Set();
   for (const pic of pics) {
     const ps = spanOf(pic);
-    if (pic.hasAudio === false || !sounds.length) {
-      if (pic.hasAudio === false) mos.push({ id: pic.id, reason: 'flagged MOS (no sync audio)' });
+    if (pic.hasAudio === false) {
+      mos.push({ id: pic.id, reason: 'flagged MOS (no sync audio)' });
+      continue; // or it would take the sound of the picture it was shot beside
     }
     // Find the sound whose TC span overlaps the most.
     let best = null,
@@ -208,7 +227,7 @@ export function syncByTC(clips, opts = {}) {
         drift = { lenDeltaFrames: lenDelta, longTake: isLong, flagged: Math.abs(lenDelta) > driftTol && isLong };
       }
       pairs.push({ picture: pic.id, sound: best.snd.id, offsetFrames, drift });
-    } else if (pic.hasAudio !== false) {
+    } else {
       mos.push({ id: pic.id, reason: 'no overlapping sound found (guide-track only / MOS?)' });
     }
   }

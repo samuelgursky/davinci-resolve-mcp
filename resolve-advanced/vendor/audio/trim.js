@@ -11,10 +11,10 @@ const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const path = require('path');
 const os = require('os');
-const { parseSilenceStarts } = require('./split');
+const { parseSilenceStarts, readTimeout } = require('./split');
 
 const ff = require('../ffmpeg-filter.js');
-const { writeThrough } = require('../atomic-write.js');
+const { sameFile, writeThrough } = require('../atomic-write.js');
 const { ffmpegInput, ffprobeInput } = require('../local-media.js');
 
 const execFileAsync = promisify(execFile);
@@ -46,6 +46,13 @@ async function detectPops(inputPath, options = {}) {
   const maxDur = options.maxDuration || 0.1;
   const threshold = ff.number(options.threshold === undefined ? -30 : options.threshold, { field: 'threshold', min: -120, max: 0 });
 
+  // Get file duration
+  const { stdout: probeOut } = await execFileAsync(ffprobePath, [
+    '-v', 'quiet', '-show_entries', 'format=duration',
+    '-of', 'csv=p=0', ...ffprobeInput(inputPath, 'input'),
+  ], { timeout: 30000 });
+  const totalDuration = parseFloat(probeOut.trim());
+
   // Bandpass around 1kHz, then detect tone bursts
   const { stderr } = await execFileAsync(ffmpegPath, [
     '-nostdin', ...ffmpegInput(inputPath, 'input'),
@@ -53,19 +60,12 @@ async function detectPops(inputPath, options = {}) {
       ff.filter('bandpass', { f: freq, width_type: ff.text('h'), w: 200 }),
       ff.filter('silencedetect', { noise: ff.text(`${threshold}dB`), d: minDur }),
     ]),
-    '-f', 'null', '-',
-  ], { maxBuffer: 50 * 1024 * 1024, timeout: 120000 });
+    '-vn', '-sn', '-dn', '-f', 'null', '-',
+  ], { maxBuffer: 50 * 1024 * 1024, timeout: readTimeout(totalDuration) });
 
   // Parse silence boundaries — the NON-silent regions are our pops
   const starts = [...stderr.matchAll(/silence_end:\s*([\d.]+)/g)].map(m => parseFloat(m[1]));
   const ends = parseSilenceStarts(stderr);
-
-  // Get file duration
-  const { stdout: probeOut } = await execFileAsync(ffprobePath, [
-    '-v', 'quiet', '-show_entries', 'format=duration',
-    '-of', 'csv=p=0', ...ffprobeInput(inputPath, 'input'),
-  ], { timeout: 30000 });
-  const totalDuration = parseFloat(probeOut.trim());
 
   // Build pop list from non-silent regions
   const pops = [];
@@ -94,26 +94,30 @@ async function detectPops(inputPath, options = {}) {
  * @param {string} inputPath - Path to input audio
  * @param {string} outputPath - Path for trimmed output
  * @param {Object} options
- * @param {number} [options.startTime] - Start time in seconds (auto-detect from 2-pop if not provided)
+ * @param {number} [options.startTime] - Start time in seconds (default: the head of the file)
  * @param {number} [options.endTime] - End time in seconds
  * @param {number} [options.duration] - Duration in seconds (alternative to endTime)
  * @param {number} [options.fadeIn=0] - Fade-in duration in seconds
  * @param {number} [options.fadeOut=0] - Fade-out duration in seconds
- * @param {number} [options.preRoll=2] - Seconds of pre-roll before 2-pop (default 2s per SMPTE)
+ * @param {number} [options.preRoll] - Find the 2-pop and start this many seconds after it (2 per SMPTE)
  * @param {Function} [options.onProgress] - Progress callback
  * @returns {Promise<{outputPath: string, startTime: number, endTime: number, duration: number, popsDetected: number}>}
  */
 async function trim(inputPath, outputPath, options = {}) {
-  const { fadeIn = 0, fadeOut = 0, preRoll = 2, onProgress = () => {} } = options;
+  const { fadeIn = 0, fadeOut = 0, preRoll, onProgress = () => {} } = options;
 
+  if (sameFile(outputPath, inputPath)) throw new Error(`${outputPath} is the input file itself`);
   onProgress(10);
 
   let startTime = options.startTime;
   let endTime = options.endTime;
   let popsDetected = 0;
 
-  // Auto-detect from 2-pop if no explicit start/end
-  if (startTime === undefined) {
+  // Looked for only when asked: any short 1 kHz sound in the programme reads as a pop, and a plain
+  // trim would then start in the middle of the file.
+  if (startTime === undefined && preRoll === undefined) {
+    startTime = 0;
+  } else if (startTime === undefined) {
     const { pops } = await detectPops(inputPath);
     popsDetected = pops.length;
 

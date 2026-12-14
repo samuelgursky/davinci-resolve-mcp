@@ -14,7 +14,7 @@ const fs = require('fs').promises;
 const path = require('path');
 const os = require('os');
 
-const { writeThrough } = require('../atomic-write.js');
+const { sameFile, writeThrough } = require('../atomic-write.js');
 const { ffmpegInput, ffprobeInput } = require('../local-media.js');
 
 const execFileAsync = promisify(execFile);
@@ -218,6 +218,8 @@ async function convert(inputPath, outputPath, options = {}) {
     const ext = CONTAINER_EXTENSIONS[preset.container] || '.wav';
     outputPath = inputPath.replace(/\.[^.]+$/, () => `_${presetName}${ext}`);
   }
+
+  if (sameFile(outputPath, inputPath)) throw new Error(`${outputPath} is the input file itself`);
 
   onProgress(10);
 

@@ -9,6 +9,9 @@ import path from 'node:path';
 
 const SAFE_COMPONENT = /^[A-Za-z0-9 ._-]{1,200}$/;
 
+// A device whatever its extension, or an ending Windows drops, so two names become one.
+const WINDOWS_CANNOT_HOLD = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)|[. ]$/i;
+
 /** Whether a caller value can be used as part of a file name. */
 export function isSafeFileComponent(value) {
   const name = String(value);
@@ -19,11 +22,26 @@ export function isSafeFileComponent(value) {
  * The path of `name` directly inside `dir`, or null when `name` is not a plain
  * file name. `name` is checked as a whole after the caller's parts are joined.
  */
-export function fileInside(dir, name) {
+export function fileInside(dir, name, platform = process.platform) {
   if (!isSafeFileComponent(name)) return null;
+  if (platform === 'win32' && WINDOWS_CANNOT_HOLD.test(String(name))) return null;
   const root = path.resolve(dir);
   const out = path.resolve(root, String(name));
   return path.dirname(out) === root ? out : null;
+}
+
+/**
+ * `file` when it lies inside `dir`, links followed, else null. A file that is not there is judged
+ * by its path. For reading a copy: a link from the copy folder back to the original is not a copy.
+ */
+export function copyPath(dir, file) {
+  const inside = (root, p) => {
+    const rest = path.relative(root, p);
+    return rest !== '' && rest !== '..' && !rest.startsWith(`..${path.sep}`) && !path.isAbsolute(rest);
+  };
+  if (!inside(path.resolve(dir), path.resolve(file))) return null;
+  if (!fs.existsSync(file)) return file;
+  return inside(fs.realpathSync(dir), fs.realpathSync(file)) ? file : null;
 }
 
 /** A batch tool names its own files, but may still meet one the user made. */

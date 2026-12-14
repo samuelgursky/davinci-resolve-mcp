@@ -619,11 +619,12 @@ def set_timeline_format_tool(width: int, height: int, frame_rate: float, interla
     
     result = set_timeline_format(current_project, width, height, frame_rate, interlaced)
     
-    if result:
+    if not result["failed"]:
         interlace_status = "interlaced" if interlaced else "progressive"
         return f"Successfully set timeline format to {width}x{height} at {frame_rate} fps ({interlace_status})"
     else:
-        return "Failed to set timeline format"
+        return (f"Failed to set timeline format: Resolve refused {', '.join(result['failed'])}; "
+                f"changed: {', '.join(result['set']) or 'nothing'}")
 
 
 @mcp.resource("resolve://project/superscale")
@@ -643,26 +644,20 @@ def set_superscale_settings_tool(enabled: bool, quality: int = 0) -> str:
     
     Args:
         enabled: Whether SuperScale is enabled
-        quality: SuperScale quality (0=Auto, 1=Better Quality, 2=Smoother)
+        quality: 0 for Auto, or 2, 3 or 4 for that multiplier
     """
     pm, current_project = get_current_project()
     if not current_project:
         return "Error: No project currently open"
     
-    quality_names = {
-        0: "Auto",
-        1: "Better Quality",
-        2: "Smoother"
-    }
-    
     result = set_superscale_settings(current_project, enabled, quality)
     
     if result:
-        status = "enabled" if enabled else "disabled"
-        quality_name = quality_names.get(quality, "Unknown")
-        return f"Successfully {status} SuperScale with quality set to {quality_name}"
+        if not enabled:
+            return "Successfully disabled SuperScale"
+        return f"Successfully enabled SuperScale ({'Auto' if quality == 0 else f'{quality}x'})"
     else:
-        return "Failed to set SuperScale settings"
+        return "Failed to set SuperScale settings (quality is 0 for Auto, or 2, 3 or 4)"
 
 
 @mcp.resource("resolve://project/color-settings")
@@ -698,23 +693,24 @@ def set_color_science_mode_tool(mode: str) -> str:
 @mcp.tool()
 @granular_destructive_op()
 def set_color_space_tool(color_space: str, gamma: Optional[str] = None) -> str:
-    """Set timeline color space and gamma.
+    """Set the timeline color space.
     
     Args:
-        color_space: Timeline color space (e.g., 'Rec.709', 'DCI-P3 D65', 'Rec.2020')
-        gamma: Timeline gamma (e.g., 'Rec.709 Gamma', 'Gamma 2.4')
+        color_space: Timeline color space, as Resolve lists it (e.g., 'Rec.709 (Scene)', 'Rec.2020')
+        gamma: Refused: the name of Resolve's separate gamma setting is not known here
     """
     pm, current_project = get_current_project()
     if not current_project:
         return "Error: No project currently open"
     
-    result = set_color_space(current_project, color_space, gamma)
+    if gamma is not None:
+        return ("Error: gamma cannot be set here, and nothing was changed. Leave it out, or set it "
+                "in Project Settings > Color Management")
+
+    result = set_color_space(current_project, color_space)
     
     if result:
-        if gamma:
-            return f"Successfully set timeline color space to '{color_space}' with gamma '{gamma}'"
-        else:
-            return f"Successfully set timeline color space to '{color_space}'"
+        return f"Successfully set timeline color space to '{color_space}'"
     else:
         return "Failed to set timeline color space"
 

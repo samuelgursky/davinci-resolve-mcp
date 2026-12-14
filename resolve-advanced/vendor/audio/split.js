@@ -59,6 +59,11 @@ function parseSilenceStarts(stderr) {
   return [...stderr.matchAll(/silence_start:\s*(-?[\d.]+)/g)].map(m => Math.max(0, parseFloat(m[1])));
 }
 
+/** Time for ffmpeg to read a whole file: no slower than it plays, and two minutes at least. */
+function readTimeout(seconds) {
+  return Math.max(120000, Math.ceil((seconds || 0) * 1000));
+}
+
 /**
  * Detect silence gaps for splitting.
  */
@@ -73,8 +78,8 @@ async function detectSilencePoints(inputPath, options = {}) {
   const { stderr } = await execFileAsync(ffmpegPath, [
     '-nostdin', ...ffmpegInput(inputPath, 'input'),
     '-af', ff.filter('silencedetect', { noise: ff.text(`${threshold}dB`), d: minDuration }),
-    '-f', 'null', '-',
-  ], { maxBuffer: 50 * 1024 * 1024, timeout: 120000 });
+    '-vn', '-sn', '-dn', '-f', 'null', '-',
+  ], { maxBuffer: 50 * 1024 * 1024, timeout: readTimeout(options.totalDuration) });
 
   const starts = parseSilenceStarts(stderr);
   const ends = [...stderr.matchAll(/silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)/g)];
@@ -141,6 +146,7 @@ async function split(inputPath, outputDir, options = {}) {
     splitPoints = await detectSilencePoints(inputPath, {
       threshold: silenceThreshold,
       minDuration: silenceMinDuration,
+      totalDuration,
     });
   } else if (mode === 'timecodes') {
     if (!timecodes || timecodes.length === 0) {
@@ -210,5 +216,6 @@ module.exports = {
   split,
   detectSilencePoints,
   parseSilenceStarts,
+  readTimeout,
   LIMITS,
 };

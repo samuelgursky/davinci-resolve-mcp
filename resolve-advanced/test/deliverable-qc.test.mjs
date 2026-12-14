@@ -414,7 +414,7 @@ test('loudness_qc rejects a video-only file whose metadata mimics an ebur128 sum
     { encoding: 'utf8' },
   );
   assert.equal(r.status, 0, r.stderr);
-  assert.throws(() => loudnessQc(f, { integrated: -16.0, truePeakMax: -1.0 }), /produced no summary/);
+  assert.throws(() => loudnessQc(f, { integrated: -16.0, truePeakMax: -1.0 }), /has no audio stream/);
 });
 
 test('deliverable tool dispatches expand_deliverable', async () => {
