@@ -2,6 +2,29 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v7.1.0 — your open project is saved before anything replaces it
+
+### Fixes
+
+- **Creating, loading, importing or closing a project, or switching database, could lose unsaved work.** The open project is now saved first, and the reply names it in `saved_project`. If it cannot be saved, or is rendering, nothing changes.
+- **A failed switch could be reported as a success**, so later steps edited the wrong project. The open project is now checked by its id after every switch, and before every write of a project spec.
+- **One failed read could lead to the open project being closed and deleted.** Anything that cannot be read is now refused.
+- **Quit did not save, and said it had worked while Resolve was still running.** It now saves, then waits for Resolve to go. It never ends the program by force.
+- **Restart could open a different install.** It now starts the same Resolve in the same mode, and waits until it answers.
+- **When a remote Resolve did not answer, the server used the one on this computer.** It now reports an error that names the remote.
+- **The full server's `close_project` never closed anything.** It now does.
+
+### Upgrading
+
+- An "Untitled Project" with something in it cannot be saved by a script, so leaving it is refused. Save it under a name in Resolve first.
+- The full server's `delete_project` needs `close_current=true` to delete the open project.
+- Quit and restart take longer, because they wait. `wait_seconds` on restart is the time Resolve gets to quit, at least 30 seconds.
+- Switching project makes nine more calls to Resolve than before.
+
+### Validation
+
+- Every way of leaving a project was run against a stand-in that records lost work. Not yet run in a live Resolve, or on Windows.
+
 ## What's New in v7.0.0 — exports stay in approved folders, renders start only when named, and grades keep their values
 
 ### Fixes
