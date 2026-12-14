@@ -441,6 +441,7 @@ THREAD_SITES = {
     "src/utils/analysis_caps.py:run_with_timeout": "analysis on files, no Resolve",
     "src/utils/update_check.py:start_background_update_check": "asks GitHub, no Resolve",
     "src/utils/resolve_bridge.py:start": "runs inside Resolve itself",
+    "src/utils/resolve_observer.py:_ask_disk": "stats a disk that may never answer, no Resolve",
     "src/analysis_dashboard.py:_probe_paths_exist": "stats files, no Resolve",
     "src/analysis_dashboard.py:main": "reads the project through the gated panel functions",
 }

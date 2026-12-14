@@ -778,6 +778,18 @@ Rules:
 - **Check the mode before any project switch.** `resolve_control(action="runtime_mode")`
   → `{running, headless, instances, database_attached, guidance}`. It needs no
   connection.
+- **When Resolve does not answer, look from outside.** `resolve_control(action="observe")`
+  makes no Resolve call and takes no turn, so it answers while a call is parked or a
+  dialog is open. It reports the process, what Resolve last wrote to its own log and how
+  long ago, a save or database transaction with no end, the last failed render (file and
+  timecode when the log names them), how long ago the last render started by this server
+  wrote output, free space or a missing volume at `target`, backup settings, library type,
+  and which of Resolve's ports other computers may reach. Each fact has `age_seconds` and
+  `source`; `status: "unknown"` means it could not be read, never "no". Do not conclude
+  "idle" from a quiet log: an idle, a blocked and a hung Resolve look the same there. It
+  cannot see dialogs; ask the user to look at Resolve's window. `RESOLVE_BUSY` and
+  `SCRIPTING_UNAVAILABLE` errors carry the same evidence in one line, as
+  `state.resolve_evidence`. The log format was seen on Studio 19.1.3.7 on macOS only.
 - **`database_attached: false` means the instance is WEDGED — stop and restart it.**
   Resolve can come up with no project database attached. It accepts connections
   and answers product, version, page and current-project queries normally, so

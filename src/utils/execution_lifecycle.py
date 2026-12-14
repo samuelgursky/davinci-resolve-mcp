@@ -58,7 +58,7 @@ CONNECTION_FREE_ACTIONS: frozenset = frozenset({
         # launch that held it while waiting for the panel to answer could stall
         # the panel's own Resolve reads.
         "open_control_panel", "close_control_panel", "control_panel_status",
-        "connected_clients",
+        "connected_clients", "observe",
         "job_status", "list_jobs",
         "search_api", "describe_api", "api_surface", "api_truth", "check_version_support",
         "verification_stats", "report_issue",
@@ -922,6 +922,7 @@ class RiskClassificationHook(LifecycleHook):
         ("resolve_control", "is_studio"),
         ("resolve_control", "job_status"),
         ("resolve_control", "mcp_update_status"),
+        ("resolve_control", "observe"),
         ("resolve_control", "report_issue"),
         ("resolve_control", "runtime_mode"),
         ("resolve_control", "search_api"),

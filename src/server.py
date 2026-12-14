@@ -216,6 +216,8 @@ from src.utils.media_analysis_jobs import (
 from src.utils.platform import get_resolve_paths, get_resolve_plugin_paths
 from src.utils.resolve_connection import configured_remote_host, connect_resolve, remote_not_answering
 from src.utils import resolve_runtime as _resolve_runtime
+from src.utils import resolve_log as _resolve_log
+from src.utils import resolve_observer as _resolve_observer
 from src.utils import issue_report as _issue_report
 from src.utils.lut_paths import master_lut_dir, ensure_lut_in_master
 from src.utils import fuse_templates, dctl_templates, script_templates
@@ -1251,7 +1253,7 @@ def _not_connected_error():
             # responses, and the in-app bridge is not an option for the former.
             state={"resolve_running": True, "bridge_enabled": False,
                    "headless": _resolve_runtime.is_headless(),
-                   "scripting_preference_local": preference["local"]},
+                   "scripting_preference_local": preference["local"], **_outside_evidence()},
         ))
     return _with_offline_alternative(_err(
         "DaVinci Resolve is not running and could not be started.",
@@ -1259,6 +1261,12 @@ def _not_connected_error():
         remediation="Start DaVinci Resolve and open a project, then retry.",
         state={"resolve_running": bool(running), "bridge_enabled": False},
     ))
+
+
+def _outside_evidence() -> Dict[str, Any]:
+    """What Resolve's own log says right now, for an error about it not answering; {} without any."""
+    line = _resolve_log.evidence()
+    return {"resolve_evidence": line} if line else {}
 
 
 def _with_offline_alternative(error: Dict[str, Any]) -> Dict[str, Any]:
@@ -4047,7 +4055,7 @@ def _gate_busy_error(exc: "resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
         return _err(
             str(exc), code="RESOLVE_BUSY", category="busy",
             remediation="Check what this call already did, then retry it once the page is free.",
-            state={"waited_seconds": round(exc.waited, 1), "stage": "page switch"},
+            state={"waited_seconds": round(exc.waited, 1), "stage": "page switch", **_outside_evidence()},
         )
     holder = exc.holder or {}
     label = holder.get("label") or "another process"
@@ -4059,6 +4067,7 @@ def _gate_busy_error(exc: "resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
         "same_process": bool(holder.get("same_process")),
         "holder_pid": holder.get("pid"),
         "waited_seconds": round(exc.waited, 1),
+        **_outside_evidence(),
     }
     inside = ""
     if operation and not label.startswith(operation):
@@ -4086,6 +4095,7 @@ def _check():
                 "busy_with": busy["label"],
                 "age_seconds": busy["age_seconds"],
                 "same_process": busy["same_process"],
+                **_outside_evidence(),
             },
         )
     resolve = get_resolve()
@@ -20636,6 +20646,18 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           There is no way to tell from the scripting API itself; this reads the
           process argv. Consult before any LoadProject/CloseProject: with a UI,
           an unsaved outgoing project raises a dialog no script can dismiss.
+      observe(target?) -> {summary, process, log, render, settings, library, ports}
+        — What Resolve is doing, read from outside it: the process list, its own log,
+          its settings files, the render target's disk and the open ports. No connection
+          needed, so it answers while Resolve is stuck or another call is parked: use it
+          when a call reports RESOLVE_BUSY or no answer. Every fact carries age_seconds
+          and source; status "unknown" with a reason means it could not be read. It never
+          says "idle": a quiet log looks the same for an idle, a blocked and a hung
+          Resolve. render names the failing file and timecode when the log does, how long
+          ago the last render started here last wrote output, and free space or a missing
+          volume at target (an absolute folder; default: that render's folder). ports
+          lists which of Resolve's ports other computers may reach. Read-only. The log
+          format was seen on Studio 19.1.3.7 on macOS.
       get_version() -> {product, version, version_string, mcp: {version, update, update_decision}}
         — mcp.update_decision piggybacks the cached update check: if its action is
           "notify" or "prompt", mention the available MCP update to the user ONCE
@@ -21086,6 +21108,12 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         clear_update_prompt_preferences(project_dir, env=_setup_update_env())
         return _ok(**_mcp_update_status_payload())
 
+    if action == "observe":
+        problem = _resolve_observer.target_problem(p.get("target"))
+        if problem:
+            return _err(problem, code="INVALID_PARAMETER", category="invalid_input")
+        return _ok(**_resolve_observer.observe(p.get("target")))
+
     # runtime_mode reads the operating system, not Resolve, so it answers even
     # when nothing is running — which is exactly when an agent needs it.
     if action == "runtime_mode":
@@ -21309,7 +21337,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             return _err(err)
         return {"success": _native_export(
             p, "path", lambda staged: r.ExportUserPreferencesPreset(clean["name"], staged))}
-    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state"])
+    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","observe","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state"])
 
 
 # ─── V2 C4: Per-field corrections with provenance + changelog ────────────────

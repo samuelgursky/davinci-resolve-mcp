@@ -57,6 +57,9 @@ if "RESOLVE_MCP_RENDER_STARTS" not in os.environ:
         tempfile.mkdtemp(prefix="resolve-mcp-test-renders-"), "render-starts.json"
     )
 
+# Resolve's own log on this machine: never the developer's, which names real projects.
+os.environ["RESOLVE_MCP_RESOLVE_LOG_DIR"] = tempfile.mkdtemp(prefix="resolve-mcp-test-resolve-log-")
+
 from . import offline_guard  # noqa: E402 - after the log redirect above
 
 offline_guard.install()
