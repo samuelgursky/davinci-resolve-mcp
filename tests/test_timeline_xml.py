@@ -95,6 +95,9 @@ class TimelineXmlSanitizeTest(unittest.TestCase):
             self.assertEqual(_pathurl_to_disk("file:///d:/x/y.mov"), "d:/x/y.mov")
             self.assertEqual(_pathurl_to_disk("file://localhost/C%3a"), "C:")
             self.assertEqual(_pathurl_to_disk("file://server/share/a%20b.mov"), "//server/share/a b.mov")
+            self.assertEqual(_pathurl_to_disk("file://C:/x/y.mov"), "C:/x/y.mov")
+            # what this server wrote on Windows up to 7.1.2
+            self.assertEqual(_pathurl_to_disk("file://localhostC%3A%5CUsers%5Ca%20b.mov"), "C:\\Users\\a b.mov")
             # not a drive letter: left alone
             self.assertEqual(_pathurl_to_disk("file://localhost/a%20b/c.mov"), "/a b/c.mov")
             self.assertEqual(_pathurl_to_disk("file://localhost/ab:/c.mov"), "/ab:/c.mov")

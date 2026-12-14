@@ -55,6 +55,8 @@ def _pathurl_to_disk(pathurl: Optional[str]) -> Optional[str]:
     if not pathurl:
         return None
     p = pathurl.strip()
+    # Up to 7.1.2 this server wrote a Windows path with no slash after the host.
+    p = re.sub(r"^file://localhost(?=[a-z](?::|%3a))", "file://localhost/", p, flags=re.IGNORECASE)
     if p[:7].lower() == "file://":
         host, slash, rest = p[7:].partition("/")
         # A host other than this machine is a server share (//server/share); dropping
@@ -67,8 +69,6 @@ def _pathurl_to_disk(pathurl: Optional[str]) -> Optional[str]:
     # prefix is gone that is "/C:/dir/clip.mov", which Windows does not resolve.
     if _IS_WINDOWS and _DRIVE_AFTER_SLASH.match(p):
         p = p[1:]
-    elif _IS_WINDOWS and p and p[0] not in "/\\" and pathurl.strip().startswith("file://"):
-        p = "//" + p  # file://server/share/clip.mov
     return p
 
 

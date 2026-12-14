@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from src.utils import destructive_hook
+from src.utils import destructive_hook, timeline_brain_db
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -46,6 +46,7 @@ class JournalCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="change-journal-")
         self.addCleanup(tmp.cleanup)
+        self.addCleanup(timeline_brain_db.close_all)  # Windows does not delete an open database
         self.folder = os.path.join(tmp.name, "journal")
         env = mock.patch.dict(os.environ, {"RESOLVE_MCP_CHANGE_JOURNAL_DIR": self.folder})
         env.start()
