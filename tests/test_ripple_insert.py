@@ -281,7 +281,7 @@ class RippleInsertExecuteTest(unittest.TestCase):
         params = _insert_params(dry_run=False)
         with mock.patch.object(s, "_confirm_token_required", return_value=True):
             first = s._timeline_ripple_insert_impl(proj, tl, params)
-            self.assertEqual(first["status"], "confirmation_required")
+            self.assertEqual(first.get("status"), "confirmation_required", first)
             self.assertEqual(first["preview"]["operation"], "timeline.ripple_insert")
 
             confirmed = s._timeline_ripple_insert_impl(

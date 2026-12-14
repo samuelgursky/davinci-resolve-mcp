@@ -83,8 +83,8 @@ class ReadersTests(unittest.TestCase):
         self.assertIsNone(pp.get_superscale_settings(FakeProject(broken=True))["enabled"])
         self.assertIsNone(pp.get_superscale_settings(FakeProject(superScale=""))["enabled"])
 
-    def test_drop_frame_is_the_suffix_not_the_rate(self) -> None:
-        for rate, drop in (("29.97", False), ("29.97 DF", True), ("59.94", False), ("59.94 DF", True), ("24", False)):
+    def test_drop_frame_is_not_guessed_from_the_rate(self) -> None:
+        for rate, drop in (("29.97", None), ("29.97 DF", True), ("59.94", None), ("59.94 DF", True), ("24", False)):
             with self.subTest(rate=rate):
                 self.assertIs(pp.get_timeline_format_settings(FakeProject(timelineFrameRate=rate))["isDropFrame"], drop)
 

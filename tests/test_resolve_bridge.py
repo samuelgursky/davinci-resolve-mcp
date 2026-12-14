@@ -2648,6 +2648,9 @@ class ServerReachesTheBridgeTests(unittest.TestCase):
         import importlib
 
         module = importlib.import_module("src.server")
+        # A connection made here is a stand-in: the next test must not find it.
+        self.addCleanup(setattr, module, "resolve", module.resolve)
+        self.addCleanup(setattr, module, "_connected_build_seen", module._connected_build_seen)
         return module
 
     def test_a_missing_scripting_module_no_longer_blocks_the_bridge(self) -> None:

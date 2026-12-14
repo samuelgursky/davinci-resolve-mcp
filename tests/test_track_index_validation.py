@@ -13,7 +13,7 @@ from unittest import mock
 
 import src.server as s
 from src.utils import clip_info_tracks as cit
-from tests.test_media_pool_append_verification import (
+from tests.append_stubs import (
     ClipStub,
     FolderStub,
     MediaPoolStub,

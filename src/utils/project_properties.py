@@ -63,6 +63,10 @@ COLOR_SCIENCE_NAMES = {
     "acescct": "ACEScct",
 }
 
+#: Rates that have no drop-frame form.
+_NEVER_DROP_FRAME = frozenset({"16", "18", "23.976", "24", "24.0", "25", "25.0", "47.952", "48", "48.0", "50", "50.0"})
+
+
 def get_all_project_properties(project_obj) -> Dict[str, Any]:
     """
     Get all project properties and their values.
@@ -228,6 +232,8 @@ def get_timeline_format_settings(project_obj) -> Dict[str, Any]:
         drop = str(project_obj.GetSetting("timelineDropFrameTimecode") or "").strip().lower()
         settings["isDropFrame"] = (True if isinstance(fps, str) and fps.strip().upper().endswith("DF")
                                    else {"1": True, "true": True, "0": False, "false": False}.get(drop))
+        if settings["isDropFrame"] is None and str(fps).strip() in _NEVER_DROP_FRAME:
+            settings["isDropFrame"] = False
         
         # Add resolution name if standard
         if "timelineResolutionWidth" in settings and "timelineResolutionHeight" in settings:

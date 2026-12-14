@@ -72,7 +72,7 @@ _CLIP_FRAME = re.compile(r"^Failed to read clip frame (-?\d+) \(valid range (-?\
 
 #: (event, component, message, names of the captured numbers)
 _EVENTS: Tuple[Tuple[str, str, "re.Pattern[str]", Tuple[str, ...]], ...] = tuple(
-    (name, component, re.compile(pattern), fields) for name, component, pattern, fields in (
+    (name, component, re.compile(message), fields) for name, component, message, fields in (
         ("page_changed", "SyManager.Signals", r"^Main view page is changed to (\d+)\s*$", ("page_code",)),
         ("project_changed", "SyManager.Signals", r"^Current project pointer changed to ", ()),
         ("timeline_changed", "SyManager.Signals", r"^Current timeline pointer ", ()),
