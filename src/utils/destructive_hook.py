@@ -35,7 +35,9 @@ import time
 import uuid
 from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple
 
-from src.utils import analysis_runs, brain_edits, log_paths, media_pool_changes, timeline_versioning
+from src.utils import (
+    analysis_runs, brain_edits, change_journal, crash_notes, log_paths, media_pool_changes, timeline_versioning,
+)
 from src.utils.api_truth import API_TRUTH, traps_for, trap_notice
 from src.utils.bool_params import coerce_bool, explicit_bool_param, recognised_bool
 from src.utils.execution_lifecycle import (
@@ -1774,8 +1776,13 @@ def granular_destructive_op(
                 )
                 return _block_for(fn, locked)
 
+            operation = f"granular.{action}"
+            refused = _crash_block(operation, "granular", action, params)
+            if refused is not None:
+                return _block_for(fn, refused)
+
             try:
-                result = fn(*args, **kwargs)
+                result = change_journal.run(operation, params, lambda: fn(*args, **kwargs), start=True)
             except BaseException as exc:
                 # A call that reached Resolve and then failed used to leave no row
                 # at all. The audit log is this surface's only record of what ran,
@@ -1817,6 +1824,40 @@ def granular_destructive_op(
         return _inner
 
     return decorator
+
+
+def journaled_granular_write(tool_name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+    """A granular write without the hook above (create, add, import...), written down like the rest."""
+    if inspect.iscoroutinefunction(fn) or getattr(fn, "__granular_destructive__", None):
+        return fn
+    operation = f"granular.{tool_name}"
+
+    @functools.wraps(fn)
+    def journaled(*args: Any, **kwargs: Any) -> Any:
+        refused = _crash_block(operation, "granular", tool_name, kwargs, override_param=False)
+        if refused is not None:
+            return _block_for(fn, refused)
+        return change_journal.run(operation, [args, kwargs], lambda: fn(*args, **kwargs), start=True)
+
+    return journaled
+
+
+def _is_change(tool_name: str, action: str, params: Optional[Dict[str, Any]]) -> bool:
+    """Does this call write? `is_destructive` without the question of an archive."""
+    return (action in DESTRUCTIVE_ACTIONS_BY_TOOL.get(tool_name, frozenset())
+            and not _explicit_dry_run_requested(params)
+            and not _payload_is_plan_only(tool_name, action, params))
+
+
+def _crash_block(operation: str, tool_name: str, action: str, params: Any,
+                 *, override_param: bool = True) -> Optional[Dict[str, Any]]:
+    """The refusal of a call this Resolve build keeps crashing in, or None."""
+    refused = crash_notes.refusal(operation, params, override_param=override_param)
+    if refused is not None:
+        _audit_security_event(
+            operation_id=f"op_{uuid.uuid4().hex[:12]}", tool_name=tool_name, action=action,
+            risk_level=RiskLevel.HIGH.value, status="blocked", params=params, reason="crashed_before")
+    return refused
 
 
 def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -1898,6 +1939,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                 and _payload_only_touches_no_archive_keys(tool_name, action, params)
             )
             if not notes_only and not is_destructive(tool_name, action, params):
+                change_journal.start_change()  # a change that needs no archive; nothing for a read
                 return fn(action, params, *args, **kwargs)
 
             operation_id = f"op_{uuid.uuid4().hex[:12]}"
@@ -1911,6 +1953,8 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                 # let the exception continue untouched (the granular hook does
                 # the same). `context` keeps what the success row would have
                 # said (archive_failed, confirm-token issuance) on the failure row.
+                if context != "during_confirm_token_issue":
+                    change_journal.start_change()
                 try:
                     return fn(action, params, *args, **kwargs)
                 except BaseException as exc:
@@ -2155,6 +2199,8 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             except Exception as exc:
                 logger.debug("pre-capture failed: %s", exc)
 
+            # Before the archive: that already changes the project.
+            change_journal.start_change(timeline_before_id)
             archive_result: Dict[str, Any] = {"archived": False}
             archive_exc: Optional[Exception] = None
             auto_save = _coerce_bool(_read_preference(
@@ -2399,7 +2445,14 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     and not _explicit_dry_run_requested(params)
                 ):
                     return _trap_block_response(tool_name, action, blocking)
-            return _attach_trap_notices(_inner(action, params, *args, **kwargs), traps)
+            if not _is_change(tool_name, action, params):
+                return _attach_trap_notices(_inner(action, params, *args, **kwargs), traps)
+            operation = f"{tool_name}.{action}"
+            refused = _crash_block(operation, tool_name, action, params)
+            if refused is not None:
+                return refused
+            return _attach_trap_notices(change_journal.run(
+                operation, params, lambda: _inner(action, params, *args, **kwargs)), traps)
 
         wrapper.__wrapped_tool_name__ = tool_name  # type: ignore[attr-defined]
         wrapper.__is_destructive_wrapped__ = True  # type: ignore[attr-defined]

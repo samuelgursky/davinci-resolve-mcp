@@ -127,6 +127,7 @@ from src.utils.proc import (
 from src.utils.readback import verify_by_readback, verification_stats as _verification_stats
 from src.utils import operation_result as _operation_result
 from src.utils import operation_log as _operation_log
+from src.utils import change_journal as _change_journal, crash_notes as _crash_notes
 from src.utils.property_values import coerce_property_value
 from src.utils.bool_params import (
     coerce_bool as _coerce_bool,
@@ -1324,6 +1325,7 @@ def _destructive_versioning_provider() -> Optional[Tuple[Any, Any, str, Optional
             project_id = proj.GetUniqueId() if _has_method(proj, "GetUniqueId") else None
         except Exception:
             project_id = None
+        _change_journal.note_project(project_id)
         root = resolve_media_analysis_output_root(
             project_name=project_name,
             project_id=project_id,
@@ -1338,6 +1340,16 @@ def _destructive_versioning_provider() -> Optional[Tuple[Any, Any, str, Optional
 
 
 _destructive_hook.register_project_root_provider(_destructive_versioning_provider)
+
+
+def _running_build() -> Optional[str]:
+    """The running Resolve's version string, asked for now."""
+    r = get_resolve()
+    return (r.GetVersionString() or None) if r is not None else None
+
+
+_change_journal.register_build_reader(lambda: (_connected_build() or (None, None))[1])
+_crash_notes.register_live_build(_running_build)
 
 
 # ─── Resolve 21 AI-ops ledger plumbing ────────────────────────────────────────
@@ -20771,12 +20783,16 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           capability-identical to the GUI and immune to the modal dialogs that can
           block a script indefinitely. Errors rather than starting a second instance
           if one is already running in the other mode.
-      runtime_mode() -> {running, headless, instances, guidance}
+      runtime_mode() -> {running, headless, instances, guidance, changes, crashes}
         — Is Resolve up, and does it have a UI? Answers with no connection needed.
           headless is null when it cannot be determined — do NOT read that as false.
           There is no way to tell from the scripting API itself; this reads the
           process argv. Consult before any LoadProject/CloseProject: with a UI,
           an unsaved outgoing project raises a dialog no script can dismiss.
+          changes.unfinished lists edits an earlier server started and never
+          finished (it was killed or crashed): check the timeline before
+          repeating one. crashes lists Resolve's crashes with the change each one
+          happened in, and refused_calls, the calls refused for it.
       observe(target?) -> {summary, process, log, render, settings, library, ports}
         — What Resolve is doing, read from outside it: the process list, its own log,
           its settings files, the render target's disk and the open ports. No connection
@@ -21273,7 +21289,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
                     "False indefinitely and SaveProject returns None. This does not "
                     "recover; quit and restart Resolve before doing any work."
                 ) + " || " + payload["guidance"]
-        return _ok(**payload)
+        return _ok(**payload, changes=_change_journal.status(), crashes=_crash_notes.status())
 
     # launch works even when Resolve is not connected
     if action == "launch":

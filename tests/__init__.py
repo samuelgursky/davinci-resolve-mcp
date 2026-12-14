@@ -64,6 +64,10 @@ if "RESOLVE_MCP_RENDER_STARTS" not in os.environ:
 
 # Resolve's own log on this machine: never the developer's, which names real projects.
 os.environ["RESOLVE_MCP_RESOLVE_LOG_DIR"] = tempfile.mkdtemp(prefix="resolve-mcp-test-resolve-log-")
+# The change journal and the crash reports it is matched with: never the user's own.
+for _name in ("RESOLVE_MCP_CHANGE_JOURNAL_DIR", "RESOLVE_MCP_CRASH_REPORTS_DIR"):
+    if _name not in os.environ:
+        os.environ[_name] = tempfile.mkdtemp(prefix="resolve-mcp-test-journal-")
 
 from . import offline_guard  # noqa: E402 - after the log redirect above
 

@@ -32,7 +32,7 @@ from src.utils.app_control import (
     restart_resolve_app,
 )
 from src.utils.cdl import check_cdl_payload, normalize_cdl_payload
-from src.utils.destructive_hook import granular_destructive_op
+from src.utils.destructive_hook import granular_destructive_op, journaled_granular_write
 from src.utils.enum_settings import Constant, enum_settings
 from src.utils.confirm_tokens import (
     ConfirmTokenStore,
@@ -279,11 +279,14 @@ def _tool_with_default_annotations(
 
     def decorator(func):
         tool_name = name or getattr(func, "__name__", "")
+        hints = annotations or _annotations_for_tool_name(tool_name)
+        if not hints.readOnlyHint:
+            func = journaled_granular_write(tool_name, func)
         return _original_mcp_tool(
             name=name,
             title=title,
             description=description,
-            annotations=annotations or _annotations_for_tool_name(tool_name),
+            annotations=hints,
             icons=icons,
             meta=meta,
             structured_output=structured_output,

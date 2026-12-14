@@ -29,6 +29,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from src.utils import change_journal
 from src.utils.resolve_gate import (
     ResolveGateBusy, current_long_op, held_by_current_thread, hold, long_resolve_op,
 )
@@ -164,7 +165,7 @@ def start_job(label: str, fn: Callable[[], Any],
         }
     threading.Thread(
         target=_run,
-        args=(job_id, str(busy_label or label), fn),
+        args=(job_id, str(busy_label or label), change_journal.carry(fn)),
         name=f"bgjob-{job_id}",
         daemon=True,
     ).start()

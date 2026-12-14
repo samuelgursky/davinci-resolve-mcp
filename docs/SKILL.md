@@ -578,6 +578,25 @@ navigation and LOW/MEDIUM writes run as before. `media_analysis` is covered too.
 `frames_only: false`, which deletes the whole analysis root, brain database and
 human corrections included.
 
+**Changes are written down before they start.** Both servers keep a journal of
+every change: the call, the project and timeline ids where the server had read
+them, a hash of the parameters (never their values) and how it ended. It lives in
+`~/.davinci-resolve-mcp/change-journal`, readable by the user only. When a server
+is killed in the middle of a change, `resolve_control(action="runtime_mode")`
+lists it under `changes.unfinished`, and `scripts/doctor.py` does too. Such a
+change may have been made, fully or in part: look at the timeline before you
+repeat it. A repeat runs, with a line in `warnings` that says so.
+
+**A call that keeps crashing Resolve is refused.** On macOS the server matches
+Resolve's crash reports with the change that was running. After two crashes in
+the same call on the same Resolve build, that call answers `CRASHED_BEFORE` and
+does not run. Do the step another way, or tell the user. Only when the user wants
+it all the same: save the project, then pass `allow_risky_operation: true`. A
+granular tool without that parameter needs the server started with
+`RESOLVE_MCP_ALLOW_CRASHING_CALLS=granular.<tool>` (comma-separated). Crashes
+during reads are counted under `crashes` but block nothing. Nothing is sent
+anywhere.
+
 ### The advanced server (`davinci-resolve-advanced-mcp`)
 
 The same package ships an optional third surface: an offline Node server (18

@@ -583,6 +583,33 @@ def server_checks() -> list[dict[str, str]]:
     return results
 
 
+def change_checks() -> list[dict[str, str]]:
+    """Edits a server started and never finished, and Resolve's crashes during edits."""
+    results: list[dict[str, str]] = []
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    try:
+        from src.utils import change_journal, crash_notes
+
+        changes, crashes = change_journal.status(), crash_notes.status()
+    except Exception as exc:
+        return [{"status": "WARN", "name": "Unfinished changes", "detail": f"not checked: {exc!r}"}]
+    if changes["unfinished"]:
+        detail = "; ".join(f"{c['operation']} started {c['started_at']}" for c in changes["unfinished"])
+        check(results, "WARN", "Unfinished changes", f"{detail}. {changes['note']}")
+    else:
+        check(results, "OK", "Unfinished changes", "none on record")
+    refused = crashes["refused_calls"]
+    if refused:
+        check(results, "WARN", "Calls that crash Resolve", "; ".join(
+            f"{c['operation']} is refused on {c['resolve_build']} after {c['crashes']} crashes" for c in refused))
+    elif crashes["reports_read"]:
+        check(results, "OK", "Calls that crash Resolve", f"none refused; {crashes['crash_count']} crash(es) on record")
+    else:
+        check(results, "INFO", "Calls that crash Resolve", "crash reports are read on macOS only")
+    return results
+
+
 def collect(
     resolve_host: str | None = None,
     resolve_timeout: float | None = None,
@@ -655,6 +682,7 @@ def collect(
     results.extend(extras_checks())
 
     results.extend(server_checks())
+    results.extend(change_checks())
 
     check(results, "OK", "MCP server version", version_from_server())
     check(results, "OK", "MCP git head", git_head())
