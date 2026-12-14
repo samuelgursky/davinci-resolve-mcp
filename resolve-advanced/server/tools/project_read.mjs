@@ -101,8 +101,8 @@ function count(db, t) {
  * encodings in one 'character varying' column (both measured on Resolve
  * 19.1.3 disk DBs, same show):
  *   - a plain decimal string: '48', '36069' (older/edited rows)
- *   - a 16-hex-char little-endian DOUBLE of frames/1000: '000000bb7493a83f'
- *     = 0.048 → 48 (freshly-appended rows)
+ *   - 'frame|double': '48|000000bb7493a83f', where the little-endian double is the
+ *     part of a frame past that whole frame, in [0, 1] (issue #450), not frames/1000
  * Calibrated against AAF ground truth on both encodings. Anything else is
  * null — an unreadable in-point must read as absent, not as 0.
  */
@@ -110,8 +110,8 @@ function decodeItemIn(v) {
   if (v == null || v === '') return null;
   // Two shapes measured on Resolve 19.1.3 disk DBs (same show, different
   // projects): a plain decimal ('48', '36069'), and a pipe-joined composite
-  // ('48|000000bb7493a83f') whose FIRST field is the frame count — the hex
-  // tail is a packed double with its own (unpinned) meaning and is ignored.
+  // ('48|000000bb7493a83f') whose FIRST field is the whole frame — the
+  // hex tail is the part-frame past it and is ignored.
   // The pipe in the value is also why a naive `sqlite3` CLI dump appears to
   // grow an extra column. Anything else reads as ABSENT, never as 0.
   const head = String(v).split('|', 1)[0];
