@@ -2,6 +2,32 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v10.0.0 — the full server tells the truth too
+
+The rule from 9.0.0 now covers `--full`: a tool says a change was made only after reading it back. Several places that picked the first match, or wrote where a preset pointed, now stop and ask.
+
+**None of this has been run in a live Resolve yet.** It was tested offline against a stand-in.
+
+### Changes to know about
+
+- **`--full` tools no longer report success just because Resolve said yes.** A change Resolve accepted but did not make now fails with `success: false` and `WRITE_NOT_APPLIED`, or a sentence starting with "Error". When Resolve offers no way to check, the tool still succeeds and gives the reason in `unverified`, or after "It could not be checked:". Project deletion, project folder navigation, page switches and AAF exports are checked as well.
+- **Several timelines with one name:** edit plans, picture lock, `timeline.set_current`, reuse of an existing timeline and `apply_spec` refuse with `TIMELINE_NAME_AMBIGUOUS` and list the ids. Audits still read the first, and say so. `edit_engine` actions that take `timeline_name` also accept `timeline_id`.
+- **A render preset's own folder is checked.** After a preset is loaded through the server, a queued job that would render outside the allowed folders is removed and refused.
+- **A custom vision prompt read back from a saved batch job** is quoted as data, not followed as instructions.
+
+### New
+
+- **`resolve_control quit` can discard a never-saved "Untitled Project"** with `discard_untitled=true` and a confirmation. It refuses every other project.
+- **Analysis says when a frame limit shortened it:** `sampling_limit` gives the number of frames wanted and used.
+- **For maintainers:** `tests/live_safety_round.py --run` checks the calls people depend on in a running Resolve. It saves the open project first, works only in a disposable one, and puts project, timeline, page and playhead back.
+
+### Fixed
+
+- A list that Resolve updates a moment late could make a change look missing. The server now looks twice more, over half a second, before it says so.
+- When ffmpeg, Whisper and similar programs reached their time limit, the programs they had started kept running.
+- `timeline.bulk_set_item_properties` gives one overall `verified`, and the note beside an answer no longer contradicts it.
+- Native audio alignment and normalization now report what could be checked.
+
 ## What's New in v9.1.0 — many multicams in one call, and previews that name clips in use
 
 ### New
