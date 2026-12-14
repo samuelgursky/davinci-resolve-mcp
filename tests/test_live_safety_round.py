@@ -383,7 +383,7 @@ class LiveRoundTest(unittest.TestCase):
     def test_a_restart_runs_after_the_project_is_back_and_opens_it_again(self):
         seen = []
 
-        def quit_it(resolve):
+        def quit_it(resolve, **_options):
             seen.append(self.picture())
             self.assertTrue(resolve.Quit())
             self.assertIsNone(resolve.manager.open)
