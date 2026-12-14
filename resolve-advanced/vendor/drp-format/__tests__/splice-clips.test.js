@@ -316,3 +316,34 @@ test('setClipDuration refuses a length it cannot read instead of keeping it (#44
   assert.throws(() => setClipDuration(clip('<Duration>12.5</Duration>'), 10), /clip a0: <Duration>12\.5/);
   assert.throws(() => setClipDuration(clip(''), 10), /no <Duration>/);
 });
+
+// The double after the pipe in <In> is a sub-frame fraction in [0, 1), like the audio
+// Duration form above. Writing framePos*0.001 shifted every in-point and, from 1000
+// frames on, made Resolve 21 abort the import (`fabs(p_SubValue1) < 1.0`, #450).
+function inFraction(xml) {
+  const m = xml.match(/<In>(\d+)\|([0-9a-f]{16})<\/In>/);
+  assert.ok(m, `no pipe-form <In> in ${xml}`);
+  return { frame: Number(m[1]), fraction: Buffer.from(m[2], 'hex').readDoubleLE(0) };
+}
+
+test('setClipIn writes a sub-frame fraction in [0, 1), not framePos*0.001 (#450)', () => {
+  const { setClipIn } = require('../splice-clips');
+  const clip = '<Sm2TiVideoClip DbId="v0"><In/></Sm2TiVideoClip>';
+  for (const frame of [0, 432, 999, 1000, 1445, 86400]) {
+    assert.deepEqual(inFraction(setClipIn(clip, frame)), { frame, fraction: 0 }, `in-point ${frame}`);
+  }
+  assert.ok(setClipIn(clip, 1445).includes('<In>1445|0000000000000000</In>'));
+  const frac = inFraction(setClipIn(clip, 480.5));
+  assert.deepEqual(frac, { frame: 480, fraction: 0.5 }, 'a fractional in-point splits into whole frame and fraction');
+});
+
+test('splitClip past frame 1000 writes the right half In with a zero fraction (#450)', async () => {
+  const JSZip = require('jszip');
+  const vclip = '<Element><Sm2TiVideoClip DbId="v0"><FieldsBlob/><Name>v0</Name><Start>0</Start><Duration>3000</Duration><In/><MediaStartTime>0</MediaStartTime></Sm2TiVideoClip></Element>';
+  const vtrack = `<Element><Sm2TiTrack DbId="vt"><FieldsBlob/><Type>0</Type><SubType>0</SubType><Flags>0</Flags><Sequence>s</Sequence><Items>${vclip}</Items><FusionCompHolderItems/><UserDefinedName/><LayersVec/></Sm2TiTrack></Element>`;
+  const seq = `<?xml version="1.0"?>\n<Sm2SequenceContainer DbId="s1"><FieldsBlob/><VideoTrackVec>${vtrack}</VideoTrackVec><AudioTrackVec/></Sm2SequenceContainer>`;
+  const z = new JSZip(); z.file('SeqContainer/s1.xml', seq);
+  const split = await splitClip(await z.generateAsync({ type: 'nodebuffer' }), { track: 1, at: 1445 });
+  const xml = await rawSeqXml(split.buffer);
+  assert.deepEqual(inFraction(xml), { frame: 1445, fraction: 0 });
+});
