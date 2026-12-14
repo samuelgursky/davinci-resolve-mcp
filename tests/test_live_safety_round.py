@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -223,11 +224,15 @@ class LiveRoundTest(unittest.TestCase):
     def failed(self):
         return {name: row for name, row in self.rows.items() if row["result"] == live.FAIL}
 
-    def assert_put_back(self):
+    def assert_put_back(self, *, call_was_out=False):
         self.assertEqual(self.picture(), self.before)
         self.assertEqual(list(self.resolve.manager.projects), ["Feature"], "the disposable project is still there")
         self.assertEqual(self.resolve.lost, [])
-        self.assertFalse(self.folder.exists(), "the temporary folder is still there")
+        if call_was_out and os.name == "nt":
+            # The call may still use a database in it, and Windows does not delete an open file.
+            self.assertIn("LEFT BEHIND: the folder", self.said)
+        else:
+            self.assertFalse(self.folder.exists(), "the temporary folder is still there")
 
     def test_the_whole_round_passes_and_leaves_the_open_project_as_it_was(self):
         code = self.run_round()
@@ -301,7 +306,7 @@ class LiveRoundTest(unittest.TestCase):
         self.assertNotIn("setters: timeline name", self.rows)
         self.assertNotIn(name, self.rows)
         self.assertEqual(self.rows["put back: the project is as it was"]["result"], live.PASS)
-        self.assert_put_back()
+        self.assert_put_back(call_was_out=True)
         # The call comes back after all, when its project is long deleted.
         lines = self.out.read_text(encoding="utf-8")
         parked.release()
@@ -309,7 +314,9 @@ class LiveRoundTest(unittest.TestCase):
         self.assertEqual(self.resolve.calls["Timeline.GetTrackName"], 1)
         self.assertEqual(self.resolve.calls["Timeline.SetTrackName"], 0, "the tool went on to its write")
         self.assertEqual(self.out.read_text(encoding="utf-8"), lines)
-        self.assert_put_back()
+        self.assert_put_back(call_was_out=True)
+        timeline_brain_db.close_all()
+        shutil.rmtree(self.folder, ignore_errors=True)
 
     def test_a_resolve_that_stays_stuck_is_not_asked_for_more(self):
         parks = [self.resolve.park("Timeline.GetTrackName")]
