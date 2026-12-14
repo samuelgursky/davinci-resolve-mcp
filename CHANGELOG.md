@@ -2,6 +2,50 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v9.0.0 — "success" now means it was read back
+
+When Resolve accepts a call and nothing changes, the server now says so. Mixed frame rates and drop-frame timecode come out right, and a call that never returns no longer has to take the server with it.
+
+**None of this has been run in a live Resolve yet.** It was tested offline against a stand-in. If a change that worked is reported as `WRITE_NOT_APPLIED`, please report it.
+
+### Changes to know about
+
+- **A change is reported as made only after it is read back.** If Resolve still shows the old value, you get `success: false` with `WRITE_NOT_APPLIED`. If the result cannot be read, the answer stays a success and says why in `unverified`.
+- **`_operation.status` follows the readback**: `failed` when it contradicts the call, `partial` when only some of it was confirmed.
+- **An edit Resolve never answered is always `OUTCOME_UNKNOWN`** and not retryable. Read the project before repeating it.
+- **`timeline set_current` with an unknown id is an error.** It used to fall back to the name.
+- **Markers are found by custom data only when you give some.** An empty or missing `custom_data` used to match any marker without one, and `clear_annotations_by_scope` went on to delete every marker. Pass an empty string to `update_custom_data` to clear a marker's own.
+- **Empty selectors are refused** instead of meaning "the first clip"; an empty `clear_defaults` key list no longer means "everything".
+- **Mixed frame rates:** ripple inserts, duplicated clips, copied ranges and pull lists now use the right length when a clip's rate differs from the timeline's. Same-rate results are unchanged.
+- **Timeline marks count from the timeline start** in range actions, and a missing or reversed mark is an error.
+- **Drop-frame timelines** read typed timecode as drop-frame whether you use `:` or `;`, and refuse labels drop-frame skips.
+- **Captures and contact sheets fail** when the playhead does not land, instead of returning the wrong frame, and a thumbnail capture refuses during playback.
+- **Offline EDL and OTIO files start at `start_timecode`**, 01:00:00:00 by default; it was 0. Clips an EDL cannot hold are named, and an audio-only EDL is refused.
+- **Probes that write count as writes** for safe mode, the operation log and archiving: `subtitle_generation_probe` with `allow_generate`, `probe_project_settings` and `project_boundary_report` with `try_write`, and `probe_interchange_roundtrip`.
+- **A proxy without a picture is not compatible**, and `apply_spec` no longer suggests that the assistant run a spec's hook commands.
+
+### New
+
+- **A connection that can be ended, off by default.** With `RESOLVE_MCP_ISOLATED_CONNECTION=1` the server talks to Resolve from a separate process. When a call never returns (30 seconds for a read, 5 minutes for a change, an hour for analysis, archives and blocking renders), the server ends that process and starts a new one for the next call. No edit is sent twice. `resolve_control(action="observe")` shows the call being waited for and the last one given up.
+- **Version diffs list slipped clips.** They say `source_map: "unknown"` for versions archived before this release.
+
+### Fixed
+
+- A marker that could not be replaced was lost; the old one is now put back.
+- `create_timeline_from_clips` left an empty timeline behind when it failed, and did not name clips Resolve dropped.
+- No connection was reported as a wedged database.
+- Comparing timelines could report a match when one side could not be read.
+- A zero-byte export passed as a success, and a deliverable marked "failed" passed its check.
+- `grab_and_export` ignored `album_index`.
+- A round-trip dry run could import an existing file.
+- Metadata publishing listed fields that were never written.
+- The safe audio probe could overwrite a value it had not been able to read.
+- A second networked server that could not get its port erased the running server's record.
+- A null `require_confirm_token` switched confirmation off.
+- Added audio tracks were mono whatever the timeline used.
+- Opening a clip with only a mark in marked a single frame; it now marks to the existing out mark or the clip's end.
+- Looking up many clip ids read the whole Media Pool once per id.
+
 ## What's New in v8.0.0 — edits hit only what you confirmed, and results say what was really checked
 
 A large safety release. Several actions now refuse or ask where they used to guess, so read "Changes to know about" before you update a script.
