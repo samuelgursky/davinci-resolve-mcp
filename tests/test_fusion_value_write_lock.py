@@ -56,6 +56,8 @@ VALUE_WRITE_METHODS = frozenset({"SetInput", "SetExpression"})
 def _method_name(node: ast.AST):
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
         return node.func.attr
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_fusion_set_input":
+        return "SetInput"  # the same write, read back
     return None
 
 

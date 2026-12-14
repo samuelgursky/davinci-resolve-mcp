@@ -166,12 +166,21 @@ class FakeMP:
     def GetCurrentFolder(self):
         return self._root
 
+    def _take_out(self, clips):
+        folders = [self._root]
+        for folder in folders:
+            folder._clips = [clip for clip in folder._clips if clip not in clips]
+            folders.extend(folder._subs)
+
     def DeleteClips(self, clips):
         self.calls.append(("DeleteClips", list(clips)))
+        self._take_out(clips)
         return True
 
     def MoveClips(self, clips, target):
         self.calls.append(("MoveClips", list(clips), target))
+        self._take_out(clips)
+        target._clips = target._clips + list(clips)
         return True
 
     def RelinkClips(self, clips, folder_path):

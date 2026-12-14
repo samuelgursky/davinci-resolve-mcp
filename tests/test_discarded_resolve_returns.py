@@ -64,24 +64,19 @@ ALLOWED: dict[tuple[str, str, str], str] = {
         "outcome harder than a return could — it polls IsRenderingInProgress "
         "until the flag clears and refuses the close when it will not."
     ),
-    ("server.py", "fusion_comp", "SetInput"): NIL,
+    ("server.py", "_fusion_set_input", "SetInput"): NIL + "; the input is read back",
+    ("server.py", "_fusion_set_attrs", "SetAttrs"): NIL + "; the attributes are read back",
+    ("server.py", "_fusion_set_position", "SetPos"): NIL + "; the position is read back",
     ("server.py", "fusion_comp", "SetAttrs"): NIL,
     ("server.py", "fusion_comp", "SetPos"): NIL,
     ("server.py", "fusion_comp", "Delete"): NIL,
-    ("server.py", "fusion_comp", "Render"): NIL,
     ("server.py", "fusion_comp", "StartUndo"): NIL,
-    ("server.py", "fusion_comp", "LoadSettings"): NIL,
     ("server.py", "fusion_comp", "AddModifier"): (
         NIL + "; verified instead by reading GetConnectedOutput back, because "
         "without the spline the assignment sets a STATIC value and no keyframe"
     ),
-    ("server.py", "_fusion_add_mask", "SetInput"): NIL,
     ("server.py", "_fusion_add_mask", "SetAttrs"): NIL,
     ("server.py", "_safe_add_fusion_tool", "SetAttrs"): NIL,
-    ("server.py", "_safe_set_fusion_inputs", "SetInput"): NIL + "; the action takes readback=True",
-    ("server.py", "_fusion_set_point_input", "SetInput"): NIL,
-    ("server.py", "_fusion_set_text_plus", "SetInput"): NIL + "; verified by get_text_plus readback",
-    ("server.py", "_fusion_comp_bulk_set_inputs", "SetInput"): NIL,
     ("server.py", "_fusion_comp_bulk_set_inputs", "StartUndo"): NIL,
     ("server.py", "_fusion_comp_bulk_set_expressions", "SetExpression"): NIL,
     ("server.py", "_fusion_comp_bulk_set_expressions", "StartUndo"): NIL,

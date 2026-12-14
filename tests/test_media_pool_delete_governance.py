@@ -56,11 +56,14 @@ class DeleteClipsIssueTokenTest(unittest.TestCase):
         fake_clip.GetUniqueId.return_value = "c1"
         fake_mp = mock.Mock()
         fake_root = mock.Mock()
+        other_clip = mock.Mock()
+        other_clip.GetUniqueId.return_value = "c2"
+        fake_root.GetClipList.return_value = [fake_clip, other_clip]
+        fake_root.GetSubFolderList.return_value = []
         fake_proj = mock.Mock()
         with mock.patch.object(s, "_confirm_token_required", return_value=True), \
              mock.patch.object(s, "_check", return_value=(mock.Mock(), fake_proj, None)), \
-             mock.patch.object(s, "_get_mp", return_value=(mock.Mock(), fake_proj, fake_mp, None)), \
-             mock.patch.object(s, "_find_clip", return_value=fake_clip):
+             mock.patch.object(s, "_get_mp", return_value=(mock.Mock(), fake_proj, fake_mp, None)):
             fake_mp.GetRootFolder.return_value = fake_root
             out = s.media_pool("delete_clips", {"clip_ids": ["c1", "c2"]})
         self.assertEqual(out.get("status"), "confirmation_required")

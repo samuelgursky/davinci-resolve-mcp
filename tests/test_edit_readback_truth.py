@@ -210,7 +210,7 @@ class ReelNameTest(unittest.TestCase):
     def _clip(self, kept):
         clip = mock.Mock()
         clip.GetUniqueId.return_value = "c"
-        clip.GetMetadata.return_value = {"Reel Name": "A001"}
+        clip.GetMetadata.side_effect = lambda key="": "A001" if key else {"Reel Name": "A001"}
         clip.GetThirdPartyMetadata.return_value = {}
         clip.GetClipProperty.side_effect = lambda key="": ("A001" if kept else "old") if key == "Reel Name" else None
         clip.SetMetadata.return_value = clip.SetClipProperty.return_value = True
@@ -219,8 +219,9 @@ class ReelNameTest(unittest.TestCase):
     def test_copied_metadata(self):
         for kept in (False, True):
             clip = self._clip(kept)
+            root = mock.Mock(GetClipList=lambda: [clip], GetSubFolderList=lambda: [])
             with mock.patch.object(server, "_find_clip", return_value=clip):
-                out = server._copy_metadata(None, {"source_clip_id": "s", "target_clip_ids": ["c"]})
+                out = server._copy_metadata(root, {"source_clip_id": "s", "target_clip_ids": ["c"]})
             self.assertIs(out["success"], kept)
 
     def test_single_tools(self):

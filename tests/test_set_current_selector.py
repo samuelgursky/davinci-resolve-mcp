@@ -65,10 +65,11 @@ class SetCurrentSelectorTest(unittest.TestCase):
         self.assertTrue(out.get("success"))
         self.assertEqual(self.proj.set_to.GetName(), "Act 1")
 
-    def test_falls_back_to_name_when_id_misses(self):
+    def test_an_id_that_misses_does_not_fall_back_to_the_name(self):
+        # Names repeat and ids do not: the name could move the caller elsewhere and call it done.
         out = _dispatch(self.proj, {"id": "nope", "name": "Act 2"})
-        self.assertTrue(out.get("success"))
-        self.assertEqual(self.proj.set_to.GetName(), "Act 2")
+        self.assertIn("error", out)
+        self.assertIsNone(self.proj.set_to)
 
     def test_errors_when_selector_matches_nothing(self):
         out = _dispatch(self.proj, {"id": "nope"})

@@ -3,6 +3,7 @@
 import logging
 import os
 import platform
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -380,25 +381,27 @@ class ResolveProxy:
 
 
 def _resolve_safe_dir(path):
-    """Redirect sandbox/temp paths that Resolve can't access to ~/Desktop/resolve-stills.
+    """Redirect sandbox/temp paths that Resolve can't access to ~/Documents/resolve-stills.
 
     Covers macOS (/var/folders, /private/var, /tmp, /private/tmp), Linux (/tmp,
     /var/tmp), and Windows (AppData\\Local\\Temp) sandbox temp directories.
     """
     system_temp = tempfile.gettempdir()
+    plain = posixpath.normpath(path)  # "/Users/../tmp/x" and "/private//tmp" are temp folders too
     _is_sandbox = False
     if platform.system() == "Darwin":
         # /tmp is a symlink to /private/tmp on macOS; Resolve's exporters fail
         # silently into both, same as /var/folders (matches src/server.py).
-        _is_sandbox = path.startswith(("/var/", "/private/var/", "/tmp/", "/private/tmp/")) or path in ("/tmp", "/private/tmp")
+        _is_sandbox = plain.startswith(("/var/", "/private/var/", "/tmp/", "/private/tmp/")) or plain in ("/tmp", "/private/tmp")
     elif platform.system() == "Linux":
         # By segment, not by character prefix (matches src/server.py): a sibling
         # of /tmp whose name merely begins with it — /tmpfiles, /tmp-scratch,
         # /var/tmpdata — cleared `startswith("/tmp")` and was redirected.
-        _is_sandbox = path.startswith(("/tmp/", "/var/tmp/")) or path in ("/tmp", "/var/tmp")
+        _is_sandbox = plain.startswith(("/tmp/", "/var/tmp/")) or plain in ("/tmp", "/var/tmp")
     elif platform.system() == "Windows":
         try:
-            _is_sandbox = os.path.commonpath([os.path.abspath(path), os.path.abspath(system_temp)]) == os.path.abspath(system_temp)
+            temp = os.path.normcase(os.path.abspath(system_temp))
+            _is_sandbox = os.path.commonpath([os.path.normcase(os.path.abspath(path)), temp]) == temp
         except ValueError:
             _is_sandbox = False
     if _is_sandbox:

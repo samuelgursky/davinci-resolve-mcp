@@ -26,6 +26,7 @@ class RecordingMP(FakeMP):
 
     def MoveClips(self, clips, target):
         self.moved.append(([c.GetName() for c in clips], target.GetName()))
+        target._clips.extend(clips)
         return True
 
     def ImportFolderFromFile(self, path, source_clips_path=""):

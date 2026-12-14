@@ -222,6 +222,7 @@ class _Folder:
 class _ProjectManager:
     def __init__(self):
         self.calls = []
+        self.folders = ["Commercials", "Features"]
 
     def GetCurrentProject(self):
         project = mock.Mock()
@@ -229,13 +230,14 @@ class _ProjectManager:
         return project
 
     def GetFolderListInCurrentFolder(self):
-        return ["Commercials", "Features"]
+        return list(self.folders)
 
     def GetCurrentFolder(self):
         return "Features"
 
     def CreateFolder(self, name):
         self.calls.append(("create", name))
+        self.folders.append(name)
         return True
 
     def DeleteFolder(self, name):
@@ -266,7 +268,7 @@ class _Gallery:
         return ["p0"]
 
     def GetAlbumName(self, album):
-        return f"name-{album}"
+        return dict(self.renamed).get(album, f"name-{album}")
 
     def SetAlbumName(self, album, name):
         self.renamed.append((album, name))
@@ -321,7 +323,7 @@ class ConvertedToolsBehaveAsBeforeTest(unittest.TestCase):
         self.assertEqual(self._folders("list")[0], {"folders": [{"name": "Commercials"}, {"name": "Features"}]})
         self.assertEqual(self._folders("get_current")[0], {"folder": {"name": "Features"}})
         result, pm = self._folders("create", {"name": "Spots"})
-        self.assertEqual((result, pm.calls), ({"success": True}, [("create", "Spots")]))
+        self.assertEqual((result, pm.calls), ({"success": True, "verified": True}, [("create", "Spots")]))
         result, pm = self._folders("delete", {"name": "Spots"})
         self.assertEqual((result, pm.calls), ({"success": False}, [("delete", "Spots")]))
         result, pm = self._folders("open", {"name": "Features"})
@@ -346,7 +348,7 @@ class ConvertedToolsBehaveAsBeforeTest(unittest.TestCase):
         self.assertEqual(self._gallery("get_album_name")[0], {"name": "name-a0"})
         self.assertEqual(self._gallery("get_album_name", {"album_index": 1})[0], {"name": "name-a1"})
         result, gallery = self._gallery("set_album_name", {"name": "Looks", "album_index": 1})
-        self.assertEqual((result, gallery.renamed), ({"success": True}, [("a1", "Looks")]))
+        self.assertEqual((result, gallery.renamed), ({"success": True, "verified": True}, [("a1", "Looks")]))
         self.assertEqual(self._gallery("get_current_album")[0], {"available": False})
         self.assertEqual(self._gallery("get_still_albums")[0],
                          {"albums": [{"name": "name-a0", "index": 0}, {"name": "name-a1", "index": 1}]})
@@ -384,7 +386,7 @@ class ConvertedToolsBehaveAsBeforeTest(unittest.TestCase):
         # The old description gave album_index as required; the code has always
         # defaulted it to 0. The table now says optional, and this is why.
         result, gallery = self._gallery("set_current_album")
-        self.assertEqual((result, gallery.current), ({"success": True}, "a0"))
+        self.assertEqual((result, gallery.current), ({"success": True, "verified": True}, "a0"))
         result, gallery = self._gallery("set_current_album", {"album_index": 1})
         self.assertEqual(gallery.current, "a1")
 

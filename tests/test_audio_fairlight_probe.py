@@ -263,7 +263,7 @@ class AudioFairlightProbeTest(unittest.TestCase):
 
     def test_set_audio_still_writes_the_sync_offset(self):
         item = TimelineItemStub()
-        item.SetProperty = mock.Mock(return_value=True)
+        item.SetProperty = mock.Mock(side_effect=item.SetProperty)
         with mock.patch.object(server, "_get_item", return_value=(TimelineStub(), item, None)):
             result = server.timeline_item("set_audio", {"AudioSyncOffset": 5})
         item.SetProperty.assert_called_once_with("AudioSyncOffset", 5)

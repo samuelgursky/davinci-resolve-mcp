@@ -148,8 +148,10 @@ class SafeAutoSyncTest(unittest.TestCase):
         with mock.patch.object(s, "get_resolve", return_value=FakeResolve()), \
              mock.patch.object(s, "_clips_from_params", return_value=((clips, []), None)):
             out = s._safe_auto_sync_audio(fake_mp, {"settings": {}, "dry_run": False})
-        # success boolean is True but readback shows nothing actually linked
-        self.assertTrue(out["success"])
+        # Resolve's own answer is kept beside the one the read supports
+        self.assertTrue(out["success_raw"])
+        self.assertFalse(out["success"])
+        self.assertIs(out["verified"], False)
         self.assertEqual(out["linked"], [])
         self.assertEqual(out["newly_linked"], [])
 

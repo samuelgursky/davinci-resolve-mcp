@@ -24,6 +24,9 @@ class FakeProject:
         self.calls.append((name, value))
         return name not in self.refuse
 
+    def GetSetting(self, name):
+        return dict(self.calls).get(name, "") if name not in self.refuse else ""
+
 
 class FakeTimeline(FakeProject):
     pass
@@ -71,7 +74,7 @@ class RefusedProjectSettingTest(_ProjectStubTest):
         out = compound.project_settings(
             "set_setting", {"name": "timelineFrameRate", "value": "60"})
 
-        self.assertEqual(domain_payload(out), {"success": True})
+        self.assertEqual(domain_payload(out), {"success": True, "verified": True})
 
     def test_the_write_is_still_attempted_before_the_ledger_is_consulted(self):
         # The ledger annotates a real refusal; it must never stand in for one.
@@ -85,7 +88,7 @@ class RefusedProjectSettingTest(_ProjectStubTest):
         self.project.refuse.clear()
         out = compound.project_settings(
             "set_setting", {"name": "timelinePlaybackFrameRate", "value": "60"})
-        self.assertEqual(domain_payload(out), {"success": True})
+        self.assertEqual(domain_payload(out), {"success": True, "verified": True})
 
 
 class RefusedTimelineSettingTest(unittest.TestCase):

@@ -61,6 +61,7 @@ class FakeMP:
         return created
 
     def MoveClips(self, clips, target):
+        target._clips.extend(clips)
         return True
 
 

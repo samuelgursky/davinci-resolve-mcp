@@ -14,6 +14,7 @@ Usage:
 VERSION = "8.0.0"
 
 import base64
+import collections
 import os
 import sys
 import functools
@@ -23,6 +24,7 @@ import logging
 import math
 import ntpath
 import platform
+import posixpath
 import re
 import shutil
 import struct
@@ -124,6 +126,7 @@ from src.utils.proc import (
     OPTION_LIKE_PATH_REFUSED, launch_detached, option_like_path_error, process_identity, safe_run,
     terminate_recorded_process, windows_pid_alive,
 )
+from src.utils.verified_write import checked_write as _checked_write, report as _report_write, same_value as _same_value, verified_write as _verified_write
 from src.utils.readback import verify_by_readback, verification_stats as _verification_stats
 from src.utils import operation_result as _operation_result
 from src.utils import operation_log as _operation_log
@@ -305,7 +308,7 @@ def _log_handlers():
     if not target:
         return [logging.NullHandler()]
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-    return [logging.FileHandler(target)]
+    return [logging.FileHandler(target, encoding="utf-8")]
 
 
 logging.basicConfig(
@@ -489,6 +492,7 @@ _WORKFLOW_PROMPT_TEMPLATE = """Use this DaVinci Resolve MCP server as a guarded 
 
 Core pattern:
 - Prefer the 37 compound tools and their action names over raw scripting.
+- After a write, `verified: true` was read back from Resolve; `verified: null` was accepted and could not be checked, so say so. `WRITE_NOT_APPLIED` means Resolve said yes and nothing changed.
 - Start by probing state: resolve_control.get_version/get_page, project_manager.get_current, timeline.get_current, and media_pool.probe_media_pool.
 - Before mutating timelines, media pools, render settings, grades, projects, databases, or extensions, prefer the matching probe, capabilities, boundary_report, safe_*, or dry_run action when one exists.
 - Preserve source media integrity. Never transcode, proxy, rewrite, move, rename, or create derivatives of source media unless the user explicitly asks. Analysis output belongs in sidecars or analysis directories.
@@ -1597,17 +1601,18 @@ _media_analysis_module.register_caps_overrides_provider(_caps_overrides_provider
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 def _resolve_safe_dir(path):
-    """Redirect sandbox/temp paths that Resolve can't access to ~/Desktop/resolve-stills.
+    """Redirect sandbox/temp paths that Resolve can't access to ~/Documents/resolve-stills.
 
     Covers macOS (/var/folders, /private/var, /tmp, /private/tmp), Linux (/tmp,
     /var/tmp), and Windows (AppData\\Local\\Temp) sandbox temp directories.
     """
     system_temp = tempfile.gettempdir()
+    plain = posixpath.normpath(path)  # "/Users/../tmp/x" and "/private//tmp" are temp folders too
     _is_sandbox = False
     if platform.system() == "Darwin":
         # /tmp is a symlink to /private/tmp on macOS — Resolve's still/gallery export
         # silently fails into both (live-verified 2026-07-03), same as /var/folders.
-        _is_sandbox = path.startswith(("/var/", "/private/var/", "/tmp/", "/private/tmp/")) or path in ("/tmp", "/private/tmp")
+        _is_sandbox = plain.startswith(("/var/", "/private/var/", "/tmp/", "/private/tmp/")) or plain in ("/tmp", "/private/tmp")
     elif platform.system() == "Linux":
         # By segment, not by character prefix: `startswith("/tmp")` also matched a
         # sibling of /tmp whose name merely begins with it — /tmpfiles,
@@ -1615,11 +1620,12 @@ def _resolve_safe_dir(path):
         # those was redirected away from it. The Darwin branch already compares
         # this way, and `/tmpfiles/out` is one of the paths
         # tests/test_granular_safe_dir.py asserts is left alone.
-        _is_sandbox = path.startswith(("/tmp/", "/var/tmp/")) or path in ("/tmp", "/var/tmp")
+        _is_sandbox = plain.startswith(("/tmp/", "/var/tmp/")) or plain in ("/tmp", "/var/tmp")
     elif platform.system() == "Windows":
         # Check if path is under the system temp directory (e.g. AppData\Local\Temp)
         try:
-            _is_sandbox = os.path.commonpath([os.path.abspath(path), os.path.abspath(system_temp)]) == os.path.abspath(system_temp)
+            temp = os.path.normcase(os.path.abspath(system_temp))
+            _is_sandbox = os.path.commonpath([os.path.normcase(os.path.abspath(path)), temp]) == temp
         except ValueError:
             # Different drives on Windows
             _is_sandbox = False
@@ -2201,15 +2207,21 @@ class _CallScope:
             else:
                 self.args = (args[0], self.params, *args[2:])
         self._pinned_token = None
-        if (self.params and _pin_aware(tool_name, action)):
-            self.error = self._pin()
-        elif (self.params and (tool_name, action) == ("edit_engine", "execute_swap")
-                and not _action_will_gate_pending_confirm(tool_name, action, self.params)):
-            # The plan names the timeline. Pinning it here puts the lock check
-            # and the archive on that timeline, not on whichever one is open.
-            proj, target, self.error = _edit_swap_mod.call_target(sys.modules[__name__], self.params)
-            if target is not None:
-                self.error = self._pin_to(proj, target)
+        try:
+            if (self.params and _pin_aware(tool_name, action)):
+                self.error = self._pin()
+            elif (self.params and (tool_name, action) == ("edit_engine", "execute_swap")
+                    and not _action_will_gate_pending_confirm(tool_name, action, self.params)):
+                # The plan names the timeline. Pinning it here puts the lock check
+                # and the archive on that timeline, not on whichever one is open.
+                proj, target, self.error = _edit_swap_mod.call_target(sys.modules[__name__], self.params)
+                if target is not None:
+                    self.error = self._pin_to(proj, target)
+        except BaseException:
+            # Nobody holds this object yet, so nobody else can close it: every later
+            # call in the session would count as nested and lose its pin.
+            self.close()
+            raise
         if self.pin:
             self._pinned_token = _pinned_timeline.set(self.pin[2])
 
@@ -2531,6 +2543,61 @@ def _ok(**kw):
     return {"success": True, **kw}
 
 
+def _write(obj, method: str, *args) -> Dict[str, Any]:
+    """One Resolve write and its readback: {success, verified}. See utils/verified_write."""
+    return _unchanged_is_an_error(_verified_write(obj, method, *args), method)
+
+
+def _took(obj, method: str, *args) -> bool:
+    """`_write` for a step inside a larger action: False when refused or read back unchanged."""
+    return bool(_verified_write(obj, method, *args)["success"])
+
+
+def _all_verified(rows) -> Optional[bool]:
+    """One `verified` for several write rows: False if any failed, None if any could not be checked."""
+    verdicts = [row.get("verified") if row.get("success") else False for row in rows]
+    return False if False in verdicts else (None if None in verdicts or not verdicts else True)
+
+
+def _write_each(obj, method: str, values: Dict[str, Any]) -> Dict[str, Any]:
+    """The same setter once per key: {success, verified, <key>: bool}, and what did not land.
+
+    `success` is False only when nothing landed; `partial` marks a mix.
+    """
+    rows = {key: _verified_write(obj, method, key, value) for key, value in values.items()}
+    took = {key: row["success"] for key, row in rows.items()}
+    out: Dict[str, Any] = {
+        "success": any(took.values()),
+        "verified": _all_verified(rows.values()),
+        **took,
+    }
+    failed = [key for key, ok in took.items() if not ok]
+    unread = [str(key) for key, row in rows.items() if row["success"] and row["verified"] is None]
+    if unread:
+        out["unverified"] = f"Resolve accepted these and did not show the result: {', '.join(unread)}"
+    if failed:
+        out["not_applied"] = {key: rows[key].get("observed", "refused by Resolve") for key in failed}
+        if any(took.values()):
+            out["partial"] = True
+            out["warning"] = f"Not applied: {', '.join(map(str, failed))}"
+        else:
+            out.update(_err(f"Resolve did not apply {', '.join(map(str, failed))}",
+                            code="WRITE_NOT_APPLIED", category="resolve_api_failed", state=out["not_applied"]))
+    return out
+
+
+def _unchanged_is_an_error(result: Dict[str, Any], what: str) -> Dict[str, Any]:
+    """Add the error envelope to a write Resolve accepted without doing it."""
+    if result.get("verified") is False and "error" not in result:
+        result.update(_err(
+            f"Resolve answered {what} with success, but reading it back shows no change",
+            code="WRITE_NOT_APPLIED", category="resolve_api_failed",
+            remediation="Nothing was changed as far as Resolve reports. Check the value and the target, "
+                        "then look in Resolve before repeating the call.",
+            state={key: _ser(result[key]) for key in ("requested", "observed") if result.get(key) is not None}))
+    return result
+
+
 def _switch_refused(result, **state) -> Dict[str, Any]:
     """The error for a project switch that was refused or not confirmed (project_switch)."""
     known = {**state, "open_project": result.name, **result.note()}
@@ -2798,16 +2865,17 @@ def _activate_resolve_window() -> Dict[str, Any]:
             import subprocess
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-Command",
-                 "$s = New-Object -ComObject WScript.Shell; "
-                 "$null = $s.AppActivate('DaVinci Resolve')"],
+                 "(New-Object -ComObject WScript.Shell).AppActivate('DaVinci Resolve')"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=5,
                 stdin=subprocess.DEVNULL,
             )
+            # AppActivate prints True or False; PowerShell exits 0 either way.
+            activated = proc.returncode == 0 and proc.stdout.strip().casefold() == "true"
             return {
-                "activated": proc.returncode == 0,
+                "activated": activated,
                 "platform": "win32",
-                "error": proc.stderr.strip() if proc.returncode != 0 else None,
+                "error": None if activated else (proc.stderr.strip() or "No DaVinci Resolve window could be activated"),
             }
         # Linux: try wmctrl, then xdotool. Quietly no-op if neither present.
         import subprocess, shutil
@@ -2890,7 +2958,7 @@ def _send_resolve_keystroke_go_to_mark_in() -> Dict[str, Any]:
         import subprocess, shutil
         if shutil.which("xdotool"):
             proc = subprocess.run(
-                ["xdotool", "search", "--name", "DaVinci Resolve", "key", "--window", "%@", "shift+i"],
+                ["xdotool", "search", "--name", "DaVinci Resolve", "key", "--window", "%1", "shift+i"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=5,
                 stdin=subprocess.DEVNULL,
@@ -3046,21 +3114,20 @@ def _timeline_item_probe_keyframe_override(proj, tl, item, p: Dict[str, Any]) ->
     set_ok = None
     readback_nudged = None
     restored = None
+    cap_err = None
     try:
-        for label in ("a", "b"):
+        for label in ("a", "b", "c"):
+            if label == "c":
+                set_ok = False
+                set_ok = bool(item.SetProperty(prop, nudged))
+                try:
+                    readback_nudged = item.GetProperty(prop)
+                except Exception:
+                    readback_nudged = None
             data, cap_err = _capture(label)
             if cap_err:
-                return _capture_with_teardown(cap_err, teardown)
+                break
             frames[label] = data
-        set_ok = bool(item.SetProperty(prop, nudged))
-        try:
-            readback_nudged = item.GetProperty(prop)
-        except Exception:
-            readback_nudged = None
-        data, cap_err = _capture("c")
-        if cap_err:
-            return _capture_with_teardown(cap_err, teardown)
-        frames["c"] = data
     finally:
         if set_ok is not None:
             try:
@@ -3074,6 +3141,8 @@ def _timeline_item_probe_keyframe_override(proj, tl, item, p: Dict[str, Any]) ->
                     f"{prop} was not put back to {original!r}. Restore it with "
                     f"timeline_item(action='set_property', params={{'key': {prop!r}, 'value': {original!r}}})."
                 )
+    if cap_err:  # reported after the property is back, so a failed restore is named too
+        return _capture_with_teardown(cap_err, teardown)
 
     method = "luma"
     sigs = {}
@@ -3095,6 +3164,9 @@ def _timeline_item_probe_keyframe_override(proj, tl, item, p: Dict[str, Any]) ->
         verdict, why = "inconclusive", "the null control failed: two exports of the unchanged frame differ"
     elif flat:
         verdict, why = "inconclusive", "the frame is flat, so no nudge would show"
+    elif not set_ok:
+        verdict, why = "inconclusive", (
+            f"Resolve refused SetProperty({prop!r}), so this says nothing about keyframes")
     elif change_diff is not None and change_diff <= max(_KEYFRAME_PROBE_NULL_TOLERANCE, 3 * null_diff):
         verdict, why = "override", (
             f"SetProperty({prop!r}) returned {set_ok} and read back {readback_nudged!r}, but the "
@@ -3165,7 +3237,7 @@ def _edit_transform_pixel_units(tl, item, p: Dict[str, Any]):
         project_mode = None
         if scaling == 0:
             try:
-                project_mode = tl.GetSetting("timelineInputResScaleType")
+                project_mode = tl.GetSetting("timelineInputResMismatchBehavior")
             except Exception:
                 project_mode = None
         is_fit = scaling == 2 or (scaling == 0 and project_mode in (None, "", "scaleToFit"))
@@ -3564,33 +3636,21 @@ def _marker_add_payload(p: Dict[str, Any], tl=None, default_to_current=False):
 
 
 def _add_marker(target, marker: Dict[str, Any]):
+    values = [marker[key] for key in ("frame", "color", "name", "note", "duration")]
     try:
-        result = target.AddMarker(
-            marker["frame"],
-            marker["color"],
-            marker["name"],
-            marker["note"],
-            marker["duration"],
-            marker["custom_data"],
-        )
+        result = _verified_write(target, "AddMarker", *values, marker["custom_data"])
     except TypeError as exc:
         if marker["custom_data"]:
             return _err(f"AddMarker failed: {exc}")
         try:
-            result = target.AddMarker(
-                marker["frame"],
-                marker["color"],
-                marker["name"],
-                marker["note"],
-                marker["duration"],
-            )
+            result = _verified_write(target, "AddMarker", *values)
         except Exception as fallback_exc:
             return _err(f"AddMarker failed: {fallback_exc}")
     except Exception as exc:
         return _err(f"AddMarker failed: {exc}")
 
-    out = {"success": bool(result), "frame": marker["frame"]}
-    if not result:
+    out = {**_unchanged_is_an_error(result, "AddMarker"), "frame": marker["frame"]}
+    if not result["success"] and "verified" not in result:
         try:
             markers = target.GetMarkers() or {}
             frame_keys = {marker["frame"]}
@@ -3796,16 +3856,16 @@ def _copy_annotations(tl, p: Dict[str, Any], *, move: bool = False):
             warnings.append({"frame": frame, "result": result})
     if _coerce_bool(p.get("include_flags"), True) and _has_method(source, "GetFlagList") and _has_method(target, "AddFlag"):
         for flag in source.GetFlagList() or []:
-            if not target.AddFlag(flag):
+            if not _took(target, "AddFlag", flag):
                 warnings.append({"flag": flag, "result": "AddFlag returned false"})
     if _coerce_bool(p.get("include_clip_color"), True) and _has_method(source, "GetClipColor") and _has_method(target, "SetClipColor"):
         color = source.GetClipColor()
-        if color and not target.SetClipColor(color):
+        if color and not _took(target, "SetClipColor", color):
             warnings.append({"clip_color": color, "result": "SetClipColor returned false"})
     cleared = None
     if move and copied:
         clear_color = p.get("clear_color", "All")
-        cleared = bool(source.DeleteMarkersByColor(clear_color)) if _has_method(source, "DeleteMarkersByColor") else False
+        cleared = _took(source, "DeleteMarkersByColor", clear_color) if _has_method(source, "DeleteMarkersByColor") else False
     return {
         "success": copied == len(markers),
         "copied": copied,
@@ -3828,7 +3888,7 @@ def _sync_marker_custom_data(tl, p: Dict[str, Any]):
     custom = _first_param(p, "custom_data", "customData", default="")
     if not _has_method(target, "UpdateMarkerCustomData"):
         return _err(f"{scope} does not expose UpdateMarkerCustomData")
-    return {"success": bool(target.UpdateMarkerCustomData(frame, custom)), "frame": frame}
+    return {**_write(target, "UpdateMarkerCustomData", frame, custom), "frame": frame}
 
 
 def _clear_annotations_by_scope(tl, p: Dict[str, Any]):
@@ -3839,15 +3899,15 @@ def _clear_annotations_by_scope(tl, p: Dict[str, Any]):
     if p.get("custom_data") or p.get("customData"):
         if not _has_method(target, "DeleteMarkerByCustomData"):
             return _err(f"{scope} does not expose DeleteMarkerByCustomData")
-        return {"success": bool(target.DeleteMarkerByCustomData(_first_param(p, "custom_data", "customData", default="")))}
+        return _write(target, "DeleteMarkerByCustomData", _first_param(p, "custom_data", "customData", default=""))
     color = p.get("color", "All" if _coerce_bool(p.get("all"), True) else "Blue")
     if not _has_method(target, "DeleteMarkersByColor"):
         return _err(f"{scope} does not expose DeleteMarkersByColor")
-    result = {"success": bool(target.DeleteMarkersByColor(color)), "color": color}
+    result = {**_write(target, "DeleteMarkersByColor", color), "color": color}
     if _coerce_bool(p.get("clear_flags")) and _has_method(target, "ClearFlags"):
-        result["flags_cleared"] = bool(target.ClearFlags(p.get("flag_color", "All")))
+        result["flags_cleared"] = _took(target, "ClearFlags", p.get("flag_color", "All"))
     if _coerce_bool(p.get("clear_clip_color")) and _has_method(target, "ClearClipColor"):
-        result["clip_color_cleared"] = bool(target.ClearClipColor())
+        result["clip_color_cleared"] = _took(target, "ClearClipColor")
     return result
 
 
@@ -4095,7 +4155,8 @@ def _gate_busy_error(exc: "resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
     )
 
 
-def _check():
+def _get_pm():
+    """(resolve, project manager, error): waits for a busy Resolve, needs no open project."""
     busy = resolve_gate.wait_until_free()
     if busy:
         return None, None, _err(
@@ -4124,6 +4185,13 @@ def _check():
             "Could not get ProjectManager from Resolve",
             code="NO_PROJECT_MANAGER", category="resolve_api_failed", retryable=True,
         )
+    return resolve, pm, None
+
+
+def _check():
+    _, pm, err = _get_pm()
+    if err:
+        return None, None, err
     proj = pm.GetCurrentProject()
     if not proj:
         return pm, None, _err(
@@ -4197,7 +4265,7 @@ def _get_item(p):
 
 
 def _has_fusion_timeline_scope(p: Dict[str, Any]) -> bool:
-    return bool(p.get("clip_id") or p.get("timeline_item_id") or "timeline_item" in p)
+    return any(p.get(key) is not None for key in ("clip_id", "timeline_item_id", "timeline_item"))
 
 
 def _find_timeline_item_by_id(tl, timeline_item_id) -> Optional[Any]:
@@ -4263,8 +4331,11 @@ def _describe_track_items(items, track_type: str):
             kind = "transition"
         else:
             s0, e0 = r["start"], r["end"]
-            ends_inside = any(o is not r and o["end"] is not None and s0 < o["end"] <= e0 for o in raw)
-            starts_inside = any(o is not r and o["start"] is not None and s0 <= o["start"] < e0 for o in raw)
+            placed = s0 is not None and e0 is not None
+            ends_inside = placed and any(
+                o is not r and o["end"] is not None and s0 < o["end"] <= e0 for o in raw)
+            starts_inside = placed and any(
+                o is not r and o["start"] is not None and s0 <= o["start"] < e0 for o in raw)
             kind = "transition" if (ends_inside and starts_inside) else "generator"
         out.append({k: v for k, v in r.items() if k != "_media"} | {"kind": kind})
     return out
@@ -4276,8 +4347,13 @@ def _get_timeline_item_for_fusion(p: Dict[str, Any]):
         return None, None
 
     timeline_item = p.get("timeline_item")
-    if "timeline_item" in p and not isinstance(timeline_item, dict):
+    if timeline_item is not None and not isinstance(timeline_item, dict):
         return None, _err("timeline_item must be an object with track_type, track_index, and item_index")
+    blank = [key for key in ("clip_id", "timeline_item_id", "timeline_item") if p.get(key) in ("", {})]
+    if blank:
+        # An empty selector would mean the first video clip, or the composition open on the Fusion page.
+        return None, _err(f"{blank[0]} is empty, so it names no clip", code="EMPTY_SELECTOR",
+                          category="invalid_input", remediation="Name the clip, or leave the parameter out.")
 
     _, tl, err = _get_tl()
     if err:
@@ -4369,6 +4445,32 @@ def _find_clip(folder, clip_id):
     return None
 
 
+def _find_clips(root, clip_ids) -> Dict[str, Tuple[Any, Any]]:
+    """{id: (clip, its folder)} for the ids that exist, in one walk of the Media Pool."""
+    wanted = {str(clip_id) for clip_id in clip_ids}
+    found: Dict[str, Tuple[Any, Any]] = {}
+
+    def walk(folder) -> None:
+        for clip in folder.GetClipList() or []:
+            ident = str(clip.GetUniqueId())
+            if ident in wanted:
+                found.setdefault(ident, (clip, folder))
+                if len(found) == len(wanted):
+                    return
+        for sub in folder.GetSubFolderList() or []:
+            if len(found) == len(wanted):
+                return
+            walk(sub)
+
+    if wanted:
+        walk(root)
+    return found
+
+
+def _clip_by_id(found: Dict[str, Tuple[Any, Any]], clip_id) -> Optional[Any]:
+    return found.get(str(clip_id), (None, None))[0]
+
+
 def _clips_from_ids(root, clip_ids, *, verb):
     """Resolve Media Pool clip unique IDs to clip objects. Returns (clips, error).
 
@@ -4388,9 +4490,10 @@ def _clips_from_ids(root, clip_ids, *, verb):
             code="INVALID_CLIP_IDS", category="invalid_input",
             remediation="Pass clip_ids as a list, e.g. params={\"clip_ids\": [\"<id>\"]}.")
     clips, resolved, unresolved = [], [], []
+    known = _find_clips(root, clip_ids)
     for cid in clip_ids:
         cid = str(cid)
-        found = _find_clip(root, cid)
+        found = _clip_by_id(known, cid)
         if found is None:
             unresolved.append(cid)
         else:
@@ -4406,6 +4509,25 @@ def _clips_from_ids(root, clip_ids, *, verb):
                          "and pass only ids that still exist."),
             state={"unresolved_clip_ids": unresolved, "resolved_clip_ids": resolved})
     return clips, None
+
+
+def _delete_pool_clips(mp, root, clip_ids, clips) -> Dict[str, Any]:
+    """MediaPool.DeleteClips, checked by reading only the folders the clips were in."""
+    folders = {id(folder): folder for _, folder in _find_clips(root, clip_ids).values()}
+    if not mp.DeleteClips(clips):
+        return {"success": False}
+    wanted = {str(clip_id) for clip_id in clip_ids}
+    left: Optional[List[str]] = None
+    try:
+        lists = [folder.GetClipList() for folder in folders.values()]
+        if lists and all(isinstance(found, (list, tuple)) for found in lists):
+            left = [ident for found in lists for ident in (str(clip.GetUniqueId()) for clip in found)
+                    if ident in wanted]
+    except Exception as exc:
+        logger.debug("Could not read the folders after DeleteClips: %s", exc)
+    return _unchanged_is_an_error(_report_write(
+        "DeleteClips", None if left is None else not left, observed=left, requested=sorted(wanted),
+        unread=left is None), "DeleteClips")
 
 
 def _find_clip_with_parent(folder, clip_id, _parent=None):
@@ -5295,14 +5417,18 @@ def _timeline_clip_where(tl, p: Dict[str, Any]) -> Dict[str, Any]:
     structural filters in `_LIVE_CLIP_WHERE_FILTERS` are supported live.
     """
     filters = p.get("filters")
-    if not isinstance(filters, dict):
+    if filters is not None and not isinstance(filters, dict):
+        return _err(f"filters must be an object, got {type(filters).__name__}",
+                    code="INVALID_FILTERS", category="invalid_input")
+    if filters is None:
         # Top-level convenience: treat every param as a filter and validate it,
         # so a typo'd key is rejected rather than silently matching everything.
-        filters = {k: v for k, v in p.items() if k != "filters"}
+        not_filters = {"filters", *_PIN_ID_KEYS, *_PIN_NAME_KEYS, *_ENVELOPE_PARAM_KEYS}
+        filters = {k: v for k, v in p.items() if k not in not_filters}
     ok, unknown = _clip_query.validate_filters(filters)
     if not ok:
         return _err(
-            f"Unknown clip_where filter(s): {unknown}",
+            f"clip_where cannot use these filters: {'; '.join(map(str, unknown))}",
             code="UNKNOWN_FILTER", category="invalid_input",
             state={"unknown": unknown, "supported": sorted(_clip_query.SUPPORTED_FILTERS)},
         )
@@ -5827,7 +5953,7 @@ def _copy_property_group(source_item, duplicate_item, keys: List[str]):
             details[key] = {"success": True, "copied": False, "reason": "source value is unavailable"}
             continue
         try:
-            details[key] = bool(duplicate_item.SetProperty(key, value))
+            details[key] = _took(duplicate_item, "SetProperty", key, value)
         except Exception as exc:
             details[key] = {"success": False, "error": f"SetProperty failed: {exc}"}
     success = all(value is True or (isinstance(value, dict) and value.get("success")) for value in details.values())
@@ -5842,7 +5968,7 @@ def _copy_clip_color(source_item, duplicate_item):
     if not color:
         return {"success": True, "color": None}
     try:
-        set_ok = bool(duplicate_item.SetClipColor(color))
+        set_ok = _took(duplicate_item, "SetClipColor", color)
     except Exception as exc:
         return {"success": False, "color": color, "error": f"SetClipColor failed: {exc}"}
     if not set_ok:
@@ -5867,7 +5993,7 @@ def _copy_enabled_state(source_item, duplicate_item):
     except Exception as exc:
         return {"success": False, "error": f"GetClipEnabled failed: {exc}"}
     try:
-        return {"success": bool(duplicate_item.SetClipEnabled(enabled)), "enabled": enabled}
+        return {**_write(duplicate_item, "SetClipEnabled", enabled), "enabled": enabled}
     except Exception as exc:
         return {"success": False, "enabled": enabled, "error": f"SetClipEnabled failed: {exc}"}
 
@@ -5920,7 +6046,7 @@ def _copy_flags(source_item, duplicate_item):
     results = {}
     for color in flags:
         try:
-            results[str(color)] = bool(duplicate_item.AddFlag(color))
+            results[str(color)] = _took(duplicate_item, "AddFlag", color)
         except Exception as exc:
             results[str(color)] = {"success": False, "error": f"AddFlag failed: {exc}"}
     return {
@@ -5948,7 +6074,7 @@ def _copy_cache_state(source_item, duplicate_item):
             results[label] = {"success": False, "error": f"{getter_name} failed: {exc}"}
             continue
         try:
-            results[label] = {"success": bool(setter(value)), "value": value}
+            results[label] = {**_write(duplicate_item, setter_name, value), "value": value}
         except Exception as exc:
             results[label] = {"success": False, "value": value, "error": f"{setter_name} failed: {exc}"}
     return {"success": all(v.get("success") for v in results.values()), "details": results}
@@ -5966,7 +6092,7 @@ def _copy_voice_isolation(source_item, duplicate_item):
     if not state:
         state = {"isEnabled": False, "amount": 0}
     try:
-        return {"success": bool(setter(state)), "state": _ser(state)}
+        return {**_write(duplicate_item, "SetVoiceIsolationState", state), "state": _ser(state)}
     except Exception as exc:
         return {"success": False, "state": _ser(state), "error": f"SetVoiceIsolationState failed: {exc}"}
 
@@ -6005,7 +6131,7 @@ def _copy_fusion_comps(source_item, duplicate_item):
 
 def _copy_grades(source_item, duplicate_item):
     try:
-        return {"success": bool(source_item.CopyGrades([duplicate_item]))}
+        return _write(source_item, "CopyGrades", [duplicate_item])
     except Exception as exc:
         return {"success": False, "error": f"CopyGrades failed: {exc}"}
 
@@ -6034,7 +6160,7 @@ def _copy_takes(source_item, duplicate_item):
             failed.append({"index": index, "error": "take has no mediaPoolItem"})
             continue
         try:
-            added = bool(duplicate_item.AddTake(clip, take.get("startFrame", 0), take.get("endFrame", 0)))
+            added = _took(duplicate_item, "AddTake", clip, take.get("startFrame", 0), take.get("endFrame", 0))
         except Exception as exc:
             failed.append({"index": index, "error": f"AddTake failed: {exc}"})
             continue
@@ -6082,7 +6208,7 @@ def _copy_keyframes(source_item, duplicate_item, properties: Optional[List[str]]
                 failed.append({"property": prop, "index": index, "error": f"read keyframe failed: {exc}"})
                 continue
             try:
-                added = bool(duplicate_item.AddKeyframe(prop, frame, value))
+                added = _took(duplicate_item, "AddKeyframe", prop, frame, value)
             except Exception as exc:
                 failed.append({"property": prop, "frame": frame, "error": f"AddKeyframe failed: {exc}"})
                 continue
@@ -6195,7 +6321,7 @@ def _timeline_item_ids(items):
     return ids
 
 
-def _timeline_items_presence(tl, items):
+def _timeline_items_presence(tl, items, item_ids=None):
     """Are these timeline items still on the timeline? present/absent/unknown.
 
     'absent' is a positive finding: every item was identifiable and a
@@ -6203,12 +6329,12 @@ def _timeline_items_presence(tl, items):
     could not enumerate a single track, or items whose unique ID cannot be
     read all yield 'unknown' — the readback saw nothing, which is not the
     same as nothing being there. Callers must never treat 'unknown' as
-    verified-gone.
+    verified-gone. `item_ids` are ids read earlier: a deleted item may no longer
+    answer for its own.
     """
     target_ids = []
     unreadable_item = False
-    for item in items:
-        item_id = _safe_timeline_item_id(item)
+    for item_id in (item_ids if item_ids is not None else map(_safe_timeline_item_id, items)):
         if item_id:
             target_ids.append(item_id)
         else:
@@ -6285,8 +6411,13 @@ def _track_locked_refusal(locked: List[str], what: str, *, extra_remediation: st
     )
 
 
-def _timeline_delete_clips_verified(tl, items, ripple, *, resolve=None):
-    """Timeline.DeleteClips with a page guard and readback-and-retry.
+def _timeline_delete_clips_verified(tl, items, ripple, *, resolve=None) -> bool:
+    """`_timeline_delete_clips_checked` for a step inside a larger edit: did the delete happen?"""
+    return bool(_timeline_delete_clips_checked(tl, items, ripple, resolve=resolve)["success"])
+
+
+def _timeline_delete_clips_checked(tl, items, ripple, *, resolve=None) -> Dict[str, Any]:
+    """Timeline.DeleteClips with a page guard and readback-and-retry: {success, verified}.
 
     api_truth 'Timeline.DeleteClips (requires the Edit page; flaky first
     attempt)' records two distinct failures behind this one call.
@@ -6318,21 +6449,28 @@ def _timeline_delete_clips_verified(tl, items, ripple, *, resolve=None):
                  equally cannot read is a second destructive call bought with
                  no information.
 
+    A True is read back as well. One that left every item in place is a failure;
+    when the tracks cannot be read it stands, marked unverified.
+
     ripple=True caveat: a retry is not idempotent in principle. If the first
     call deleted some items and left others, the readback reports 'present'
     for the survivors and the retry passes the original list back in — stale
     handles to already-deleted items included. That could not be made to
     misbehave against a fake; it is recorded, not resolved.
     """
+    item_ids = [_safe_timeline_item_id(item) for item in items]
+
     def _delete_with_readback():
-        if bool(tl.DeleteClips(items, ripple)):
-            return True
-        presence = _timeline_items_presence(tl, items)
-        if presence != "present":
-            return presence == "absent"
-        if bool(tl.DeleteClips(items, ripple)):
-            return True
-        return _timeline_items_presence(tl, items) == "absent"
+        for _attempt in range(2):
+            accepted = bool(tl.DeleteClips(items, ripple))
+            presence = _timeline_items_presence(tl, items, item_ids)
+            if accepted or presence != "present":
+                break
+        if not accepted and presence != "absent":
+            return {"success": False}
+        return _unchanged_is_an_error(_report_write(
+            "DeleteClips", {"absent": True, "present": False}.get(presence), unread=presence == "unknown",
+            observed=None if presence == "unknown" else f"items {presence}"), "DeleteClips")
 
     if resolve is None:
         return _delete_with_readback()
@@ -6708,7 +6846,7 @@ def _timeline_duplicate_clips_impl(proj, tl, p: Dict[str, Any], *, delete_source
 
         if relink and len(duplicate_link_items) > 1:
             try:
-                primary_result["linked"] = bool(tl.SetClipsLinked(duplicate_link_items, True))
+                primary_result["linked"] = _took(tl, "SetClipsLinked", duplicate_link_items, True)
             except Exception as exc:
                 primary_result.setdefault("warnings", []).append(f"SetClipsLinked failed: {exc}")
 
@@ -6929,7 +7067,7 @@ def _copy_grades_checked(source_item, target_item, resolve=None) -> Dict[str, An
     """
     def _attempt():
         try:
-            return bool(source_item.CopyGrades([target_item]))
+            return _took(source_item, "CopyGrades", [target_item])
         except Exception:
             return False
 
@@ -7116,7 +7254,7 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
                 mp, tl, {**base_info, "trackIndex": temp_index},
                 duration=duration, ratio=ratio, mpi_id=mpi_id, resolve=resolve)
             if temp_item is None:
-                report["temp_track_removed"] = bool(tl.DeleteTrack("video", temp_index))
+                report["temp_track_removed"] = _took(tl, "DeleteTrack", "video", temp_index)
                 temp_index = None
                 return _err("The new source range could not be placed at the item's record frame; "
                             "nothing was changed",
@@ -7126,19 +7264,19 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
             if not steps["grades_to_temp"]["success"]:
                 report["temp_removed"] = bool(
                     _timeline_delete_clips_verified(tl, [temp_item], False, resolve=resolve))
-                report["temp_track_removed"] = bool(tl.DeleteTrack("video", temp_index))
+                report["temp_track_removed"] = _took(tl, "DeleteTrack", "video", temp_index)
                 return _err("The grade could not be copied to the new range, so the original was kept",
                             code="SLIP_GRADE_COPY_FAILED", category="api_error", retryable=True,
                             remediation="Open the Color page and try again.", state=report)
             steps["props_to_temp"] = _copy_duplicate_item_state(item, temp_item, list(_SLIP_COPY_GROUPS))
             # 3. the original goes
             if locked:
-                unlocked = bool(tl.SetTrackLock("video", track_index, False))
+                unlocked = _took(tl, "SetTrackLock", "video", track_index, False)
                 steps["unlocked"] = unlocked
             if not _timeline_delete_clips_verified(tl, [item], False, resolve=resolve):
                 report["temp_removed"] = bool(
                     _timeline_delete_clips_verified(tl, [temp_item], False, resolve=resolve))
-                report["temp_track_removed"] = bool(tl.DeleteTrack("video", temp_index))
+                report["temp_track_removed"] = _took(tl, "DeleteTrack", "video", temp_index)
                 temp_index = temp_item = None
                 return _err("DeleteClips refused the original; the timeline is as it was",
                             code="SLIP_DELETE_FAILED", category="api_error", state=report)
@@ -7172,12 +7310,12 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
                 )
             # 6. the temporary copy and its track go
             steps["temp_removed"] = bool(_timeline_delete_clips_verified(tl, [temp_item], False, resolve=resolve))
-            steps["temp_track_removed"] = bool(tl.DeleteTrack("video", temp_index))
+            steps["temp_track_removed"] = _took(tl, "DeleteTrack", "video", temp_index)
             if steps["temp_track_removed"]:
                 temp_index = None
     finally:
         if unlocked:
-            report["track_relocked"] = bool(tl.SetTrackLock("video", track_index, True))
+            report["track_relocked"] = _took(tl, "SetTrackLock", "video", track_index, True)
 
     final_start, final_end = _frame_int(final_item.GetStart()), _frame_int(final_item.GetEnd())
     final_duration = _timeline_item_duration(final_item, final_start, final_end)
@@ -8066,7 +8204,7 @@ def _timeline_lift_range_impl(tl, p: Dict[str, Any], *, resolve=None, expected_i
         return {"success": True, "deleted": 0, "range": {"start": start, "end": end}}
     deleted_ids = _timeline_item_ids(delete_items)
     return {
-        "success": _timeline_delete_clips_verified(tl, delete_items, _coerce_bool(p.get("ripple")), resolve=resolve),
+        **_timeline_delete_clips_checked(tl, delete_items, _coerce_bool(p.get("ripple")), resolve=resolve),
         "deleted": len(delete_items),
         "deleted_ids": deleted_ids,
         "removed": rows,
@@ -8407,14 +8545,16 @@ def _timeline_set_title_text(tl, p: Dict[str, Any]) -> Dict[str, Any]:
         for payload, mode in payload_modes:
             rec: Dict[str, Any] = {"property_key": key, "mode": mode}
             try:
-                ok = bool(item.SetProperty(key, payload))
+                result = _write(item, "SetProperty", key, payload)
             except Exception as exc:
                 rec["success"] = False
                 rec["error"] = str(exc)
                 attempts.append(rec)
                 continue
-            rec["success"] = ok
-            if readback and ok:
+            ok = rec["success"] = result["success"]
+            if result.get("verified") is False:
+                rec["error"] = result["error"]["message"]
+            if readback:
                 try:
                     rec["readback"] = item.GetProperty(key)
                 except Exception as exc:
@@ -8422,7 +8562,7 @@ def _timeline_set_title_text(tl, p: Dict[str, Any]) -> Dict[str, Any]:
             attempts.append(rec)
             if ok:
                 return {
-                    "success": True,
+                    **result,
                     "timeline_item_id": _safe_timeline_item_id(item),
                     "property_key": key,
                     "mode": mode,
@@ -8454,6 +8594,7 @@ def _timeline_set_title_text(tl, p: Dict[str, Any]) -> Dict[str, Any]:
                     if confirmed == text:
                         return {
                             "success": True,
+                            "verified": True,
                             "timeline_item_id": _safe_timeline_item_id(item),
                             "property_key": input_key,
                             "tool_name": target["tool_name"],
@@ -8698,8 +8839,14 @@ def _detect_gaps_overlaps_from_snapshot(snapshot: Dict[str, Any], p: Optional[Di
                 [item for item in track.get("items", []) if item.get("start") is not None and item.get("end") is not None],
                 key=lambda row: (row.get("start"), row.get("end")),
             )
-            for prev, curr in zip(items, items[1:]):
-                prev_end = int(prev["end"])
+            prev = None
+            for curr in items:
+                # Measured from whichever item reaches furthest: a short one lying
+                # inside a longer one ends before it and leaves no gap behind it.
+                before, prev = prev, (curr if prev is None or int(curr["end"]) > int(prev["end"]) else prev)
+                if before is None:
+                    continue
+                prev_end = int(before["end"])
                 curr_start = int(curr["start"])
                 if curr_start - prev_end >= min_gap:
                     gaps.append({
@@ -8708,17 +8855,18 @@ def _detect_gaps_overlaps_from_snapshot(snapshot: Dict[str, Any], p: Optional[Di
                         "start": prev_end,
                         "end": curr_start,
                         "duration": curr_start - prev_end,
-                        "after": prev.get("timeline_item_id"),
+                        "after": before.get("timeline_item_id"),
                         "before": curr.get("timeline_item_id"),
                     })
                 elif curr_start < prev_end:
+                    overlap_end = min(prev_end, int(curr["end"]))
                     overlaps.append({
                         "track_type": track_type,
                         "track_index": track.get("track_index"),
                         "start": curr_start,
-                        "end": prev_end,
-                        "duration": prev_end - curr_start,
-                        "left": prev.get("timeline_item_id"),
+                        "end": overlap_end,
+                        "duration": overlap_end - curr_start,
+                        "left": before.get("timeline_item_id"),
                         "right": curr.get("timeline_item_id"),
                     })
     return {"gaps": gaps, "overlaps": overlaps, "gap_count": len(gaps), "overlap_count": len(overlaps)}
@@ -8932,7 +9080,10 @@ def _timeline_bulk_set_item_properties(tl, p: Dict[str, Any]) -> Dict[str, Any]:
         for key, value in properties.items():
             row = {"requested": value}
             try:
-                row["success"] = bool(item.SetProperty(key, value))
+                result = _write(item, "SetProperty", key, value)
+                row.update({name: result[name] for name in ("success", "verified", "unverified") if name in result})
+                if "error" in result:
+                    row["error"] = result["error"]["message"]
             except Exception as exc:
                 row["success"] = False
                 row["error"] = str(exc)
@@ -8960,7 +9111,7 @@ def _timeline_bulk_set_item_properties(tl, p: Dict[str, Any]) -> Dict[str, Any]:
             outcomes.append(applied)
         if wants_enabled:
             try:
-                enabled_ok = bool(item.SetClipEnabled(bool(op["enabled"])))
+                enabled_ok = _took(item, "SetClipEnabled", bool(op["enabled"]))
                 item_result["enabled"] = enabled_ok
             except Exception as exc:
                 enabled_ok = False
@@ -9031,7 +9182,7 @@ def _timeline_apply_look_to_items(tl, p: Dict[str, Any]) -> Dict[str, Any]:
                 results.append(row)
                 continue
             try:
-                row["set_cdl"] = bool(item.SetCDL(normalized))
+                row["set_cdl"] = _took(item, "SetCDL", normalized)
                 if not row["set_cdl"]:
                     row["diagnosis"] = _cdl_failure_diagnosis(item, preflight)
             except Exception as exc:
@@ -9041,7 +9192,7 @@ def _timeline_apply_look_to_items(tl, p: Dict[str, Any]) -> Dict[str, Any]:
     out["cdl_results"] = results
     if source_item is not None:
         try:
-            out["copy_grades"] = bool(source_item.CopyGrades(targets))
+            out["copy_grades"] = _took(source_item, "CopyGrades", targets)
         except Exception as exc:
             out["copy_grades"] = False
             out["copy_grades_error"] = str(exc)
@@ -9274,7 +9425,7 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
         # every record frame below was computed against the requested one, so
         # the whole build lands at the wrong absolute time.
         try:
-            start_tc_set = bool(new_tl.SetStartTimecode(p["start_timecode"]))
+            start_tc_set = _took(new_tl, "SetStartTimecode", p["start_timecode"])
             start_tc_error = None
         except Exception as exc:
             start_tc_set, start_tc_error = False, str(exc)
@@ -9340,7 +9491,7 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
             item_out["transform"] = {}
             for key, value in transform.items():
                 try:
-                    item_out["transform"][key] = bool(item.SetProperty(key, value))
+                    item_out["transform"][key] = _took(item, "SetProperty", key, value)
                 except Exception as exc:
                     item_out["transform"][key] = {"success": False, "error": str(exc)}
         items_out.append(item_out)
@@ -9628,7 +9779,8 @@ def _timeline_thumbnail_contact_sheet(proj, tl, p: Dict[str, Any]) -> Dict[str, 
     )
     sheet_dir = os.path.join(root["project_root"], "timeline-contact-sheets")
     os.makedirs(sheet_dir, exist_ok=True)
-    filename = f"{slugify(tl.GetName() or 'timeline')}-{int(time.time())}.png"
+    # Two sheets in one second must not share a name: the second replaced the first.
+    filename = f"{slugify(tl.GetName() or 'timeline')}-{int(time.time())}-{_uuid.uuid4().hex[:6]}.png"
     path = os.path.join(sheet_dir, filename)
     with _write_atomically(path) as staging, open(staging, "wb") as handle:
         handle.write(png_bytes)
@@ -9820,8 +9972,14 @@ def _export_timeline_checked(tl, p: Dict[str, Any], *, server_path: bool = False
                 size = sum(row["size"] for row in files)
             else:
                 size = os.path.getsize(path)
+        empty = _err(
+            f"Resolve reported the export done, but nothing was written to {path}",
+            code="EXPORT_EMPTY", category="resolve_api_failed",
+            remediation="Check the folder exists and can be written to, then export again.",
+        ) if success and not size else {}
         return {
-            "success": success,
+            "success": success and not empty,
+            **empty,
             "path": path,
             "primary_file": primary_file,
             "is_directory": bool(success and os.path.isdir(path)),
@@ -9939,7 +10097,7 @@ def _binary_post_import_relink(tl, mp, search_roots):
     calls = []
     for root in roots:
         try:
-            ok = bool(mp.RelinkClips(items, root))
+            ok = _took(mp, "RelinkClips", items, root)
             calls.append({"root": root, "ok": ok})
         except Exception as e:
             calls.append({"root": root, "ok": False, "error": str(e)})
@@ -10701,9 +10859,26 @@ def _import_from_drp(proj, mp, p: Dict[str, Any]):
     return out
 
 
+def _delete_timeline_checked(proj, mp, tl) -> Dict[str, Any]:
+    """MediaPool.DeleteTimelines for one timeline; its answer alone is not reliable."""
+    def count():
+        try:
+            return proj.GetTimelineCount()
+        except Exception as exc:
+            logger.debug("could not count the timelines: %s", exc)
+            return None
+    before = count()
+    if not mp.DeleteTimelines([tl]):
+        return {"success": False}
+    after = count()
+    read = all(isinstance(count, int) for count in (before, after))
+    return _unchanged_is_an_error(_report_write(
+        "DeleteTimelines", after < before if read else None, observed=after if read else None), "DeleteTimelines")
+
+
 def _timeline_by_selector(proj, p: Dict[str, Any], *, prefix: str):
     timeline_id = p.get(f"{prefix}_timeline_id") or p.get(f"{prefix}_id")
-    timeline_index = p.get(f"{prefix}_timeline_index") or p.get(f"{prefix}_index")
+    timeline_index = _first_param(p, f"{prefix}_timeline_index", f"{prefix}_index")
     if timeline_id:
         want = str(timeline_id)
         for index in range(1, int(proj.GetTimelineCount() or 0) + 1):
@@ -10811,13 +10986,27 @@ def _resolve_timeline_create_policy(proj, p: Dict[str, Any]) -> Tuple[Optional[s
 
 
 def _compare_timeline_snapshots(left: Dict[str, Any], right: Dict[str, Any]):
+    """`match` is True only when both sides were read in full; `unread` names what was not."""
+    for side, snapshot in (("left", left), ("right", right)):
+        if snapshot.get("error"):
+            return {"match": None, "difference_count": 0, "differences": [],
+                    "unread": [{"side": side, "what": "snapshot"}], "error": snapshot["error"], "success": False}
     differences = []
+    unread = []
+    for side, snapshot in (("left", left), ("right", right)):
+        for track_type, tracks in (snapshot.get("tracks") or {}).items():
+            if "track_count" in tracks and tracks["track_count"] is None:
+                unread.append({"side": side, "what": "track_count", "track_type": track_type})
+            unread.extend({"side": side, "what": "items", "track_type": track_type,
+                           "track_index": row.get("track_index")}
+                          for row in tracks.get("tracks", []) if "item_count" in row and row["item_count"] is None)
     left_tracks = left.get("tracks", {})
     right_tracks = right.get("tracks", {})
     for track_type in sorted(set(left_tracks) | set(right_tracks)):
         left_type = left_tracks.get(track_type, {})
         right_type = right_tracks.get(track_type, {})
-        if left_type.get("track_count", 0) != right_type.get("track_count", 0):
+        counts = (left_type.get("track_count", 0), right_type.get("track_count", 0))
+        if None not in counts and counts[0] != counts[1]:
             differences.append({
                 "kind": "track_count",
                 "track_type": track_type,
@@ -10839,6 +11028,8 @@ def _compare_timeline_snapshots(left: Dict[str, Any], right: Dict[str, Any]):
                 })
             for item_index, (left_item, right_item) in enumerate(zip(left_items, right_items)):
                 fields = ["name", "start", "end", "source_start", "source_end", "media_pool_item_name"]
+                if left_item.get("file_path") and right_item.get("file_path"):
+                    fields.append("file_path")  # another take can carry the same name
                 changed = {
                     field: {"left": left_item.get(field), "right": right_item.get(field)}
                     for field in fields
@@ -10852,7 +11043,9 @@ def _compare_timeline_snapshots(left: Dict[str, Any], right: Dict[str, Any]):
                         "item_index": item_index,
                         "changes": changed,
                     })
-    return {"match": len(differences) == 0, "difference_count": len(differences), "differences": differences}
+    out = {"match": False if differences else (None if unread else True),
+           "difference_count": len(differences), "differences": differences}
+    return {**out, "unread": unread} if unread else out
 
 
 def _compare_timelines(proj, tl, p: Dict[str, Any]):
@@ -10880,12 +11073,16 @@ def _probe_interchange_roundtrip(proj, mp, tl, p: Dict[str, Any]):
             return _err("output_dir must be under the system temp directory unless require_temp_path=False")
         output_dir = _output_paths.confine_output_path(output_dir, field="output_dir", kind="dir")
     server_path = not output_dir and not p.get("path")
+    dry_run = _coerce_bool(p.get("dry_run"))
     path = p.get("path") or os.path.join(
-        output_dir or tempfile.mkdtemp(prefix="mcp_conform_roundtrip_"), file_name)
+        output_dir or (tempfile.gettempdir() if dry_run
+                       else tempfile.mkdtemp(prefix="mcp_conform_roundtrip_")), file_name)
     # background is a top-level option; a sub-step export must run synchronously.
     export_result = _export_timeline_checked(tl, {**p, "path": path, "require_temp_path": _coerce_bool(p.get("require_temp_path"), True), "background": False, "async_job": False}, server_path=server_path)
     if export_result.get("error") or not export_result.get("success"):
         return {"success": False, "stage": "export", "export": export_result}
+    if dry_run:  # nothing was exported, so a file already at `path` is not this round trip
+        return _ok(dry_run=True, stage="export", export=export_result)
     import_path = export_result.get("primary_file") or export_result.get("path") or path
     import_options = dict(p.get("import_options") or {})
     requested_key = str(spec["requested"]).lower()
@@ -10935,7 +11132,7 @@ def _probe_interchange_roundtrip(proj, mp, tl, p: Dict[str, Any]):
         comparison = _compare_timeline_snapshots(_timeline_conform_snapshot(tl, p), _timeline_conform_snapshot(imported_tl, p))
     cleanup_result = None
     if _coerce_bool(p.get("cleanup_imported"), True) and imported_tl:
-        cleanup_result = {"success": bool(mp.DeleteTimelines([imported_tl]))}
+        cleanup_result = _delete_timeline_checked(proj, mp, imported_tl)
     return {
         "success": True,
         "format": spec["requested"],
@@ -11021,6 +11218,11 @@ def _media_path_volume_root(path: Any) -> Optional[str]:
     parts = _media_path_parts(text)
     if text.startswith("/Volumes/") and len(parts) >= 2:
         return f"/Volumes/{parts[1]}"
+    # Linux mounts drives below these, so the folder itself is always there.
+    for mount, depth in (("/run/media/", 4), ("/media/", 3), ("/mnt/", 2)):
+        if text.startswith(mount):
+            # /media/<user>/<drive>/... on desktops, /media/<drive>/... by hand
+            return "/" + "/".join(parts[:min(depth, max(len(parts) - 1, 1))])
     if text.startswith("\\\\") and len(parts) >= 2:
         return f"\\\\{parts[0]}\\{parts[1]}"
     if _WINDOWS_DRIVE_PATH.match(text):
@@ -11601,9 +11803,17 @@ def _safe_set_audio_properties(tl, p: Dict[str, Any]):
         return _ok(would_set=properties, original=original)
     results = {}
     for key, value in properties.items():
-        row = {"requested": value, "original": original.get(key)}
+        row = {"requested": value, "original": original.get(key), "verified": None}
+        restore = _coerce_bool(p.get("restore"), True)
+        if restore and (original.get(key) is None or isinstance(original[key], dict)):
+            row["write"] = False
+            row["error"] = ("Not written: its current value could not be read, so it could not be "
+                            "put back. Pass restore=false to write it and keep it.")
+            results[key] = row
+            continue
         try:
-            row["write"] = bool(item.SetProperty(key, value))
+            took = _verified_write(item, "SetProperty", key, value)
+            row["write"], row["verified"] = took["success"], took.get("verified")
         except Exception as exc:
             row["write"] = False
             row["error"] = str(exc)
@@ -11611,15 +11821,21 @@ def _safe_set_audio_properties(tl, p: Dict[str, Any]):
             row["readback"] = item.GetProperty(key)
         except Exception as exc:
             row["readback_error"] = str(exc)
-        if _coerce_bool(p.get("restore"), True) and not isinstance(original.get(key), dict):
+        if restore:
             try:
-                row["restore"] = bool(item.SetProperty(key, original[key]))
+                row["restore"] = _took(item, "SetProperty", key, original[key])
             except Exception as exc:
                 row["restore"] = False
                 row["restore_error"] = str(exc)
         results[key] = row
-    success = all(row.get("write") for row in results.values())
-    out = {"success": success, "results": results}
+    left = [key for key, row in results.items() if "restore" in row and not row["restore"]]
+    for row in results.values():
+        row["success"] = bool(row["write"])
+    out = {"success": not left and all(row["success"] for row in results.values()),
+           "verified": _all_verified(results.values()), "results": results}
+    if left:
+        out["not_restored"] = {key: original[key] for key in left}
+        out["warning"] = f"Left changed: {', '.join(left)}. The values before are in not_restored."
     # 'Volume' never writes, and a bare {"write": false} leaves the caller
     # guessing. Attach the ledger entry and the bake / preset route. ('Pan' was
     # already refused above.)
@@ -11680,14 +11896,15 @@ def _audio_mapping_report(mp, tl, p: Dict[str, Any]):
     if ids:
         if not isinstance(ids, list):
             return _err("clip_ids must be a list")
-        clips = [_find_clip(root, str(clip_id)) for clip_id in ids]
-        clips = [clip for clip in clips if clip]
+        known = _find_clips(root, ids)
+        clips = [_clip_by_id(known, clip_id) for clip_id in ids if str(clip_id) in known]
     else:
         seen = set()
+        known = _find_clips(root, {row["media_pool_item_id"] for row in timeline_items if row.get("media_pool_item_id")})
         for row in timeline_items:
             clip_id = row.get("media_pool_item_id")
             if clip_id and clip_id not in seen:
-                clip = _find_clip(root, clip_id)
+                clip = _clip_by_id(known, clip_id)
                 if clip:
                     clips.append(clip)
                     seen.add(clip_id)
@@ -11786,12 +12003,12 @@ def _clip_name(clip):
 
 
 def _synced_audio(clip):
-    """Best-effort read of whether a clip currently has synced audio linked."""
+    """Whether a clip currently has synced audio linked; None when Resolve does not say."""
     try:
         v = clip.GetClipProperty("Synced Audio")
     except Exception:
-        return False
-    return bool(v) and str(v).strip() not in ("", "None", "0", "Off", "No")
+        return None
+    return None if v is None else bool(v) and str(v).strip() not in ("", "None", "0", "Off", "No")
 
 
 def _safe_auto_sync_audio(mp, p: Dict[str, Any]):
@@ -11800,13 +12017,19 @@ def _safe_auto_sync_audio(mp, p: Dict[str, Any]):
     if err:
         return err
     clips, missing = resolved
+    if not _coerce_bool(p.get("dry_run"), True):
+        return _auto_sync_clips(mp, clips, missing, p.get("settings"))
+    settings, ignored_settings = _normalize_auto_sync_settings(dict(p.get("settings") or {}), get_resolve())
+    return _ok(would_auto_sync=True, clips=_clip_summaries(clips), missing=missing, settings=settings, ignored_settings=ignored_settings)
+
+
+def _auto_sync_clips(mp, clips, missing, requested_settings) -> Dict[str, Any]:
+    """AutoSyncAudio, judged by the clips' audio links before and after."""
     # Use get_resolve() rather than the module global `resolve`, which is None
     # until populated and can be reset to None by a mid-call reconnect. A None
     # here makes _normalize_auto_sync_settings fall back to string enum keys,
     # which AutoSyncAudio silently rejects (returns False).
-    settings, ignored_settings = _normalize_auto_sync_settings(dict(p.get("settings") or {}), get_resolve())
-    if _coerce_bool(p.get("dry_run"), True):
-        return _ok(would_auto_sync=True, clips=_clip_summaries(clips), missing=missing, settings=settings, ignored_settings=ignored_settings)
+    settings, ignored_settings = _normalize_auto_sync_settings(dict(requested_settings or {}), get_resolve())
     # Read-back verification: AutoSyncAudio's boolean return is unreliable, so
     # capture each clip's "Synced Audio" linkage before and after and report the
     # delta. Trust `linked`/`newly_linked`, not `success`.
@@ -11821,7 +12044,8 @@ def _safe_auto_sync_audio(mp, p: Dict[str, Any]):
             "linked": linked,
             "newly_linked": newly,
             "already_linked": already,
-            "verified": bool(linked),
+            # A link that was there before says nothing about this call.
+            "verified": True if newly else (None if already or None in observed else False),
         }
 
     res = verify_by_readback(
@@ -11833,7 +12057,8 @@ def _safe_auto_sync_audio(mp, p: Dict[str, Any]):
         intent={"clip_count": len(clips)},
     )
     return {
-        "success": res["success_raw"],
+        "success": bool(res["newly_linked"]) or (res["success_raw"] and res["verified"] is None),
+        "success_raw": res["success_raw"],
         "verified": res["verified"],
         "linked": res["linked"],
         "newly_linked": res["newly_linked"],
@@ -11879,13 +12104,17 @@ def _normalize_auto_sync_settings(settings: Dict[str, Any], resolve_obj=None):
 
     # "method" is a natural alias for the sync mode (the tool advertises
     # method="waveform"); accept it alongside syncBy/mode and a pre-resolved key.
-    mode = _pick("syncBy", "sync_by", "mode", "method", "syncMode", "sync_mode", mode_key)
+    mode_names = ("syncBy", "sync_by", "mode", "method", "syncMode", "sync_mode", mode_key)
+    mode = _pick(*mode_names)
     if isinstance(mode, str):
         mode_norm = mode.strip().lower()
         if mode_norm in {"waveform", "audio_waveform", "audio_sync_waveform"}:
             mode = _resolve_audio_constant(resolve_obj, "AUDIO_SYNC_WAVEFORM", mode)
         elif mode_norm in {"timecode", "audio_sync_timecode"}:
             mode = _resolve_audio_constant(resolve_obj, "AUDIO_SYNC_TIMECODE", mode)
+        else:  # AutoSyncAudio rejects the whole call for a word it does not know
+            consumed.difference_update(mode_names)
+            mode = None
     if mode is not None:
         normalized[mode_key] = mode
 
@@ -11896,15 +12125,21 @@ def _normalize_auto_sync_settings(settings: Dict[str, Any], resolve_obj=None):
             channel = _resolve_audio_constant(resolve_obj, "AUDIO_SYNC_CHANNEL_AUTOMATIC", -1)
         elif channel_norm == "mix":
             channel = _resolve_audio_constant(resolve_obj, "AUDIO_SYNC_CHANNEL_MIX", -2)
+        else:
+            try:
+                channel = int(channel_norm)
+            except ValueError:
+                consumed.difference_update(("channelNumber", "channel_number", "channel", channel_key))
+                channel = None
     if channel is not None:
         normalized[channel_key] = channel
 
-    retain_embedded = _pick("retainEmbeddedAudio", "retain_embedded_audio")
+    retain_embedded = _pick("retainEmbeddedAudio", "retain_embedded_audio", retain_embedded_key)
     if retain_embedded is not None:
-        normalized[retain_embedded_key] = bool(retain_embedded)
-    retain_metadata = _pick("retainVideoMetadata", "retain_video_metadata")
+        normalized[retain_embedded_key] = _coerce_bool(retain_embedded)
+    retain_metadata = _pick("retainVideoMetadata", "retain_video_metadata", retain_metadata_key)
     if retain_metadata is not None:
-        normalized[retain_metadata_key] = bool(retain_metadata)
+        normalized[retain_metadata_key] = _coerce_bool(retain_metadata)
 
     ignored = sorted(str(key) for key in settings if key not in consumed)
     return normalized, ignored
@@ -11964,7 +12199,7 @@ def _resolve_enum_settings(resolve_obj, settings, field_specs):
             if hi is not None:
                 value = min(hi, value)
         elif spec.get("coerce") == "bool":
-            value = bool(raw)
+            value = _coerce_bool(raw)
         else:
             value = raw
         normalized[key] = value
@@ -12093,8 +12328,8 @@ def _transcription_capabilities(mp, p: Dict[str, Any]):
     if ids:
         if not isinstance(ids, list):
             return _err("clip_ids must be a list")
-        clips = [_find_clip(root, str(clip_id)) for clip_id in ids]
-        clips = [clip for clip in clips if clip]
+        known = _find_clips(root, ids)
+        clips = [_clip_by_id(known, clip_id) for clip_id in ids if str(clip_id) in known]
     elif _coerce_bool(p.get("selected")):
         clips = mp.GetSelectedClips() or []
     current_folder = mp.GetCurrentFolder()
@@ -12329,7 +12564,7 @@ def _set_multicam_track_names(tl, plan: Dict[str, Any]):
                     "track_type": "video",
                     "track_index": v_index,
                     "name": angle_name,
-                    "success": bool(tl.SetTrackName("video", int(v_index), str(angle_name))),
+                    **_write(tl, "SetTrackName", "video", int(v_index), str(angle_name)),
                 })
             except Exception as exc:
                 results.append({"track_type": "video", "track_index": v_index, "success": False, "error": str(exc)})
@@ -12340,7 +12575,7 @@ def _set_multicam_track_names(tl, plan: Dict[str, Any]):
                     "track_type": "audio",
                     "track_index": a_index,
                     "name": angle_name,
-                    "success": bool(tl.SetTrackName("audio", int(a_index), str(angle_name))),
+                    **_write(tl, "SetTrackName", "audio", int(a_index), str(angle_name)),
                 })
             except Exception as exc:
                 results.append({"track_type": "audio", "track_index": a_index, "success": False, "error": str(exc)})
@@ -12373,7 +12608,7 @@ def _setup_multicam_timeline(proj, mp, p: Dict[str, Any]):
         # Same as the variant builder: the angle stack's record frames assume
         # this start, so a refusal puts every angle at the wrong absolute time.
         try:
-            start_tc_set = bool(new_tl.SetStartTimecode(plan["start_timecode"]))
+            start_tc_set = _took(new_tl, "SetStartTimecode", plan["start_timecode"])
             start_tc_error = None
         except Exception as exc:
             start_tc_set, start_tc_error = False, str(exc)
@@ -13100,8 +13335,9 @@ def _media_analysis_records_from_target(mp, p: Dict[str, Any], project=None) -> 
         records = []
         missing_ids = []
         skipped = []
+        known = _find_clips(root_folder, clip_ids)
         for clip_id in clip_ids:
-            clip = _find_clip(root_folder, clip_id)
+            clip = _clip_by_id(known, clip_id)
             if not clip:
                 missing_ids.append(clip_id)
                 continue
@@ -13675,6 +13911,8 @@ def _setup_positive_float(value: Any, default: float, min_value: float = 0.1, ma
     try:
         parsed = float(value)
     except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
         return default
     return max(min_value, min(parsed, max_value))
 
@@ -14798,6 +15036,9 @@ def _media_analysis_merge_lists(existing: Any, proposed: Any) -> Tuple[str, List
 def _media_analysis_replace_owned_block(existing: Any, body: Any) -> str:
     existing_text = _media_analysis_metadata_text(existing)
     body_text = _media_analysis_metadata_text(body)
+    # Text read from the media must not be able to end the block it is written in.
+    while _MCP_METADATA_BLOCK_START in body_text or _MCP_METADATA_BLOCK_END in body_text:
+        body_text = body_text.replace(_MCP_METADATA_BLOCK_START, "").replace(_MCP_METADATA_BLOCK_END, "")
     block = f"{_MCP_METADATA_BLOCK_START}\n{body_text}\n{_MCP_METADATA_BLOCK_END}"
     pattern = (
         re.escape(_MCP_METADATA_BLOCK_START)
@@ -15087,6 +15328,19 @@ def _media_analysis_merge_metadata_field(field: str, existing: Any, proposed: An
     overwrite = _media_analysis_bool(p.get("overwrite"), False)
     merge_policy = str(p.get("merge_policy") or p.get("mergePolicy") or "append_relevant").strip().lower()
 
+    if field in _MEDIA_ANALYSIS_LIST_FIELDS and proposed_text and (
+            overwrite or (existing_text and merge_policy in {"fill_empty", "empty_only"})):
+        value = _media_analysis_merge_lists(None, proposed)[0] if overwrite else existing_text
+        return {
+            "field": field,
+            "existing": existing_text,
+            "proposed": proposed,
+            "value": value,
+            "changed": value != existing_text,
+            "reason": "overwrite" if overwrite else "preserved_existing_fill_empty_policy",
+            "added": _media_analysis_merge_lists(existing, proposed)[1] if overwrite else [],
+        }
+
     if field in _MEDIA_ANALYSIS_LIST_FIELDS:
         merged, added = _media_analysis_merge_lists(existing, proposed)
         return {
@@ -15366,6 +15620,9 @@ def _compact_metadata_publish_for_response(publish: Any, *, verbose: bool = Fals
             "marker_writeback_enabled", "timed_marker_decision",
             "target", "clip_count", "changed_clip_count",
             "warnings", "setup_defaults_applied",
+            # Why nothing was written, and what to do next.
+            "status", "error", "reason", "pending_action",
+            "auto_dry_run_flip", "auto_dry_run_flip_reason",
         )
         if k in publish
     }
@@ -15381,16 +15638,13 @@ def _compact_metadata_publish_for_response(publish: Any, *, verbose: bool = Fals
                 "metadata_error": (r.get("metadata_error") if isinstance(r, dict) else None),
                 "third_party_metadata_error": (r.get("third_party_metadata_error") if isinstance(r, dict) else None),
                 "marker_writeback_enabled": (r.get("marker_writeback_enabled") if isinstance(r, dict) else None),
-                "fields_written": (
-                    list((r.get("metadata_writes") or {}).keys())
-                    if isinstance(r, dict) and isinstance(r.get("metadata_writes"), dict)
-                    else []
-                ),
+                "fields_written": (r.get("fields_written") or [] if isinstance(r, dict) else []),
                 "third_party_keys_written": (
-                    list((r.get("third_party_metadata_writes") or {}).keys())
-                    if isinstance(r, dict) and isinstance(r.get("third_party_metadata_writes"), dict)
-                    else []
-                ),
+                    r.get("third_party_keys_written") or [] if isinstance(r, dict) else []),
+                **({key: r[key] for key in ("status", "error", "code", "unchecked_fields") if r.get(key)}
+                   if isinstance(r, dict) else {}),
+                **({"fields_planned": list(r["metadata_writes"])}
+                   if isinstance(r, dict) and r.get("dry_run") and isinstance(r.get("metadata_writes"), dict) else {}),
                 "analysis_report": (r.get("analysis_report") if isinstance(r, dict) else None),
                 "write_errors": (r.get("write_errors") if isinstance(r, dict) else None),
             }
@@ -15448,7 +15702,10 @@ def _media_analysis_apply_setup_defaults(action: str, p: Dict[str, Any]) -> Dict
                     out["vision"] = _media_analysis_vision_options(False)
                     applied["vision_default"] = vision_default
         include_transcription = _first_param(out, "include_transcription", "includeTranscription")
-        if not _has_any_param(out, "transcription"):
+        if isinstance(out.get("transcription"), bool):
+            out["transcription"] = _media_analysis_transcription_options(out["transcription"])
+            applied["transcription_shorthand"] = out["transcription"]["enabled"]
+        elif not _has_any_param(out, "transcription"):
             if include_transcription is not None:
                 out["transcription"] = _media_analysis_transcription_options(
                     _media_analysis_bool(include_transcription, False)
@@ -15870,22 +16127,38 @@ async def _publish_clip_metadata_from_analysis(
             metadata_ok = True
             third_party_ok = True
             markers_ok = True
-            for field, value in writes.items():
+            written, unchecked = [], []
+
+            def _record(method, label, name, value):
+                """Write one field; name it as written only when the read does not deny it."""
                 try:
-                    metadata_ok = bool(clip.SetMetadata(field, value)) and metadata_ok
+                    result = _verified_write(clip, method, name, value)
                 except Exception as exc:
-                    metadata_ok = False
-                    row.setdefault("write_errors", []).append({"field": field, "error": str(exc)})
+                    result = {"success": False, "error": str(exc)}
+                if result["success"]:
+                    written.append((label, name))
+                    if result.get("verified") is None:
+                        unchecked.append(name)
+                else:
+                    reason = result.get("error") or (
+                        "Resolve accepted the value and does not have it when read back"
+                        if result.get("verified") is False else "Resolve refused the value")
+                    row.setdefault("write_errors", []).append({label: name, "error": reason})
+                return result["success"]
+
+            for field, value in writes.items():
+                metadata_ok = _record("SetMetadata", "field", field, value) and metadata_ok
             silent = _verify_writeback(clip, writes) if metadata_ok else None
             if silent:
                 metadata_ok = False
+                written = [entry for entry in written if entry != ("field", silent["key"])]
                 row.setdefault("write_errors", []).append({"field": silent["key"], "error": silent["error"]})
             for key, value in provenance.items():
-                try:
-                    third_party_ok = bool(clip.SetThirdPartyMetadata(key, value)) and third_party_ok
-                except Exception as exc:
-                    third_party_ok = False
-                    row.setdefault("write_errors", []).append({"third_party_key": key, "error": str(exc)})
+                third_party_ok = _record("SetThirdPartyMetadata", "third_party_key", key, value) and third_party_ok
+            row["fields_written"] = [name for label, name in written if label == "field"]
+            row["third_party_keys_written"] = [name for label, name in written if label == "third_party_key"]
+            if unchecked:
+                row["unchecked_fields"] = unchecked
             if marker_writeback_enabled:
                 marker_result = _apply_media_analysis_clip_markers(clip, marker_writeback.get("markers") or [], p)
                 marker_writeback["result"] = marker_result
@@ -15920,7 +16193,8 @@ async def _publish_clip_metadata_from_analysis(
         "confirmation_required": confirmation_required,
         "target": normalized_target,
         "clip_count": len(records),
-        "changed_clip_count": sum(1 for row in results if row.get("metadata_writes")),
+        "changed_clip_count": sum(
+            1 for row in results if row.get("metadata_writes" if dry_run else "fields_written")),
         "results": results,
         "warnings": warnings,
         "analysis_manifest": manifest,
@@ -16104,8 +16378,9 @@ def _media_pool_probe_ingest_items(mp, p: Dict[str, Any]):
     if ids:
         if not isinstance(ids, list):
             return _err("probe_ingest_item requires clip_ids as a list")
+        known = _find_clips(root, ids)
         for clip_id in ids:
-            clip = _find_clip(root, str(clip_id))
+            clip = _clip_by_id(known, clip_id)
             if clip:
                 clips.append(clip)
             else:
@@ -16155,8 +16430,9 @@ def _clips_from_params(root, mp, p: Dict[str, Any], *, key: str = "clip_ids"):
     if ids:
         if not isinstance(ids, list):
             return None, _err(f"{key} must be a list")
+        known = _find_clips(root, ids)
         for clip_id in ids:
-            clip = _find_clip(root, str(clip_id))
+            clip = _clip_by_id(known, clip_id)
             if clip:
                 clips.append(clip)
             else:
@@ -16380,7 +16656,7 @@ def _import_bounded_media(mp, ms, p: Dict[str, Any]):
             )
         item = items[0]
         try:
-            renamed = bool(item.SetName(name))
+            renamed = _took(item, "SetName", name)
         except Exception as exc:
             return _err(
                 f"Failed to rename bounded MediaPoolItem: {exc}; the item exists with Resolve's default name",
@@ -16455,7 +16731,7 @@ def _safe_import_folder(mp, p: Dict[str, Any]):
         return _err(path_err)
     if _coerce_bool(p.get("dry_run")):
         return _ok(would_import_folder=path, source_clips_path=p.get("source_clips_path", ""))
-    return {"success": bool(mp.ImportFolderFromFile(path, p.get("source_clips_path", "")))}
+    return _write(mp, "ImportFolderFromFile", path, p.get("source_clips_path", ""))
 
 
 def _organize_clips(mp, root, p: Dict[str, Any]):
@@ -16484,7 +16760,7 @@ def _organize_clips(mp, root, p: Dict[str, Any]):
     if err:
         return err
     clips, missing = resolved
-    return {"success": bool(mp.MoveClips(clips, target)), "moved": len(clips), "missing": missing}
+    return {**_write(mp, "MoveClips", clips, target), "moved": len(clips), "missing": missing}
 
 
 def _copy_metadata(root, p: Dict[str, Any]):
@@ -16502,18 +16778,19 @@ def _copy_metadata(root, p: Dict[str, Any]):
     if _coerce_bool(p.get("include_third_party"), True):
         third_party = source.GetThirdPartyMetadata("") or {}
     results = []
+    known = _find_clips(root, target_ids)
     for target_id in target_ids:
-        target = _find_clip(root, str(target_id))
+        target = _clip_by_id(known, target_id)
         if not target:
             results.append({"clip_id": target_id, "success": False, "error": "Clip not found"})
             continue
         if _coerce_bool(p.get("dry_run")):
             results.append({"clip_id": target_id, "success": True, "metadata_keys": sorted(metadata.keys()), "third_party_keys": sorted(third_party.keys())})
             continue
-        ok = bool(target.SetMetadata(metadata)) if metadata else True
+        ok = _took(target, "SetMetadata", metadata) if metadata else True
         third_party_ok = True
         for key, value in third_party.items():
-            third_party_ok = bool(target.SetThirdPartyMetadata(key, value)) and third_party_ok
+            third_party_ok = _took(target, "SetThirdPartyMetadata", key, value) and third_party_ok
         silent = _verify_writeback(target, metadata) if ok else None
         results.append({"clip_id": target_id, "success": ok and third_party_ok, **(silent or {})})
     return {"success": all(row.get("success") for row in results), "results": results}
@@ -16536,10 +16813,10 @@ def _normalize_metadata(root, mp, p: Dict[str, Any]):
         if _coerce_bool(p.get("dry_run")):
             results.append({"clip_id": clip_id, "success": True, "metadata_keys": sorted(metadata.keys()), "third_party_keys": sorted(third_party.keys())})
             continue
-        ok = bool(clip.SetMetadata(metadata)) if metadata else True
+        ok = _took(clip, "SetMetadata", metadata) if metadata else True
         third_party_ok = True
         for key, value in third_party.items():
-            third_party_ok = bool(clip.SetThirdPartyMetadata(key, value)) and third_party_ok
+            third_party_ok = _took(clip, "SetThirdPartyMetadata", key, value) and third_party_ok
         row = {"clip_id": clip_id, "success": ok and third_party_ok}
         if ok and metadata:
             silent = _verify_writeback(clip, metadata)
@@ -16704,7 +16981,7 @@ def _safe_relink(mp, root, p: Dict[str, Any]):
         return gate
     before = [_clip_identity(c) for c in clips]
     return _with_media_identity(
-        {"success": bool(mp.RelinkClips(clips, folder_path)), "count": len(clips), "missing": missing},
+        {**_write(mp, "RelinkClips", clips, folder_path), "count": len(clips), "missing": missing},
         before, clips)
 
 
@@ -16723,7 +17000,7 @@ def _safe_unlink(mp, root, p: Dict[str, Any]):
         return gate
     before = [_clip_identity(c) for c in clips]
     return _with_media_identity(
-        {"success": bool(mp.UnlinkClips(clips)), "count": len(clips), "missing": missing},
+        {**_write(mp, "UnlinkClips", clips), "count": len(clips), "missing": missing},
         before, clips)
 
 
@@ -16994,7 +17271,16 @@ def _check_proxy_media_compatibility(
             "proxy": proxy.get("profile"),
         })
 
+    unknown = [name for name in ("resolution", "fps", "frames")
+               if source.get(name) is None or proxy.get(name) is None]
+    if source.get("resolution") is not None and proxy.get("resolution") is None:
+        result["mismatches"].append({"field": "video", "source": source.get("resolution"), "proxy": None,
+                                     "reason": "The proxy file has no video stream"})
     result["compatible"] = not result["mismatches"]
+    if result["compatible"] and len(unknown) == 3 and source.get("sample_rate") is None:
+        result["compatible"] = False
+        result["code"] = "PROXY_NOT_COMPARABLE"
+        result["error"] = "Nothing about the source and the proxy could be compared"
     if source.get("resolution") is None:
         result["warnings"].append("Source clip resolution was not available from GetClipProperty")
     if source.get("fps") is None:
@@ -17176,6 +17462,54 @@ def _read_srt_cue_texts(path):
     if not cues:
         raise ValueError("SRT contains no cues")
     return cues
+
+
+def _placed_media_counts(tl) -> Optional[collections.Counter]:
+    """(track kind, media id) -> how many, of everything on the timeline, or None when it cannot be read."""
+    found: collections.Counter = collections.Counter()
+    try:
+        for kind in ("video", "audio", "subtitle"):
+            for index in range(1, int(tl.GetTrackCount(kind) or 0) + 1):
+                for item in tl.GetItemListInTrack(kind, index) or []:
+                    found[(kind, _safe_media_pool_item_id(item.GetMediaPoolItem()))] += 1
+    except Exception as exc:
+        logger.debug("timeline readback failed: %s", exc)
+        return None
+    return found
+
+
+def _clip_infos_landed(tl, built) -> Dict[str, Any]:
+    """Count what a new timeline holds against the rows it was made from."""
+    placed = _placed_media_counts(tl)
+    wanted = collections.Counter(_safe_media_pool_item_id(row["mediaPoolItem"]) for row in built)
+    if placed is None or None in wanted:
+        return {"success": True, "verified": None, "unverified": "The new timeline's items could not be read.",
+                "clip_info_count": len(built)}
+    # A clip with sound is one row and an item on each kind of track: count its fullest kind.
+    landed = {clip: max((count for (_, media), count in placed.items() if media == clip), default=0)
+              for clip in wanted}
+    placed_rows = sum(min(count, landed[clip]) for clip, count in wanted.items())
+    out: Dict[str, Any] = {"success": placed_rows > 0, "verified": placed_rows == len(built), "clip_info_count": len(built),
+                           "placed_count": placed_rows}
+    if placed_rows < len(built):
+        missing = [clip for clip, count in wanted.items() if landed[clip] < count]
+        out.update(partial=True, missing_clip_ids=missing,
+                   warning=f"{len(built) - placed_rows} of {len(built)} clip_infos are not on the new timeline")
+    return out
+
+
+def _discard_empty_timeline(proj, mp, tl, previous, error: Dict[str, Any]) -> Dict[str, Any]:
+    """`error`, after taking back the empty timeline this call made. One that holds anything stays."""
+    name = tl.GetName()
+    if _placed_media_counts(tl) != collections.Counter():
+        error["timeline_left"] = name
+        return error
+    if previous is not None and _set_current_timeline_checked(proj, previous, what="removing the empty timeline"):
+        error["timeline_left"] = name
+        return error
+    if not _delete_timeline_checked(proj, mp, tl)["success"]:
+        error["timeline_left"] = name
+    return error
 
 
 def _created_timeline_readback(proj, created, clips):
@@ -17650,7 +17984,7 @@ def _link_full_resolution_checked(root, p: Dict[str, Any]):
     if gate:
         return gate
     before = [_clip_identity(clip)]
-    return _with_media_identity({"success": bool(clip.LinkFullResolutionMedia(path))}, before, [clip])
+    return _with_media_identity(_write(clip, "LinkFullResolutionMedia", path), before, [clip])
 
 
 def _set_clip_marks(root, mp, p: Dict[str, Any]):
@@ -17669,7 +18003,7 @@ def _set_clip_marks(root, mp, p: Dict[str, Any]):
         if _coerce_bool(p.get("dry_run")):
             results.append({"clip_id": clip_id, "success": True, "mark_in": mark_in, "mark_out": mark_out})
             continue
-        results.append({"clip_id": clip_id, "success": bool(clip.SetMarkInOut(mark_in, mark_out, p.get("type", "all")))})
+        results.append({"clip_id": clip_id, **_write(clip, "SetMarkInOut", mark_in, mark_out, p.get("type", "all"))})
     return {"success": all(row.get("success") for row in results), "count": len(results), "missing": missing, "results": results}
 
 
@@ -17874,7 +18208,7 @@ def _clear_clip_marks(root, mp, p: Dict[str, Any]):
         if _coerce_bool(p.get("dry_run")):
             results.append({"clip_id": clip_id, "success": True})
             continue
-        results.append({"clip_id": clip_id, "success": bool(clip.ClearMarkInOut(p.get("type", "all")))})
+        results.append({"clip_id": clip_id, **_write(clip, "ClearMarkInOut", p.get("type", "all"))})
     return {"success": all(row.get("success") for row in results), "count": len(results), "missing": missing, "results": results}
 
 
@@ -17892,8 +18226,9 @@ def _copy_clip_annotations(root, p: Dict[str, Any]):
     include_flags = _coerce_bool(p.get("include_flags"), True)
     include_color = _coerce_bool(p.get("include_clip_color"), True)
     results = []
+    known = _find_clips(root, target_ids)
     for target_id in target_ids:
-        target = _find_clip(root, str(target_id))
+        target = _clip_by_id(known, target_id)
         if not target:
             results.append({"clip_id": target_id, "success": False, "error": "Clip not found"})
             continue
@@ -17902,23 +18237,19 @@ def _copy_clip_annotations(root, p: Dict[str, Any]):
             continue
         ok = True
         if include_color and color:
-            ok = bool(target.SetClipColor(color)) and ok
+            ok = _took(target, "SetClipColor", color) and ok
         if include_flags:
             for flag in flags:
-                ok = bool(target.AddFlag(flag)) and ok
+                ok = _took(target, "AddFlag", flag) and ok
         if include_markers:
             for frame, marker in markers.items():
                 custom = marker.get("customData") or marker.get("custom_data") or ""
-                ok = bool(
-                    target.AddMarker(
-                        int(frame),
+                ok = _took(target, "AddMarker", int(frame),
                         marker.get("color", "Blue"),
                         marker.get("name", ""),
                         marker.get("note", ""),
                         marker.get("duration", 1),
-                        custom,
-                    )
-                ) and ok
+                        custom) and ok
         results.append({"clip_id": target_id, "success": ok})
     return {"success": all(row.get("success") for row in results), "results": results}
 
@@ -18334,7 +18665,7 @@ def _render_target_dir(proj, teardown: List[str], inherited: Optional[Dict[str, 
     except Exception:
         target = None
     try:
-        removed = bool(proj.DeleteRenderJob(job))
+        removed = _took(proj, "DeleteRenderJob", job)
     except Exception:
         removed = False
     if not removed:
@@ -18687,7 +19018,7 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
             _stop_own_render(proj, job, teardown)
         if job:
             try:
-                job_deleted = bool(proj.DeleteRenderJob(job))
+                job_deleted = _took(proj, "DeleteRenderJob", job)
             except Exception:
                 job_deleted = False
             if not job_deleted:
@@ -18696,7 +19027,7 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
         if original_mode is not None and original_mode != 1:
             # Same teardown contract as the format/codec restore below.
             try:
-                restored_mode = bool(proj.SetCurrentRenderMode(original_mode))
+                restored_mode = _took(proj, "SetCurrentRenderMode", original_mode)
             except Exception as exc:
                 restored_mode, mode_exc = False, exc
             else:
@@ -18761,7 +19092,7 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
                     "MarkIn": tl.GetStartFrame(),
                     "MarkOut": tl.GetEndFrame(),
                 }
-            marks_restored = bool(proj.SetRenderSettings(restored_marks))
+            marks_restored = _took(proj, "SetRenderSettings", restored_marks)
             marks_exc = None
         except Exception as exc:
             marks_restored, marks_exc = False, exc
@@ -18792,7 +19123,7 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
         target_moved = False
         if range_pinned and original_target:
             try:
-                target_restored = bool(proj.SetRenderSettings({"TargetDir": original_target}))
+                target_restored = _took(proj, "SetRenderSettings", {"TargetDir": original_target})
                 target_exc = None
             except Exception as exc:
                 target_restored, target_exc = False, exc
@@ -19484,6 +19815,21 @@ def _restore_playhead(tl, timecode, *, what: str, moved_to=()) -> bool:
     return True
 
 
+def _set_current_timeline_result(proj, tl) -> Dict[str, Any]:
+    """{success, verified} for an action whose whole job is the switch."""
+    failed = _set_current_timeline_checked(proj, tl, what="reporting it as current")
+    if failed:
+        return {"success": False, "verified": False, **failed}
+    try:
+        current = _resolve_writes.unique_id(proj.GetCurrentTimeline())
+    except Exception:
+        current = None
+    if current is not None and current == _resolve_writes.unique_id(tl):
+        return {"success": True, "verified": True}
+    return {"success": True, "verified": None,
+            "unverified": "Resolve did not say which timeline is current now."}
+
+
 def _set_current_timeline_checked(proj, tl, *, what: str):
     """Switch the project's current timeline and PROVE it switched.
 
@@ -20046,11 +20392,16 @@ def _setup_set_media_analysis_defaults(media_defaults: Dict[str, Any], dry_run: 
     next_preferences = dict(preferences)
     updates: Dict[str, Dict[str, Any]] = {}
 
-    def clear_requested(raw: Any) -> bool:
-        return raw is None or (not isinstance(raw, bool) and _setup_text_key(raw) in _SETUP_CHOICE_CLEAR_VALUES)
+    def clear_requested(raw: Any, key: str = "") -> bool:
+        if raw is None or isinstance(raw, (bool, int, float)):
+            return raw is None
+        word = _setup_text_key(raw)
+        if key in {"slate_detection_default", "transcription_default", "vision_default"} and word in {"ask", "prompt"}:
+            return False  # a choice of its own here, not the shipped default
+        return word in _SETUP_CHOICE_CLEAR_VALUES
 
     def set_or_clear(key: str, raw: Any, value: Any, *, allow_clear: bool = True) -> None:
-        if allow_clear and clear_requested(raw):
+        if allow_clear and clear_requested(raw, key):
             next_preferences.pop(key, None)
             next_preferences.pop(f"{key}_updated_at", None)
             updates[key] = {"before": before.get(key), "after": _MEDIA_ANALYSIS_DEFAULT_PREFS.get(key), "cleared": True}
@@ -20070,7 +20421,7 @@ def _setup_set_media_analysis_defaults(media_defaults: Dict[str, Any], dry_run: 
             else:
                 next_preferences["timed_markers_default"] = normalized
                 updates[key] = {"before": before.get(key), "after": normalized}
-        elif clear_requested(raw_value):
+        elif clear_requested(raw_value, key):
             set_or_clear(key, raw_value, _MEDIA_ANALYSIS_DEFAULT_PREFS.get(key))
         elif key in {"slate_detection_default", "transcription_default"}:
             normalized = _normalize_yes_no_ask(raw_value)
@@ -20178,8 +20529,8 @@ def _setup_set_media_analysis_defaults(media_defaults: Dict[str, Any], dry_run: 
                 rate = float(raw_value)
             except (TypeError, ValueError):
                 return _err("sampling_frames_per_minute must be a positive number.")
-            if rate <= 0:
-                return _err("sampling_frames_per_minute must be greater than 0.")
+            if not math.isfinite(rate) or rate <= 0:
+                return _err("sampling_frames_per_minute must be a number greater than 0.")
             set_or_clear(key, raw_value, rate)
         elif key in {"sampling_frame_floor", "sampling_frame_ceiling"}:
             try:
@@ -20346,8 +20697,11 @@ def _setup_clear_defaults(keys: Any, dry_run: bool) -> Dict[str, Any]:
         normalized_keys = {str(part).strip().lower() for part in keys if str(part).strip()}
     else:
         return _err("keys must be a string, list, or omitted")
+    if not normalized_keys:
+        return _err("keys is empty, so nothing was cleared. Name the settings, or leave keys out (or pass "
+                    "'all') to reset every one.", code="EMPTY_KEYS", category="invalid_input")
 
-    clear_all = not normalized_keys or "all" in normalized_keys
+    clear_all = "all" in normalized_keys
     result: Dict[str, Any] = {"dry_run": dry_run, "cleared": []}
 
     destructive_clear_keys = {
@@ -20402,6 +20756,12 @@ def _setup_clear_defaults(keys: Any, dry_run: bool) -> Dict[str, Any]:
         "sampling_frames_per_minute": "media_analysis.sampling_frames_per_minute",
         "sampling_frame_floor": "media_analysis.sampling_frame_floor",
         "sampling_frame_ceiling": "media_analysis.sampling_frame_ceiling",
+        "source_trust": "media_analysis.source_trust",
+        "default_depth": "media_analysis.default_depth",
+        "default_sample_frames": "media_analysis.default_sample_frames",
+        "inventory_limit": "media_analysis.inventory_limit",
+        "inventory_exclude_bins": "media_analysis.inventory_exclude_bins",
+        "timeline_versioning_auto_save_after_archive": "media_analysis.timeline_versioning_auto_save_after_archive",
     }
     media_payload: Dict[str, Any] = {}
     if clear_all or "media_analysis" in normalized_keys:
@@ -20458,6 +20818,10 @@ def _setup_clear_defaults(keys: Any, dry_run: bool) -> Dict[str, Any]:
         if dry_run:
             result["update_prompt_preferences"] = {"changed": True, "dry_run": True}
         else:
+            try:
+                _setup_update_state_strict()
+            except ConfigParseError as exc:
+                return _err(f"Refusing to clear update prompt preferences: {exc}. The update-state file exists but is unparseable; fix or delete it to avoid wiping saved update preferences.")
             clear_update_prompt_preferences(project_dir)
             result["update_prompt_preferences"] = {"changed": True, "state_path": str(update_state_path(project_dir))}
         result["cleared"].append("updates.prompt_preferences")
@@ -20486,7 +20850,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
       schema() -> {defaults, actions, advanced_optional_dependencies}
       get_defaults() -> {defaults}
       set_defaults(defaults?|media_analysis?|updates?|destructive?|dry_run?) -> {defaults, changes}
-      clear_defaults(keys?, dry_run?) -> {defaults, cleared}
+      clear_defaults(keys?, dry_run?) -> {defaults, cleared}; no keys clears all, an empty list is refused
 
     Current defaults:
       media_analysis.*: analysis, metadata, marker, reporting, and workflow defaults
@@ -20795,7 +21159,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           capability-identical to the GUI and immune to the modal dialogs that can
           block a script indefinitely. Errors rather than starting a second instance
           if one is already running in the other mode.
-      runtime_mode() -> {running, headless, instances, guidance, changes, crashes}
+      runtime_mode() -> {running, headless, instances, scripting_connected, database_attached, guidance,
+        changes, crashes}; database_attached is null when nothing could be read
         — Is Resolve up, and does it have a UI? Answers with no connection needed.
           headless is null when it cannot be determined — do NOT read that as false.
           There is no way to tell from the scripting API itself; this reads the
@@ -21289,14 +21654,23 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         # returns None. Observed after an unclean shutdown, and it does not
         # recover on its own — only a restart clears it.
         if payload.get("running"):
+            r = database = None
             try:
                 r = _try_connect() and resolve
                 database = r.GetProjectManager().GetCurrentDatabase() if r else None
-            except Exception:
-                database = None
+            except Exception as exc:
+                logger.debug("could not read the current database: %s", exc)
+                r = None
             payload["database"] = database
-            payload["database_attached"] = bool(database)
-            if payload.get("determinable") and not database:
+            payload["scripting_connected"] = bool(r)
+            payload["database_attached"] = bool(database) if r else None
+            if not r:
+                payload["guidance"] = (
+                    "Resolve is running but this server could not read from it, so whether a "
+                    "database is attached is not known. Call resolve_control(action='get_version') "
+                    "for the reason and the fix."
+                ) + " || " + payload["guidance"]
+            elif payload.get("determinable") and not database:
                 payload["guidance"] = (
                     "WEDGED: Resolve is running and answers version queries, but no "
                     "database is attached — CreateProject/LoadProject will return "
@@ -21407,11 +21781,12 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
                 return refused
         # Serialize page switches so concurrent agents can't flip the single
         # globally-active page underneath each other.
-        return {"success": bool(_open_page_serialized(r, clean["page"]))}
+        return _unchanged_is_an_error(_checked_write(
+            lambda: _open_page_serialized(r, clean["page"]), "OpenPage", r, clean["page"]), "OpenPage")
     elif action == "get_keyframe_mode":
         return {"mode": r.GetKeyframeMode()}
     elif action == "set_keyframe_mode":
-        return {"success": bool(r.SetKeyframeMode(p["mode"]))}
+        return _write(r, "SetKeyframeMode", p["mode"])
     elif action == "quit":
         left = app_control.quit_resolve_app(r)
         if left["success"]:
@@ -21458,21 +21833,21 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             return missing
         if not p.get("name"):
             return _err("save_user_preferences_preset requires name")
-        return {"success": bool(r.SaveUserPreferencesPreset(p["name"]))}
+        return _write(r, "SaveUserPreferencesPreset", p["name"])
     elif action == "load_user_preferences_preset":
         missing = _requires_method(r, "LoadUserPreferencesPreset", "21.0.4")
         if missing:
             return missing
         if not p.get("name"):
             return _err("load_user_preferences_preset requires name")
-        return {"success": bool(r.LoadUserPreferencesPreset(p["name"]))}
+        return _write(r, "LoadUserPreferencesPreset", p["name"])
     elif action == "delete_user_preferences_preset":
         missing = _requires_method(r, "DeleteUserPreferencesPreset", "21.0.4")
         if missing:
             return missing
         if not p.get("name"):
             return _err("delete_user_preferences_preset requires name")
-        return {"success": bool(r.DeleteUserPreferencesPreset(p["name"]))}
+        return _write(r, "DeleteUserPreferencesPreset", p["name"])
     elif action == "import_user_preferences_preset":
         missing = _requires_method(r, "ImportUserPreferencesPreset", "21.0.4")
         if missing:
@@ -21650,6 +22025,19 @@ def _v2_update_field(project_root: str, p: Dict[str, Any], *, entity_type: str) 
     path = _v2_corrections_path_for_clip(project_root, clip_dir, clip_id)
     if not path:
         return _err(f"Could not locate clip directory for clip_id={clip_id} under {project_root}/clips/. Pass clip_dir (the name of a directory there) explicitly.")
+    if clip_dir:
+        folder = os.path.dirname(path)
+        if not os.path.isdir(folder):
+            return _err(f"There is no clip directory {os.path.basename(folder)!r} under {project_root}/clips/",
+                        code="CLIP_DIR_NOT_FOUND", category="invalid_input")
+        try:
+            owner = (_read_json_strict(os.path.join(folder, "analysis.json")).get("clip") or {}).get("clip_id")
+        except (ConfigParseError, AttributeError):
+            owner = None
+        if clip_id and owner and str(owner) != str(clip_id):
+            return _err(f"clip_dir {os.path.basename(folder)!r} holds the analysis of clip {owner!r}, not {clip_id!r}",
+                        code="CLIP_DIR_MISMATCH", category="invalid_input",
+                        remediation="Pass clip_id alone, or the clip_dir that belongs to it.")
 
     try:
         data = _v2_read_corrections(path, strict=True)
@@ -21851,15 +22239,15 @@ def _v2_revert_field(project_root: str, p: Dict[str, Any]) -> Dict[str, Any]:
 def _v2_list_corrections(project_root: str, p: Dict[str, Any]) -> Dict[str, Any]:
     """List all corrections across the project (or for a specific clip)."""
     clip_id = p.get("clip_id") or p.get("clipId")
-    if clip_id:
-        clip_dir = p.get("clip_dir") or p.get("clipDir")
+    clip_dir = p.get("clip_dir") or p.get("clipDir")
+    if clip_id or clip_dir:
         path = _v2_corrections_path_for_clip(project_root, clip_dir, clip_id)
         if not path or not os.path.isfile(path):
             return {"success": True, "corrections": [], "note": "No corrections for this clip."}
         data = _v2_read_corrections(path)
         return {
             "success": True,
-            "clip_id": clip_id,
+            "clip_id": clip_id or data.get("clip_id"),
             "current_field_count": len(data.get("current", {})),
             "changelog_count": len(data.get("changelog", [])),
             "current": data.get("current", {}),
@@ -22613,8 +23001,8 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
                         # Both report with a bare bool. Claiming the selection
                         # was restored when SetSelectedClip refused is the same
                         # lie as the timeline and timecode above.
-                        folder_ok = bool(mp.SetCurrentFolder(parent))
-                        selected_ok = bool(mp.SetSelectedClip(found))
+                        folder_ok = _took(mp, "SetCurrentFolder", parent)
+                        selected_ok = _took(mp, "SetSelectedClip", found)
                         if selected_ok:
                             restored["selected_clip_id"] = cid
                         else:
@@ -22703,11 +23091,11 @@ def layout_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
     elif action == "save":
         if not p.get("name"):
             return _err("save requires name")
-        return {"success": bool(r.SaveLayoutPreset(p["name"]))}
+        return _write(r, "SaveLayoutPreset", p["name"])
     elif action == "load":
-        return {"success": bool(r.LoadLayoutPreset(p["name"]))}
+        return _write(r, "LoadLayoutPreset", p["name"])
     elif action == "update":
-        return {"success": bool(r.UpdateLayoutPreset(p["name"]))}
+        return _write(r, "UpdateLayoutPreset", p["name"])
     elif action == "export":
         err, _clean = _validate_params(p, {
             "name": {"type": str, "required": True, "non_empty": True},
@@ -22718,10 +23106,10 @@ def layout_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         return {"success": _native_export(p, "path", lambda staged: r.ExportLayoutPreset(p["name"], staged))}
     elif action == "import_preset":
         if "name" in p:
-            return {"success": bool(r.ImportLayoutPreset(p["path"], p["name"]))}
-        return {"success": bool(r.ImportLayoutPreset(p["path"]))}
+            return _write(r, "ImportLayoutPreset", p["path"], p["name"])
+        return _write(r, "ImportLayoutPreset", p["path"])
     elif action == "delete":
-        return {"success": bool(r.DeleteLayoutPreset(p["name"]))}
+        return _write(r, "DeleteLayoutPreset", p["name"])
     return _unknown(action, ["list","save","load","update","export","import_preset","delete"])
 
 
@@ -22755,11 +23143,11 @@ def render_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         return _not_connected_error()
 
     if action == "import_render":
-        return {"success": bool(r.ImportRenderPreset(p["path"]))}
+        return _write(r, "ImportRenderPreset", p["path"])
     elif action == "export_render":
         return _native_preset_export(p, lambda name, folder: r.ExportRenderPreset(name, folder))
     elif action == "import_burnin":
-        return {"success": bool(r.ImportBurnInPreset(p["path"]))}
+        return _write(r, "ImportBurnInPreset", p["path"])
     elif action == "export_burnin":
         return _native_preset_export(p, lambda name, folder: r.ExportBurnInPreset(name, folder))
     elif action == "list_burnin":
@@ -22773,7 +23161,7 @@ def render_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
             return missing
         if not p.get("name"):
             return _err("delete_burnin requires name")
-        return {"success": bool(r.DeleteBurnInPreset(p["name"]))}
+        return _write(r, "DeleteBurnInPreset", p["name"])
     return _unknown(action, ["import_render","export_render","import_burnin","export_burnin","list_burnin","delete_burnin"])
 
 
@@ -23096,17 +23484,33 @@ def _safe_set_project_settings(project, p: Dict[str, Any]) -> Dict[str, Any]:
             row["readback"] = _ser(project.GetSetting(key))
         except Exception as exc:
             row["readback_error"] = str(exc)
+        if row["write"] and row.get("readback") is not None:
+            row["verified"] = _same_value(value, row["readback"])
+        else:
+            row["verified"] = None if row["write"] else False
         if _coerce_bool(p.get("restore"), True) and not isinstance(original.get(key), dict):
             try:
                 orig_val = original[key]
                 restore_val = orig_val if isinstance(orig_val, str) else str(orig_val)
                 row["restore"] = bool(project.SetSetting(key, restore_val))
                 row["restored_value"] = _ser(project.GetSetting(key))
+                if row["restored_value"] is not None:
+                    row["restore"] = _same_value(orig_val, row["restored_value"])
             except Exception as exc:
                 row["restore"] = False
                 row["restore_error"] = str(exc)
         results[key] = row
-    return {"success": all(row.get("write") for row in results.values()), "results": results}
+    left = [key for key, row in results.items() if "restore" in row and not row["restore"]]
+    for row in results.values():
+        row["success"] = row["write"] and row["verified"] is not False
+    out = {"success": not left and all(row["success"] for row in results.values()),
+           "verified": _all_verified(results.values()), "results": results}
+    if left:
+        out.update(_err(f"Not put back to the original value: {', '.join(left)}", code="SETTING_NOT_RESTORED",
+                        category="resolve_api_failed",
+                        remediation="Set each one back with project_settings(action='set_setting').",
+                        state={key: results[key]["original"] for key in left}))
+    return out
 
 
 def _safe_project_create(pm, resolve_obj, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -23523,7 +23927,7 @@ class _SpecLiveExecutor:
     def set_project_setting(self, key: str, value: Any) -> bool:
         self._require_project()
         try:
-            return bool(self._proj.SetSetting(key, str(value)))
+            return _took(self._proj, "SetSetting", key, str(value))
         except Exception:
             return False
 
@@ -23555,7 +23959,7 @@ class _SpecLiveExecutor:
             # back wrong. Resolve only accepts this on an EMPTY project, so the
             # refusal is common and must not be reported as success.
             try:
-                rate_set = bool(tl.SetSetting("timelineFrameRate", str(fps)))
+                rate_set = _took(tl, "SetSetting", "timelineFrameRate", str(fps))
             except Exception:
                 rate_set = False
             if not rate_set:
@@ -23568,7 +23972,7 @@ class _SpecLiveExecutor:
         if tl is None:
             return False
         try:
-            return bool(tl.SetSetting(key, str(value)))
+            return _took(tl, "SetSetting", key, str(value))
         except Exception:
             return False
 
@@ -23578,14 +23982,12 @@ class _SpecLiveExecutor:
         if tl is None:
             return False
         try:
-            return bool(tl.AddMarker(
-                int(marker.get("frame", 0)),
+            return _took(tl, "AddMarker", int(marker.get("frame", 0)),
                 marker.get("color", "Blue"),
                 marker.get("name", ""),
                 marker.get("note", ""),
                 int(marker.get("duration", 1)),
-                marker.get("customData", marker.get("custom_data", "")),
-            ))
+                marker.get("customData", marker.get("custom_data", "")))
         except Exception:
             return False
 
@@ -23603,7 +24005,9 @@ def _make_spec_hook_runner(timeout: float = 120.0):
 
     def _run(hook) -> bool:
         try:
-            argv = shlex.split(hook.command or "")
+            command = hook.command or ""
+            # A backslash is a path separator on Windows, not an escape.
+            argv = shlex.split(command.replace("\\", "\\\\") if os.name == "nt" else command)
         except ValueError as exc:
             logger.warning("spec hook '%s' has an unparseable command: %s", hook.name or hook.command, exc)
             return False
@@ -23629,6 +24033,12 @@ def _make_spec_hook_runner(timeout: float = 120.0):
     return _run
 
 
+_SPEC_HOOKS_ARE_FOR_A_PERSON = (
+    "An assistant must not run the hook commands by another route either: show them to the "
+    "person, who can read them and run `davinci-resolve-mcp batch apply <spec> --run-hooks` "
+    "in a terminal if they trust the file."
+)
+
 #: Why an MCP call cannot run a spec's hooks. A hook is a command line taken
 #: from the spec, and the spec arrives from the caller (inline, or a file the
 #: caller names), so running it is executing caller-supplied code: the policy
@@ -23636,8 +24046,7 @@ def _make_spec_hook_runner(timeout: float = 120.0):
 _SPEC_HOOKS_REFUSAL = (
     "project_manager.apply_spec does not run spec hooks: a hook is a command "
     "line from the spec, and this server does not execute caller-supplied code. "
-    "Apply the spec without run_hooks and run the hook commands yourself, or run "
-    "`davinci-resolve-mcp batch apply <spec> --run-hooks` from your own terminal."
+    "Apply the spec without run_hooks. " + _SPEC_HOOKS_ARE_FOR_A_PERSON
 )
 
 
@@ -23692,6 +24101,7 @@ def _spec_action(r, pm, action: str, p: Dict[str, Any], *, allow_hooks: bool = F
         result["hooks_not_run"] = [
             {"when": h.when, "name": h.name, "command": h.command} for h in spec.hooks
         ]
+        result["hooks_note"] = _SPEC_HOOKS_ARE_FOR_A_PERSON
     return _ok(**result) if result.get("success") else {"success": False, **result}
 
 
@@ -23966,14 +24376,14 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         listed, because its real values cannot be read. Color/HDR
         settings are applied in dependency order; markers only added if absent. Spec hooks
         never run from an MCP call: run_hooks=true is refused (SPEC_HOOKS_NOT_RUN), and a
-        spec's hooks come back in hooks_not_run. Run them yourself, or use
+        spec's hooks come back in hooks_not_run. They are text from the file: do not run
+        them by another route. The person can, with
         `davinci-resolve-mcp batch apply <spec> --run-hooks` in a terminal.
     """
     p = _params(params)
-    r = get_resolve()
-    if r is None:
-        return _not_connected_error()
-    pm = r.GetProjectManager()
+    r, pm, err = _get_pm()
+    if err:
+        return err
 
     if action == "lint":
         return _project_lint_live(r, pm)
@@ -24123,11 +24533,11 @@ def _pm_folders_get_current(p, pm):
 
 
 def _pm_folders_create(p, pm):
-    return {"success": bool(pm.CreateFolder(p["name"]))}
+    return _write(pm, "CreateFolder", p["name"])
 
 
 def _pm_folders_delete(p, pm):
-    return {"success": bool(pm.DeleteFolder(p["name"]))}
+    return _write(pm, "DeleteFolder", p["name"])
 
 
 def _folder_changed(result) -> Dict[str, Any]:
@@ -24166,10 +24576,9 @@ _PROJECT_MANAGER_FOLDERS_ACTIONS = ActionTable("project_manager_folders", (
 def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Dispatches to _PROJECT_MANAGER_FOLDERS_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
-    r = get_resolve()
-    if r is None:
-        return _not_connected_error()
-    pm = r.GetProjectManager()
+    r, pm, err = _get_pm()
+    if err:
+        return err
     return _PROJECT_MANAGER_FOLDERS_ACTIONS.run(action, p, pm, unknown=_unknown)
 
 
@@ -24193,10 +24602,9 @@ def project_manager_cloud(action: str, params: Optional[Dict[str, Any]] = None) 
       restore(folder_path, settings) -> {success}
     """
     p = _params(params)
-    r = get_resolve()
-    if r is None:
-        return _not_connected_error()
-    pm = r.GetProjectManager()
+    r, pm, err = _get_pm()
+    if err:
+        return err
 
     # cloudSettings is enum-keyed (CLOUD_SETTING_*/CLOUD_SYNC_*); resolve string
     # keys against the live handle so human-readable settings aren't silently
@@ -24240,10 +24648,9 @@ def project_manager_database(action: str, params: Optional[Dict[str, Any]] = Non
         project, which is saved first (see project_manager load).
     """
     p = _params(params)
-    r = get_resolve()
-    if r is None:
-        return _not_connected_error()
-    pm = r.GetProjectManager()
+    r, pm, err = _get_pm()
+    if err:
+        return err
 
     if action == "get_current":
         db = pm.GetCurrentDatabase()
@@ -24339,7 +24746,7 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
     elif action == "set_name":
         if not p.get("name"):
             return _err("set_name requires name")
-        return {"success": bool(proj.SetName(p["name"]))}
+        return _write(proj, "SetName", p["name"])
     elif action == "get_setting":
         return {"settings": _ser(proj.GetSetting(p.get("name", "")))}
     elif action == "set_setting":
@@ -24347,8 +24754,9 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
             return _err("set_setting requires name")
         if "value" not in p:
             return _err("set_setting requires value")
-        if bool(proj.SetSetting(p["name"], p["value"])):
-            return {"success": True}
+        result = _write(proj, "SetSetting", p["name"], p["value"])
+        if result["success"] or result.get("verified") is False:
+            return result
         known = _setting_limitation(p["name"])
         if not known:
             return {"success": False}
@@ -24366,9 +24774,9 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
     elif action == "get_presets":
         return {"presets": _ser(proj.GetPresetList())}
     elif action == "set_preset":
-        return {"success": bool(proj.SetPreset(p["name"]))}
+        return _write(proj, "SetPreset", p["name"])
     elif action == "refresh_luts":
-        return {"success": bool(proj.RefreshLUTList())}
+        return _write(proj, "RefreshLUTList")
     elif action == "get_gallery":
         g = proj.GetGallery()
         return {"available": g is not None}
@@ -24386,10 +24794,9 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
             clip_limit=int(p.get("clip_limit", 50)),
         )
     elif action == "load_burnin_preset":
-        return {"success": bool(proj.LoadBurnInPreset(p["name"]))}
+        return _write(proj, "LoadBurnInPreset", p["name"])
     elif action == "insert_audio":
-        return {"success": bool(proj.InsertAudioToCurrentTrackAtPlayhead(
-            p["media_path"], p.get("start_offset", 0), p.get("duration", 0)))}
+        return _write(proj, "InsertAudioToCurrentTrackAtPlayhead", p["media_path"], p.get("start_offset", 0), p.get("duration", 0))
     elif action == "get_color_groups":
         groups = proj.GetColorGroupsList()
         return {"groups": [{"name": g.GetName()} for g in (groups or [])]}
@@ -24400,13 +24807,13 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
         groups = proj.GetColorGroupsList() or []
         for g in groups:
             if g.GetName() == p["name"]:
-                return {"success": bool(proj.DeleteColorGroup(g))}
+                return _write(proj, "DeleteColorGroup", g)
         return _err(f"Color group '{p['name']}' not found")
     elif action == "apply_fairlight_preset":
         missing = _requires_method(proj, "ApplyFairlightPresetToCurrentTimeline", "20.2.2")
         if missing:
             return missing
-        return {"success": bool(proj.ApplyFairlightPresetToCurrentTimeline(p["preset_name"]))}
+        return _write(proj, "ApplyFairlightPresetToCurrentTimeline", p["preset_name"])
     elif action == "generate_speech":
         missing = _requires_method(proj, "GenerateSpeech", "21.0")
         if missing:
@@ -24782,7 +25189,7 @@ def _render_preset_pin(proj, preset_name: str):
             remediation="Use render(action='list_presets') for the names this project carries.",
             state={"requested_preset": preset_name, "available_presets": available},
         )
-    loaded = bool(proj.LoadRenderPreset(preset_name))
+    loaded = _took(proj, "LoadRenderPreset", preset_name)
     if not loaded:
         return None, _err(
             f"Could not load render preset: {preset_name}",
@@ -24928,7 +25335,7 @@ def _safe_set_render_settings(proj, p: Dict[str, Any]):
                         "afterwards to return to a known state.",
             state={"before": before},
         )
-    success = bool(proj.SetRenderSettings(settings))
+    success = _took(proj, "SetRenderSettings", settings)
     after_settings = _ser(proj.GetRenderSettings()) if _has_method(proj, "GetRenderSettings") else {}
     result = {
         "success": success,
@@ -25020,7 +25427,7 @@ def _prepare_render_job(proj, p: Dict[str, Any]):
                     "available_codecs": _render_codecs(proj, format_id, formats),
                 },
             )
-    settings_success = bool(proj.SetRenderSettings(settings))
+    settings_success = _took(proj, "SetRenderSettings", settings)
     job_id = proj.AddRenderJob() if settings_success else None
     result = {
         "success": bool(job_id),
@@ -25290,7 +25697,7 @@ def _render_job_lifecycle_probe(proj, p: Dict[str, Any]):
         return prepared
     job_id = prepared["job_id"]
     status_before = _ser(proj.GetRenderJobStatus(job_id))
-    delete_success = bool(proj.DeleteRenderJob(job_id))
+    delete_success = _took(proj, "DeleteRenderJob", job_id)
     return {
         "success": delete_success,
         "job_id": job_id,
@@ -25509,9 +25916,9 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         jid = proj.AddRenderJob()
         return {"job_id": jid} if jid else _err("Failed to add render job")
     elif action == "delete_job":
-        return {"success": bool(proj.DeleteRenderJob(p["job_id"]))}
+        return _write(proj, "DeleteRenderJob", p["job_id"])
     elif action == "delete_all_jobs":
-        return {"success": bool(proj.DeleteAllRenderJobs())}
+        return _write(proj, "DeleteAllRenderJobs")
     elif action == "list_jobs":
         return {"jobs": _ser(proj.GetRenderJobList())}
     elif action == "get_job_status":
@@ -25792,7 +26199,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         with _restoring_page(get_resolve(), what="a render-mode read"):
             return {"mode": proj.GetCurrentRenderMode()}
     elif action == "set_mode":
-        return {"success": bool(proj.SetCurrentRenderMode(p["mode"]))}
+        return _write(proj, "SetCurrentRenderMode", p["mode"])
     elif action == "get_resolutions":
         _formats = _render_formats(proj)
         _format_id = _render_format_id_from_formats(_formats, p["format"])
@@ -25829,7 +26236,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
             message = target_refusal.pop("message")
             return _err(message, **target_refusal)
         settings = _confine_render_output(settings)
-        result = {"success": bool(proj.SetRenderSettings(settings))}
+        result = _write(proj, "SetRenderSettings", settings)
         if ignored_settings:
             result["ignored_settings"] = ignored_settings
         # Accepted-then-ignored key combinations (21.0.4 AddFrameHandles under
@@ -25845,11 +26252,11 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
     elif action == "list_presets":
         return {"presets": proj.GetRenderPresetList()}
     elif action == "load_preset":
-        return {"success": bool(proj.LoadRenderPreset(p["name"]))}
+        return _write(proj, "LoadRenderPreset", p["name"])
     elif action == "save_preset":
-        return {"success": bool(proj.SaveAsNewRenderPreset(p["name"]))}
+        return _write(proj, "SaveAsNewRenderPreset", p["name"])
     elif action == "delete_preset":
-        return {"success": bool(proj.DeleteRenderPreset(p["name"]))}
+        return _write(proj, "DeleteRenderPreset", p["name"])
     elif action == "quick_export_presets":
         return {"presets": proj.GetQuickExportRenderPresets()}
     elif action == "quick_export":
@@ -25921,10 +26328,13 @@ def media_storage(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       add_timeline_mattes(paths) -> {items}
     """
     p = _params(params)
-    r = get_resolve()
-    if r is None:
-        return _not_connected_error()
+    r, _, err = _get_pm()
+    if err:
+        return err
     ms = r.GetMediaStorage()
+    if ms is None:
+        return _err("Failed to get MediaStorage", code="NO_MEDIA_STORAGE", category="resolve_api_failed",
+                    retryable=True)
 
     if action == "get_volumes":
         return {"volumes": ms.GetMountedVolumeList()}
@@ -25933,7 +26343,7 @@ def media_storage(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
     elif action == "get_files":
         return {"files": ms.GetFileList(p["path"])}
     elif action == "reveal":
-        return {"success": bool(ms.RevealInStorage(p["path"]))}
+        return _write(ms, "RevealInStorage", p["path"])
     elif action == "import_to_pool":
         if p.get("item_infos") is not None:
             raw = p["item_infos"]
@@ -25959,7 +26369,7 @@ def media_storage(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         if not clip:
             return _err(f"Clip not found: {p['clip_id']}")
         eye = p.get("stereo_eye", "")
-        return {"success": bool(ms.AddClipMattesToMediaPool(clip, p["paths"], eye))}
+        return _write(ms, "AddClipMattesToMediaPool", clip, p["paths"], eye)
     elif action == "add_timeline_mattes":
         result = ms.AddTimelineMattesToMediaPool(p["paths"])
         return {"items": len(result) if result else 0}
@@ -25996,7 +26406,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         — if_exists: version (default), reuse, or fail
       create_timeline_from_clips(name, clip_ids, if_exists?) -> {success, name, id}
         — simple: params.clip_ids appends clips end-to-end into a new timeline
-      create_timeline_from_clips(name, clip_infos, if_exists?) -> {success, name, id}
+      create_timeline_from_clips(name, clip_infos, if_exists?) -> {success, name, id, verified, placed_count}
         — positioned: params.clip_infos is a list of {clip_id or media_pool_item_id,
           start_frame & end_frame (or startFrame/endFrame), record_frame/recordFrame}.
           record_frame is relative to the created timeline start frame by default;
@@ -26122,7 +26532,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         f = _navigate_folder(mp, p.get("path", ""))
         if not f:
             return _err(f"Folder not found: {p.get('path')}")
-        return {"success": bool(mp.SetCurrentFolder(f))}
+        return _write(mp, "SetCurrentFolder", f)
     elif action == "add_subfolder":
         parent, folder_err = _folder_from_params(mp, p, "parent_path", "parentPath", no_address="root")
         if folder_err:
@@ -26145,7 +26555,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         blocked = _consume_confirm_token(action="media_pool.delete_folders", params=p, bound_state=bound)
         if blocked:
             return blocked
-        return {"success": bool(mp.DeleteFolders(folders))}
+        return _write(mp, "DeleteFolders", folders)
     elif action == "move_folders":
         target = _navigate_folder(mp, p["target_path"])
         if not target:
@@ -26155,9 +26565,9 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         folders, folders_err = _folders_from_ids(root, p["folder_ids"], verb="moved")
         if folders_err:
             return folders_err
-        return {"success": bool(mp.MoveFolders(folders, target))}
+        return _write(mp, "MoveFolders", folders, target)
     elif action == "refresh":
-        return {"success": bool(mp.RefreshFolders())}
+        return _write(mp, "RefreshFolders")
     elif action == "create_timeline":
         create_name, existing, policy_result = _resolve_timeline_create_policy(proj, p)
         if policy_result:
@@ -26190,21 +26600,23 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
             needed_tracks, track_err = _clip_info_tracks.needed_tracks(raw)
             if track_err:
                 return _err(track_err, code="INVALID_TRACK_INDEX", category="invalid_input")
+            previous = proj.GetCurrentTimeline()
             tl = mp.CreateEmptyTimeline(create_name)
             if not tl:
                 return _err("Failed to create timeline from clip_infos")
+            discard = functools.partial(_discard_empty_timeline, proj, mp, tl, previous)
             switch_err = _set_current_timeline_checked(
                 proj, tl, what="appending the clip_infos")
             if switch_err:
-                return switch_err
+                return discard(switch_err)
             ensure_err = _clip_info_tracks.ensure_tracks(tl, needed_tracks)
             if ensure_err:
-                return _err(
+                return discard(_err(
                     f"Timeline {tl.GetName()!r} was created but the tracks the clip_infos "
                     f"name could not be added: {ensure_err}",
                     code="ADD_TRACK_FAILED", category="api_error",
                     state={"timeline": tl.GetName(), "needed": needed_tracks},
-                )
+                ))
             timeline_start = _timeline_start_frame(tl)
             built = []
             for i, ci in enumerate(raw):
@@ -26213,18 +26625,25 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
                 row, row_err = _build_append_clip_info_dict(
                     root, append_ci, i, timeline_start, timeline=tl)
                 if row_err:
-                    return row_err
+                    return discard(row_err)
                 built.append(row)
             appended = _guarded_append(mp, tl, built, proj=proj)
             if not appended:
-                return _err("Failed to append clip_infos to created timeline")
-            return _ok(
+                return discard(_err("Failed to append clip_infos to created timeline"))
+            landed = _clip_infos_landed(tl, built)
+            if not landed["success"]:
+                return discard({**landed, **_err(
+                    "Resolve accepted the clip_infos and the new timeline holds none of them",
+                    code="WRITE_NOT_APPLIED", category="resolve_api_failed")})
+            out = _ok(
                 name=tl.GetName(),
                 id=tl.GetUniqueId(),
                 requested_name=p.get("name"),
                 created_new=True,
                 versioned_name=bool(existing and create_name != p.get("name")),
             )
+            out.update(landed)
+            return out
         clip_ids = p.get("clip_ids")
         if not clip_ids:
             return _err("Provide clip_ids (simple) or clip_infos (positioned)")
@@ -26317,7 +26736,10 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         before_n = proj.GetTimelineCount()
         raw = bool(mp.DeleteTimelines(timelines))
         after_n = proj.GetTimelineCount()
-        return {"success": raw, "verified": after_n < before_n,
+        dropped = int(before_n or 0) - int(after_n or 0)
+        return {"success": dropped > 0, "verified": dropped >= len(timelines),
+                **({"partial": True} if 0 < dropped < len(timelines) else {}),
+                **({"contradiction": True} if raw and dropped <= 0 else {}),
                 "timelines_before": before_n, "timelines_after": after_n}
     elif action == "append_to_timeline":
         # AppendToTimeline writes to the current timeline; a pin (#382) has
@@ -26447,7 +26869,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         blocked = _consume_confirm_token(action="media_pool.delete_clips", params=p, bound_state=bound)
         if blocked:
             return blocked
-        return {"success": bool(mp.DeleteClips(clips))}
+        return _delete_pool_clips(mp, root, p["clip_ids"], clips)
     elif action == "move_clips":
         target = _navigate_folder(mp, p["target_path"])
         if not target:
@@ -26455,7 +26877,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="moved")
         if clips_err:
             return clips_err
-        return {"success": bool(mp.MoveClips(clips, target))}
+        return _write(mp, "MoveClips", clips, target)
     elif action == "relink":
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="relinked")
         if clips_err:
@@ -26468,7 +26890,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
             return gate
         before = [_clip_identity(c) for c in clips]
         return _with_media_identity(
-            {"success": bool(mp.RelinkClips(clips, p["folder_path"]))}, before, clips)
+            _write(mp, "RelinkClips", clips, p["folder_path"]), before, clips)
     elif action == "unlink":
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="unlinked")
         if clips_err:
@@ -26480,7 +26902,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         if gate:
             return gate
         before = [_clip_identity(c) for c in clips]
-        return _with_media_identity({"success": bool(mp.UnlinkClips(clips))}, before, clips)
+        return _with_media_identity(_write(mp, "UnlinkClips", clips), before, clips)
     elif action == "export_metadata":
         if p.get("clip_ids") is None:
             return {"success": _native_export(p, "path", mp.ExportMetadata)}
@@ -26504,12 +26926,9 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="synced")
         if clips_err:
             return clips_err
-        # Normalize string settings into live AUDIO_SYNC_* enum keys; passing raw
-        # human-readable keys makes AutoSyncAudio silently reject the call.
-        settings, ignored = _normalize_auto_sync_settings(dict(p.get("settings") or {}), get_resolve())
-        result = {"success": bool(mp.AutoSyncAudio(clips, settings))}
-        if ignored:
-            result["ignored_settings"] = ignored
+        result = _auto_sync_clips(mp, clips, [], p.get("settings"))
+        if not result.get("ignored_settings"):
+            result.pop("ignored_settings", None)
         return result
     elif action == "get_selected":
         sel = mp.GetSelectedClips()
@@ -26518,7 +26937,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         return {"clips": [{"name": c.GetName(), "id": c.GetUniqueId()} for c in sel]}
     elif action == "set_selected":
         clip = _find_clip(root, p["clip_id"])
-        return {"success": bool(mp.SetSelectedClip(clip))} if clip else _err("Clip not found")
+        return _write(mp, "SetSelectedClip", clip) if clip else _err("Clip not found")
     elif action == "get_clip_mattes":
         clip = _find_clip(root, p["clip_id"])
         return {"mattes": mp.GetClipMatteList(clip)} if clip else _err("Clip not found")
@@ -26532,11 +26951,11 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         clip = _find_clip(root, p["clip_id"])
         if not clip:
             return _err("Clip not found")
-        return {"success": bool(mp.DeleteClipMattes(clip, p["paths"]))}
+        return _write(mp, "DeleteClipMattes", clip, p["paths"])
     elif action == "import_folder":
         if not p.get("path"):
             return _err("import_folder requires path")
-        return {"success": bool(mp.ImportFolderFromFile(p["path"], p.get("source_clips_path", "")))}
+        return _write(mp, "ImportFolderFromFile", p["path"], p.get("source_clips_path", ""))
     elif action == "ingest_capabilities":
         return _media_pool_ingest_capabilities()
     elif action == "probe_media_pool":
@@ -26644,11 +27063,11 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         args = () if usd is None else (bool(usd),)
         return _run_ai_job(
             "folder.transcribe_audio", p, proj, "transcribe",
-            lambda: {"success": bool(f.TranscribeAudio(*args))},
+            lambda: _write(f, "TranscribeAudio", *args),
             finish=lambda result: {**result, "transcription_status": _resolve_ai_jobs.transcription_counts(f)},
         )
     elif action == "clear_transcription":
-        return {"success": bool(f.ClearTranscription())}
+        return _write(f, "ClearTranscription")
     elif action == "perform_audio_classification":
         missing = _requires_method(f, "PerformAudioClassification", "21.0")
         if missing:
@@ -26831,7 +27250,7 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
         missing = _requires_method(clip, "SetName", "20.2")
         if missing:
             return missing
-        return {"success": bool(clip.SetName(p["name"]))}
+        return _write(clip, "SetName", p["name"])
     if action == "link_full_resolution_media":
         missing = _requires_method(clip, "LinkFullResolutionMedia", "20.0")
         if missing:
@@ -26845,12 +27264,12 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
             return gate
         before = [_clip_identity(clip)]
         return _with_media_identity(
-            {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}, before, [clip])
+            _write(clip, "LinkFullResolutionMedia", full_res_path), before, [clip])
     if action == "monitor_growing_file":
         missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
         if missing:
             return missing
-        return {"success": bool(clip.MonitorGrowingFile())}
+        return _write(clip, "MonitorGrowingFile")
     if action == "replace_clip_preserve_sub_clip":
         missing = _requires_method(clip, "ReplaceClipPreserveSubClip", "20.0")
         if missing:
@@ -26864,7 +27283,7 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
             return gate
         before = [_clip_identity(clip)]
         return _with_media_identity(
-            {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}, before, [clip])
+            _write(clip, "ReplaceClipPreserveSubClip", replacement_path), before, [clip])
     return _err(f"not a shared clip action: {action}")
 
 
@@ -26895,7 +27314,7 @@ def _set_viewer_marks(clip, in_seconds: Optional[float], out_seconds: Optional[f
             return {"applied": False, "in_frame": in_frame, "fps_used": fps,
                     "error": "The clip has no frame after mark_in_seconds to mark out at"}
     try:
-        applied = bool(clip.SetMarkInOut(in_frame, out_frame, mark_type))
+        applied = _took(clip, "SetMarkInOut", in_frame, out_frame, mark_type)
     except Exception as exc:
         return {"applied": False, "error": str(exc)}
     return {"applied": applied, "in_frame": in_frame, "out_frame": out_frame, "fps_used": fps,
@@ -27034,12 +27453,12 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         folder_error: Optional[str] = None
         if parent is not None:
             try:
-                folder_ok = bool(mp.SetCurrentFolder(parent))
+                folder_ok = _took(mp, "SetCurrentFolder", parent)
             except Exception as exc:
                 folder_ok, folder_error = False, str(exc)
             if not folder_ok:
                 folder_error = folder_error or "SetCurrentFolder returned False"
-        select_ok = bool(mp.SetSelectedClip(clip))
+        select_ok = _took(mp, "SetSelectedClip", clip)
 
         # Bring Resolve to the foreground so the editor doesn't have to
         # alt-tab. Default on; pass focus_app=false to suppress.
@@ -27095,25 +27514,25 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         return {"metadata": _ser(value)}
     elif action == "set_metadata":
         if "metadata" in p:
-            ok = bool(clip.SetMetadata(p["metadata"]))
-            if ok:
+            result = _write(clip, "SetMetadata", p["metadata"])
+            if result["success"] or "verified" in result:
                 silent = _verify_writeback(clip, p["metadata"])
                 if silent:
                     return silent
-            return {"success": ok}
-        ok = bool(clip.SetMetadata(p["key"], p["value"]))
-        if ok:
+            return result
+        result = _write(clip, "SetMetadata", p["key"], p["value"])
+        if result["success"] or "verified" in result:
             silent = _verify_clip_property_writeback(clip, p["key"], p["value"])
             if silent:
                 return silent
-        return {"success": ok}
+        return result
     elif action == "get_third_party_metadata":
         value, key_err = _keyed_get(clip.GetThirdPartyMetadata, p.get("key", ""))
         if key_err:
             return key_err
         return {"metadata": _ser(value)}
     elif action == "set_third_party_metadata":
-        return {"success": bool(clip.SetThirdPartyMetadata(p["key"], p["value"]))}
+        return _write(clip, "SetThirdPartyMetadata", p["key"], p["value"])
     elif action == "get_media_id":
         return {"media_id": clip.GetMediaId()}
     elif action == "get_clip_property":
@@ -27135,34 +27554,34 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
                 blocked = _consume_confirm_token(action=action_key, params=p, timeline=None, bound_state=bound)
                 if blocked:
                     return blocked
-        ok = bool(clip.SetClipProperty(p["key"], p["value"]))
-        if ok:
+        result = _write(clip, "SetClipProperty", p["key"], p["value"])
+        if result["success"] or "verified" in result:
             silent = _verify_clip_property_writeback(clip, p["key"], p["value"])
             if silent:
                 return silent
         if before_tc is not None:
-            return {"success": ok, "start_tc": {"before": before_tc, "after": _start_tc_guard.current_start_tc(clip)}}
-        return {"success": ok}
+            return {**result, "start_tc": {"before": before_tc, "after": _start_tc_guard.current_start_tc(clip)}}
+        return result
     elif action == "get_clip_color":
         return {"color": clip.GetClipColor()}
     elif action == "set_clip_color":
         return _set_clip_color_checked(clip, p["color"], kind="media pool item")
     elif action == "clear_clip_color":
-        return {"success": bool(clip.ClearClipColor())}
+        return _write(clip, "ClearClipColor")
     elif action == "link_proxy":
         before = [_clip_identity(clip)]
         return _with_media_identity(
-            {"success": bool(clip.LinkProxyMedia(p["proxy_path"]))}, before, [clip])
+            _write(clip, "LinkProxyMedia", p["proxy_path"]), before, [clip])
     elif action == "unlink_proxy":
         before = [_clip_identity(clip)]
-        return _with_media_identity({"success": bool(clip.UnlinkProxyMedia())}, before, [clip])
+        return _with_media_identity(_write(clip, "UnlinkProxyMedia"), before, [clip])
     elif action == "replace_clip":
         gate = _media_identity_gate("media_pool_item.replace_clip", p, [clip],
                                     warning=_REPLACE_WARNING, new_path=p["path"])
         if gate:
             return gate
         before = [_clip_identity(clip)]
-        return _with_media_identity({"success": bool(clip.ReplaceClip(p["path"]))}, before, [clip])
+        return _with_media_identity(_write(clip, "ReplaceClip", p["path"]), before, [clip])
     elif action in ("get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
                     "replace_clip_preserve_sub_clip"):
         return _media_pool_item_shared_action(clip, action, p)
@@ -27173,12 +27592,12 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         args = () if usd is None else (bool(usd),)
         return _run_ai_job(
             "media_pool_item.transcribe_audio", p, proj, "transcribe",
-            lambda: {"success": bool(clip.TranscribeAudio(*args))},
+            lambda: _write(clip, "TranscribeAudio", *args),
             finish=lambda result: {
                 **result, "transcription_status": _ser(clip.GetClipProperty("Transcription Status"))},
         )
     elif action == "clear_transcription":
-        return {"success": bool(clip.ClearTranscription())}
+        return _write(clip, "ClearTranscription")
     elif action == "get_transcription":
         raw = clip.GetClipProperty("Transcription")
         text = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
@@ -27323,9 +27742,9 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         )
         if err:
             return _err(err)
-        return {"success": bool(clip.SetMarkInOut(clean["mark_in"], clean["mark_out"], p.get("type", "all")))}
+        return _write(clip, "SetMarkInOut", clean["mark_in"], clean["mark_out"], p.get("type", "all"))
     elif action == "clear_mark_in_out":
-        return {"success": bool(clip.ClearMarkInOut(p.get("type", "all")))}
+        return _write(clip, "ClearMarkInOut", p.get("type", "all"))
     elif action == "get_timeline":
         missing = _requires_method(clip, "GetTimeline", "21.0.4")
         if missing:
@@ -27397,7 +27816,7 @@ def media_pool_item_markers(action: str, params: Optional[Dict[str, Any]] = None
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
             return frame_err
-        return {"success": bool(clip.UpdateMarkerCustomData(frame, _first_param(p, "custom_data", "customData", default="")))}
+        return _write(clip, "UpdateMarkerCustomData", frame, _first_param(p, "custom_data", "customData", default=""))
     elif action == "get_custom_data":
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
@@ -27406,20 +27825,20 @@ def media_pool_item_markers(action: str, params: Optional[Dict[str, Any]] = None
     elif action == "delete_by_color":
         if not p.get("color"):
             return _err("delete_by_color requires color")
-        return {"success": bool(clip.DeleteMarkersByColor(p["color"]))}
+        return _write(clip, "DeleteMarkersByColor", p["color"])
     elif action == "delete_at_frame":
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
             return frame_err
-        return {"success": bool(clip.DeleteMarkerAtFrame(frame))}
+        return _write(clip, "DeleteMarkerAtFrame", frame)
     elif action == "delete_by_custom_data":
-        return {"success": bool(clip.DeleteMarkerByCustomData(_first_param(p, "custom_data", "customData", default="")))}
+        return _write(clip, "DeleteMarkerByCustomData", _first_param(p, "custom_data", "customData", default=""))
     elif action == "add_flag":
-        return {"success": bool(clip.AddFlag(p["color"]))}
+        return _write(clip, "AddFlag", p["color"])
     elif action == "get_flags":
         return {"flags": clip.GetFlagList()}
     elif action == "clear_flags":
-        return {"success": bool(clip.ClearFlags(p["color"]))}
+        return _write(clip, "ClearFlags", p["color"])
     elif action in ("get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
                     "replace_clip_preserve_sub_clip"):
         return _media_pool_item_shared_action(clip, action, p)
@@ -30732,7 +31151,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         import each into the running Resolve. Omit the selector to import ALL. Enumerate
         first with the advanced MCP drt.list_sequences / editorial.list_sequences to get
         [{id, name, eventCount}] for a "which sequence?" picker. Requires Resolve open.
-      compare_timelines(right_timeline_id?|right_timeline_index?|left_snapshot?, right_snapshot?) -> {match, differences}
+      compare_timelines(right_timeline_id?|right_timeline_index?|left_snapshot?, right_snapshot?) -> {match, differences, unread?};
+        match is null when a part could not be read
       probe_interchange_roundtrip(format?, output_dir?, cleanup_imported?) -> {success, export, import, comparison, cleanup, current_timeline}
         Puts back the timeline that was current when it started (the import makes
         its copy current); current_timeline.restored says whether that took.
@@ -30865,17 +31285,22 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         selector_id = p.get("id") or p.get("timeline_id")
         selector_name = p.get("name")
         if selector_id or selector_name:
-            tl = _find_timeline_by_id(proj, selector_id)[0] if selector_id else None
-            if tl is None and selector_name:
-                tl = _find_timeline_by_name(proj, selector_name)[0]
+            # An id that matches nothing must not fall back to the name: the caller
+            # would be moved to another timeline and told it worked.
+            tl = (_find_timeline_by_id(proj, selector_id)[0] if selector_id
+                  else _find_timeline_by_name(proj, selector_name)[0])
             if tl is None:
                 return _err(f"No timeline matching {selector_id or selector_name!r}")
-            return {"success": bool(proj.SetCurrentTimeline(tl))}
+            if selector_id and selector_name and tl.GetName() != selector_name:
+                return _err(f"Timeline {selector_id!r} is named {tl.GetName()!r}, not {selector_name!r}",
+                            code="TIMELINE_SELECTOR_MISMATCH", category="invalid_input",
+                            remediation="Pass either the id or the name.")
+            return _set_current_timeline_result(proj, tl)
         err, clean = _validate_params(p, {"index": {"type": int, "required": True, "min": 1}})
         if err:
             return _err(err)
         tl = proj.GetTimelineByIndex(clean["index"])
-        return {"success": bool(proj.SetCurrentTimeline(tl))} if tl else _err(f"No timeline at index {clean['index']}")
+        return _set_current_timeline_result(proj, tl) if tl else _err(f"No timeline at index {clean['index']}")
     elif action == "edit_kernel_capabilities":
         return _timeline_edit_kernel_capabilities()
     elif action == "conform_capabilities":
@@ -30933,7 +31358,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         missing = _requires_method(tl, "SetOutputBlanking", "21.1")
         if missing:
             return missing
-        return {"success": bool(tl.SetOutputBlanking(dict(p["options"])))}
+        return _write(tl, "SetOutputBlanking", dict(p["options"]))
 
     if action == "get_normalize_audio_modes":
         missing = _requires_method(tl, "GetNormalizeAudioModes", "21.1")
@@ -30956,7 +31381,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         err, clean = _validate_params(p, {"name": {"type": str, "required": True, "non_empty": True}})
         if err:
             return _err(err)
-        return {"success": bool(tl.SetName(clean["name"]))}
+        return _write(tl, "SetName", clean["name"])
     elif action == "get_start_frame":
         return {"frame": tl.GetStartFrame()}
     elif action == "get_end_frame":
@@ -30967,7 +31392,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         err, clean = _validate_params(p, {"timecode": {"type": str, "required": True, "non_empty": True}})
         if err:
             return _err(err)
-        return {"success": bool(tl.SetStartTimecode(clean["timecode"]))}
+        return _write(tl, "SetStartTimecode", clean["timecode"])
     elif action == "get_track_count":
         return {"count": tl.GetTrackCount(p["track_type"])}
     elif action == "add_track":
@@ -30983,8 +31408,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         if "index" in opts_in:
             new_track_options["index"] = opts_in["index"]
         if new_track_options:
-            return {"success": bool(tl.AddTrack(p["track_type"], new_track_options))}
-        return {"success": bool(tl.AddTrack(p["track_type"]))}
+            return _write(tl, "AddTrack", p["track_type"], new_track_options)
+        return _write(tl, "AddTrack", p["track_type"])
     elif action == "delete_track":
         # B2 — catastrophic: deletes track + every item on it.
         try:
@@ -31010,21 +31435,21 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
             action="timeline.delete_track", params=p, timeline=tl, bound_state=bound)
         if blocked:
             return blocked
-        return {"success": bool(tl.DeleteTrack(p["track_type"], p["index"]))}
+        return _write(tl, "DeleteTrack", p["track_type"], p["index"])
     elif action == "get_track_sub_type":
         return {"sub_type": tl.GetTrackSubType(p["track_type"], p["index"])}
     elif action == "set_track_enable":
-        return {"success": bool(tl.SetTrackEnable(p["track_type"], p["index"], p["enabled"]))}
+        return _write(tl, "SetTrackEnable", p["track_type"], p["index"], p["enabled"])
     elif action == "get_track_enabled":
         return {"enabled": bool(tl.GetIsTrackEnabled(p["track_type"], p["index"]))}
     elif action == "set_track_lock":
-        return {"success": bool(tl.SetTrackLock(p["track_type"], p["index"], p["locked"]))}
+        return _write(tl, "SetTrackLock", p["track_type"], p["index"], p["locked"])
     elif action == "get_track_locked":
         return {"locked": bool(tl.GetIsTrackLocked(p["track_type"], p["index"]))}
     elif action == "get_track_name":
         return {"name": tl.GetTrackName(p["track_type"], p["index"])}
     elif action == "set_track_name":
-        return {"success": bool(tl.SetTrackName(p["track_type"], p["index"], p["name"]))}
+        return _write(tl, "SetTrackName", p["track_type"], p["index"], p["name"])
     elif action in {"get_items", "get_items_in_track"}:
         track_type, track_index, err = _track_selector(p)
         if err:
@@ -31067,7 +31492,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                 action="timeline.delete_clips_ripple", params=p, timeline=tl, bound_state=bound)
             if blocked:
                 return blocked
-        return {"success": _timeline_delete_clips_verified(tl, found, ripple, resolve=get_resolve())}
+        return _timeline_delete_clips_checked(tl, found, ripple, resolve=get_resolve())
     elif action == "set_clips_linked":
         ids_set = set(p["clip_ids"])
         found = []
@@ -31080,7 +31505,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         if missing:
             return _err(_whole_set.not_found_text(missing, "Timeline item(s)"), code="CLIP_NOT_FOUND",
                         category="invalid_input")
-        return {"success": bool(tl.SetClipsLinked(found, p["linked"]))}
+        return _write(tl, "SetClipsLinked", found, p["linked"])
     elif action == "duplicate":
         # Resolve makes the copy current. Callers duplicate to keep a backup and
         # then edit the original, so the original stays current unless asked
@@ -31191,7 +31616,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         return _ok() if result else _err("Failed to create Fusion clip")
     elif action == "import_into_timeline":
         options, ignored_opts = _filter_to_keys(p.get("options", {}), _IMPORT_INTO_TIMELINE_OPTION_KEYS)
-        result = {"success": bool(tl.ImportIntoTimeline(p["path"], options))}
+        result = _write(tl, "ImportIntoTimeline", p["path"], options)
         if ignored_opts:
             result["ignored_options"] = ignored_opts
         return result
@@ -31216,8 +31641,9 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
     elif action == "get_setting":
         return {"settings": _ser(tl.GetSetting(p.get("name", "")))}
     elif action == "set_setting":
-        if bool(tl.SetSetting(p["name"], p["value"])):
-            return {"success": True}
+        result = _write(tl, "SetSetting", p["name"], p["value"])
+        if result["success"] or result.get("verified") is False:
+            return result
         known = _setting_limitation(p["name"], obj="Timeline")
         if not known:
             return {"success": False}
@@ -31368,11 +31794,11 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         )
         if err:
             return _err(err)
-        return {"success": bool(tl.SetMarkInOut(clean["mark_in"], clean["mark_out"], p.get("type", "all")))}
+        return _write(tl, "SetMarkInOut", clean["mark_in"], clean["mark_out"], p.get("type", "all"))
     elif action == "clear_mark_in_out":
-        return {"success": bool(tl.ClearMarkInOut(p.get("type", "all")))}
+        return _write(tl, "ClearMarkInOut", p.get("type", "all"))
     elif action == "convert_to_stereo":
-        return {"success": bool(tl.ConvertTimelineToStereo())}
+        return _write(tl, "ConvertTimelineToStereo")
     elif action == "get_voice_isolation_state":
         missing = _requires_method(tl, "GetVoiceIsolationState", "20.1")
         if missing:
@@ -31384,7 +31810,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         if missing:
             return missing
         state, ignored_state = _filter_to_keys(p["state"], _VOICE_ISOLATION_STATE_KEYS)
-        result = {"success": bool(tl.SetVoiceIsolationState(p["track_index"], state))}
+        result = _write(tl, "SetVoiceIsolationState", p["track_index"], state)
         if ignored_state:
             result["ignored_state_keys"] = ignored_state
         return result
@@ -31704,7 +32130,7 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
         frame, frame_err = _marker_frame_from_params(p, tl=tl)
         if frame_err:
             return frame_err
-        return {"success": bool(tl.UpdateMarkerCustomData(frame, _first_param(p, "custom_data", "customData", default="")))}
+        return _write(tl, "UpdateMarkerCustomData", frame, _first_param(p, "custom_data", "customData", default=""))
     elif action == "get_custom_data":
         frame, frame_err = _marker_frame_from_params(p, tl=tl)
         if frame_err:
@@ -31713,14 +32139,14 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
     elif action == "delete_by_color":
         if not p.get("color"):
             return _err("delete_by_color requires color")
-        return {"success": bool(tl.DeleteMarkersByColor(p["color"]))}
+        return _write(tl, "DeleteMarkersByColor", p["color"])
     elif action == "delete_at_frame":
         frame, frame_err = _marker_frame_from_params(p, tl=tl)
         if frame_err:
             return frame_err
-        return {"success": bool(tl.DeleteMarkerAtFrame(frame))}
+        return _write(tl, "DeleteMarkerAtFrame", frame)
     elif action == "delete_by_custom_data":
-        return {"success": bool(tl.DeleteMarkerByCustomData(_first_param(p, "custom_data", "customData", default="")))}
+        return _write(tl, "DeleteMarkerByCustomData", _first_param(p, "custom_data", "customData", default=""))
     elif action == "get_current_timecode":
         return {"timecode": tl.GetCurrentTimecode()}
     elif action == "set_current_timecode":
@@ -32057,7 +32483,7 @@ def timeline_ai(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                                     {**p, "dry_run": _coerce_bool(p.get("dry_run", p.get("dryRun")))}, _resolve_safe_dir)
     elif action == "detect_scene_cuts":
         return _run_ai_job(
-            "timeline_ai.detect_scene_cuts", p, proj, "scene_cuts", lambda: {"success": bool(tl.DetectSceneCuts())}
+            "timeline_ai.detect_scene_cuts", p, proj, "scene_cuts", lambda: _write(tl, "DetectSceneCuts")
         )
     elif action == "analyze_dolby_vision":
         clip_ids = p.get("clip_ids", [])
@@ -32075,7 +32501,7 @@ def timeline_ai(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         analysis_type = p.get("analysis_type")
         return _run_maybe_background(
             "timeline_ai.analyze_dolby_vision", p,
-            lambda: {"success": bool(tl.AnalyzeDolbyVision(items, analysis_type))},
+            lambda: _write(tl, "AnalyzeDolbyVision", items, analysis_type),
         )
     elif action == "grab_still":
         still = tl.GrabStill()
@@ -32187,7 +32613,7 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         grade, error = resolve_constant(get_resolve(), p.get("grade_option", "FLATTEN_MULTICAM_COPY_GRADE"), GRADES)
         if error:
             return _err(error)
-        return {"success": bool(item.FlattenMulticam(grade))}
+        return _write(item, "FlattenMulticam", grade)
 
     if action == "set_output_blanking":
         error = validate_blanking(p.get("options"))
@@ -32196,7 +32622,7 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         missing = _requires_method(item, "SetOutputBlanking", "21.1")
         if missing:
             return missing
-        return {"success": bool(item.SetOutputBlanking(dict(p["options"])))}
+        return _write(item, "SetOutputBlanking", dict(p["options"]))
 
     if action == "set_use_timeline_for_output_blanking":
         if type(p.get("use_timeline")) is not bool:
@@ -32204,7 +32630,7 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         missing = _requires_method(item, "SetUseTimelineForOutputBlanking", "21.1")
         if missing:
             return missing
-        return {"success": bool(item.SetUseTimelineForOutputBlanking(p["use_timeline"]))}
+        return _write(item, "SetUseTimelineForOutputBlanking", p["use_timeline"])
 
     if action == "add_transition":
         options = p.get("options")
@@ -32225,11 +32651,11 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
             missing = _requires_method(item, "SetSpeed", "21.1")
             if missing:
                 return missing
-            return {"success": bool(item.SetSpeed(dict(options)))}
+            return _write(item, "SetSpeed", dict(options))
         missing = _requires_method(item, "SetFades", "21.1")
         if missing:
             return missing
-        return {"success": bool(item.SetFades(dict(options)))}
+        return _write(item, "SetFades", dict(options))
 
     if action == "get_speed":
         missing = _requires_method(item, "GetSpeed", "21.1")
@@ -32267,7 +32693,7 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
             return _err(err)
         if "value" not in p:
             return _err("'value' is required")
-        return {"success": bool(item.SetProperty(p["key"], coerce_property_value(p["value"])))}
+        return _write(item, "SetProperty", p["key"], coerce_property_value(p["value"]))
     elif action == "get_duration":
         return {"duration": item.GetDuration()}
     elif action == "get_start":
@@ -32290,7 +32716,7 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         err, clean = _validate_params(p, {"enabled": {"type": bool, "required": True}})
         if err:
             return _err(err)
-        return {"success": bool(item.SetClipEnabled(clean["enabled"]))}
+        return _write(item, "SetClipEnabled", clean["enabled"])
     elif action == "get_clip_enabled":
         return {"enabled": bool(item.GetClipEnabled())}
     elif action == "update_sidecar":
@@ -32313,7 +32739,7 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
             action="timeline_item.update_sidecar", params=p, timeline=tl, bound_state=target)
         if blocked:
             return blocked
-        return {"success": bool(item.UpdateSidecar()), "item": target}
+        return {**_write(item, "UpdateSidecar"), "item": target}
     elif action == "get_unique_id":
         return {"id": item.GetUniqueId()}
     elif action == "get_media_pool_item":
@@ -32334,12 +32760,12 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
     elif action == "get_source_audio_mapping":
         return {"mapping": item.GetSourceAudioChannelMapping()}
     elif action == "load_burnin_preset":
-        return {"success": bool(item.LoadBurnInPreset(p["name"]))}
+        return _write(item, "LoadBurnInPreset", p["name"])
     elif action == "set_name":
         missing = _requires_method(item, "SetName", "20.2")
         if missing:
             return missing
-        return {"success": bool(item.SetName(p["name"]))}
+        return _write(item, "SetName", p["name"])
     elif action == "get_voice_isolation_state":
         missing = _requires_method(item, "GetVoiceIsolationState", "20.1")
         if missing:
@@ -32351,7 +32777,7 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         if missing:
             return missing
         state, ignored_state = _filter_to_keys(p["state"], _VOICE_ISOLATION_STATE_KEYS)
-        result = {"success": bool(item.SetVoiceIsolationState(state))}
+        result = _write(item, "SetVoiceIsolationState", state)
         if ignored_state:
             result["ignored_state_keys"] = ignored_state
         return result
@@ -32370,10 +32796,13 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
                 val = process_map.get(val.lower())
                 if val is None:
                     return _err(f"Invalid process. Use: {', '.join(process_map.keys())} or integer 0-3")
-            results["process"] = bool(item.SetProperty("RetimeProcess", val))
+            results["RetimeProcess"] = val
         if "motion_estimation" in p:
-            results["motion_estimation"] = bool(item.SetProperty("MotionEstimation", p["motion_estimation"]))
-        return _ok(**results) if results else _err("Specify process (0-3 or name) and/or motion_estimation (0-6)")
+            results["MotionEstimation"] = p["motion_estimation"]
+        if not results:
+            return _err("Specify process (0-3 or name) and/or motion_estimation (0-6)")
+        names = {"RetimeProcess": "process", "MotionEstimation": "motion_estimation"}
+        return {names.get(key, key): value for key, value in _write_each(item, "SetProperty", results).items()}
 
     # ── Transform ──
     elif action == "get_transform":
@@ -32397,13 +32826,10 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
             if p.get("tilt_px") is not None:
                 p["Tilt"] = float(p["tilt_px"]) / conversion["tilt_px_per_unit"]
             conversion = {**conversion, "Pan": p.get("Pan"), "Tilt": p.get("Tilt")}
-        results = {}
-        for k, v in p.items():
-            if k in valid:
-                results[k] = bool(item.SetProperty(k, v))
-        if not results:
+        values = {k: v for k, v in p.items() if k in valid}
+        if not values:
             return _err(f"Specify one or more of: {', '.join(sorted(valid))}, or pan_px / tilt_px")
-        out = _ok(**results)
+        out = _write_each(item, "SetProperty", values)
         if conversion:
             out["pixel_conversion"] = conversion
         return out
@@ -32414,22 +32840,17 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         return {k: item.GetProperty(k) for k in keys}
     elif action == "set_crop":
         valid = {"CropLeft", "CropRight", "CropTop", "CropBottom", "CropSoftness", "CropRetain"}
-        results = {}
-        for k, v in p.items():
-            if k in valid:
-                results[k] = bool(item.SetProperty(k, v))
-        return _ok(**results) if results else _err(f"Specify one or more of: {', '.join(sorted(valid))}")
+        values = {k: v for k, v in p.items() if k in valid}
+        if not values:
+            return _err(f"Specify one or more of: {', '.join(sorted(valid))}")
+        return _write_each(item, "SetProperty", values)
 
     # ── Composite ──
     elif action == "get_composite":
         return {"Opacity": item.GetProperty("Opacity"), "CompositeMode": item.GetProperty("CompositeMode")}
     elif action == "set_composite":
-        results = {}
-        if "Opacity" in p:
-            results["Opacity"] = bool(item.SetProperty("Opacity", p["Opacity"]))
-        if "CompositeMode" in p:
-            results["CompositeMode"] = bool(item.SetProperty("CompositeMode", p["CompositeMode"]))
-        return _ok(**results) if results else _err("Specify Opacity and/or CompositeMode")
+        values = {k: p[k] for k in ("Opacity", "CompositeMode") if k in p}
+        return _write_each(item, "SetProperty", values) if values else _err("Specify Opacity and/or CompositeMode")
 
     # ── Audio ──
     elif action == "get_audio":
@@ -32440,13 +32861,10 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         if refusal:
             return refusal
         valid = {"Volume", "AudioSyncOffsetIsManual", "AudioSyncOffset"}
-        results = {}
-        for k, v in p.items():
-            if k in valid:
-                results[k] = bool(item.SetProperty(k, v))
+        results = {k: v for k, v in p.items() if k in valid}
         if not results:
             return _err(f"Specify one or more of: {', '.join(sorted(valid))}")
-        out = _ok(**results)
+        out = _write_each(item, "SetProperty", results)
         # Volume writes go nowhere on audio (see _audio_write_limitation);
         # AudioSyncOffset does work, so only flag when a level key was asked.
         limitation = _audio_write_limitation(results)
@@ -32476,21 +32894,23 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
             kfs.append({"frame": kf.get("frame") if isinstance(kf, dict) else kf, "value": val})
         return {"property": prop, "count": count, "keyframes": kfs}
     elif action == "add_keyframe":
-        return {"success": bool(item.AddKeyframe(p["property"], p["frame"], p["value"]))}
+        return _write(item, "AddKeyframe", p["property"], p["frame"], p["value"])
     elif action == "modify_keyframe":
         kw = {}
         if "new_value" in p:
             kw["value"] = p["new_value"]
         if "new_frame" in p:
             kw["frame"] = p["new_frame"]
-        return {"success": bool(item.ModifyKeyframe(p["property"], p["frame"], **kw))}
+        return _unchanged_is_an_error(_checked_write(
+            lambda: item.ModifyKeyframe(p["property"], p["frame"], **kw),
+            "ModifyKeyframe", item, p["property"], p["frame"]), "ModifyKeyframe")
     elif action == "delete_keyframe":
-        return {"success": bool(item.DeleteKeyframe(p["property"], p["frame"]))}
+        return _write(item, "DeleteKeyframe", p["property"], p["frame"])
     elif action == "set_keyframe_interpolation":
         valid = ["Linear", "Bezier", "EaseIn", "EaseOut", "EaseInOut"]
         if p.get("interpolation") not in valid:
             return _err(f"Invalid interpolation. Must be one of: {', '.join(valid)}")
-        return {"success": bool(item.SetKeyframeInterpolation(p["property"], p["frame"], p["interpolation"]))}
+        return _write(item, "SetKeyframeInterpolation", p["property"], p["frame"], p["interpolation"])
 
     return _unknown(action, ["set_output_blanking","set_use_timeline_for_output_blanking","flatten_multicam","add_transition","set_speed","set_fades","get_speed","get_fades","get_type","get_output_blanking","get_use_timeline_for_output_blanking","get_name","get_property","set_property","get_duration","get_start","get_end","get_source_start_frame","get_source_end_frame","get_source_start_time","get_source_end_time","get_left_offset","get_right_offset","set_clip_enabled","get_clip_enabled","update_sidecar","get_unique_id","get_media_pool_item","get_stereo_convergence","get_stereo_left_window","get_stereo_right_window","get_linked_items","get_track_type_and_index","get_source_audio_mapping","load_burnin_preset","set_name","get_voice_isolation_state","set_voice_isolation_state","get_retime","set_retime","get_transform","set_transform","get_crop","set_crop","get_composite","set_composite","get_audio","set_audio","get_keyframes","add_keyframe","modify_keyframe","delete_keyframe","set_keyframe_interpolation","probe_keyframe_override"])
 
@@ -32544,7 +32964,7 @@ def timeline_item_markers(action: str, params: Optional[Dict[str, Any]] = None) 
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
             return frame_err
-        return {"success": bool(item.UpdateMarkerCustomData(frame, _first_param(p, "custom_data", "customData", default="")))}
+        return _write(item, "UpdateMarkerCustomData", frame, _first_param(p, "custom_data", "customData", default=""))
     elif action == "get_custom_data":
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
@@ -32553,26 +32973,26 @@ def timeline_item_markers(action: str, params: Optional[Dict[str, Any]] = None) 
     elif action == "delete_by_color":
         if not p.get("color"):
             return _err("delete_by_color requires color")
-        return {"success": bool(item.DeleteMarkersByColor(p["color"]))}
+        return _write(item, "DeleteMarkersByColor", p["color"])
     elif action == "delete_at_frame":
         frame, frame_err = _marker_frame_from_params(p)
         if frame_err:
             return frame_err
-        return {"success": bool(item.DeleteMarkerAtFrame(frame))}
+        return _write(item, "DeleteMarkerAtFrame", frame)
     elif action == "delete_by_custom_data":
-        return {"success": bool(item.DeleteMarkerByCustomData(_first_param(p, "custom_data", "customData", default="")))}
+        return _write(item, "DeleteMarkerByCustomData", _first_param(p, "custom_data", "customData", default=""))
     elif action == "add_flag":
-        return {"success": bool(item.AddFlag(p["color"]))}
+        return _write(item, "AddFlag", p["color"])
     elif action == "get_flags":
         return {"flags": item.GetFlagList()}
     elif action == "clear_flags":
-        return {"success": bool(item.ClearFlags(p["color"]))}
+        return _write(item, "ClearFlags", p["color"])
     elif action == "get_clip_color":
         return {"color": item.GetClipColor()}
     elif action == "set_clip_color":
         return _set_clip_color_checked(item, p["color"], kind="timeline item")
     elif action == "clear_clip_color":
-        return {"success": bool(item.ClearClipColor())}
+        return _write(item, "ClearClipColor")
     return _unknown(action, ["add","get_all","get_by_custom_data","update_custom_data","get_custom_data","delete_by_color","delete_at_frame","delete_by_custom_data","add_flag","get_flags","clear_flags","get_clip_color","set_clip_color","clear_clip_color"])
 
 
@@ -32636,16 +33056,16 @@ def timeline_item_fusion(action: str, params: Optional[Dict[str, Any]] = None) -
         comp = item.ImportFusionComp(p["path"])
         return _ok() if comp else _err("Failed to import comp")
     elif action == "delete_comp":
-        return {"success": bool(item.DeleteFusionCompByName(p["name"]))}
+        return _write(item, "DeleteFusionCompByName", p["name"])
     elif action == "load_comp":
         comp = item.LoadFusionCompByName(p["name"])
         return _ok() if comp else _err("Failed to load comp")
     elif action == "rename_comp":
-        return {"success": bool(item.RenameFusionCompByName(p["old_name"], p["new_name"]))}
+        return _write(item, "RenameFusionCompByName", p["old_name"], p["new_name"])
     elif action == "get_cache_enabled":
         return {"enabled": item.GetIsFusionOutputCacheEnabled()}
     elif action == "set_cache":
-        return {"success": bool(item.SetFusionOutputCache(p["value"]))}
+        return _write(item, "SetFusionOutputCache", p["value"])
     return _unknown(action, ["add_comp","get_comp_count","get_comp_names","get_comp_by_name","get_comp_by_index","export_comp","import_comp","delete_comp","load_comp","rename_comp","get_cache_enabled","set_cache"])
 
 
@@ -33153,7 +33573,7 @@ def _safe_set_cdl(item, p: Dict[str, Any]):
             "node_preflight": preflight,
             "reason": preflight.get("reason"),
         }
-    success = bool(item.SetCDL(normalized))
+    success = _took(item, "SetCDL", normalized)
     out = {
         "success": success,
         "validation": validation,
@@ -33224,7 +33644,7 @@ def _safe_copy_grade(item, p: Dict[str, Any]):
     blocked = _consume_confirm_token(action="safe_copy_grade", params=p, bound_state=bound)
     if blocked:
         return blocked
-    return {"success": bool(item.CopyGrades(targets)), "targets": target_summaries, "missing": missing}
+    return {**_write(item, "CopyGrades", targets), "targets": target_summaries, "missing": missing}
 
 
 def _safe_export_lut(item, p: Dict[str, Any]):
@@ -33644,7 +34064,7 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
                     # asked to keep, so this clip stops before ApplyGradeFromDRX.
                     wanted = str(version_name).strip()
                     rec["active_version_before"] = _trace_active_version_name(item)
-                    rec["version_added"] = bool(item.AddVersion(version_name, 0))
+                    rec["version_added"] = _took(item, "AddVersion", version_name, 0)
                     active = _trace_active_version_name(item)
                     rec["version_verified"] = active is not None
                     if not rec["version_added"]:
@@ -33730,7 +34150,7 @@ def _grade_version_restore(item, p: Dict[str, Any]):
         return {"success": False, "snapshot": snapshot, "error": f"Version '{name}' not found"}
     if _coerce_bool(p.get("dry_run")):
         return _ok(snapshot=snapshot, would_load=name, type=version_type)
-    return {"success": bool(item.LoadVersionByName(name, version_type)), "snapshot": snapshot}
+    return {**_write(item, "LoadVersionByName", name, version_type), "snapshot": snapshot}
 
 
 def _color_group_capabilities(proj):
@@ -34085,7 +34505,10 @@ def _bulk_match_to_hero(proj, p: Dict[str, Any]) -> Dict[str, Any]:
                     remediation="Call timeline(action='get_items', ...) to enumerate valid timeline item IDs.")
 
     # Resolve hero evidence base (used for the leading line + min_trust gate)
-    hero_evidence = _grade_evidence_base(proj, hero, {"include_coverage": False, "max_nodes": 4})
+    min_trust = p.get("min_source_trust")
+    hero_evidence = _grade_evidence_base(proj, hero, {
+        "include_coverage": min_trust is not None, "max_nodes": 4,
+        **({"min_source_trust": min_trust} if min_trust is not None else {})})
     hero_summary = {
         "id": hero_id,
         "name": getattr(hero, "GetName", lambda: None)(),
@@ -34095,6 +34518,19 @@ def _bulk_match_to_hero(proj, p: Dict[str, Any]) -> Dict[str, Any]:
     # Resolve targets
     targets: List[Any] = []
     blocked: List[Dict[str, Any]] = []
+    if min_trust is not None:
+        coverage = (hero_evidence.get("structured") or {}).get("coverage") or {}
+        if not coverage.get("min_source_trust"):
+            return _err(f"min_source_trust {min_trust!r} could not be checked for the hero",
+                        code="SOURCE_TRUST_UNREADABLE", category="invalid_input",
+                        remediation="Use filename, low, medium or high, and a hero that has a Media Pool clip.",
+                        state={"warnings": hero_evidence.get("warnings")})
+        trust = ((coverage.get("clips") or [{}])[0]).get("source_trust") or "unknown"
+        hero_summary["source_trust"] = trust
+        if trust == "unknown" or (coverage["clips"][0]).get("below_min_source_trust"):
+            blocked.append({"target_id": hero_id, "reason": f"hero_source_trust_is_{trust}",
+                            "error_code": "SOURCE_TRUST_TOO_LOW", "min_source_trust": min_trust})
+    trusted = not blocked
     found_ids = set()
     for track_index in range(1, tl.GetTrackCount("video") + 1):
         for it in (tl.GetItemListInTrack("video", track_index) or []):
@@ -34163,7 +34599,13 @@ def _bulk_match_to_hero(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         # validation, even if some targets are blocked — the caller can still
         # act on the resolvable subset. success=False is reserved for the
         # case where the call produced no actionable output.
-        payload["success"] = bool(proposals)
+        payload["success"] = bool(proposals) and trusted
+        return payload
+
+    if blocked or not proposals:  # before a token is issued: it could never be used
+        payload["success"] = False
+        payload["error_summary"] = ("refusing to execute because some targets could not be resolved"
+                                    if trusted else "refusing to copy a grade whose source trust is too low")
         return payload
 
     # Execute path: confirm-token gated.
@@ -34189,18 +34631,13 @@ def _bulk_match_to_hero(proj, p: Dict[str, Any]) -> Dict[str, Any]:
     if blocked_token:
         return blocked_token
 
-    if blocked:
-        payload["success"] = False
-        payload["error_summary"] = "refusing to execute because some targets could not be resolved"
-        return payload
-
     # Execute copy_grade in one API call.
     try:
-        success = bool(hero.CopyGrades(targets))
+        result = _write(hero, "CopyGrades", targets)
     except Exception as exc:
         return _err(f"CopyGrades failed: {exc}",
                     code="COPY_GRADES_FAILED", category="resolve_api_failed", retryable=False)
-    payload["success"] = success
+    payload.update(result)
     payload["executed"] = True
     return payload
 
@@ -34754,20 +35191,26 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
     if action == "apply_trace_plan":
         # Timeline-scoped (walks every video track); does not need an item.
         return _apply_trace_plan(p)
+    _, proj, err = _check()
+    if err:
+        return err
+    # These four name their own clips or none at all, so an empty V1 is no obstacle.
+    if action == "bulk_match_to_hero":
+        return _bulk_match_to_hero(proj, p)
+    elif action == "propose_grade":
+        return _propose_grade(proj, p)
+    elif action == "color_group_capabilities":
+        return _color_group_capabilities(proj)
+    elif action == "gallery_capabilities":
+        return _gallery_capabilities(proj)
     _, item, err = _get_item(p)
     if err:
         return err
-
-    _, proj, _ = _check()
 
     if action == "grade_capabilities":
         return _grade_capabilities(item, proj)
     elif action == "grade_evidence_base":
         return _grade_evidence_base(proj, item, p)
-    elif action == "bulk_match_to_hero":
-        return _bulk_match_to_hero(proj, p)
-    elif action == "propose_grade":
-        return _propose_grade(proj, p)
     elif action == "probe_grade_item":
         return _grade_item_snapshot(item, proj, p)
     elif action == "probe_node_graph":
@@ -34784,10 +35227,6 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
         return _grade_version_snapshot(item, p)
     elif action == "grade_version_restore":
         return _grade_version_restore(item, p)
-    elif action == "color_group_capabilities":
-        return _color_group_capabilities(proj)
-    elif action == "gallery_capabilities":
-        return _gallery_capabilities(proj)
     elif action == "grade_boundary_report":
         return _grade_boundary_report(proj, item, p)
     elif action == "set_cdl":
@@ -34798,7 +35237,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
             return err
         if not validation["valid"]:
             return {"success": False, "validation": validation}
-        return {"success": bool(item.SetCDL(_normalize_cdl(validation["cdl"])))}
+        return _write(item, "SetCDL", _normalize_cdl(validation["cdl"]))
     elif action == "copy_grades":
         # Find target items by IDs
         _, tl, _ = _get_tl()
@@ -34829,19 +35268,19 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
         blocked = _consume_confirm_token(action="timeline_item_color.copy_grades", params=p, bound_state=bound)
         if blocked:
             return blocked
-        return {"success": bool(item.CopyGrades(targets))}
+        return _write(item, "CopyGrades", targets)
     elif action == "add_version":
-        return {"success": bool(item.AddVersion(p["name"], p.get("type", 0)))}
+        return _write(item, "AddVersion", p["name"], p.get("type", 0))
     elif action == "get_current_version":
         return {"version": _ser(item.GetCurrentVersion())}
     elif action == "get_version_names":
         return {"names": _ser(item.GetVersionNameList(p.get("type", 0)))}
     elif action == "load_version":
-        return {"success": bool(item.LoadVersionByName(p["name"], p.get("type", 0)))}
+        return _write(item, "LoadVersionByName", p["name"], p.get("type", 0))
     elif action == "rename_version":
-        return {"success": bool(item.RenameVersionByName(p["old_name"], p["new_name"], p.get("type", 0)))}
+        return _write(item, "RenameVersionByName", p["old_name"], p["new_name"], p.get("type", 0))
     elif action == "delete_version":
-        return {"success": bool(item.DeleteVersionByName(p["name"], p.get("type", 0)))}
+        return _write(item, "DeleteVersionByName", p["name"], p.get("type", 0))
     elif action == "get_node_graph":
         g = item.GetNodeGraph(p["layer_index"]) if "layer_index" in p else item.GetNodeGraph()
         return {"available": g is not None}
@@ -34852,29 +35291,29 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
         groups = proj.GetColorGroupsList() or []
         for g in groups:
             if g.GetName() == p["group_name"]:
-                return {"success": bool(item.AssignToColorGroup(g))}
+                return _write(item, "AssignToColorGroup", g)
         return _err(f"Color group '{p['group_name']}' not found")
     elif action == "remove_from_color_group":
-        return {"success": bool(item.RemoveFromColorGroup())}
+        return _write(item, "RemoveFromColorGroup")
     elif action == "export_lut":
         return {"success": _native_export(p, "path", lambda staged: item.ExportLUT(p["type"], staged))}
     elif action == "get_color_cache":
         return {"enabled": item.GetIsColorOutputCacheEnabled()}
     elif action == "set_color_cache":
-        return {"success": bool(item.SetColorOutputCache(p["enabled"]))}
+        return _write(item, "SetColorOutputCache", p["enabled"])
     elif action == "get_fusion_cache":
         return {"enabled": item.GetIsFusionOutputCacheEnabled()}
     elif action == "set_fusion_cache":
-        return {"success": bool(item.SetFusionOutputCache(p["enabled"]))}
+        return _write(item, "SetFusionOutputCache", p["enabled"])
     elif action == "reset_all_node_colors":
         missing = _requires_method(item, "ResetAllNodeColors", "20.2")
         if missing:
             return missing
-        return {"success": bool(item.ResetAllNodeColors())}
+        return _write(item, "ResetAllNodeColors")
     elif action == "stabilize":
-        return {"success": bool(item.Stabilize())}
+        return _write(item, "Stabilize")
     elif action == "smart_reframe":
-        return {"success": bool(item.SmartReframe())}
+        return _write(item, "SmartReframe")
     elif action == "create_magic_mask":
         mode = _MAGIC_MASK_MODES.get(str(p.get("mode", "F")).strip().upper())
         if not mode:
@@ -34930,7 +35369,7 @@ def timeline_item_takes(action: str, params: Optional[Dict[str, Any]] = None) ->
         clip = _find_clip(mp.GetRootFolder(), p["clip_id"])
         if not clip:
             return _err(f"Clip not found: {p['clip_id']}")
-        return {"success": bool(item.AddTake(clip, p.get("start_frame", 0), p.get("end_frame", 0)))}
+        return _write(item, "AddTake", clip, p.get("start_frame", 0), p.get("end_frame", 0))
     elif action == "get_count":
         return {"count": item.GetTakesCount()}
     elif action == "get_selected_index":
@@ -34938,11 +35377,11 @@ def timeline_item_takes(action: str, params: Optional[Dict[str, Any]] = None) ->
     elif action == "get_by_index":
         return _ser(item.GetTakeByIndex(p["index"]))
     elif action == "select":
-        return {"success": bool(item.SelectTakeByIndex(p["index"]))}
+        return _write(item, "SelectTakeByIndex", p["index"])
     elif action == "delete":
-        return {"success": bool(item.DeleteTakeByIndex(p["index"]))}
+        return _write(item, "DeleteTakeByIndex", p["index"])
     elif action == "finalize":
-        return {"success": bool(item.FinalizeTake())}
+        return _write(item, "FinalizeTake")
     return _unknown(action, ["add","get_count","get_selected_index","get_by_index","select","delete","finalize"])
 
 
@@ -34979,7 +35418,7 @@ def _gallery_get_album_name(p, gal):
 
 def _gallery_set_album_name(p, gal):
     album, err = _gallery_still_album_at(p, gal)
-    return err if err else {"success": bool(gal.SetAlbumName(album, p["name"]))}
+    return err if err else _write(gal, "SetAlbumName", album, p["name"])
 
 
 def _gallery_get_current_album(p, gal):
@@ -34988,7 +35427,7 @@ def _gallery_get_current_album(p, gal):
 
 def _gallery_set_current_album(p, gal):
     album, err = _gallery_still_album_at(p, gal)
-    return err if err else {"success": bool(gal.SetCurrentStillAlbum(album))}
+    return err if err else _write(gal, "SetCurrentStillAlbum", album)
 
 
 def _gallery_get_still_albums(p, gal):
@@ -35122,10 +35561,10 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         stills = album.GetStills() or []
         idx = p.get("still_index", 0)
         if _index_in_range(idx, len(stills)):
-            return {"success": bool(album.SetLabel(stills[idx], p["label"]))}
+            return _write(album, "SetLabel", stills[idx], p["label"])
         return _err("Still index out of range")
     elif action == "import_stills":
-        return {"success": bool(album.ImportStills(p["paths"]))}
+        return _write(album, "ImportStills", p["paths"])
     elif action == "export_stills":
         stills = album.GetStills() or []
         if not stills:
@@ -35180,7 +35619,19 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         if refused:
             _discard_still_staging(staging)
             return refused
-        still = tl.GrabStill()
+        # GrabStill puts the still in the current album, so a named one has to be current for it.
+        came_from = None
+        if album_idx is not None:
+            came_from = gal.GetCurrentStillAlbum()
+            if not _took(gal, "SetCurrentStillAlbum", album):
+                _discard_still_staging(staging)
+                return _err(f"Could not make still album {album_idx} current, so nothing was grabbed",
+                            code="WRITE_NOT_APPLIED", category="resolve_api_failed")
+        try:
+            still = tl.GrabStill()
+        finally:
+            if came_from and not _took(gal, "SetCurrentStillAlbum", came_from):
+                _screen_notes.note("the Gallery is on another still album than before")
         if not still:
             _discard_still_staging(staging)
             return _err("GrabStill failed — ensure Color page is active with a clip under the playhead")
@@ -35281,7 +35732,7 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         invalid = _invalid_indices(still_indices, len(stills))
         if invalid:
             return _err(f"still_indices out of range for {len(stills)} stills: {invalid}")
-        return {"success": bool(album.DeleteStills([stills[i] for i in still_indices]))}
+        return _write(album, "DeleteStills", [stills[i] for i in still_indices])
     return _unknown(action, ["get_stills","get_label","set_label","import_stills","export_stills","grab_and_export","delete_stills"])
 
 
@@ -35375,7 +35826,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     elif action == "set_lut":
         node_index = p["node_index"]
         lut_path = p["lut_path"]
-        ok = bool(g.SetLUT(node_index, lut_path))
+        ok = _took(g, "SetLUT", node_index, lut_path)
         if not ok:
             # Resolve resolves LUTs for SetLUT only against the master LUT dir,
             # not the per-user dir that dctl install writes to. Relocate and retry.
@@ -35388,14 +35839,14 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                 try:
                     _, proj, _lut_err = _check()
                     if proj:
-                        refreshed = bool(proj.RefreshLUTList())
+                        refreshed = _took(proj, "RefreshLUTList")
                 except Exception as exc:
                     logger.warning("RefreshLUTList raised before the SetLUT retry: %s", exc)
                 if refreshed is False:
                     logger.warning(
                         "RefreshLUTList returned False; the relocated LUT may not be "
                         "visible to SetLUT yet")
-                ok = bool(g.SetLUT(node_index, relocated))
+                ok = _took(g, "SetLUT", node_index, relocated)
                 if ok:
                     return {"success": True, "resolved_lut": relocated,
                             "note": "LUT staged under the master LUT dir "
@@ -35405,14 +35856,14 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     elif action == "get_node_cache":
         return {"cache": g.GetNodeCacheMode(p["node_index"])}
     elif action == "set_node_cache":
-        return {"success": bool(g.SetNodeCacheMode(p["node_index"], p["cache_value"]))}
+        return _write(g, "SetNodeCacheMode", p["node_index"], p["cache_value"])
     elif action == "get_node_label":
         return {"label": g.GetNodeLabel(p["node_index"])}
     elif action == "get_tools_in_node":
         node_index = p["node_index"]
         return _node_tools_refusal(p) or {"tools": _ser(g.GetToolsInNode(node_index))}
     elif action == "set_node_enabled":
-        return {"success": bool(g.SetNodeEnabled(p["node_index"], p["enabled"]))}
+        return _write(g, "SetNodeEnabled", p["node_index"], p["enabled"])
     elif action == "apply_grade_from_drx":
         refused = _refuse_empty_track_grade(p["path"], source)
         if refused:
@@ -35434,7 +35885,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                                            layer_index=p.get("layer_index"))
         return _apply_drx_with_readback(g, source, p["path"], p.get("grade_mode", p.get("mode", 0)), candidates)
     elif action == "apply_arri_cdl_lut":
-        return {"success": bool(g.ApplyArriCdlLut())}
+        return _write(g, "ApplyArriCdlLut")
     elif action == "reset_all_grades":
         bound = _drx_binding(source, None, item=item)
         if not _token_supplied(p) and _confirm_token_required():
@@ -35448,7 +35899,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
         blocked = _consume_confirm_token(action="graph.reset_all_grades", params=p, bound_state=bound)
         if blocked:
             return blocked
-        return {"success": bool(g.ResetAllGrades())}
+        return _write(g, "ResetAllGrades")
     return _unknown(action, ["get_num_nodes","get_lut","set_lut","get_node_cache","set_node_cache","get_node_label","get_tools_in_node","set_node_enabled","apply_grade_from_drx","apply_arri_cdl_lut","reset_all_grades","action_help"])
 
 
@@ -35492,7 +35943,7 @@ def color_group(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     if action == "get_name":
         return {"name": group.GetName()}
     elif action == "set_name":
-        return {"success": bool(group.SetName(p["new_name"]))}
+        return _write(group, "SetName", p["new_name"])
     elif action == "get_clips":
         tl = proj.GetCurrentTimeline()
         clips = group.GetClipsInTimeline(tl) if tl else []
@@ -35774,6 +36225,17 @@ def _fusion_group_settings_load(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _fusion_expression(inp) -> Optional[str]:
+    """The input's expression, "" when it has none, None when Fusion does not say."""
+    try:
+        if not _has_method(inp, "GetExpression"):
+            return None
+        found = inp.GetExpression()
+    except Exception:
+        return None
+    return "" if found is None else (found if isinstance(found, str) else None)
+
+
 def _fusion_comp_bulk_set_expressions(p: Dict[str, Any]) -> Dict[str, Any]:
     ops = p.get("ops")
     if not isinstance(ops, list) or not ops:
@@ -35828,7 +36290,15 @@ def _fusion_comp_bulk_set_expressions(p: Dict[str, Any]) -> Dict[str, Any]:
             inp = tool[op["input_name"]]
             if not inp:
                 raise ValueError(f"Input {op['input_name']!r} not found on {op['tool_name']!r}")
+            before = _fusion_expression(inp)
             inp.SetExpression(op["expression"], time)
+            after = _fusion_expression(inp)
+            same = after is not None and after.strip() == str(op["expression"]).strip()
+            result = _report_write(
+                "SetExpression", None if after is None else (same or (False if after == before else None)),
+                observed=after, unread=after is None)
+            if not result["success"]:
+                raise ValueError("Fusion took the expression and does not have it when read back")
             keep_undo = True
         except Exception as exc:
             error_message = str(exc)
@@ -35841,7 +36311,7 @@ def _fusion_comp_bulk_set_expressions(p: Dict[str, Any]) -> Dict[str, Any]:
         if error_message is not None:
             results.append({"index": index, "error": error_message})
         elif keep_undo:
-            results.append({"index": index, "success": True, "expression": op["expression"]})
+            results.append({"index": index, **result, "expression": op["expression"]})
     return _summarize_bulk_results(results, len(ops))
 
 
@@ -35954,10 +36424,9 @@ def _fusion_comp_bulk_set_inputs(p: Dict[str, Any]) -> Dict[str, Any]:
             except Exception:
                 undo_started = False
             # No comp.Lock() around a value write — see _FUSION_VALUE_WRITE_NOTE.
-            if "time" in op:
-                tool.SetInput(op["input_name"], op["value"], op["time"])
-            else:
-                tool.SetInput(op["input_name"], op["value"])
+            result = _fusion_set_input(tool, op["input_name"], op["value"], *([op["time"]] if "time" in op else []))
+            if not result["success"]:
+                raise ValueError(result["error"]["message"])
             keep_undo = True
         except Exception as exc:
             error_message = str(exc)
@@ -35970,7 +36439,7 @@ def _fusion_comp_bulk_set_inputs(p: Dict[str, Any]) -> Dict[str, Any]:
         if error_message is not None:
             results.append({"index": index, "error": error_message})
         elif keep_undo:
-            results.append({"index": index, "success": True})
+            results.append({"index": index, **result})
 
     return _summarize_bulk_results(results, len(ops))
 
@@ -36141,11 +36610,7 @@ def _safe_set_fusion_inputs(comp, p: Dict[str, Any]):
     # No comp.Lock() around value writes — see _FUSION_VALUE_WRITE_NOTE.
     for input_name, value in inputs.items():
         try:
-            if "time" in p:
-                tool.SetInput(input_name, value, p["time"])
-            else:
-                tool.SetInput(input_name, value)
-            row = {"success": True}
+            row = _fusion_set_input(tool, input_name, value, *([p["time"]] if "time" in p else []))
             if _coerce_bool(p.get("readback"), True):
                 try:
                     row["value"] = _ser(tool.GetInput(input_name, p["time"])) if "time" in p else _ser(tool.GetInput(input_name))
@@ -36154,7 +36619,9 @@ def _safe_set_fusion_inputs(comp, p: Dict[str, Any]):
             results[input_name] = row
         except Exception as exc:
             results[input_name] = {"success": False, "error": str(exc)}
-    return {"success": all(row.get("success") for row in results.values()), "tool_name": tool_name, "results": results}
+    return {"success": all(row.get("success") for row in results.values()),
+            "verified": _all_verified(results.values()),
+            "tool_name": tool_name, "results": results}
 
 
 def _safe_connect_fusion_tools(comp, p: Dict[str, Any]):
@@ -36173,10 +36640,10 @@ def _safe_connect_fusion_tools(comp, p: Dict[str, Any]):
         return _ok(target_tool=target_name, source_tool=source_name, input_name=input_name, would_connect=True)
     comp.Lock()
     try:
-        success = bool(target.ConnectInput(input_name, source))
+        result = _fusion_connect(target, input_name, source, p.get("output_name"))
     finally:
         comp.Unlock()
-    return {"success": success, "target_tool": target_name, "source_tool": source_name, "input_name": input_name}
+    return {**result, "target_tool": target_name, "source_tool": source_name, "input_name": input_name}
 
 
 def _fusion_boundary_report(comp, p: Dict[str, Any]):
@@ -36274,6 +36741,74 @@ _MASK_INPUT_ALIASES = {
 }
 
 
+def _fusion_set_input(tool, input_name, value, *time) -> Dict[str, Any]:
+    """Tool.SetInput, which answers nothing either way, so the input is read back.
+
+    Never call it under comp.Lock() — see _FUSION_VALUE_WRITE_NOTE.
+    """
+    def write():
+        tool.SetInput(input_name, value, *time)
+        return True
+    return _unchanged_is_an_error(
+        _checked_write(write, "SetInput", tool, input_name, value, *time), f"SetInput({input_name!r})")
+
+
+def _fusion_set_attrs(obj, attrs: Dict[str, Any]) -> Dict[str, Any]:
+    """SetAttrs on a tool or a composition, read back."""
+    def write():
+        obj.SetAttrs(attrs)
+        return True
+    return _unchanged_is_an_error(_checked_write(write, "SetAttrs", obj, attrs), "SetAttrs")
+
+
+def _fusion_set_position(flow, tool, x: float, y: float) -> Dict[str, Any]:
+    """FlowView.SetPos, which answers nothing, read back."""
+    before = _parse_pos(flow.GetPosTable(tool))
+    flow.SetPos(tool, x, y)
+    after = _parse_pos(flow.GetPosTable(tool))
+    verdict = None if after is None else (
+        True if _same_value([x, y], list(after)) else (False if before == after else None))
+    return _unchanged_is_an_error(_report_write(
+        "SetPos", verdict, observed=after, requested=[x, y], unread=after is None), "SetPos")
+
+
+def _fusion_connected_tool(tool, input_name) -> Optional[str]:
+    """Name of the tool feeding an input, "" when nothing does, None when Fusion does not say."""
+    try:
+        found = tool[input_name]
+        output = found.GetConnectedOutput() if found else None
+        if not found:
+            return None
+        if output is None:
+            return ""
+        name = (output.GetTool().GetAttrs() or {}).get("TOOLS_Name")
+        return name if isinstance(name, str) and name else None
+    except Exception:
+        return None
+
+
+def _fusion_connect(target, input_name, source, output_name=None) -> Dict[str, Any]:
+    """Tool.ConnectInput from a tool, one named output of it, or None to disconnect."""
+    feed = source
+    if source is not None and output_name:
+        outputs = (source.GetOutputList() or {}).values()
+        feed = next((out for out in outputs
+                     if output_name in ((out.GetAttrs() or {}).get("OUTS_ID"), (out.GetAttrs() or {}).get("OUTS_Name"))),
+                    None)
+        if feed is None:
+            return _err(f"Output {output_name!r} not found on the source tool", code="FUSION_OUTPUT_NOT_FOUND",
+                        category="invalid_input", remediation="List them with get_outputs(tool_name).")
+    before = _fusion_connected_tool(target, input_name)
+    if not target.ConnectInput(input_name, feed):
+        return {"success": False}
+    after = _fusion_connected_tool(target, input_name)
+    wanted = (source.GetAttrs() or {}).get("TOOLS_Name") if source is not None else ""
+    verdict = None if after is None or not isinstance(wanted, str) else (
+        after == wanted or (False if after == before or not after else None))
+    return _unchanged_is_an_error(_report_write(
+        "ConnectInput", verdict, observed=after, requested=[input_name, wanted], unread=after is None), "ConnectInput")
+
+
 def _fusion_set_point_input(tool, input_id, value):
     """Set a Fusion Point input (e.g. a mask Center).
 
@@ -36292,8 +36827,10 @@ def _fusion_set_point_input(tool, input_id, value):
     last_err = None
     for cand in candidates:
         try:
-            tool.SetInput(input_id, cand)
-            return True, None, cand
+            result = _fusion_set_input(tool, input_id, cand)
+            if result["success"]:
+                return True, None, cand
+            last_err = result["error"]["message"]
         except Exception as exc:  # noqa: BLE401 - bridge raises bare exceptions
             last_err = str(exc)
     return False, last_err, None
@@ -36378,8 +36915,10 @@ def _fusion_add_mask(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     for fusion_id, value in to_set:
         rec = {"input": fusion_id, "value": value}
         try:
-            tool.SetInput(fusion_id, value)
-            rec["success"] = True
+            result = _fusion_set_input(tool, fusion_id, value)
+            rec.update({key: result[key] for key in ("success", "verified")})
+            if not result["success"]:
+                rec["error"] = result["error"]["message"]
             if readback:
                 try:
                     rec["readback"] = _ser(tool.GetInput(fusion_id))
@@ -36425,9 +36964,8 @@ def _fusion_add_mask(comp, p: Dict[str, Any]) -> Dict[str, Any]:
             }
         else:
             try:
-                ok = bool(target.ConnectInput(input_name, tool))
                 out["connection"] = {
-                    "success": ok,
+                    **_fusion_connect(target, input_name, tool),
                     "target": str(connect_to),
                     "input_name": input_name,
                 }
@@ -36480,11 +37018,11 @@ def _fusion_set_text_plus(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     readback = _coerce_bool(p.get("readback"), True)
     # No comp.Lock() around a value write — see _FUSION_VALUE_WRITE_NOTE.
     try:
-        tool.SetInput(input_id, text)
+        result = _fusion_set_input(tool, input_id, text)
     except Exception as exc:
         return _err(f"SetInput({input_id!r}) failed: {exc}")
     out = {
-        "success": True,
+        **result,
         "tool_name": (tool.GetAttrs() or {}).get("TOOLS_Name", ""),
         "input_name": input_id,
     }
@@ -36942,9 +37480,11 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         comp.Lock()
         try:
             tool.Delete()
-            return _ok()
         finally:
             comp.Unlock()
+        left = p["tool_name"] in _fusion_tool_names(comp)
+        return _unchanged_is_an_error(_report_write(
+            "Delete", not left, observed=p["tool_name"], requested=p["tool_name"]), "Delete")
 
     elif action == "get_tool_list":
         filter_type = p.get("type")
@@ -36980,8 +37520,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err(f"Source tool '{p['source_tool']}' not found")
         comp.Lock()
         try:
-            result = target.ConnectInput(p["input_name"], source)
-            return {"success": bool(result)}
+            return _fusion_connect(target, p["input_name"], source, p.get("output_name"))
         finally:
             comp.Unlock()
 
@@ -36991,8 +37530,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err(f"Tool '{p['tool_name']}' not found")
         comp.Lock()
         try:
-            result = tool.ConnectInput(p["input_name"], None)
-            return {"success": bool(result)}
+            return _fusion_connect(tool, p["input_name"], None)
         finally:
             comp.Unlock()
 
@@ -37046,11 +37584,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         if refusal:
             return _fusion_refused(refusal)
         # No comp.Lock() around a value write — see _FUSION_VALUE_WRITE_NOTE.
-        if "time" in p:
-            tool.SetInput(p["input_name"], p["value"], p["time"])
-        else:
-            tool.SetInput(p["input_name"], p["value"])
-        return _ok()
+        return _fusion_set_input(tool, p["input_name"], p["value"], *([p["time"]] if "time" in p else []))
 
     elif action == "get_input":
         tool = comp.FindTool(p["tool_name"])
@@ -37069,8 +37603,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         refusal = _fusion_policy.attrs_refusal(p["attrs"])
         if refusal:
             return _fusion_refused(refusal)
-        tool.SetAttrs(p["attrs"])
-        return _ok()
+        return _fusion_set_attrs(tool, p["attrs"])
 
     elif action == "get_attrs":
         tool = comp.FindTool(p["tool_name"])
@@ -37154,9 +37687,14 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                               if abs(f) < 1e8]
             tool[p["input_name"]][p["time"]] = p["value"]
             _stray = [f for f in _stray if abs(f - float(p["time"])) >= 1e-6]
-            if not _stray:
-                return _ok()
-            return _fusion_remove_stray_keys(tool[p["input_name"]], _stray)
+            # A text Follower answers with its +/-1e9 range bounds, which are not keys.
+            _keys = [f for f in _fusion_read_keyframes(tool[p["input_name"]]) or [] if abs(f) < 1e8]
+            _keyed = any(abs(f - float(p["time"])) < 1e-6 for f in _keys) if _keys else None
+            _result = _unchanged_is_an_error(_report_write(
+                "Keyframe", _keyed, observed=_keys, requested=p["time"], unread=not _keys), "the keyframe")
+            if not _stray or not _result["success"]:
+                return _result
+            return {**_fusion_remove_stray_keys(tool[p["input_name"]], _stray), **_result}
         finally:
             comp.EndUndo(True)
 
@@ -37280,8 +37818,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         }
 
     elif action == "set_frame_range":
-        comp.SetAttrs({"COMPN_RenderStartTime": p["start"], "COMPN_RenderEndTime": p["end"]})
-        return _ok()
+        return _fusion_set_attrs(comp, {"COMPN_RenderStartTime": p["start"], "COMPN_RenderEndTime": p["end"]})
 
     elif action == "get_frame_range":
         attrs = comp.GetAttrs() or {}
@@ -37291,8 +37828,10 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         }
 
     elif action == "render":
-        comp.Render()
-        return _ok()
+        if comp.Render() is False:
+            return _err("Fusion refused or failed the render", code="FUSION_RENDER_FAILED",
+                        category="resolve_api_failed")
+        return _ok(verified=None, unverified="Fusion does not say what it rendered; look at the files.")
 
     elif action == "start_undo":
         comp.StartUndo(p.get("name", "MCP Operation"))
@@ -37327,13 +37866,12 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         x, y = float(p["x"]), float(p["y"])
         comp.Lock()
         try:
-            flow.SetPos(tool, x, y)
+            result = _fusion_set_position(flow, tool, x, y)
         finally:
             comp.Unlock()
-        # SetPos has no reliable return; confirm by reading the position back.
         pos = _parse_pos(flow.GetPosTable(tool))
         return {
-            "success": True,
+            **result,
             "tool_name": p["tool_name"],
             "x": x,
             "y": y,
@@ -37365,7 +37903,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             new_tool = comp.AddTool(regid, -32768, -32768)
             if not new_tool:
                 return _err(f"Failed to create a duplicate of '{p['tool_name']}'")
-            new_tool.LoadSettings(settings_path)
+            loaded = new_tool.LoadSettings(settings_path)
         finally:
             comp.Unlock()
             try:
@@ -37381,7 +37919,8 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                 new_tool.SetAttrs({"TOOLS_Name": rename})
             finally:
                 comp.Unlock()
-            new_name = rename
+            # Fusion adds a number to a name that is taken.
+            new_name = (new_tool.GetAttrs() or {}).get("TOOLS_Name") or rename
         if "x" in p and "y" in p:
             flow = _fusion_flow_view(comp)
             if flow is not None:
@@ -37390,12 +37929,15 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                     flow.SetPos(new_tool, float(p["x"]), float(p["y"]))
                 finally:
                     comp.Unlock()
-        return {
+        out = {
             "success": True,
             "source": p["tool_name"],
             "new_tool": new_name,
             "new_tools": new_names,
         }
+        if loaded is False:
+            out.update(partial=True, warning="The new tool was added, but Fusion refused the source tool's settings")
+        return out
 
     elif action == "auto_arrange":
         flow = _fusion_flow_view(comp)
@@ -37412,7 +37954,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         direction = (p.get("direction") or "horizontal").strip().lower()
         spacing = float(p.get("spacing", 2.0))
         x0, y0 = float(p.get("x", 0.0)), float(p.get("y", 0.0))
-        arranged = []
+        arranged, not_moved, rows = [], [], []
         comp.Lock()
         try:
             for i, (name, tool) in enumerate(tools):
@@ -37420,11 +37962,17 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                     x, y = x0, y0 + i * spacing
                 else:
                     x, y = x0 + i * spacing, y0
-                flow.SetPos(tool, x, y)
-                arranged.append({"tool_name": name, "x": x, "y": y})
+                row = _fusion_set_position(flow, tool, x, y)
+                rows.append(row)
+                (arranged if row["success"] else not_moved).append(
+                    {"tool_name": name, "x": x, "y": y, "verified": row["verified"]})
         finally:
             comp.Unlock()
-        return {"success": True, "arranged": arranged, "count": len(arranged)}
+        out = {"success": bool(arranged), "verified": _all_verified(rows),
+               "arranged": arranged, "count": len(arranged)}
+        if not_moved:
+            out.update(not_moved=not_moved, partial=bool(arranged))
+        return out
 
     return _unknown(action, [
         "add_tool","delete_tool","get_tool_list","find_tool",
@@ -37480,11 +38028,12 @@ def _find_luac() -> Optional[str]:
 
 
 def _validate_lua_syntax(source: str) -> Dict[str, Any]:
-    """Run `luac -p` if available. Returns {'valid': bool, 'errors': str|None,
-    'checker': 'luac'|'unavailable'}."""
+    """Run `luac -p` if available. Returns {'valid': bool, or None when there is no luac to ask,
+    'errors': str|None, 'checker': 'luac'|'unavailable'}."""
     luac = _find_luac()
     if luac is None:
-        return {"valid": True, "errors": None, "checker": "unavailable"}
+        return {"valid": None, "errors": None, "checker": "unavailable",
+                "note": "Not checked: no Lua compiler (luac) was found on this computer."}
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".lua", delete=False, encoding="utf-8") as f:
         f.write(source)
@@ -38440,17 +38989,19 @@ def _safe_install_extension(p: Dict[str, Any]) -> Dict[str, Any]:
     marker = {"fuse": _FUSE_MARKER, "dctl": _DCTL_MARKER, "script": _SCRIPT_MARKER}[extension_type]
     if _coerce_bool(p.get("require_marker"), True) and not _source_has_marker(source, marker):
         return _err(f"source must include {marker} unless require_marker=False")
-    if _coerce_bool(p.get("dry_run")):
+    dry_run = _coerce_bool(p.get("dry_run"))
+
+    def preview(target=None, category="lut", validation=None):
         return _ok(
-            would_install=True,
-            extension_type=extension_type,
-            name=name,
-            lifecycle=_refresh_or_restart_required({
-                "extension_type": extension_type,
-                "category": p.get("category", "lut"),
-            }),
+            would_install=True, extension_type=extension_type, name=name,
+            **({"path": str(target)} if target else {}),
+            **({"validation": validation} if validation else {}),
+            lifecycle=_refresh_or_restart_required({"extension_type": extension_type, "category": category}),
         )
+
     if extension_type == "fuse":
+        if dry_run:
+            return preview(_fuse_path(name))
         gate = _plugin_install_gate("script_plugin.safe_install_extension", p,
                                     path=_fuse_path(name), source=source)
         if gate:
@@ -38465,6 +39016,8 @@ def _safe_install_extension(p: Dict[str, Any]) -> Dict[str, Any]:
             target = _dctl_path(name, p.get("subdir"), p.get("ext", ".dctl"), category)
         except ValueError as exc:
             return _err(str(exc))
+        if dry_run:
+            return preview(target, category)
         gate = _plugin_install_gate("script_plugin.safe_install_extension", p, path=target, source=source)
         if gate:
             return gate
@@ -38490,6 +39043,8 @@ def _safe_install_extension(p: Dict[str, Any]) -> Dict[str, Any]:
         target = _script_path(name, category, language)
     except ValueError as exc:
         return _err(str(exc))
+    if dry_run:
+        return preview(target, category, validation)
     gate = _plugin_install_gate("script_plugin.safe_install_extension", p, path=target, source=source)
     if gate:
         return gate
@@ -39245,16 +39800,11 @@ def _resource_caps_preset() -> Dict[str, Any]:
 @_safe_resource
 def _resource_recent_reports() -> Dict[str, Any]:
     """Last 20 published analysis reports (clip_id, signature, completed_at, path)
-    from the global analysis registry. Catalog read — no Resolve required."""
-    try:
-        from src.utils import analysis_runs  # noqa: F401
-    except Exception:
-        pass
+    from the registry in the analysis folder in use. Catalog read — no Resolve required."""
+    root = _media_analysis_effective_preferences().get("preferred_analysis_root")
     registry_path = os.path.join(
-        os.path.expanduser("~"),
-        "Documents",
-        "davinci-resolve-mcp-analysis",
-        "analysis_registry.json",
+        os.path.expanduser(str(root or _media_analysis_module.default_analysis_root())),
+        _media_analysis_module.ANALYSIS_REGISTRY_FILENAME,
     )
     if not os.path.isfile(registry_path):
         return {"registry_path": registry_path, "entries": [], "available": False}
@@ -39264,20 +39814,15 @@ def _resource_recent_reports() -> Dict[str, Any]:
     except Exception as exc:
         return {"registry_path": registry_path, "entries": [],
                 "error": f"{type(exc).__name__}: {exc}"}
-    # Registry is typically a dict keyed by signature; surface as a list, newest first.
-    entries = []
-    if isinstance(registry, dict):
-        for sig, rec in registry.items():
-            if not isinstance(rec, dict):
-                continue
-            entries.append({
-                "analysis_signature": sig,
-                "clip_id": rec.get("clip_id"),
-                "clip_name": rec.get("clip_name"),
-                "completed_at": rec.get("completed_at") or rec.get("published_at"),
-                "report_path": rec.get("analysis_report_path") or rec.get("path"),
-            })
-    entries.sort(key=lambda e: e.get("completed_at") or "", reverse=True)
+    rows = registry.get("entries") if isinstance(registry, dict) else None
+    entries = [{
+        "analysis_signature": rec.get("signature_hash"),
+        "clip_id": rec.get("clip_id"),
+        "clip_name": rec.get("clip_name"),
+        "completed_at": rec.get("analyzed_at") or rec.get("updated_at"),
+        "report_path": rec.get("analysis_json"),
+    } for rec in rows or [] if isinstance(rec, dict)]
+    entries.sort(key=lambda e: str(e["completed_at"] or ""), reverse=True)
     return {
         "registry_path": registry_path,
         "available": True,

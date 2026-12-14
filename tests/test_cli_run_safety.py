@@ -228,6 +228,11 @@ class ConfirmFromCommandLineTest(unittest.TestCase):
         other.GetName.return_value = "TL 2"
         self.proj.GetTimelineCount.return_value = 2
         self.proj.GetTimelineByIndex.side_effect = lambda index: (timeline, other)[index - 1]
+
+        def delete(timelines):
+            self.proj.GetTimelineCount.return_value -= len(timelines)
+            return True
+        self.pool.DeleteTimelines.side_effect = delete
         self.required = True
         self.safe_mode = False
 

@@ -78,10 +78,19 @@ class FakeMP:
 
     def DeleteClips(self, clips):
         self.calls.append(("DeleteClips", list(clips)))
+        self._take_out(clips)
         return True
+
+    def _take_out(self, clips, folder=None):
+        folder = folder or self._root
+        folder._clips = [clip for clip in folder._clips if clip not in clips]
+        for sub in folder._subs:
+            self._take_out(clips, sub)
 
     def MoveClips(self, clips, target):
         self.calls.append(("MoveClips", list(clips), target))
+        self._take_out(clips)
+        target._clips += clips
         return True
 
 

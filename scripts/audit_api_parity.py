@@ -127,7 +127,10 @@ def find_methods_missing_from_source(
             # A simple but effective signal: look for ".MethodName(" anywhere
             # in src/. Compound dispatchers and granular wrappers both call
             # `obj.MethodName(...)` — so this catches both layers in one pass.
-            if f".{method}(" not in source_text:
+            # A write made through the readback helpers names the method instead:
+            # `_write(obj, "MethodName", ...)`.
+            if f".{method}(" not in source_text and not re.search(
+                    rf'(?:_write|_took)\([^"\n]*, "{method}"', source_text):
                 missing.setdefault(cls, set()).add(method)
     return missing
 

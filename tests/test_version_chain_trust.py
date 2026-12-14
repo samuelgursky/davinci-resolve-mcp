@@ -616,7 +616,7 @@ class TimelineDeletionGuard(unittest.TestCase):
 
     REVIEWED = {
         ("src/server.py", "media_pool"),  # the caller names ids
-        ("src/server.py", "_probe_interchange_roundtrip"),  # its own import
+        ("src/server.py", "_delete_timeline_checked"),  # one timeline the calling action made itself
         ("src/utils/subtitle_live.py", "_capture_installed_preset"),  # its own capture
         ("src/utils/timeline_versioning.py", "prune_archived_versions"),
     }

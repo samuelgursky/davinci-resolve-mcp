@@ -67,11 +67,12 @@ class MarkersSharedClipActionsTest(unittest.TestCase):
 
     def test_the_shared_handler_still_does_the_work(self):
         clip = mock.Mock()
-        clip.SetName.return_value = True
         clip.GetName.return_value = "A"
+        clip.SetName.side_effect = lambda name: setattr(clip.GetName, "return_value", name) or True
         with mock.patch.object(server, "_requires_method", return_value=None):
-            self.assertEqual(server._media_pool_item_shared_action(clip, "set_name", {"name": "B"}), {"success": True})
-            self.assertEqual(server._media_pool_item_shared_action(clip, "get_name", {}), {"name": "A"})
+            self.assertEqual(server._media_pool_item_shared_action(clip, "set_name", {"name": "B"}),
+                             {"success": True, "verified": True})
+            self.assertEqual(server._media_pool_item_shared_action(clip, "get_name", {}), {"name": "B"})
             refused = server._media_pool_item_shared_action(clip, "link_full_resolution_media", {})
         clip.SetName.assert_called_once_with("B")
         self.assertFalse(refused.get("success", False))

@@ -638,8 +638,18 @@ _GATED_CALLS = {
     "SetInput": {"src/server.py": {"_fusion_comp_bulk_set_inputs", "_safe_set_fusion_inputs",
                                    "_fusion_set_point_input", "_fusion_add_mask",
                                    "_fusion_set_text_plus", "fusion_comp",
-                                   "_timeline_set_title_text"}},
+                                   "_timeline_set_title_text", "_fusion_set_input"}},
 }
+
+
+def _called(node):
+    """The Fusion method a call reaches, through `_fusion_set_input` too."""
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute):
+            return node.func.attr
+        if isinstance(node.func, ast.Name) and node.func.id == "_fusion_set_input":
+            return "SetInput"
+    return None
 
 
 class CallSiteGuardTests(unittest.TestCase):
@@ -654,11 +664,10 @@ class CallSiteGuardTests(unittest.TestCase):
                 is_func = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                 if is_func:
                     stack.append(node.name)
-                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                        and node.func.attr in _GATED_CALLS):
+                if _called(node) in _GATED_CALLS:
                     outer = stack[0] if stack else "<module>"
                     inner = stack[-1] if stack else "<module>"
-                    found.setdefault(node.func.attr, set()).add((rel, outer, inner, node.lineno))
+                    found.setdefault(_called(node), set()).add((rel, outer, inner, node.lineno))
                 for child in ast.iter_child_nodes(node):
                     visit(child)
                 if is_func:
@@ -682,7 +691,9 @@ class CallSiteGuardTests(unittest.TestCase):
         functions = {node.name: node for node in ast.walk(tree)
                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
         # Server-chosen inputs and the server's own exported files, not caller text.
-        exempt = {"_copy_fusion_comps", "_fusion_set_point_input", "_timeline_set_title_text"}
+        # `_fusion_set_input` is only the writer: its callers are the sites checked here.
+        exempt = {"_copy_fusion_comps", "_fusion_set_point_input", "_timeline_set_title_text",
+                  "_fusion_set_input"}
         for call, files in _GATED_CALLS.items():
             for name in files.get("src/server.py", set()) - exempt:
                 with self.subTest(call=call, function=name):

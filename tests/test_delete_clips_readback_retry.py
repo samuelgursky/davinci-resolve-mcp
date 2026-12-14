@@ -183,7 +183,7 @@ class HelperTest(unittest.TestCase):
 
     def test_blind_readback_never_masks_a_true_return(self):
         ok, tl = self._run([(True, True)], blind="raise")
-        self.assertTrue(ok)  # honest True is still honest; no readback needed
+        self.assertTrue(ok)  # a True stands when the tracks cannot be read (marked unverified)
         self.assertEqual(tl.calls, 1)
 
     def test_readback_going_blind_only_after_the_retry_is_not_success(self):
@@ -192,10 +192,10 @@ class HelperTest(unittest.TestCase):
         original = s._timeline_items_presence
         seen = []
 
-        def blind_second_time(timeline, targets):
+        def blind_second_time(timeline, targets, ids=None):
             seen.append(1)
             if len(seen) == 1:
-                return original(timeline, targets)
+                return original(timeline, targets, ids)
             return "unknown"
 
         with mock.patch.object(s, "_timeline_items_presence",

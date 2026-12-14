@@ -112,7 +112,7 @@ class DispatcherIntegration(unittest.TestCase):
                         {"clip_id": "clip-1", "key": "Comments", "value": "hi"},
                         clip)
         self.assertTrue(res["success"])
-        self.assertNotIn("verified", res)
+        self.assertIs(res["verified"], True)
 
     def test_set_metadata_dict_form_reel_name_fails(self):
         clip = FakeClip()

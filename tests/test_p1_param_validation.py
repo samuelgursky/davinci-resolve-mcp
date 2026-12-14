@@ -18,6 +18,7 @@ class TimelineParamValidationTest(unittest.TestCase):
         fake_tl = mock.Mock()
         fake_proj.GetTimelineByIndex.return_value = fake_tl
         fake_proj.SetCurrentTimeline.return_value = True
+        fake_proj.GetCurrentTimeline.return_value = fake_tl
         with mock.patch.object(s, "_check", return_value=(mock.Mock(), fake_proj, None)):
             out = s.timeline("set_current", {"index": 2})
         self.assertTrue(out.get("success"))

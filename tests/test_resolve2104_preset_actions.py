@@ -41,7 +41,10 @@ class Resolve2104:
 
     def DeleteBurnInPreset(self, name):
         self.calls.append(("DeleteBurnInPreset", name))
-        return name in self.burnin_presets
+        if name not in self.burnin_presets:
+            return False
+        self.burnin_presets.remove(name)
+        return True
 
     def GetUserPreferencesPresetList(self):
         return list(self.prefs_presets)
@@ -56,7 +59,10 @@ class Resolve2104:
 
     def DeleteUserPreferencesPreset(self, name):
         self.calls.append(("DeleteUserPreferencesPreset", name))
-        return name in self.prefs_presets
+        if name not in self.prefs_presets:
+            return False
+        self.prefs_presets.remove(name)
+        return True
 
     def ImportUserPreferencesPreset(self, path, name=None):
         self.calls.append(("ImportUserPreferencesPreset", path, name))

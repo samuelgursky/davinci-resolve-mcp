@@ -12,7 +12,10 @@ def _strip_versioning(d):
     ride alongside the domain payload without shadowing it; these tests are
     about the domain shape.
     """
-    return domain_payload(d)
+    plain = domain_payload(d)
+    if plain.get("success") and not plain.get("dry_run") and "api_success" not in plain:
+        assert plain.pop("verified", True) is True, plain
+    return plain
 
 
 class TimelineStub:
@@ -73,7 +76,8 @@ class TimelineStub:
         return True
 
     def GetMarkers(self):
-        return {}
+        return {args[0]: {"color": args[1], "customData": args[5] if len(args) > 5 else ""}
+                for args in self.add_calls}
 
     def DeleteMarkerAtFrame(self, frame):
         self.deleted_frames.append(frame)
@@ -82,6 +86,9 @@ class TimelineStub:
     def UpdateMarkerCustomData(self, frame, data):
         self.update_custom_data_calls.append((frame, data))
         return True
+
+    def GetMarkerCustomData(self, frame):
+        return dict(self.update_custom_data_calls).get(frame, "")
 
     def GetCurrentClipThumbnailImage(self):
         return None
@@ -96,6 +103,9 @@ class FiveArgMarkerStub:
             raise TypeError("customData overload unavailable")
         self.add_calls.append(args)
         return True
+
+    def GetMarkers(self):
+        return {args[0]: {"color": args[1]} for args in self.add_calls}
 
 
 class TimelineMarkerParamTest(unittest.TestCase):
@@ -141,7 +151,8 @@ class TimelineMarkerParamTest(unittest.TestCase):
 
     def _bounds(self, length, markers=None):
         self.timeline.GetEndFrame = lambda: self.timeline.start_frame + length
-        self.timeline.GetMarkers = lambda: markers or {}
+        if markers is not None:
+            self.timeline.GetMarkers = lambda: markers
 
     def test_add_warns_on_a_raw_absolute_frame_but_still_writes_it(self):
         self._bounds(500)
@@ -267,6 +278,7 @@ class TimelineMarkerParamTest(unittest.TestCase):
         out_elapsed = compound.timeline_markers(
             "add", {"timecode": "00:00:21:03", "color": "red"}
         )
+        self.timeline.add_calls.clear()
         out_absolute = compound.timeline_markers(
             "add", {"timecode": "01:00:11:03", "color": "red"}
         )
@@ -462,7 +474,7 @@ class TimelineMarkerParamTest(unittest.TestCase):
             },
         )
 
-        self.assertEqual(out, {"success": True, "frame": 12})
+        self.assertEqual(out, {"success": True, "verified": True, "frame": 12})
         self.assertEqual(target.add_calls, [(12, "Blue", "Fallback", "", 1)])
 
 

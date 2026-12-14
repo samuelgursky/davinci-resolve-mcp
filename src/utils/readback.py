@@ -27,6 +27,12 @@ def verification_stats():
     return dict(_STATS)
 
 
+def count_verdict(verdict: Optional[bool]) -> None:
+    """Count one write: True read back, False contradicted by the read, None not readable."""
+    _STATS["total"] += 1
+    _STATS["verified" if verdict else "unverified" if verdict is None else "contradicted"] += 1
+
+
 def reset_verification_stats():
     for k in _STATS:
         _STATS[k] = 0
@@ -50,7 +56,8 @@ def verify_by_readback(
         snapshot: optional — captures pre-state for delta comparisons (passed to
                   ``compare`` as ``before``).
         compare:  ``(before, observed) -> dict`` merged into the result. It should
-                  set ``verified: bool``. Defaults to ``verified = truthy(observed)``.
+                  set ``verified: bool``, or None when the read settles nothing.
+                  Defaults to ``verified = truthy(observed)``.
         intent:   optional description of what we meant to do (for the ledger).
         label:    optional op name, used in the contradiction log line.
 
@@ -72,7 +79,7 @@ def verify_by_readback(
     # A contradiction — reported success but the readback disagrees — is the
     # signal worth surfacing loudly.
     _STATS["total"] += 1
-    if result.get("success_raw") and not result.get("verified"):
+    if result.get("success_raw") and result.get("verified") is not None and not result["verified"]:
         logger.warning(
             "readback contradiction%s: API reported success but post-state "
             "verification failed%s",
