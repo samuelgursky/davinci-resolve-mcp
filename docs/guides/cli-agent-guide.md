@@ -24,7 +24,7 @@ Both run the same functions. Safe mode, confirmation tokens, the audit log and o
 ## Discovery Commands
 
 ```bash
-# Check environment, binaries, and Resolve scripting preference
+# Check environment, binaries, Resolve scripting preference, and the servers running now
 davinci-resolve-cli doctor --json
 
 # Inspect active project, timeline, page, and track counts in one lightweight call

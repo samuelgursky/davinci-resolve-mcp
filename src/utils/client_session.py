@@ -28,9 +28,15 @@ import threading
 import time
 import uuid
 import weakref
-from typing import Any, Dict, List, Optional
+from collections import deque
+from contextlib import contextmanager
+from typing import Any, Deque, Dict, Iterator, List, Optional
 
 _LOCK = threading.Lock()
+#: Clients whose session object is gone, for the next holder of _LOCK to record.
+#: The finalizer that fills it runs wherever the garbage collector does, also in a
+#: thread that holds _LOCK, so it must take no lock itself.
+_GONE: Deque[str] = deque()
 #: session object -> client id. Weak, so a finished session can be collected.
 _IDS: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
 #: client id -> record. Records outlive their session, marked disconnected,
@@ -62,12 +68,16 @@ def _client_info(session: Any) -> Dict[str, Optional[str]]:
     }
 
 
-def _mark_disconnected(client_id: str) -> None:
+@contextmanager
+def _table() -> Iterator[None]:
+    """Hold the table, with the clients that left meanwhile marked as disconnected."""
     with _LOCK:
-        rec = _RECORDS.get(client_id)
-        if rec is not None:
-            rec["connected"] = False
-            rec["disconnected_at"] = time.time()
+        while _GONE:
+            rec = _RECORDS.get(_GONE.popleft())
+            if rec is not None:
+                rec["connected"] = False
+                rec["disconnected_at"] = time.time()
+        yield
 
 
 def _prune_locked() -> None:
@@ -84,7 +94,7 @@ def _prune_locked() -> None:
 def _id_for(session: Any) -> Optional[str]:
     if session is None:
         return None
-    with _LOCK:
+    with _table():
         try:
             existing = _IDS.get(session)
         except TypeError:  # not weak-referenceable: cannot track it safely
@@ -107,7 +117,7 @@ def _id_for(session: Any) -> Optional[str]:
             "last_request": None,
         }
         _prune_locked()
-    weakref.finalize(session, _mark_disconnected, client_id)
+    weakref.finalize(session, _GONE.append, client_id)
     return client_id
 
 
@@ -122,7 +132,7 @@ def current_client() -> Optional[Dict[str, Any]]:
     client_id = _id_for(session)
     if client_id is None:
         return None
-    with _LOCK:
+    with _table():
         rec = _RECORDS.get(client_id) or {}
         # clientInfo arrives with initialize; refresh in case the first request
         # we saw raced it.
@@ -145,7 +155,7 @@ def note_request(label: Optional[str] = None) -> Optional[str]:
     client_id = current_client_id()
     if client_id is None:
         return None
-    with _LOCK:
+    with _table():
         rec = _RECORDS.get(client_id)
         if rec is not None:
             rec["requests"] = int(rec.get("requests") or 0) + 1
@@ -160,7 +170,7 @@ def client_record(client_id: Optional[str]) -> Optional[Dict[str, Any]]:
     """A copy of one client's record, or None if this process never saw it."""
     if not client_id:
         return None
-    with _LOCK:
+    with _table():
         rec = _RECORDS.get(client_id)
         return dict(rec) if rec is not None else None
 
@@ -168,7 +178,7 @@ def client_record(client_id: Optional[str]) -> Optional[Dict[str, Any]]:
 def list_clients() -> List[Dict[str, Any]]:
     """Every client this process has seen, most recently active first."""
     now = time.time()
-    with _LOCK:
+    with _table():
         rows = [dict(rec) for rec in _RECORDS.values()]
     for row in rows:
         row["idle_seconds"] = round(max(0.0, now - float(row.get("last_seen") or now)), 1)
@@ -177,6 +187,7 @@ def list_clients() -> List[Dict[str, Any]]:
 
 
 def _reset_for_test() -> None:
-    with _LOCK:
+    with _table():
+        _GONE.clear()
         _IDS.clear()
         _RECORDS.clear()

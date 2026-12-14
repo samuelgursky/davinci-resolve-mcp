@@ -114,6 +114,8 @@ capability reports.
 The default adapter contract uses `GET /health` with `{"status":"ok"}` and
 `POST /stt`. Its JSON request includes `audio`, `output_path`, `format`,
 `verbose`, `allow_download`, and optional `model` and `language` fields.
+`output_path` lies in a folder made for that one request and removed when it ends;
+the transcript is taken from the response, never from there.
 `request_body` adds adapter-specific values, while `field_map` renames standard
 request fields. The response may return a transcript object, a JSON-encoded
 transcript string, or plain text under `response_field` (default

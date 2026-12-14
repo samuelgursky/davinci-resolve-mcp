@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("resolve-mcp.private-state")
 
@@ -39,6 +39,22 @@ def private_state_dir() -> str:
             os.chmod(path, 0o700)
     except OSError:
         pass
+    return path
+
+
+def run_dir() -> str:
+    """The private folder where this user's running servers meet: locks and the server list.
+
+    Not the temp folder: a client can start its server with a temp folder of its
+    own, and two servers that look in different places never see each other.
+    """
+    path = os.path.join(private_state_dir(), "run")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        if sys.platform != "win32":
+            os.chmod(path, 0o700)
+    except OSError:
+        pass  # opening the file in it says what is wrong
     return path
 
 
@@ -66,14 +82,14 @@ def _restrict_windows_acl(path: str) -> None:
         path, problem)
 
 
-def shared_temp_path(name: str) -> str:
-    """Where this user's servers meet on a file of this name in the temp folder.
+def shared_temp_path(name: str, folder: Optional[str] = None) -> str:
+    """Where versions before the run folder meet on a file of this name in the temp folder.
 
     Lock files are private, so where the temp folder belongs to everybody (Linux)
     each user needs their own: one user's file would lock the others out. On macOS
     and Windows the folder is already per user.
     """
-    folder = tempfile.gettempdir()
+    folder = folder or tempfile.gettempdir()
     try:
         if hasattr(os, "getuid") and os.stat(folder).st_uid != os.getuid():
             stem, ext = os.path.splitext(name)
@@ -81,6 +97,45 @@ def shared_temp_path(name: str) -> str:
     except OSError:
         pass
     return os.path.join(folder, name)
+
+
+def _usual_temp_folder() -> Optional[str]:
+    """The temp folder a program gets when nobody chose another one for it."""
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        return os.path.join(local, "Temp") if local else None
+    if sys.platform == "darwin":
+        try:
+            return os.confstr(65537) or None  # _CS_DARWIN_USER_TEMP_DIR
+        except (OSError, ValueError):
+            return None
+    return "/tmp"
+
+
+def earlier_lock_paths(name: str) -> List[str]:
+    """Where a version from before the run folder, running beside this one, keeps ``name``.
+
+    Its own temp folder cannot be known, so: this process's, and the usual one.
+    A state folder set by the operator means a sandbox, which looks only in its own.
+    """
+    folders = [tempfile.gettempdir()]
+    if not os.environ.get("DAVINCI_RESOLVE_MCP_STATE_DIR"):
+        folders.append(_usual_temp_folder() or folders[0])
+    found = {os.path.realpath(folder): folder for folder in reversed(folders) if os.path.isdir(folder)}
+    return sorted(shared_temp_path(name, folder) for folder in found.values())
+
+
+def open_earlier(path: str) -> Optional[int]:
+    """Open a lock file of an earlier version, or None when it is not this user's to share."""
+    try:
+        fd = open_private(path, os.O_RDWR)
+    except OSError as exc:
+        logger.debug("not using %s: %s", path, exc)
+        return None
+    if hasattr(os, "getuid") and os.fstat(fd).st_uid != os.getuid():
+        os.close(fd)  # another user's: their lock must not stop this one
+        return None
+    return fd
 
 
 def open_private(path: str, flags: int) -> int:

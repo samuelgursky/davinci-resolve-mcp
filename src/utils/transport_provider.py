@@ -31,6 +31,8 @@ import shlex
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.utils.proc import safe_run
+
 ENV = "RESOLVE_MCP_TRANSPORT_PROVIDER"
 ENV_CWD = "RESOLVE_MCP_TRANSPORT_PROVIDER_CWD"
 TIMEOUT_S = 20.0
@@ -71,9 +73,9 @@ def call(args: List[str], timeout: float = TIMEOUT_S) -> Dict[str, Any]:
     if cwd and not os.path.isdir(cwd):
         return {"error": f"{ENV_CWD} names {cwd!r}, which is not a directory", "code": "PROVIDER_MISSING"}
     try:
-        proc = subprocess.run(argv + list(args), stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace",
-                              timeout=timeout, cwd=cwd)
+        proc = safe_run(argv + list(args), capture_output=True, text=True,
+                        encoding="utf-8", errors="replace",
+                        timeout=timeout, cwd=cwd)
     except subprocess.TimeoutExpired:
         return {"error": f"transport provider did not answer within {timeout:.0f} s", "code": "PROVIDER_TIMEOUT"}
     except OSError as exc:

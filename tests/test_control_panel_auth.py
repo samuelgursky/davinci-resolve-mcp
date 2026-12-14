@@ -508,8 +508,10 @@ class PrivateStateTest(unittest.TestCase):
 
     def test_transport_state_path_is_private(self):
         from src.utils import mcp_transport as T
-        self.assertNotIn(tempfile.gettempdir(), T.TRANSPORT_STATE_PATH)
-        self.assertTrue(T.TRANSPORT_STATE_PATH.endswith("mcp_transport.json"))
+        env = {k: v for k, v in os.environ.items() if k != "DAVINCI_RESOLVE_MCP_STATE_DIR"}
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("os.path.expanduser", return_value=home):
+            self.assertEqual(T._state_path(), os.path.join(home, ".davinci-resolve-mcp", "mcp_transport.json"))
 
     def test_control_panel_pidfile_is_private(self):
         path = mcp_server._control_panel_pidfile()

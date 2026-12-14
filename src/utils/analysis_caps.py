@@ -47,7 +47,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, List, Optional
 
-from src.utils import timeline_brain_db
+from src.utils import bounded_work, timeline_brain_db
 from src.utils.output_paths import write_atomically
 
 logger = logging.getLogger("resolve-mcp.analysis-caps")
@@ -666,19 +666,22 @@ def run_with_timeout(fn, timeout_seconds: Optional[float], *args, **kwargs):
 
     Returns whatever `fn` returns. Raises WallClockTimeout if elapsed > cap.
     Pass `timeout_seconds=None` (or 0) to disable. Accepts fractional seconds
-    (handy in tests). The thread keeps running after timeout (we can't kill
-    threads in Python); callers should treat the timed-out call as zombie and
-    not wait for cleanup.
+    (handy in tests). Python cannot end a thread, so after a timeout it may keep
+    running, but as a zombie: the programs it started through bounded_work are
+    ended with their children, and what it writes under writing_results() is
+    refused.
     """
     if timeout_seconds is None or timeout_seconds <= 0:
         return fn(*args, **kwargs)
     import threading
     result: Dict[str, Any] = {}
     err: Dict[str, BaseException] = {}
+    ticket = bounded_work.Ticket()
 
     def _target():
         try:
-            result["value"] = fn(*args, **kwargs)
+            with bounded_work.holding(ticket):
+                result["value"] = fn(*args, **kwargs)
         except BaseException as exc:  # noqa: BLE001
             err["exc"] = exc
 
@@ -686,6 +689,7 @@ def run_with_timeout(fn, timeout_seconds: Optional[float], *args, **kwargs):
     thread.start()
     thread.join(timeout=timeout_seconds)
     if thread.is_alive():
+        ticket.revoke()
         raise WallClockTimeout(f"call exceeded {timeout_seconds}s wall-clock cap")
     if "exc" in err:
         raise err["exc"]

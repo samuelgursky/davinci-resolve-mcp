@@ -42,9 +42,14 @@ def safe_run(*args: Any, **kwargs: Any) -> "subprocess.CompletedProcess":
     """subprocess.run with stdin defaulted to DEVNULL (override by passing stdin).
 
     If ``input`` is given, stdin is left alone — subprocess forbids passing both.
+    With a ``timeout`` the program's children are ended as well as the program.
     """
     if "input" not in kwargs:
         kwargs.setdefault("stdin", subprocess.DEVNULL)
+    if kwargs.get("timeout") is not None:
+        from src.utils.bounded_work import run_tree  # local: keeps this module importable alone
+
+        return run_tree(*args, **kwargs)
     return subprocess.run(*args, **kwargs)
 
 

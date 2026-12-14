@@ -17206,6 +17206,8 @@ def main() -> None:
     Handler.token = resolve_panel_token()
     os.environ.pop(PANEL_TOKEN_ENV, None)    # programs the panel starts must not inherit it
     server = make_panel_server(args.host, args.port, Handler)
+    from src.utils import running_servers
+    running_servers.start(running_servers.installed_version(), "control-panel")
     # The token rides in the URL fragment: browsers keep fragments client-side,
     # so it never appears in a request line, proxy log, or Referer.
     url = f"http://{panel_url_host(args.host)}:{args.port}/#token={Handler.token}"

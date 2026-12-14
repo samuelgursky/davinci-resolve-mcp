@@ -29,7 +29,7 @@ All actions are exposed through `timeline_item_color`.
 | --- | --- |
 | `grade_capabilities` | Return callable item methods, graph sources, LUT export types, version modes, guards, and known boundaries. |
 | `probe_grade_item` | Snapshot grade versions, item graph, color group, cache states, ids, names, and callable methods. |
-| `probe_node_graph` | Inspect item, timeline, pre-clip group, or post-clip group graph availability and node metadata. |
+| `probe_node_graph` | Inspect item, timeline, pre-clip group, or post-clip group graph availability and node metadata. Below Resolve 21 the tools of each node are left out (`tools_not_read`), as reading them can crash Resolve; `allow_node_scan=true` reads them anyway. |
 | `safe_set_cdl` | Validate and normalize CDL payloads before calling `SetCDL`; supports dry run. |
 | `safe_copy_grade` | Resolve target timeline item IDs before calling `CopyGrades`; supports dry run. |
 | `safe_apply_drx` | Validate DRX file existence and temp-path guard before calling `ApplyGradeFromDRX`. |

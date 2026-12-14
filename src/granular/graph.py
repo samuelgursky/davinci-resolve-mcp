@@ -3,7 +3,7 @@
 from src.granular.common import *  # noqa: F401,F403
 from src.granular.compound import compound
 from src.utils.lut_paths import ensure_lut_in_master
-from src.utils import lut_files
+from src.utils import lut_files, node_tools
 
 resolve = ResolveProxy()
 
@@ -148,14 +148,16 @@ def graph_get_node_label(node_index: int, item_index: int = 0, track_type: str =
 
 
 @mcp.tool()
-def graph_get_tools_in_node(node_index: int, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
-    """Get list of tools used in a node.
+def graph_get_tools_in_node(node_index: int, item_index: int = 0, track_type: str = "video", track_index: int = 1,
+                            allow_node_scan: bool = False) -> Dict[str, Any]:
+    """Get list of tools used in a node. Refused below Resolve 21, where the read can crash Resolve.
 
     Args:
         node_index: 1-based node index.
         item_index: 0-based timeline item index. Default: 0.
         track_type: 'video' or 'audio'. Default: 'video'.
         track_index: 1-based track index. Default: 1.
+        allow_node_scan: Read them below Resolve 21 anyway. Save the project first. Default: False.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
@@ -163,6 +165,9 @@ def graph_get_tools_in_node(node_index: int, item_index: int = 0, track_type: st
     graph = item.GetNodeGraph()
     if not graph:
         return {"error": "No node graph available"}
+    risk = None if allow_node_scan else node_tools.crash_risk(get_resolve())
+    if risk:
+        return {"error": f"{risk}. {node_tools.REMEDIATION}"}
     tools = graph.GetToolsInNode(node_index)
     return {"node_index": node_index, "tools": tools if tools else []}
 

@@ -583,7 +583,7 @@ class NoUnverifiedSignalsGuard(unittest.TestCase):
         # Resolve instances this run launched, tracked by pid set since launch.
         ("src/utils/launched_resolve.py", "stop"),
         # The process tree of a child Popen this run started.
-        ("src/utils/media_analysis.py", "_kill_process_tree"),
+        ("src/utils/bounded_work.py", "kill_process_tree"),
     }
 
     def test_no_new_signal_sites(self) -> None:

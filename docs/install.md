@@ -62,6 +62,10 @@ read-only doctor from the checkout, with any Python:
 python3 scripts/doctor.py          # add --json for machine-readable output
 ```
 
+It also lists every MCP server and control panel running on this machine with its
+version, and warns when one is from an older version: restart the program that
+started it, so that two servers never drive Resolve at the same time.
+
 Besides paths and client configs, it checks the interpreter the server runs on.
 Each problem is reported as `WARN` or `FAIL` with a `Fix:` line giving the exact
 command:

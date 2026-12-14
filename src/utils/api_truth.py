@@ -4292,15 +4292,14 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "running.",
         "recommended": "Detect playback by reading Timeline.GetCurrentTimecode "
                        "twice ~0.2 s apart; a playhead that moved means the "
-                       "transport is running. resolve_control open_page / "
-                       "restore_state, gallery_stills grab_and_export and the "
-                       "page-switching timeline_frame routes refuse with "
+                       "transport is running. Every page switch of this server "
+                       "looks first and refuses with "
                        "PLAYBACK_ACTIVE (allow_during_playback=true overrides). "
                        "Stop playback in the GUI (Space or K) before retrying.",
         "tags": ["hang", "page-dependent", "playback", "missing-method"],
         "submit": "bug",
         "verified_on": "DaVinci Resolve Studio 19.1.3.7",
-        "mitigation": ["_playback_refusal"],
+        "mitigation": ["_playback_refusal", "open_page_serialized"],
     },
     {
         "symbol": "Timeline slip / trim of an existing item (no API on 19.x)",

@@ -298,7 +298,9 @@ For concurrent agents, pin every call and give each agent its own timeline.
 Calls into Resolve are serialised machine-wide. Every tool body, including
 `media_analysis`, every `background` job and every resource read holds one gate
 that is shared by this server's threads, any other server instance, the control
-panel and the command line. A second call waits its turn, in
+panel and the command line, whatever temp folder each was started with: the lock is
+in `~/.davinci-resolve-mcp/run` (`DAVINCI_RESOLVE_MCP_STATE_DIR` moves the folder it is
+in; give every server the same one). A second call waits its turn, in
 arrival order. If the calls in front, in this server or another process, take
 longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds (default 30), the waiting call
 returns `RESOLVE_BUSY` and has not run. `state` names the call in front
@@ -356,7 +358,11 @@ the client in their actor (`network-http:<pid>:<client-id>`), and a
 `RESOLVE_BUSY` reply names the client holding Resolve. Call
 `resolve_control(action="connected_clients")` to see which clients are
 connected and which one you are; check it before a destructive edit on a shared
-server, and pin the timeline on every call.
+server, and pin the timeline on every call. Its `servers` lists every server and
+control panel running on this machine with its version, and `warnings` names those
+of an older version. An older version keeps its lock in its temp folder, so if that
+is not the usual one, it can drive Resolve at the same moment as a newer server.
+Tell the user to restart the program that started it.
 
 **Lock the timeline you are editing on a shared server.**
 `timeline(action="lock", params={"timeline_id": ...})` claims it for your
@@ -368,8 +374,11 @@ timelines are unaffected. `unlock` (or `unlock` with `all=true`) releases it,
 and `list_locks` shows who holds what. A lock lapses when its holder
 disconnects or makes no request for `RESOLVE_MCP_TIMELINE_LOCK_IDLE` seconds
 (default 1800), and when the server restarts. Another client cannot release
-yours. Locks live in one server process. They do not stop the Resolve UI,
-another server process, the control panel or the batch CLI. On
+yours. Clients of every other server of this user on this machine are refused too
+(`server_pid` names the server the lock is held through); they see a disconnect
+at the latest when the idle limit runs out. `seen_by_other_servers: false` on a new
+lock means they could not be told. A lock does not stop the Resolve UI, a server of
+an older version, the control panel or the batch CLI. On
 `TIMELINE_LOCKED`, work on a duplicate or another timeline; do not retry the
 write in a loop.
 
@@ -2563,7 +2572,10 @@ Key actions:
   frame (`gallery_stills grab_and_export`).
 
 Color / Grade kernel actions (v2.11.0+) add safer grade inspection and
-boundary helpers: `grade_capabilities`, `probe_grade_item`,
+boundary helpers (below Resolve 21 the node probes leave out each node's tools and
+say so in `tools_not_read`, because `GetToolsInNode` has crashed Resolve 19.1.3;
+`allow_node_scan=true` reads them, after the user saved the project):
+`grade_capabilities`, `probe_grade_item`,
 `probe_node_graph`, `safe_set_cdl`, `safe_copy_grade`, `safe_apply_drx`,
 `apply_trace_plan` (the live half of the advanced server's identity-matched
 `color_trace`), `safe_export_lut`, `grade_version_snapshot`, `grade_version_restore`,
@@ -3203,10 +3215,13 @@ Other recorded traps ride along on results as `known_limitation` without blockin
 while playback was running, followed by `restore_state`, timed out, and after
 that every scripting call hung, even a fresh connection: Resolve's main thread
 was stuck in a viewer render loop. 19.x has no transport API, so the server
-cannot stop playback. `resolve_control open_page` / `restore_state`,
-`gallery_stills grab_and_export` and the page-switching `timeline_frame` routes
-refuse with `PLAYBACK_ACTIVE` when the playhead is moving; ask the user to stop
-playback (Space or K). `allow_during_playback=true` overrides. Where a site
+cannot stop playback. Every action that has to switch the page (deletes and
+replacements on the Edit page, thumbnails and grade copies on the Color page, reads
+of the render mode, `open_page`, `restore_state` and so on) refuses with
+`PLAYBACK_ACTIVE` when the playhead is moving; ask the user to stop
+playback (Space or K). `allow_during_playback=true` overrides, on any of them.
+When playback starts during such an action, Resolve is left on the page the action
+used. An action that finds Resolve on the right page already is not held up. Where a site
 has configured a transport provider (`RESOLVE_MCP_TRANSPORT_PROVIDER`),
 `resolve_control transport_status` reports the play state and
 `transport_press` can stop it; a press verdict of `ok` means the provider saw

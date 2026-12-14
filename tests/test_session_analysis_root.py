@@ -420,6 +420,7 @@ class AnalysisDeletionGuardTests(unittest.TestCase):
         ("src/utils/media_analysis.py", "_drop_brain_db_and_rmtree"),
         ("src/utils/media_analysis.py", "cleanup_artifacts"),
         ("src/utils/media_analysis.py", "execute_plan_async"),  # the clip's frames folder
+        ("src/utils/media_analysis.py", "_transcribe_with_http_provider"),  # the folder it just made
     }
 
     def _functions(self, rel):
@@ -467,7 +468,8 @@ class AnalysisDeletionGuardTests(unittest.TestCase):
         self.assertEqual(offenders, [])
         mkdtemp_callers = {fn.name for fn, calls in self._functions("src/utils/media_analysis.py")
                            if any(self._name(c) == "mkdtemp" for c in calls)}
-        self.assertEqual(mkdtemp_callers, {"create_session_root"})
+        # The provider's folder lies inside a clip's own folder and goes with the request.
+        self.assertEqual(mkdtemp_callers, {"create_session_root", "_transcribe_with_http_provider"})
 
 
 if __name__ == "__main__":

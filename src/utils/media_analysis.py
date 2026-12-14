@@ -18,7 +18,6 @@ import platform as _platform
 import re
 import secrets
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -35,6 +34,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from src.utils import analysis_caps as _analysis_caps
 from src.utils import human_corrections, vision_requests
 from src.utils import transcription_names as _transcription_names
+from src.utils.bounded_work import kill_process_tree as _kill_process_tree, started_child, writing_results
 from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input, local_media_input
 from src.utils.output_paths import is_inside, same_file, write_json_atomically, write_text_atomically
 from src.utils.saved_paths import CONTENT_NOTICE, REPORT_PATH_OUTSIDE, ignored_paths_note, saved_report_path
@@ -2558,36 +2558,6 @@ def build_plan(
     }
 
 
-def _kill_process_tree(pid: int) -> None:
-    """Best-effort: terminate pid and its descendants, not just the direct child.
-
-    Popen.kill() reaches only the immediate child. On Windows a bare-name PATH
-    lookup can resolve to a wrapper — a Chocolatey/npm shim, a pip console
-    script — that runs the real work as a grandchild, which a single-PID kill
-    leaves untouched. Measured: `ffmpeg` on PATH was a 392KB shim, and a 5s
-    timeout against an ~82s real ffmpeg pass had no effect at all, because the
-    surviving grandchild still held the stdout/stderr handles it had inherited
-    and the follow-up read blocked until it finished on its own.
-
-    Failure here is never fatal. The caller is already on its error path and
-    owes its own caller a (code, stdout, stderr) tuple, so this must not raise:
-    `taskkill` can be absent from PATH and `killpg` can return EPERM, which is
-    why the whole branch catches OSError rather than only ProcessLookupError.
-    """
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-            )
-        else:
-            os.killpg(pid, signal.SIGKILL)
-    except OSError:
-        pass
-
-
 # How long to wait for the pipes to drain after a tree kill. The kill is
 # best-effort, so this read has to be bounded: anything that escaped it still
 # holds the inherited pipe handles, and an unbounded read there would hang for
@@ -2639,17 +2609,8 @@ def _run_command_bytes(
 
     Returns 124 on timeout, 127 when the binary cannot be spawned.
     """
-    popen_kwargs: Dict[str, Any] = {}
-    if os.name == "nt":
-        # Isolates the child from console signals sent to the server. Note this
-        # is not what makes the tree kill work — taskkill /T walks parent-child
-        # links, not process groups. start_new_session is load-bearing on POSIX,
-        # where killpg needs the child to lead a group of its own.
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kwargs["start_new_session"] = True
     try:
-        proc = subprocess.Popen(
+        with started_child(
             [_program(args[0]), *args[1:]],
             # Never the server's stdin: under stdio that is the JSON-RPC stream,
             # and ffmpeg reads it as keyboard commands. The "c" in "jsonrpc"
@@ -2659,10 +2620,13 @@ def _run_command_bytes(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-            **popen_kwargs,
-        )
+        ) as proc:
+            return _finish_command(proc, timeout)
     except OSError as exc:
         return 127, b"", str(exc)
+
+
+def _finish_command(proc: "subprocess.Popen", timeout: int) -> Tuple[int, bytes, str]:
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -4515,12 +4479,13 @@ def _normalize_transcript_payload(raw: Dict[str, Any], backend: str, language: O
 
 
 def _write_transcript_artifacts(payload: Dict[str, Any], artifacts: Dict[str, Any]) -> None:
-    if artifacts.get("transcript_json"):
-        _write_json(artifacts["transcript_json"], payload)
-    if artifacts.get("transcript_srt"):
-        _write_text(artifacts["transcript_srt"], segments_to_srt(payload.get("segments", [])))
-    if artifacts.get("transcript_vtt"):
-        _write_text(artifacts["transcript_vtt"], segments_to_vtt(payload.get("segments", [])))
+    with writing_results():  # not after a timeout: a newer transcript may be there by then
+        if artifacts.get("transcript_json"):
+            _write_json(artifacts["transcript_json"], payload)
+        if artifacts.get("transcript_srt"):
+            _write_text(artifacts["transcript_srt"], segments_to_srt(payload.get("segments", [])))
+        if artifacts.get("transcript_vtt"):
+            _write_text(artifacts["transcript_vtt"], segments_to_vtt(payload.get("segments", [])))
 
 
 def _transcribe_with_whisper_cli(path: str, artifacts: Dict[str, Any], transcription: Dict[str, Any]) -> Dict[str, Any]:
@@ -4620,7 +4585,12 @@ def _transcribe_with_http_provider(
     backend = f"{HTTP_TRANSCRIPTION_BACKEND_PREFIX}{provider['id']}"
     model = str(transcription.get("model") or provider.get("model") or "").strip()
     transcript_json = artifacts.get("transcript_json") or artifacts["analysis_json"]
-    output_base = os.path.splitext(transcript_json)[0]
+    # A folder of this request's own: a provider that writes its answer there after
+    # the request was given up must not replace a newer transcript.
+    work_dir = os.path.join(os.path.dirname(transcript_json), "transcript-work")
+    os.makedirs(work_dir, exist_ok=True)
+    request_dir = tempfile.mkdtemp(prefix="provider-", dir=work_dir)
+    output_base = os.path.join(request_dir, os.path.splitext(os.path.basename(transcript_json))[0])
     canonical_payload = {
         "audio": path,
         "output_path": output_base,
@@ -4657,6 +4627,8 @@ def _transcribe_with_http_provider(
         }
     except (OSError, ValueError) as exc:
         return {"success": False, "backend": backend, "provider": provider["label"], "error": str(exc)}
+    finally:
+        shutil.rmtree(request_dir, ignore_errors=True)
 
     if not isinstance(response_payload, dict):
         return {

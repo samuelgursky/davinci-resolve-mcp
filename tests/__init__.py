@@ -51,6 +51,11 @@ if "RESOLVE_MCP_GATE_LOCK" not in os.environ:
         tempfile.mkdtemp(prefix="resolve-mcp-test-gate-"), "gate.lock"
     )
 
+# The run folder (locks, the list of running servers) and the other private state:
+# never the operator's own, where real servers of this machine meet.
+if "DAVINCI_RESOLVE_MCP_STATE_DIR" not in os.environ:
+    os.environ["DAVINCI_RESOLVE_MCP_STATE_DIR"] = tempfile.mkdtemp(prefix="resolve-mcp-test-state-")
+
 # What a render start remembers about the output file: not in the user's home.
 if "RESOLVE_MCP_RENDER_STARTS" not in os.environ:
     os.environ["RESOLVE_MCP_RENDER_STARTS"] = os.path.join(

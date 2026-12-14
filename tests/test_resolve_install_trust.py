@@ -355,6 +355,7 @@ PROCESS_LIST_READERS = {
         "running_pids",          # process ids only
         "relaunch_command"},     # this user's process only, and the file passes the owner check
     "src/utils/launched_resolve.py": {"resolve_pids"},   # process ids only
+    "src/utils/running_servers.py": {"without_entry"},   # this user's only, and the path is only shown
     "scripts/doctor.py": {"_discovered_default"},        # prints where the app is
     "scripts/resolve_headless.py": {"stop"},         # is any still up
 }

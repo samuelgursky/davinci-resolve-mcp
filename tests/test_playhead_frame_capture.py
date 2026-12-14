@@ -850,6 +850,56 @@ class CaptureTeardownReportTest(_RenderCapture, unittest.TestCase):
         self.assertEqual(len(teardown), 1)
         self.assertIn("render mode", teardown[0])
 
+    def _unfinished(self, stops=True, deletes=True):
+        """A capture whose render never ends by itself. Returns (result, calls, teardown)."""
+        resolve = _FakeResolve(page="color")
+        tl = _fake_timeline(resolve)
+        tl.GetStartFrame.return_value = 86400
+        tl.GetEndFrame.return_value = 86544
+        tl.GetMarkInOut.return_value = {}
+        calls, rendering = [], []
+        proj = mock.Mock()
+        proj.IsRenderingInProgress.side_effect = lambda: bool(rendering)
+        proj.GetCurrentRenderMode.return_value = 1
+        proj.GetCurrentRenderFormatAndCodec.return_value = {"format": "mov", "codec": "H.264"}
+        proj.GetRenderCodecs.return_value = {"JPEG": "YUV420_8"}
+        proj.SetCurrentRenderFormatAndCodec.return_value = True
+        proj.SetRenderSettings.return_value = True
+        proj.AddRenderJob.return_value = "job-1"
+        proj.GetRenderJobList.return_value = []
+        proj.GetRenderJobStatus.return_value = {"JobStatus": "Rendering", "CompletionPercentage": 40}
+        proj.StartRendering.side_effect = lambda jobs, interactive: rendering.append(1) or True
+        proj.StopRendering.side_effect = lambda: (calls.append("stop"), rendering.clear() if stops else None)[0]
+        proj.DeleteRenderJob.side_effect = lambda job: calls.append("delete") or deletes
+        base = os.path.join(tempfile.mkdtemp(prefix="capture-test-"), "resolve-frame-captures")
+        self.addCleanup(shutil.rmtree, os.path.dirname(base), True)
+        clock = iter(range(100000))
+        teardown = []
+        with mock.patch.object(s, "get_resolve", return_value=resolve), \
+             mock.patch.object(s, "_resolve_safe_dir", return_value=base), \
+             mock.patch.object(s, "_render_target_dir", return_value="/user/renders"), \
+             mock.patch.object(s.logger, "warning"), \
+             mock.patch.object(s.time, "sleep"), \
+             mock.patch.object(s.time, "monotonic", side_effect=lambda: next(clock)):
+            out = s._playhead_frame_render(proj, tl, {"frame": 86424}, teardown)
+        return out, calls, teardown
+
+    def test_a_render_that_runs_out_of_time_is_stopped_before_its_job_is_deleted(self):
+        out, calls, teardown = self._unfinished()
+        self.assertEqual(out["error"]["code"], "RENDER_FAILED")
+        self.assertEqual(calls, ["stop", "delete"])
+        self.assertEqual([note for note in teardown if "render job" in note], [])
+
+    def test_a_render_that_will_not_stop_and_a_job_that_stays_are_reported(self):
+        _out, _calls, teardown = self._unfinished(stops=False, deletes=False)
+        notes = " ".join(teardown)
+        self.assertIn("may still be running", notes)
+        self.assertIn("still in the render queue", notes)
+
+    def test_a_finished_render_is_not_stopped(self):
+        _out, proj, _ = self._capture({"frame": 86424})
+        proj.StopRendering.assert_not_called()
+
     def test_teardown_reports_a_playhead_that_was_not_put_back(self):
         resolve = _FakeResolve(page="color")
         tl = _fake_timeline(resolve)

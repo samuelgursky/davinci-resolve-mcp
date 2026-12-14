@@ -15,6 +15,7 @@ gives `None`, meaning "unknown", and callers proceed: refusing every call that
 cannot be measured would block the Fusion page outright.
 """
 import time
+from contextvars import ContextVar
 from typing import Any, Dict, Optional
 
 #: Long enough for a 23.976 fps transport to advance about four frames, short
@@ -24,6 +25,36 @@ SAMPLE_INTERVAL = 0.18
 
 #: The param that overrides a refusal. One name everywhere it is accepted.
 OVERRIDE_PARAM = "allow_during_playback"
+
+
+#: One look covers the page switches of the same call that follow this soon, the way back included.
+RECHECK_SECONDS = 2.0
+
+# Of the tool call being served. Each call runs in a context of its own.
+_override: ContextVar[bool] = ContextVar("playback_override", default=False)
+_stopped_at: ContextVar[Optional[float]] = ContextVar("playback_stopped_at", default=None)
+
+
+def begin_call(override: bool) -> None:
+    """A tool call starts; ``override`` is whether it may switch pages during playback."""
+    _override.set(override)
+    _stopped_at.set(None)
+
+
+def note_not_playing() -> None:
+    _stopped_at.set(time.monotonic())
+
+
+def playing_now(resolve) -> Optional[Dict[str, Any]]:
+    """What playhead_moving() saw when a page switch must not happen now, else None."""
+    seen = _stopped_at.get()
+    if _override.get() or (seen is not None and time.monotonic() - seen < RECHECK_SECONDS):
+        return None
+    probe = playhead_moving(current_timeline(resolve))
+    if probe["playing"]:
+        return probe
+    note_not_playing()
+    return None
 
 
 def _read_timecode(tl) -> Optional[str]:

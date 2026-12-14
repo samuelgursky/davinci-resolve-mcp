@@ -1388,6 +1388,12 @@ def _cmd_doctor(json_mode: bool) -> int:
         checks["resolve_scripting_preference"] = resolve_runtime.scripting_preference()
     except Exception as exc:
         checks["resolve_scripting_preference"] = {"error": str(exc)}
+    try:
+        from src.utils import running_servers
+
+        checks["running_servers"] = running_servers.report()
+    except Exception as exc:
+        checks["running_servers"] = {"error": str(exc)}
 
     if json_mode:
         return _emit(_envelope(ok=True, tool="doctor", data=checks), json_mode=True, exit_code=EXIT_OK)

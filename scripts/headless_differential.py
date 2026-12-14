@@ -41,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.utils import bridge_differential as bd  # noqa: E402
 from src.utils import headless_differential as hd  # noqa: E402
 from src.utils.disposable_project import DisposableProject  # noqa: E402
+from src.utils.node_tools import crash_risk  # noqa: E402
 
 PAGES = ("media", "cut", "edit", "fusion", "color", "fairlight", "deliver")
 
@@ -274,7 +275,7 @@ def scenario_color(fx: Fixture, out: Dict[str, Any]) -> None:
         # read/write asymmetry, not an omission here.
         out["read_node_label"] = graph.GetNodeLabel(1)
         out["read_node_lut"] = graph.GetLUT(1)
-        out["tools_in_node"] = len(graph.GetToolsInNode(1) or [])
+        out["tools_in_node"] = crash_risk(fx.resolve) or len(graph.GetToolsInNode(1) or [])
         out["set_node_enabled"] = graph.SetNodeEnabled(1, True)
     group = fx.project.AddColorGroup("PROBE_GROUP")
     out["add_color_group"] = bool(group)

@@ -98,6 +98,7 @@ from src.utils import lut_files
 from src.utils import log_paths
 from src.utils import operator_settings as _operator_settings
 from src.utils import resolve_writes as _resolve_writes
+from src.utils import node_tools as _node_tools
 from src.utils import playback_guard as _playback_guard
 from src.utils import transport_provider as _transport_provider
 from src.utils.mcp_stdio import run_fastmcp_stdio
@@ -109,6 +110,7 @@ from src.utils.contracts import validate as _validate_params
 from src.utils.cut_ir import build_cut_list as _build_cut_list
 from src.utils.page_lock import (
     PageLockBusy,
+    PlaybackActive,
     color_page_for_thumbnails as _color_page_for_thumbnails,
     edit_page_for_timeline_edits as _edit_page_for_timeline_edits,
     open_page_serialized as _open_page_serialized,
@@ -203,6 +205,7 @@ from src.utils.media_analysis import (
 from src.utils.media_analysis import normalize_path as _normalize_media_path
 from src.utils.sync_detection import detect_sync_events_for_records as detect_media_sync_events
 from src.utils import actor_identity, background_jobs, client_session, timeline_locks
+from src.utils import running_servers as _running_servers
 from src.utils.resolve_gate import long_resolve_op
 from src.utils.media_analysis_jobs import (
     MEDIA_EXTENSIONS,
@@ -1864,9 +1867,9 @@ def _params(params: Optional[Dict[str, Any]]) -> "_Params":
     exists to serve. A `_Params` the tool wrapper already built is returned as
     is, so its read tracking sees the action's reads.
     """
-    if isinstance(params, _Params):
-        return params
-    return _Params(params or {})
+    p = params if isinstance(params, _Params) else _Params(params or {})
+    _playback_guard.begin_call(_coerce_bool(p.get(_playback_guard.OVERRIDE_PARAM)))
+    return p
 
 
 def _missing_param_error(exc: _MissingParam, action: str) -> Dict[str, Any]:
@@ -2949,7 +2952,7 @@ def _still_luma_signature(data: bytes) -> Tuple[Optional[bytes], Optional[str]]:
     if not ffmpeg:
         return None, "ffmpeg not found on PATH"
     try:
-        proc = subprocess.run(
+        proc = safe_run(
             [ffmpeg, "-loglevel", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0", "-vf", "scale=64:-2,format=gray",
              "-frames:v", "1", "-f", "rawvideo", "pipe:1"],
             input=data, capture_output=True, timeout=60,
@@ -3985,6 +3988,7 @@ def _with_client(label: str) -> str:
 def _client_gate_label(label: str) -> str:
     """Count the request against its MCP client; returns the label for the gate."""
     client_session.note_request(label)
+    timeline_locks.touch()
     return _with_client(label)
 
 
@@ -4070,6 +4074,9 @@ def _gate_busy_error(exc: "resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
     Names the call in front (with its client on a networked server) and, when it
     differs, the long operation that call is in.
     """
+    if isinstance(exc, PlaybackActive):
+        return _err(str(exc), code="PLAYBACK_ACTIVE", category="precondition", retryable=True,
+                    remediation=exc.detail["remediation"], state=exc.detail["state"])
     if isinstance(exc, PageLockBusy):
         return _err(
             str(exc), code="RESOLVE_BUSY", category="busy",
@@ -18046,7 +18053,7 @@ def _ffmpeg_scale_to_bytes(src_path: str, max_width: Optional[int], out_format: 
             # -2 keeps the height even (required by some encoders) and preserves AR.
             args += ["-vf", f"scale='min({int(max_width)},iw)':-2:flags=lanczos"]
         args += ["-frames:v", "1", tmp_out]
-        proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        proc = safe_run(args, capture_output=True, timeout=120)
         if proc.returncode != 0:
             return None, (proc.stderr.decode("utf-8", "replace").strip() or "ffmpeg failed")[:400]
         with open(tmp_out, "rb") as handle:
@@ -18189,6 +18196,37 @@ def _render_job_completed(status: Optional[Dict[str, Any]]) -> bool:
         return False
 
 
+def _node_tools_refusal(p: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """NODE_SCAN_CAN_CRASH where Graph.GetToolsInNode can crash Resolve, else None."""
+    if _coerce_bool(p.get(_node_tools.OVERRIDE_PARAM)):
+        return None
+    risk = _node_tools.crash_risk(get_resolve())
+    return _err(risk, code=_node_tools.REFUSED, category="precondition",
+                remediation=_node_tools.REMEDIATION) if risk else None
+
+
+def _stop_own_render(proj, job, teardown: List[str], limit: float = 15.0) -> None:
+    """End a capture's render that did not end by itself, so that the cleanup after it can work."""
+    try:
+        if not proj.IsRenderingInProgress():
+            return
+        proj.StopRendering()  # returns nothing
+        deadline = time.monotonic() + limit
+        while proj.IsRenderingInProgress():
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        else:
+            return
+        problem = f"Resolve still reports a render {limit:.0f}s after StopRendering"
+    except Exception as exc:
+        problem = f"whether the render stopped could not be read ({exc})"
+    logger.warning("frame capture job %s: %s", job, problem)
+    teardown.append(
+        f"The capture's render job ({job}) may still be running: {problem}. Check it with "
+        "render(action='is_rendering') and on the Deliver page before rendering again.")
+
+
 def _render_find_magic_masks(proj, p: Dict[str, Any]) -> Dict[str, Any]:
     """render find_magic_masks: which clips in the range use Magic Mask?"""
     marks = {}
@@ -18199,14 +18237,9 @@ def _render_find_magic_masks(proj, p: Dict[str, Any]) -> Dict[str, Any]:
             return _err(f"{name} must be an absolute record frame", code="INVALID_PARAMETER", category="invalid_input")
     if None not in marks.values() and marks["mark_in"] > marks["mark_out"]:
         return _err("mark_in is after mark_out", code="INVALID_PARAMETER", category="invalid_input")
-    version = (get_resolve().GetVersion() or [0])[0]
-    if version < 21 and not _coerce_bool(p.get("allow_node_scan")):
-        # Graph.GetToolsInNode crashed Resolve 19.1.3 on some graphs.
-        return _err(
-            f"Reading node tools can crash Resolve {version}",
-            code="NODE_SCAN_CAN_CRASH", category="precondition",
-            remediation="Save the project, then pass allow_node_scan=true to scan anyway.",
-        )
+    refused = _node_tools_refusal(p)
+    if refused:
+        return refused
     tl = proj.GetCurrentTimeline()
     if not tl:
         return _err("No current timeline", code="NO_TIMELINE", category="precondition")
@@ -18512,6 +18545,7 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
             original_marks = None
 
     job = None
+    unfinished = False  # this capture's render was started and not seen to end
     range_pinned = False
     original_target = None
     try:
@@ -18580,10 +18614,15 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
         # Resolve (reported on 21.0.4.5 free/Windows, PR #165).
         if not proj.StartRendering([job], False):
             return _err("StartRendering refused the job", code="RENDER_START_FAILED", category="api_error")
+        unfinished = True
         waited = 0.0
-        while proj.IsRenderingInProgress() and waited < 120:
+        while proj.IsRenderingInProgress():
+            if waited >= 120:
+                break
             time.sleep(0.25)
             waited += 0.25
+        else:
+            unfinished = False
         status = _ser(proj.GetRenderJobStatus(job)) or {}
         # Localized JobStatus ("Concluso" on an Italian install, issue #191)
         # cannot be compared to the English word; the file check below is the
@@ -18627,11 +18666,16 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
             )
         return Image(data=data, format=out_format)
     finally:
+        if unfinished:
+            _stop_own_render(proj, job, teardown)
         if job:
             try:
-                proj.DeleteRenderJob(job)
+                job_deleted = bool(proj.DeleteRenderJob(job))
             except Exception:
-                pass
+                job_deleted = False
+            if not job_deleted:
+                teardown.append(f"The capture's render job ({job}) is still in the render queue. Remove it with "
+                                f"render(action='delete_job', params={{'job_id': {job!r}}}).")
         if original_mode is not None and original_mode != 1:
             # Same teardown contract as the format/codec restore below.
             try:
@@ -19312,6 +19356,7 @@ def _playback_refusal(p: Optional[Dict[str, Any]], what: str, *, tl=None, resolv
         tl = _playback_guard.current_timeline(resolve if resolve is not None else get_resolve())
     probe = _playback_guard.playhead_moving(tl)
     if not probe["playing"]:
+        _playback_guard.note_not_playing()
         return None
     detail = _playback_guard.refusal_detail(what, {"timecodes": probe["timecodes"]})
     return _err(
@@ -20865,12 +20910,14 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           hold the Resolve gate; the panel listens first and loads the project
           afterwards.
       control_panel_status() -> {running, pid, port, url}
-      connected_clients() -> {instance, networked, transport, you, clients, count}
+      connected_clients() -> {instance, networked, transport, you, clients, count, servers, warnings}
         — Which MCP clients this server process is serving. On a networked server
           (--transport streamable-http|sse) several clients share one Resolve, one
           open project and one current timeline; check here before a destructive
           edit to see whether another client is active. `you` is the calling
           client. transport is {transport, url, loopback} — never the token.
+          `servers` lists every server and control panel running on this machine
+          with its version; `warnings` names older ones to restart.
           No connection needed.
       close_control_panel() -> {success, was_running}
         — Ends the recorded panel only if it is still the same process (same
@@ -21932,6 +21979,7 @@ def _connected_clients_payload() -> Dict[str, Any]:
         clients=clients,
         count=len(clients),
         connected=sum(1 for c in clients if c.get("connected")),
+        **_running_servers.report(),
     )
 
 
@@ -26889,7 +26937,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         resolve_obj = get_resolve()
         if resolve_obj is None:
             return _err("Not connected to DaVinci Resolve. Is Resolve running?")
-        if not resolve_obj.OpenPage(page):
+        if not _open_page_serialized(resolve_obj, page):
             return _err(f"Failed to switch to {page} page")
 
         # V2 P14+B4: Optional mark in/out so a shot's time range is pre-highlighted
@@ -32656,7 +32704,7 @@ def _validate_cdl_payload(cdl):
     return {"valid": not errors, "errors": errors, "cdl": normalized}, None
 
 
-def _graph_snapshot(g, *, include_nodes=True, max_nodes=3):
+def _graph_snapshot(g, *, include_nodes=True, max_nodes=3, allow_node_scan=False):
     if not g:
         return {"available": False}
     out = {
@@ -32677,6 +32725,9 @@ def _graph_snapshot(g, *, include_nodes=True, max_nodes=3):
         max_nodes = max(0, int(max_nodes))
     except (TypeError, ValueError):
         max_nodes = 3
+    tools_risk = None if allow_node_scan else _node_tools.crash_risk(get_resolve())
+    if tools_risk:
+        out["tools_not_read"] = f"{tools_risk}. {_node_tools.REMEDIATION}"
     for node_index in range(1, min(out["num_nodes"] or 0, max_nodes) + 1):
         row = {"node_index": node_index}
         for key, method_name in (
@@ -32685,7 +32736,7 @@ def _graph_snapshot(g, *, include_nodes=True, max_nodes=3):
             ("label", "GetNodeLabel"),
             ("tools", "GetToolsInNode"),
         ):
-            if not _has_method(g, method_name):
+            if (key == "tools" and tools_risk) or not _has_method(g, method_name):
                 continue
             try:
                 row[key] = _ser(getattr(g, method_name)(node_index))
@@ -32912,7 +32963,8 @@ def _grade_item_snapshot(item, proj=None, p: Optional[Dict[str, Any]] = None):
                 out["errors"].append({"method": method_name, "error": str(exc)})
     try:
         graph = item.GetNodeGraph(p["layer_index"]) if "layer_index" in p else item.GetNodeGraph()
-        out["node_graph"] = _graph_snapshot(graph, include_nodes=_coerce_bool(p.get("include_nodes"), True), max_nodes=p.get("max_nodes", 3))
+        out["node_graph"] = _graph_snapshot(graph, include_nodes=_coerce_bool(p.get("include_nodes"), True), max_nodes=p.get("max_nodes", 3),
+                                             allow_node_scan=_coerce_bool(p.get("allow_node_scan")))
     except Exception as exc:
         out["node_graph"] = {"available": False, "error": str(exc)}
     try:
@@ -32967,6 +33019,7 @@ def _probe_color_node_graph(proj, item, p: Dict[str, Any]):
         graph,
         include_nodes=_coerce_bool(p.get("include_nodes"), True),
         max_nodes=p.get("max_nodes", 3),
+        allow_node_scan=_coerce_bool(p.get("allow_node_scan")),
     )
     snapshot["source"] = source
     return snapshot
@@ -33501,7 +33554,9 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
         page["read_error"] = str(exc)
     if page["before"] and page["before"] != "color":
         try:
-            page["switched"] = bool(resolve.OpenPage("color"))
+            page["switched"] = bool(_open_page_serialized(resolve, "color"))
+        except PageLockBusy:
+            raise
         except Exception as exc:
             page["switch_error"] = str(exc)
         if not page["switched"]:
@@ -34394,7 +34449,8 @@ def _grade_evidence_base(proj, item, p: Dict[str, Any]) -> Dict[str, Any]:
     # Node graph
     node_graph_probe = _probe_color_node_graph(
         proj, item,
-        {"source": p.get("source", "item"), "include_nodes": True, "max_nodes": int(p.get("max_nodes", 8))},
+        {"source": p.get("source", "item"), "include_nodes": True, "max_nodes": int(p.get("max_nodes", 8)),
+         "allow_node_scan": p.get("allow_node_scan")},
     )
     structured["node_graph"] = node_graph_probe
     num_nodes = node_graph_probe.get("num_nodes")
@@ -34561,8 +34617,10 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
         Lead your response with the `evidence_base` line.
         # example: action_help(name='<action_name>')
       grade_capabilities(...) -> {item_methods, graph_sources, lut_export_types, guards}
-      probe_grade_item(...) -> {methods, versions, node_graph, color_group, cache}
-      probe_node_graph(source?, max_nodes?, ...) -> {available, num_nodes, nodes}
+      probe_grade_item(allow_node_scan?, ...) -> {methods, versions, node_graph, color_group, cache}
+      probe_node_graph(source?, max_nodes?, allow_node_scan?, ...) -> {available, num_nodes, nodes}
+        Below Resolve 21 the nodes come without their tools (tools_not_read says why), as
+        reading them can crash Resolve; allow_node_scan=true reads them anyway.
       grade_version_snapshot(...) -> {current, local, remote}
       color_group_capabilities(...) -> {count, groups}
       gallery_capabilities(...) -> {available, still_albums, power_grade_albums}
@@ -35190,7 +35248,8 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
       get_lut(node_index, source?, ...) -> {lut}
       get_node_cache(node_index, source?, ...) -> {cache}
       get_node_label(node_index, source?, ...) -> {label}
-      get_tools_in_node(node_index, source?, ...) -> {tools}
+      get_tools_in_node(node_index, source?, allow_node_scan?, ...) -> {tools}
+        Below Resolve 21 it needs allow_node_scan=true, as the read can crash Resolve.
 
     Mutators (UNSAFE — bypass grade-version snapshot; prefer timeline_item_color.safe_* where available):
       set_lut(node_index, lut_path, source?, ...) -> {success}
@@ -35295,7 +35354,8 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     elif action == "get_node_label":
         return {"label": g.GetNodeLabel(p["node_index"])}
     elif action == "get_tools_in_node":
-        return {"tools": _ser(g.GetToolsInNode(p["node_index"]))}
+        node_index = p["node_index"]
+        return _node_tools_refusal(p) or {"tools": _ser(g.GetToolsInNode(node_index))}
     elif action == "set_node_enabled":
         return {"success": bool(g.SetNodeEnabled(p["node_index"], p["enabled"]))}
     elif action == "apply_grade_from_drx":
@@ -39454,6 +39514,7 @@ if __name__ == "__main__":
         sys.exit(2)
     if transport != "stdio":
         actor_identity.set_instance("network-sse" if transport == "sse" else "network-http")
+    _running_servers.start(VERSION, "full server" if "--full" in sys.argv else "server")
 
     # Support --full flag to run the 390-tool granular server instead
     if "--full" in sys.argv:

@@ -24,7 +24,9 @@ from __future__ import annotations
 
 from typing import Any, List
 
+from src.utils import node_tools
 from src.utils.mode_matrix import Probe
+from src.utils.page_lock import open_page_serialized
 from .resolve_writes import set_current_timeline, describe_switch_failure
 
 CATALOGUE: List[Probe] = []
@@ -100,7 +102,7 @@ def _probe_app_mounted_volumes(ctx): return len(ctx.resolve.GetMediaStorage().Ge
 for _page in ("media", "cut", "edit", "fusion", "color", "fairlight", "deliver"):
     def _make(page):
         def body(ctx):
-            ok = ctx.resolve.OpenPage(page)
+            ok = open_page_serialized(ctx.resolve, page)
             return f"{ok}/{ctx.resolve.GetCurrentPage()}"
         return body
     CATALOGUE.append(Probe(f"page.open_{_page}", "pages", _make(_page), timeout=25))
@@ -390,7 +392,9 @@ def _probe_color_node_lut(ctx): return ctx.item.GetNodeGraph().GetLUT(1)
 
 
 @probe("color.tools_in_node", "color", timeout=25, needs=("item",))
-def _probe_color_tools_in_node(ctx): return len(ctx.item.GetNodeGraph().GetToolsInNode(1) or [])
+def _probe_color_tools_in_node(ctx):
+    risk = node_tools.crash_risk(ctx.resolve)
+    return risk or len(ctx.item.GetNodeGraph().GetToolsInNode(1) or [])
 
 
 @probe("color.set_node_enabled", "color", timeout=25, needs=("item",), destructive=True)
