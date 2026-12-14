@@ -102,9 +102,6 @@ ALLOWED: dict[tuple[str, str, str], str] = {
         "until the render is gone, and the caller is told when it is not."
     ),
     ("server.py", "_playhead_frame_full", "DeleteStills"): TEARDOWN,
-    ("graph.py", "graph_set_lut", "RefreshLUTList"): (
-        TEARDOWN + "; the granular twin of the compound path, which logs it"
-    ),
 
     # --- probe harnesses ---------------------------------------------------
     ("probe_catalogue.py", "_probe_pool_add_subfolder", "SetCurrentFolder"): PROBE,

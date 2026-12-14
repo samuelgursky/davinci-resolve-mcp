@@ -105,22 +105,23 @@ class AiResultTest(unittest.TestCase):
         self.assertTrue(bool(self.MISSING_PACK), "the trap: bool() says True")
 
     def test_the_payload_carries_resolves_own_reason(self):
-        payload = _ai_result_payload(self.MISSING_PACK)
+        payload = _ai_result_payload(self.MISSING_PACK, "AnalyzeForIntellisearch")
         self.assertEqual(payload["success"], False)
         self.assertEqual(payload["error"], self.MISSING_PACK)
 
     def test_a_plain_false_stays_a_failure_with_no_invented_reason(self):
         """AnalyzeForSlate reports the same condition as a bare False."""
-        self.assertEqual(_ai_result_payload(False), {"success": False})
+        self.assertEqual(_ai_result_payload(False, "AnalyzeForSlate"), {"success": False})
 
     def test_a_real_return_still_succeeds(self):
-        self.assertEqual(_ai_result_payload(True), {"success": True})
+        payload = _ai_result_payload(True, "AnalyzeForSlate")
+        self.assertEqual((payload["success"], payload["verified"]), (True, None))
         ok, message = _ai_result(FabricatingObject())
         self.assertTrue(ok)
         self.assertIsNone(message)
 
     def test_an_empty_string_reports_failure_without_a_hollow_message(self):
-        self.assertEqual(_ai_result_payload(""), {"success": False})
+        self.assertEqual(_ai_result_payload("", "AnalyzeForSlate"), {"success": False})
 
 
 if __name__ == "__main__":

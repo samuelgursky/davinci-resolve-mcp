@@ -75,11 +75,9 @@ def link_proxy_media(clip_name: str, proxy_file_path: str) -> str:
         return f"Error: Proxy file '{proxy_file_path}' does not exist"
     
     try:
-        result = target_clip.LinkProxyMedia(proxy_file_path)
-        if result:
-            return f"Successfully linked proxy media '{proxy_file_path}' to clip '{clip_name}'"
-        else:
-            return f"Failed to link proxy media to clip '{clip_name}'"
+        return _sentence(_write(target_clip, "LinkProxyMedia", proxy_file_path),
+                         f"Successfully linked proxy media '{proxy_file_path}' to clip '{clip_name}'",
+                         f"Failed to link proxy media to clip '{clip_name}'")
     except Exception as e:
         return f"Error linking proxy media: {str(e)}"
 
@@ -105,11 +103,9 @@ def unlink_proxy_media(clip_name: str) -> str:
         return f"Error: {problem}"
     
     try:
-        result = target_clip.UnlinkProxyMedia()
-        if result:
-            return f"Successfully unlinked proxy media from clip '{clip_name}'"
-        else:
-            return f"Failed to unlink proxy media from clip '{clip_name}'"
+        return _sentence(_write(target_clip, "UnlinkProxyMedia"),
+                         f"Successfully unlinked proxy media from clip '{clip_name}'",
+                         f"Failed to unlink proxy media from clip '{clip_name}'")
     except Exception as e:
         return f"Error unlinking proxy media: {str(e)}"
 
@@ -143,7 +139,7 @@ def replace_clip(clip_name: str, replacement_path: str,
     
     answer = _replace(current_project, target_clip, "replace_clip", replacement_path, "replace_clip", confirm_token)
     if answer.get("success"):
-        return f"Successfully replaced clip '{clip_name}' with '{replacement_path}'"
+        return _sentence(answer, f"Successfully replaced clip '{clip_name}' with '{replacement_path}'", "")
     if "status" in answer:
         return answer
     return f"Failed to replace clip '{clip_name}'" + (f": {answer['error']}" if answer.get("error") else "")
@@ -179,14 +175,10 @@ def transcribe_audio(clip_name: str, use_speaker_detection: Optional[bool] = Non
     # Resolve 21's signature is TranscribeAudio(useSpeakerDetection=None); pass the
     # bool only when supplied so older Resolve builds (no arg) keep working.
     try:
-        if use_speaker_detection is None:
-            result = target_clip.TranscribeAudio()
-        else:
-            result = target_clip.TranscribeAudio(use_speaker_detection)
-        if result:
-            return f"Successfully started audio transcription for clip '{clip_name}'"
-        else:
-            return f"Failed to start audio transcription for clip '{clip_name}'"
+        speakers = () if use_speaker_detection is None else (use_speaker_detection,)
+        return _sentence(_write(target_clip, "TranscribeAudio", *speakers),
+                         f"Successfully started audio transcription for clip '{clip_name}'",
+                         f"Failed to start audio transcription for clip '{clip_name}'")
     except Exception as e:
         return f"Error during audio transcription: {str(e)}"
 
@@ -212,11 +204,9 @@ def clear_transcription(clip_name: str) -> str:
         return f"Error: {problem}"
     
     try:
-        result = target_clip.ClearTranscription()
-        if result:
-            return f"Successfully cleared audio transcription for clip '{clip_name}'"
-        else:
-            return f"Failed to clear audio transcription for clip '{clip_name}'"
+        return _sentence(_write(target_clip, "ClearTranscription"),
+                         f"Successfully cleared audio transcription for clip '{clip_name}'",
+                         f"Failed to clear audio transcription for clip '{clip_name}'")
     except Exception as e:
         return f"Error clearing audio transcription: {str(e)}"
 
@@ -257,9 +247,9 @@ def set_clip_metadata(clip_id: str, metadata: Dict[str, str]) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.SetMetadata(metadata)
-    ignored = reel_name_ignored(clip, metadata) if result else None
-    return ignored or {"success": bool(result)}
+    result = _write(clip, "SetMetadata", metadata)
+    accepted = result["success"] or "verified" in result
+    return (reel_name_ignored(clip, metadata) if accepted else None) or result
 
 
 @mcp.tool()
@@ -298,8 +288,7 @@ def set_clip_third_party_metadata(clip_id: str, metadata: Dict[str, str]) -> Dic
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.SetThirdPartyMetadata(metadata)
-    return {"success": bool(result)}
+    return _write(clip, "SetThirdPartyMetadata", metadata)
 
 
 @mcp.tool()
@@ -338,8 +327,7 @@ def add_clip_marker(clip_id: str, frame_id: int, color: str, name: str, note: st
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.AddMarker(frame_id, color, name, note, duration, custom_data)
-    return {"success": bool(result)}
+    return _write(clip, "AddMarker", frame_id, color, name, note, duration, custom_data)
 
 
 @mcp.tool()
@@ -392,8 +380,7 @@ def update_clip_marker_custom_data(clip_id: str, frame_id: int, custom_data: str
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.UpdateMarkerCustomData(frame_id, custom_data)
-    return {"success": bool(result)}
+    return _write(clip, "UpdateMarkerCustomData", frame_id, custom_data)
 
 
 @mcp.tool()
@@ -429,8 +416,7 @@ def delete_clip_markers_by_color(clip_id: str, color: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.DeleteMarkersByColor(every_color(color))
-    return {"success": bool(result)}
+    return _write(clip, "DeleteMarkersByColor", every_color(color))
 
 
 @mcp.tool()
@@ -448,8 +434,7 @@ def delete_clip_marker_at_frame(clip_id: str, frame_id: int) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.DeleteMarkerAtFrame(frame_id)
-    return {"success": bool(result)}
+    return _write(clip, "DeleteMarkerAtFrame", frame_id)
 
 
 @mcp.tool()
@@ -469,8 +454,7 @@ def delete_clip_marker_by_custom_data(clip_id: str, custom_data: str) -> Dict[st
         return {"error": f"Clip {clip_id} not found"}
     if not custom_data:
         return {"error": "custom_data is empty: every marker without custom data would match"}
-    result = clip.DeleteMarkerByCustomData(custom_data)
-    return {"success": bool(result)}
+    return _write(clip, "DeleteMarkerByCustomData", custom_data)
 
 
 @mcp.tool()
@@ -487,8 +471,7 @@ def add_clip_flag(clip_id: str, color: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.AddFlag(color)
-    return {"success": bool(result)}
+    return _write(clip, "AddFlag", color)
 
 
 @mcp.tool()
@@ -523,8 +506,7 @@ def clear_clip_flags(clip_id: str, color: str = "") -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.ClearFlags(every_color(color))
-    return {"success": bool(result)}
+    return _write(clip, "ClearFlags", every_color(color))
 
 
 @mcp.tool()
@@ -559,8 +541,7 @@ def set_clip_color(clip_id: str, color: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.SetClipColor(color)
-    return {"success": bool(result)}
+    return _write(clip, "SetClipColor", color)
 
 
 @mcp.tool()
@@ -577,8 +558,7 @@ def clear_clip_color(clip_id: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.ClearClipColor()
-    return {"success": bool(result)}
+    return _write(clip, "ClearClipColor")
 
 
 @mcp.tool()
@@ -613,12 +593,12 @@ def set_clip_property(clip_id: str, property_name: str, property_value: str,
                 action="set_clip_property", params={**params, "confirm_token": confirm_token})
             if blocked:
                 return blocked
-    result = clip.SetClipProperty(property_name, property_value)
+    result = _write(clip, "SetClipProperty", property_name, property_value)
     if before_tc is not None:
-        return {"success": bool(result),
+        return {**result,
                 "start_tc": {"before": before_tc, "after": _start_tc_guard.current_start_tc(clip)}}
-    ignored = reel_name_ignored(clip, {property_name: property_value}) if result else None
-    return ignored or {"success": bool(result)}
+    accepted = result["success"] or "verified" in result
+    return (reel_name_ignored(clip, {property_name: property_value}) if accepted else None) or result
 
 
 @mcp.tool()
@@ -660,8 +640,7 @@ def set_media_pool_clip_name(clip_id: str, new_name: str) -> Dict[str, Any]:
     missing = _requires_method(clip, "SetName", "20.2")
     if missing:
         return missing
-    result = clip.SetName(new_name)
-    return {"success": bool(result), "name": new_name}
+    return _write(clip, "SetName", new_name, name=new_name)
 
 
 @mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
@@ -679,8 +658,7 @@ def link_clip_proxy_media(clip_id: str, proxy_path: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.LinkProxyMedia(proxy_path)
-    return {"success": bool(result)}
+    return _write(clip, "LinkProxyMedia", proxy_path)
 
 
 @mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
@@ -712,8 +690,7 @@ def unlink_clip_proxy_media(clip_id: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.UnlinkProxyMedia()
-    return {"success": bool(result)}
+    return _write(clip, "UnlinkProxyMedia")
 
 
 @mcp.tool()
@@ -768,8 +745,7 @@ def monitor_clip_growing_file(clip_id: str) -> Dict[str, Any]:
     missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
     if missing:
         return missing
-    result = clip.MonitorGrowingFile()
-    return {"success": bool(result)}
+    return _write(clip, "MonitorGrowingFile")
 
 
 @mcp.tool()
@@ -804,8 +780,7 @@ def transcribe_clip_audio(clip_id: str) -> Dict[str, Any]:
     refused = studio_refusal(resolve, "Audio transcription")
     if refused:
         return {"success": False, "error": refused, "code": "STUDIO_ONLY"}
-    result = clip.TranscribeAudio()
-    return {"success": bool(result)}
+    return _write(clip, "TranscribeAudio")
 
 
 @mcp.tool()
@@ -822,8 +797,7 @@ def clear_clip_transcription(clip_id: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.ClearTranscription()
-    return {"success": bool(result)}
+    return _write(clip, "ClearTranscription")
 
 
 @mcp.tool()
@@ -876,8 +850,7 @@ def set_clip_mark_in_out(clip_id: str, mark_in: int, mark_out: int) -> Dict[str,
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.SetMarkInOut(mark_in, mark_out)
-    return {"success": bool(result)}
+    return _write(clip, "SetMarkInOut", mark_in, mark_out)
 
 
 @mcp.tool()
@@ -894,8 +867,7 @@ def clear_clip_mark_in_out(clip_id: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = clip.ClearMarkInOut()
-    return {"success": bool(result)}
+    return _write(clip, "ClearMarkInOut")
 
 
 _MARKER_COLORS = [
@@ -920,7 +892,7 @@ def perform_clip_audio_classification(clip_id: str) -> Dict[str, Any]:
     missing = _requires_method(clip, "PerformAudioClassification", "21.0")
     if missing:
         return missing
-    return _ai_result_payload(clip.PerformAudioClassification())
+    return _ai_result_payload(clip.PerformAudioClassification(), "PerformAudioClassification")
 
 
 @mcp.tool()
@@ -940,7 +912,7 @@ def clear_clip_audio_classification(clip_id: str) -> Dict[str, Any]:
     missing = _requires_method(clip, "ClearAudioClassification", "21.0")
     if missing:
         return missing
-    return _ai_result_payload(clip.ClearAudioClassification())
+    return _ai_result_payload(clip.ClearAudioClassification(), "ClearAudioClassification")
 
 
 @mcp.tool()
@@ -961,7 +933,8 @@ def analyze_clip_for_intellisearch(clip_id: str, identify_faces: bool = False, i
     missing = _requires_method(clip, "AnalyzeForIntellisearch", "21.0")
     if missing:
         return missing
-    return _ai_result_payload(clip.AnalyzeForIntellisearch(bool(identify_faces), bool(is_better_mode)))
+    return _ai_result_payload(clip.AnalyzeForIntellisearch(bool(identify_faces), bool(is_better_mode)),
+                              "AnalyzeForIntellisearch")
 
 
 @mcp.tool()
@@ -985,7 +958,7 @@ def analyze_clip_for_slate(clip_id: str, marker_color: str = "Blue") -> Dict[str
     if marker_color not in _MARKER_COLORS:
         return {"error": f"Invalid marker_color '{marker_color}'. Valid: {', '.join(_MARKER_COLORS)}"}
     returned, details = _slate_analysis.analyze(clip, get_resolve(), marker_color)
-    return {**details, **_ai_result_payload(returned)}
+    return {**details, **_ai_result_payload(returned, "AnalyzeForSlate")}
 
 
 @mcp.tool()

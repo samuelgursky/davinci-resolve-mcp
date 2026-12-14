@@ -42,7 +42,7 @@ class SettersTests(unittest.TestCase):
                                     ("timelineFrameRate", 23.976, "23.976"), ("timelineInterlaceProcessing", True, "1"),
                                     ("timelineFrameRate", "29.97 DF", "29.97 DF")):
             with self.subTest(name=name, value=value):
-                self.assertIs(pp.set_project_property(project, name, value), True)
+                self.assertEqual(pp.set_project_property(project, name, value), {"success": True, "verified": True})
                 self.assertEqual(project.settings[name], stored)
 
     def test_the_format_says_what_was_left_undone(self) -> None:
@@ -55,25 +55,25 @@ class SettersTests(unittest.TestCase):
         project = FakeProject()
         for enabled, quality, stored in ((True, 0, 0), (True, 2, 2), (True, 4, 4), (False, 0, 1)):
             with self.subTest(enabled=enabled, quality=quality):
-                self.assertTrue(pp.set_superscale_settings(project, enabled, quality))
+                self.assertTrue(pp.set_superscale_settings(project, enabled, quality)["verified"])
                 self.assertEqual(project.settings["superScale"], stored)
                 self.assertIs(pp.get_superscale_settings(project)["enabled"], enabled)
         for quality in (1, 5, -1):
-            self.assertFalse(pp.set_superscale_settings(project, True, quality))
+            self.assertFalse(pp.set_superscale_settings(project, True, quality)["success"])
 
     def test_colour_science_is_set_by_its_name(self) -> None:
         project = FakeProject()
         for mode, stored, name in (("ACEScct", "acescct", "ACEScct"), (1, "davinciYRGBColorManagedv2", "DaVinci YRGB Color Managed"),
                                    ("0", "davinciYRGB", "DaVinci YRGB")):
             with self.subTest(mode=mode):
-                self.assertTrue(pp.set_color_science_mode(project, mode))
+                self.assertTrue(pp.set_color_science_mode(project, mode)["verified"])
                 self.assertEqual(project.settings["colorScienceMode"], stored)
                 self.assertEqual(pp.get_color_settings(project)["colorScienceName"], name)
-        self.assertFalse(pp.set_color_science_mode(project, "nonsense"))
+        self.assertFalse(pp.set_color_science_mode(project, "nonsense")["success"])
 
     def test_the_timeline_colour_space_reaches_its_setting(self) -> None:
         project = FakeProject()
-        self.assertTrue(pp.set_color_space(project, "Rec.2020"))
+        self.assertTrue(pp.set_color_space(project, "Rec.2020")["verified"])
         self.assertEqual(project.settings["colorSpaceTimeline"], "Rec.2020")
         self.assertEqual(pp.get_color_settings(project)["colorSpaceTimeline"], "Rec.2020")
 

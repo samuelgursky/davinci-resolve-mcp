@@ -14,6 +14,7 @@ import json
 from typing import Dict, List, Any, Optional, Union
 
 from src.utils.resolve_probe import has_method
+from src.utils.verified_write import verified_write
 
 # Configure logging
 logger = logging.getLogger("davinci-resolve-mcp.project_properties")
@@ -150,7 +151,7 @@ def get_project_property(project_obj, property_name: str) -> Any:
         logger.error(f"Error getting project property {property_name}: {str(e)}")
         return {"error": f"Error getting project property: {str(e)}"}
 
-def set_project_property(project_obj, property_name: str, property_value: Any) -> bool:
+def set_project_property(project_obj, property_name: str, property_value: Any) -> Dict[str, Any]:
     """
     Set a project property value.
     
@@ -160,10 +161,10 @@ def set_project_property(project_obj, property_name: str, property_value: Any) -
         property_value: Value to set for the property
         
     Returns:
-        True if successful, False otherwise
+        `verified_write`'s answer: `success`, and whether it was read back
     """
     if project_obj is None:
-        return False
+        return {"success": False}
     
     try:
         # Handle type conversion based on expected property type
@@ -192,11 +193,11 @@ def set_project_property(project_obj, property_name: str, property_value: Any) -
             property_value = int(property_value)
         elif isinstance(property_value, float) and property_value.is_integer():
             property_value = int(property_value)
-        return bool(project_obj.SetSetting(property_name, str(property_value)))
+        return verified_write(project_obj, "SetSetting", property_name, str(property_value))
         
     except Exception as e:
         logger.error(f"Error setting project property {property_name}: {str(e)}")
-        return False
+        return {"success": False}
 
 def get_timeline_format_settings(project_obj) -> Dict[str, Any]:
     """
@@ -275,7 +276,7 @@ def set_timeline_format(project_obj, width: int, height: int, frame_rate: float,
         interlaced: Whether the timeline should use interlaced processing
         
     Returns:
-        `set` and `failed`: the settings Resolve took and those it refused
+        `set` and `failed`: the settings Resolve took and those it did not. `writes`: the answer for each
     """
     
     wanted = {
@@ -284,8 +285,9 @@ def set_timeline_format(project_obj, width: int, height: int, frame_rate: float,
         "timelineFrameRate": frame_rate,
         "timelineInterlaceProcessing": 1 if interlaced else 0,
     }
-    done = [name for name, value in wanted.items() if set_project_property(project_obj, name, value)]
-    return {"set": done, "failed": [name for name in wanted if name not in done]}
+    writes = {name: set_project_property(project_obj, name, value) for name, value in wanted.items()}
+    return {"set": [name for name, write in writes.items() if write["success"]],
+            "failed": [name for name, write in writes.items() if not write["success"]], "writes": writes}
 
 def get_superscale_settings(project_obj) -> Dict[str, Any]:
     """
@@ -310,7 +312,7 @@ def get_superscale_settings(project_obj) -> Dict[str, Any]:
         logger.error(f"Error getting SuperScale settings: {str(e)}")
         return {"error": f"Error getting SuperScale settings: {str(e)}"}
 
-def set_superscale_settings(project_obj, enabled: bool, quality: int = 0) -> bool:
+def set_superscale_settings(project_obj, enabled: bool, quality: int = 0) -> Dict[str, Any]:
     """
     Set SuperScale settings for the project.
     
@@ -320,22 +322,22 @@ def set_superscale_settings(project_obj, enabled: bool, quality: int = 0) -> boo
         quality: 0 for Auto, or 2, 3 or 4 for that multiplier
         
     Returns:
-        True if successful, False otherwise
+        `verified_write`'s answer: `success`, and whether it was read back
     """
     if project_obj is None:
-        return False
+        return {"success": False}
     
     value = quality if enabled else 1
     if value not in SUPERSCALE_NAMES or (enabled and value == 1):
         logger.error(f"Invalid SuperScale quality: {quality}")
-        return False
+        return {"success": False}
 
     try:
-        return bool(project_obj.SetSetting("superScale", value))
+        return verified_write(project_obj, "SetSetting", "superScale", value)
         
     except Exception as e:
         logger.error(f"Error setting SuperScale settings: {str(e)}")
-        return False
+        return {"success": False}
 
 def get_color_settings(project_obj) -> Dict[str, Any]:
     """
@@ -377,7 +379,7 @@ def get_color_settings(project_obj) -> Dict[str, Any]:
         logger.error(f"Error getting color settings: {str(e)}")
         return {"error": f"Error getting color settings: {str(e)}"}
 
-def set_color_science_mode(project_obj, mode: str) -> bool:
+def set_color_science_mode(project_obj, mode: str) -> Dict[str, Any]:
     """
     Set color science mode for the project.
     
@@ -386,10 +388,10 @@ def set_color_science_mode(project_obj, mode: str) -> bool:
         mode: Color science mode ('YRGB', 'YRGB Color Managed', 'ACEScct', or numeric value)
         
     Returns:
-        True if successful, False otherwise
+        `verified_write`'s answer: `success`, and whether it was read back
     """
     if project_obj is None:
-        return False
+        return {"success": False}
     
     try:
         managed = "davinciYRGBColorManagedv2"
@@ -410,16 +412,16 @@ def set_color_science_mode(project_obj, mode: str) -> bool:
         
         if mode_value is None:
             logger.error(f"Invalid color science mode: {mode}")
-            return False
+            return {"success": False}
         
         # Set the color science mode
         return set_project_property(project_obj, "colorScienceMode", mode_value)
         
     except Exception as e:
         logger.error(f"Error setting color science mode: {str(e)}")
-        return False
+        return {"success": False}
 
-def set_color_space(project_obj, color_space: str) -> bool:
+def set_color_space(project_obj, color_space: str) -> Dict[str, Any]:
     """
     Set the timeline color space.
     
@@ -428,10 +430,10 @@ def set_color_space(project_obj, color_space: str) -> bool:
         color_space: Timeline color space, as Resolve lists it (e.g., 'Rec.709 (Scene)', 'Rec.2020')
         
     Returns:
-        True if successful, False otherwise
+        `verified_write`'s answer: `success`, and whether it was read back
     """
     if project_obj is None:
-        return False
+        return {"success": False}
     return set_project_property(project_obj, "colorSpaceTimeline", color_space)
 
 def get_project_metadata(project_obj) -> Dict[str, Any]:

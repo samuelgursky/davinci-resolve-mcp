@@ -2,6 +2,7 @@
 import math
 
 from src.utils.option_errors import reject_option_keys
+from src.utils.verified_write import verified_write
 
 #: The full NormalizeAudioOptions surface, per the shipped typed API stub.
 OPTION_KEYS = ('normalizationMode', 'targetLevel', 'targetLoudness', 'setLevelMode')
@@ -45,4 +46,4 @@ def normalize_audio(r, timeline, item_ids, options):
                 found[uid]=item
     if any(uid not in found for uid in item_ids):
         return {'error':'One or more IDs were not found on audio tracks; no normalization performed'}
-    return {'success':bool(timeline.NormalizeAudioLevel([found[uid] for uid in item_ids],normalized))}
+    return verified_write(timeline, 'NormalizeAudioLevel', [found[uid] for uid in item_ids], normalized)

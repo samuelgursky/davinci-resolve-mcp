@@ -9081,6 +9081,7 @@ def _timeline_bulk_set_item_properties(tl, p: Dict[str, Any]) -> Dict[str, Any]:
     dry_run = _coerce_bool(p.get("dry_run"), False)
     readback = _coerce_bool(p.get("readback"), False)
     results = []
+    writes: List[Dict[str, Any]] = []
     for index, op in enumerate(ops):
         if not isinstance(op, dict):
             results.append({"index": index, "success": False, "error": "op must be an object"})
@@ -9139,6 +9140,7 @@ def _timeline_bulk_set_item_properties(tl, p: Dict[str, Any]) -> Dict[str, Any]:
                     row["readback_error"] = str(exc)
             item_result["properties"][key] = row
         outcomes = [bool(row.get("success")) for row in item_result["properties"].values()]
+        writes.extend(item_result["properties"].values())
         if wants_color:
             # Routed through the checked helper rather than the bare bool: a name
             # outside the 16-name Edit-page palette is refused with False and no
@@ -9154,10 +9156,12 @@ def _timeline_bulk_set_item_properties(tl, p: Dict[str, Any]) -> Dict[str, Any]:
             if not applied:
                 item_result["clip_color_detail"] = outcome
             outcomes.append(applied)
+            writes.append({"success": applied, "verified": True if outcome.get("readback") is not None else None})
         if wants_enabled:
             try:
-                enabled_ok = _took(item, "SetClipEnabled", bool(op["enabled"]))
-                item_result["enabled"] = enabled_ok
+                enabled = _write(item, "SetClipEnabled", bool(op["enabled"]))
+                writes.append(enabled)
+                enabled_ok = item_result["enabled"] = enabled["success"]
             except Exception as exc:
                 enabled_ok = False
                 item_result["enabled"] = {"success": False, "error": str(exc)}
@@ -9166,7 +9170,12 @@ def _timeline_bulk_set_item_properties(tl, p: Dict[str, Any]) -> Dict[str, Any]:
         # no matter what SetClipColor did. Every branch that ran now votes.
         item_result["success"] = all(outcomes)
         results.append(item_result)
-    return {"success": all(row.get("success") for row in results), "results": results, "op_count": len(ops)}
+    out = {"success": all(row.get("success") for row in results), "results": results, "op_count": len(ops)}
+    if writes and out["success"]:
+        out["verified"] = _all_verified(writes)
+        if out["verified"] is None:
+            out["unverified"] = "Some of these could not be checked; each row says which."
+    return out
 
 
 def _timeline_apply_look_to_items(tl, p: Dict[str, Any]) -> Dict[str, Any]:

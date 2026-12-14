@@ -28,19 +28,21 @@ import src.granular.timeline as gtimeline
 class Resolve2104:
     def __init__(self):
         self.calls = []
+        self.burn_ins, self.preferences = ["Dailies TC"], ["Laptop"]
 
     def GetLayoutPresetList(self):
         return ["Edit Layout", "Grade Layout"]
 
     def GetBurnInPresetList(self):
-        return ["Dailies TC"]
+        return list(self.burn_ins)
 
     def DeleteBurnInPreset(self, name):
         self.calls.append(("DeleteBurnInPreset", name))
+        self.burn_ins.remove(name)
         return True
 
     def GetUserPreferencesPresetList(self):
-        return ["Laptop"]
+        return list(self.preferences)
 
     def SaveUserPreferencesPreset(self, name):
         self.calls.append(("SaveUserPreferencesPreset", name))
@@ -52,6 +54,7 @@ class Resolve2104:
 
     def DeleteUserPreferencesPreset(self, name):
         self.calls.append(("DeleteUserPreferencesPreset", name))
+        self.preferences.remove(name)
         return True
 
     def ImportUserPreferencesPreset(self, path, name=None):

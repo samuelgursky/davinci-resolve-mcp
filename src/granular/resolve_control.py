@@ -52,11 +52,8 @@ def switch_page(page: str) -> str:
     if probe["playing"]:
         return (f"Error: Playback is running in Resolve, so the {page} page was not opened. A page switch "
                 "during playback can hang Resolve. Stop playback (Space or K) and try again.")
-    result = open_page_serialized(resolve, page)
-    if result:
-        return f"Successfully switched to {page} page"
-    else:
-        return f"Failed to switch to {page} page"
+    result = checked_write(lambda: open_page_serialized(resolve, page), "OpenPage", resolve, page)
+    return _sentence(result, f"Successfully switched to {page} page", f"Failed to switch to {page} page")
 
 
 @mcp.resource("resolve://inspect/resolve")
@@ -217,8 +214,7 @@ def save_layout_preset_tool(preset_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    result = resolve.SaveLayoutPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(resolve, "SaveLayoutPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -234,8 +230,7 @@ def load_layout_preset_tool(preset_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    result = resolve.LoadLayoutPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(resolve, "LoadLayoutPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -271,12 +266,10 @@ def import_layout_preset_tool(import_path: str, preset_name: Optional[str] = Non
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    if preset_name:
-        result = resolve.ImportLayoutPreset(import_path, preset_name)
-    else:
-        result = resolve.ImportLayoutPreset(import_path)
+    result = _write(resolve, "ImportLayoutPreset", import_path, *([preset_name] if preset_name else []))
+    if not preset_name:
         preset_name = os.path.splitext(os.path.basename(import_path))[0]
-    return {"success": bool(result), "preset_name": preset_name, "import_path": import_path}
+    return {**result, "preset_name": preset_name, "import_path": import_path}
 
 
 @mcp.tool()
@@ -292,8 +285,7 @@ def delete_layout_preset_tool(preset_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    result = resolve.DeleteLayoutPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(resolve, "DeleteLayoutPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -309,8 +301,8 @@ def disable_background_tasks_for_current_session() -> Dict[str, Any]:
     missing = _requires_method(resolve, "DisableBackgroundTasksForCurrentResolveSession", "21.0")
     if missing:
         return missing
-    resolve.DisableBackgroundTasksForCurrentResolveSession()
-    return {"success": True}
+    resolve.DisableBackgroundTasksForCurrentResolveSession()  # answers nothing
+    return _unread({"success": True}, "DisableBackgroundTasksForCurrentResolveSession")
 
 
 @mcp.tool()
@@ -332,7 +324,7 @@ def set_high_priority(high: bool = True) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    return set_resolve_high_priority(resolve, high)
+    return _unread(set_resolve_high_priority(resolve, high), "SetHighPriority")
 
 
 @mcp.resource("resolve://app/state")
@@ -478,8 +470,7 @@ def update_layout_preset(preset_name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    result = resolve.UpdateLayoutPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(resolve, "UpdateLayoutPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -492,8 +483,7 @@ def import_render_preset(preset_path: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    result = resolve.ImportRenderPreset(preset_path)
-    return {"success": bool(result), "preset_path": preset_path}
+    return _write(resolve, "ImportRenderPreset", preset_path, preset_path=preset_path)
 
 
 def _export_preset_folder(export, preset_name, export_path, overwrite):
@@ -544,8 +534,7 @@ def import_burn_in_preset(preset_path: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    result = resolve.ImportBurnInPreset(preset_path)
-    return {"success": bool(result), "preset_path": preset_path}
+    return _write(resolve, "ImportBurnInPreset", preset_path, preset_path=preset_path)
 
 
 @mcp.tool()
@@ -598,9 +587,8 @@ def set_keyframe_mode(mode: int) -> Dict[str, Any]:
         return {"error": "Not connected to DaVinci Resolve"}
     if mode not in (0, 1, 2):
         return {"error": "Invalid mode. Must be 0 (All), 1 (Color), or 2 (Sizing)"}
-    result = resolve.SetKeyframeMode(mode)
     mode_names = {0: "All", 1: "Color", 2: "Sizing"}
-    return {"success": bool(result), "keyframe_mode": mode, "mode_name": mode_names[mode]}
+    return _write(resolve, "SetKeyframeMode", mode, keyframe_mode=mode, mode_name=mode_names[mode])
 
 
 @mcp.tool()
@@ -680,8 +668,7 @@ def delete_burn_in_preset(preset_name: str) -> Dict[str, Any]:
     missing = _requires_method(resolve, "DeleteBurnInPreset", "21.0.4")
     if missing:
         return missing
-    result = resolve.DeleteBurnInPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(resolve, "DeleteBurnInPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -713,8 +700,7 @@ def save_user_preferences_preset(preset_name: str) -> Dict[str, Any]:
     missing = _requires_method(resolve, "SaveUserPreferencesPreset", "21.0.4")
     if missing:
         return missing
-    result = resolve.SaveUserPreferencesPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(resolve, "SaveUserPreferencesPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -735,8 +721,7 @@ def load_user_preferences_preset(preset_name: str) -> Dict[str, Any]:
     missing = _requires_method(resolve, "LoadUserPreferencesPreset", "21.0.4")
     if missing:
         return missing
-    result = resolve.LoadUserPreferencesPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(resolve, "LoadUserPreferencesPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -753,8 +738,7 @@ def delete_user_preferences_preset(preset_name: str) -> Dict[str, Any]:
     missing = _requires_method(resolve, "DeleteUserPreferencesPreset", "21.0.4")
     if missing:
         return missing
-    result = resolve.DeleteUserPreferencesPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(resolve, "DeleteUserPreferencesPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -775,12 +759,10 @@ def import_user_preferences_preset(import_path: str, preset_name: Optional[str] 
     missing = _requires_method(resolve, "ImportUserPreferencesPreset", "21.0.4")
     if missing:
         return missing
-    if preset_name:
-        result = resolve.ImportUserPreferencesPreset(import_path, preset_name)
-    else:
-        result = resolve.ImportUserPreferencesPreset(import_path)
+    result = _write(resolve, "ImportUserPreferencesPreset", import_path, *([preset_name] if preset_name else []))
+    if not preset_name:
         preset_name = os.path.splitext(os.path.basename(import_path))[0]
-    return {"success": bool(result), "preset_name": preset_name, "import_path": import_path,
+    return {**result, "preset_name": preset_name, "import_path": import_path,
             "note": "The imported preset is not auto-loaded; use load_user_preferences_preset to activate it."}
 
 

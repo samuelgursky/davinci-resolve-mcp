@@ -207,6 +207,19 @@ CALLS = [
 NOT_REACHED = {
     "SetInput": "a Fusion call answers nothing at all; tests/test_fusion_node_ops.py and the cases below",
     "SetAttrs": "a Fusion call answers nothing at all; see the cases below",
+    # The compound server makes some of these too, outside its shared write helper.
+    **dict.fromkeys((
+        "AddColorGroup", "AddFusionComp", "AddTimelineMattesToMediaPool", "AnalyzeForIntellisearch",
+        "AnalyzeForSlate", "AutoAlignClips", "ClearAudioClassification", "CreateFusionClip",
+        "CreateMagicMask", "CreateStereoClip", "DeleteProject",
+        "DisableBackgroundTasksForCurrentResolveSession", "GotoParentFolder", "GotoRootFolder",
+        "GrabAllStills", "GrabStill", "ImportFusionComp", "ImportUserPreferencesPreset",
+        "InsertFusionCompositionIntoTimeline", "InsertFusionGeneratorIntoTimeline",
+        "InsertFusionTitleIntoTimeline", "InsertGeneratorIntoTimeline", "InsertOFXGeneratorIntoTimeline",
+        "InsertTitleIntoTimeline", "LoadFusionCompByName", "NormalizeAudioLevel", "OpenFolder",
+        "PerformAudioClassification", "RegenerateMagicMask", "SaveProject",
+        "SetCurrentRenderFormatAndCodec", "SetHighPriority", "StartRendering"),
+        "reached through the granular server; see tests/test_granular_honest_results.py"),
 }
 
 
@@ -295,6 +308,14 @@ class NothingChangesTest(OnFakeResolve):
                     if method in methods:
                         resolve.accept_only(f"{owner}.{method}")
         return resolve
+
+    def test_rows_that_were_read_back_make_a_verified_answer(self):
+        params = next(params for _, action, params in CALLS if action == "bulk_set_item_properties")
+        self.build(accept=False)
+        out = self.call("timeline", "bulk_set_item_properties", params)
+        self.assertIs(out["verified"], True, out)
+        self.assertEqual(out["_operation"]["verification"]["status"], "passed")
+        self.assertNotIn("notice", out["_operation"]["lifecycle"]["readback_verification"])
 
     def test_no_action_says_verified(self):
         reached, wrong = set(), []
@@ -438,6 +459,26 @@ class VerdictTest(OnFakeResolve):
         result = verified_write.verified_write(Rounds(), "SetProperty", "Pan", 10)
         self.assertEqual((result["success"], result["verified"]), (True, None))
         self.assertIn("5.0", result["unverified"])
+
+
+class ALateListTest(unittest.TestCase):
+    """Resolve may answer a read from before the change; a change that did land is not a failure."""
+
+    def delete(self, stale):
+        manager = mock.Mock()
+        manager.DeleteFolder.return_value = True
+        manager.GetFolderListInCurrentFolder.side_effect = [["A"]] + [["A"]] * stale + [[]] * 5
+        with mock.patch.object(verified_write, "_SECOND_LOOKS", (0.1, 0.4)), \
+                mock.patch.object(verified_write.time, "sleep") as sleep:
+            answer = verified_write.verified_write(manager, "DeleteFolder", "A")
+        manager.DeleteFolder.assert_called_once_with("A")
+        return answer, sleep.call_count
+
+    def test_the_read_is_repeated_before_a_change_is_called_missing(self):
+        self.assertEqual(self.delete(0), ({"success": True, "verified": True}, 0))
+        self.assertEqual(self.delete(2), ({"success": True, "verified": True}, 2))
+        answer, waits = self.delete(9)
+        self.assertEqual((answer["success"], answer["verified"], waits), (False, False, 2))
 
 
 if __name__ == "__main__":

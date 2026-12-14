@@ -1267,6 +1267,14 @@ class ResolveStateInspectionHook(LifecycleHook):
         return None
 
 
+def _a_row_was_read_back(value: Any) -> bool:
+    """Whether a row inside an answer says `verified: true` where the answer as a whole does not."""
+    if isinstance(value, dict):
+        return value.get("verified") is True or any(
+            _a_row_was_read_back(inner) for key, inner in value.items() if key != "_operation")
+    return isinstance(value, (list, tuple)) and any(map(_a_row_was_read_back, value))
+
+
 class ReadbackVerificationHook(LifecycleHook):
     """Evaluates readback verification data attached to operation results."""
     name = "readback_verification"
@@ -1295,11 +1303,17 @@ class ReadbackVerificationHook(LifecycleHook):
 
         # Track unverified destructive operations
         if ctx.risk.destructive:
-            return {
-                "readback_checked": False,
-                "status": "unverified",
-                "notice": f"Destructive operation {ctx.tool_name}.{ctx.action} completed without readback verification",
-            }
+            out: Dict[str, Any] = {"readback_checked": False, "status": "unverified"}
+            if operation_result.normalize_status(result) == "failed":
+                return out  # the answer says what went wrong
+            done = f"Destructive operation {ctx.tool_name}.{ctx.action} completed"
+            if _a_row_was_read_back(result):
+                out["notice"] = f"{done}; only part of it was read back, as each row's `verified` says"
+            elif isinstance(result.get("unverified"), str):
+                out["notice"] = f"{done} and could not be checked: {result['unverified']}"
+            else:
+                out["notice"] = f"{done} without readback verification"
+            return out
         return None
 
 

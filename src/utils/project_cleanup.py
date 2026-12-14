@@ -81,7 +81,7 @@ def stop_render_before_close(project: Any, *, wait_seconds: float = 8.0) -> Dict
     try:
         rendering = bool(project.IsRenderingInProgress())
     except Exception:
-        return {"safe": True, "was_rendering": False, "waited_seconds": 0.0,
+        return {"safe": True, "was_rendering": None, "waited_seconds": 0.0,
                 "detail": "IsRenderingInProgress unavailable; proceeding"}
     if not rendering:
         return {"safe": True, "was_rendering": False, "waited_seconds": 0.0, "detail": ""}

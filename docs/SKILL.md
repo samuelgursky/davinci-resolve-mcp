@@ -568,6 +568,13 @@ timeline into an Archive bin first, as the compound hook does: a granular write
 has no recovery version, and a refused-or-audited call is the whole of its
 safety. Use the compound server when you want the archive.
 
+**Granular answers say what was read back.** The same `verified` / `unverified` /
+`WRITE_NOT_APPLIED` rules as for the compound server (see the operation envelope
+above), with `error` as plain text. A granular tool that replies with a sentence says
+"It could not be checked: ..." after a success nobody could confirm, and starts with
+"Error" when Resolve accepted the call and nothing changed. Tools that create, import
+or export something answer with the new object's name or id, or are judged by the file.
+
 A granular tool is never a way round a gate its compound twin is behind: one
 whose action the compound server rates HIGH or CRITICAL carries the hook at that
 rating (`graph_apply_grade_from_drx`, `ti_update_sidecar`,

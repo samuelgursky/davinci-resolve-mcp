@@ -28,6 +28,17 @@ def _added(result, **kept) -> Dict[str, Any]:
     return {"success": True, **kept, **result.note()}
 
 
+def _change_folder(pm, method, *args, **kept) -> Dict[str, Any]:
+    """Navigate the Project Manager, and read back where it is."""
+    written: Dict[str, Any] = {}
+
+    def call():
+        written.update(_write(pm, method, *args))
+        return written["success"]
+    answer = _added(project_switch.change_folder(pm, call), **kept)
+    return {**answer, **{key: written[key] for key in ("verified", "unverified") if key in written}}
+
+
 @mcp.resource("resolve://projects")
 def list_projects() -> List[str]:
     """List all available projects in the current database."""
@@ -110,24 +121,26 @@ def set_project_setting(setting_name: str, setting_value: Any) -> str:
                 # It's an integer
                 numeric_value = int(setting_value)
                 # Try with numeric value first
-                if current_project.SetSetting(setting_name, numeric_value):
-                    return f"Successfully set project setting '{setting_name}' to numeric value {numeric_value}"
+                result = _write(current_project, "SetSetting", setting_name, numeric_value)
+                if result["success"]:
+                    return _sentence(result, f"Successfully set project setting '{setting_name}' "
+                                             f"to numeric value {numeric_value}", "")
             elif '.' in setting_value and setting_value.replace('.', '', 1).replace('-', '', 1).isdigit():
                 # It's a float
                 numeric_value = float(setting_value)
                 # Try with float value
-                if current_project.SetSetting(setting_name, numeric_value):
-                    return f"Successfully set project setting '{setting_name}' to numeric value {numeric_value}"
+                result = _write(current_project, "SetSetting", setting_name, numeric_value)
+                if result["success"]:
+                    return _sentence(result, f"Successfully set project setting '{setting_name}' "
+                                             f"to numeric value {numeric_value}", "")
         except (ValueError, TypeError):
             # Not a number or conversion failed, continue with string value
             pass
             
         # Fall back to string value if numeric didn't work or wasn't applicable
-        result = current_project.SetSetting(setting_name, setting_value)
-        if result:
-            return f"Successfully set project setting '{setting_name}' to '{setting_value}'"
-        else:
-            return f"Failed to set project setting '{setting_name}'"
+        return _sentence(_write(current_project, "SetSetting", setting_name, setting_value),
+                         f"Successfully set project setting '{setting_name}' to '{setting_value}'",
+                         f"Failed to set project setting '{setting_name}'")
     except Exception as e:
         return f"Error setting project setting: {str(e)}"
 
@@ -224,7 +237,8 @@ def save_project() -> str:
         outcome = save_project_if_safe(pm)
         if outcome["saved"]:
             logger.info(f"Project '{project_name}' saved")
-            return f"Successfully saved project '{project_name}'"
+            return _sentence({"success": True, "unverified": READBACKS["SaveProject"]},
+                             f"Successfully saved project '{project_name}'", "")
         if outcome["skipped"]:
             return (f"Error: nothing was saved: {outcome['reason']}. If it holds work, save it by hand "
                     "in Resolve first.")
@@ -313,11 +327,9 @@ def set_cache_mode(mode: str) -> str:
     }
     
     try:
-        result = current_project.SetSetting("CacheMode", mode_map[mode])
-        if result:
-            return f"Successfully set cache mode to '{mode}'"
-        else:
-            return f"Failed to set cache mode to '{mode}'"
+        return _sentence(_write(current_project, "SetSetting", "CacheMode", mode_map[mode]),
+                         f"Successfully set cache mode to '{mode}'",
+                         f"Failed to set cache mode to '{mode}'")
     except Exception as e:
         return f"Error setting cache mode: {str(e)}"
 
@@ -348,11 +360,9 @@ def set_optimized_media_mode(mode: str) -> str:
     }
     
     try:
-        result = current_project.SetSetting("OptimizedMediaMode", mode_map[mode])
-        if result:
-            return f"Successfully set optimized media mode to '{mode}'"
-        else:
-            return f"Failed to set optimized media mode to '{mode}'"
+        return _sentence(_write(current_project, "SetSetting", "OptimizedMediaMode", mode_map[mode]),
+                         f"Successfully set optimized media mode to '{mode}'",
+                         f"Failed to set optimized media mode to '{mode}'")
     except Exception as e:
         return f"Error setting optimized media mode: {str(e)}"
 
@@ -383,11 +393,9 @@ def set_proxy_mode(mode: str) -> str:
     }
     
     try:
-        result = current_project.SetSetting("ProxyMode", mode_map[mode])
-        if result:
-            return f"Successfully set proxy mode to '{mode}'"
-        else:
-            return f"Failed to set proxy mode to '{mode}'"
+        return _sentence(_write(current_project, "SetSetting", "ProxyMode", mode_map[mode]),
+                         f"Successfully set proxy mode to '{mode}'",
+                         f"Failed to set proxy mode to '{mode}'")
     except Exception as e:
         return f"Error setting proxy mode: {str(e)}"
 
@@ -418,11 +426,9 @@ def set_proxy_quality(quality: str) -> str:
     }
     
     try:
-        result = current_project.SetSetting("ProxyQuality", quality_map[quality])
-        if result:
-            return f"Successfully set proxy quality to '{quality}'"
-        else:
-            return f"Failed to set proxy quality to '{quality}'"
+        return _sentence(_write(current_project, "SetSetting", "ProxyQuality", quality_map[quality]),
+                         f"Successfully set proxy quality to '{quality}'",
+                         f"Failed to set proxy quality to '{quality}'")
     except Exception as e:
         return f"Error setting proxy quality: {str(e)}"
 
@@ -453,11 +459,9 @@ def set_cache_path(path_type: str, path: str) -> str:
     setting_key = "LocalCachePath" if path_type == "local" else "NetworkCachePath"
     
     try:
-        result = current_project.SetSetting(setting_key, path)
-        if result:
-            return f"Successfully set {path_type} cache path to '{path}'"
-        else:
-            return f"Failed to set {path_type} cache path to '{path}'"
+        return _sentence(_write(current_project, "SetSetting", setting_key, path),
+                         f"Successfully set {path_type} cache path to '{path}'",
+                         f"Failed to set {path_type} cache path to '{path}'")
     except Exception as e:
         return f"Error setting cache path: {str(e)}"
 
@@ -596,10 +600,8 @@ def set_project_property_tool(property_name: str, property_value: Any) -> str:
     
     result = set_project_property(current_project, property_name, property_value)
     
-    if result:
-        return f"Successfully set project property '{property_name}' to '{property_value}'"
-    else:
-        return f"Failed to set project property '{property_name}'"
+    return _sentence(result, f"Successfully set project property '{property_name}' to '{property_value}'",
+                     f"Failed to set project property '{property_name}'")
 
 
 @mcp.resource("resolve://project/timeline-format")
@@ -629,12 +631,12 @@ def set_timeline_format_tool(width: int, height: int, frame_rate: float, interla
     
     result = set_timeline_format(current_project, width, height, frame_rate, interlaced)
     
-    if not result["failed"]:
-        interlace_status = "interlaced" if interlaced else "progressive"
-        return f"Successfully set timeline format to {width}x{height} at {frame_rate} fps ({interlace_status})"
-    else:
-        return (f"Failed to set timeline format: Resolve refused {', '.join(result['failed'])}; "
-                f"changed: {', '.join(result['set']) or 'nothing'}")
+    interlace_status = "interlaced" if interlaced else "progressive"
+    return _sentence(
+        result["writes"].values(),
+        f"Successfully set timeline format to {width}x{height} at {frame_rate} fps ({interlace_status})",
+        f"Failed to set timeline format: Resolve did not set {', '.join(result['failed'])}; "
+        f"changed: {', '.join(result['set']) or 'nothing'}")
 
 
 @mcp.resource("resolve://project/superscale")
@@ -662,12 +664,9 @@ def set_superscale_settings_tool(enabled: bool, quality: int = 0) -> str:
     
     result = set_superscale_settings(current_project, enabled, quality)
     
-    if result:
-        if not enabled:
-            return "Successfully disabled SuperScale"
-        return f"Successfully enabled SuperScale ({'Auto' if quality == 0 else f'{quality}x'})"
-    else:
-        return "Failed to set SuperScale settings (quality is 0 for Auto, or 2, 3 or 4)"
+    done = (f"Successfully enabled SuperScale ({'Auto' if quality == 0 else f'{quality}x'})" if enabled
+            else "Successfully disabled SuperScale")
+    return _sentence(result, done, "Failed to set SuperScale settings (quality is 0 for Auto, or 2, 3 or 4)")
 
 
 @mcp.resource("resolve://project/color-settings")
@@ -694,10 +693,8 @@ def set_color_science_mode_tool(mode: str) -> str:
     
     result = set_color_science_mode(current_project, mode)
     
-    if result:
-        return f"Successfully set color science mode to '{mode}'"
-    else:
-        return f"Failed to set color science mode to '{mode}'"
+    return _sentence(result, f"Successfully set color science mode to '{mode}'",
+                     f"Failed to set color science mode to '{mode}'")
 
 
 @mcp.tool()
@@ -719,10 +716,8 @@ def set_color_space_tool(color_space: str, gamma: Optional[str] = None) -> str:
 
     result = set_color_space(current_project, color_space)
     
-    if result:
-        return f"Successfully set timeline color space to '{color_space}'"
-    else:
-        return "Failed to set timeline color space"
+    return _sentence(result, f"Successfully set timeline color space to '{color_space}'",
+                     "Failed to set timeline color space")
 
 
 @mcp.resource("resolve://project/metadata")
@@ -812,11 +807,16 @@ def delete_project(project_name: str, close_current: bool = False) -> Dict[str, 
     # DeleteProject is flaky (silently returns False when the target is/was
     # current, transient first-attempt failures); route through the retry+switch
     # guard (#19).
-    deleted = project_switch.delete_project(pm, project_name, close_current=coerce_bool(close_current))
+    deleted: Dict[str, Any] = {}
+
+    def delete():
+        deleted.update(project_switch.delete_project(pm, project_name, close_current=coerce_bool(close_current)))
+        return deleted.get("success")
+    result = _with_error(checked_write(delete, "DeleteProject", pm, project_name), "DeleteProject")
     refused = deleted.get("refused")
     if refused:
         return {"success": False, "project_name": project_name, "error": refused.text}
-    return {"success": bool(deleted.get("success")), "project_name": project_name, "delete_detail": deleted}
+    return {**result, "project_name": project_name, "delete_detail": deleted}
 
 
 @mcp.tool()
@@ -832,8 +832,7 @@ def create_project_folder(folder_name: str) -> Dict[str, Any]:
     pm = resolve.GetProjectManager()
     if not pm:
         return {"error": "Failed to get ProjectManager"}
-    result = pm.CreateFolder(folder_name)
-    return {"success": bool(result), "folder_name": folder_name}
+    return _write(pm, "CreateFolder", folder_name, folder_name=folder_name)
 
 
 @mcp.tool()
@@ -850,8 +849,7 @@ def delete_project_folder(folder_name: str) -> Dict[str, Any]:
     pm = resolve.GetProjectManager()
     if not pm:
         return {"error": "Failed to get ProjectManager"}
-    result = pm.DeleteFolder(folder_name)
-    return {"success": bool(result), "folder_name": folder_name}
+    return _write(pm, "DeleteFolder", folder_name, folder_name=folder_name)
 
 
 @mcp.tool()
@@ -876,7 +874,7 @@ def goto_root_project_folder() -> Dict[str, Any]:
     pm = resolve.GetProjectManager()
     if not pm:
         return {"error": "Failed to get ProjectManager"}
-    return _added(project_switch.change_folder(pm, lambda: pm.GotoRootFolder()))
+    return _change_folder(pm, "GotoRootFolder")
 
 
 @mcp.tool()
@@ -888,7 +886,7 @@ def goto_parent_project_folder() -> Dict[str, Any]:
     pm = resolve.GetProjectManager()
     if not pm:
         return {"error": "Failed to get ProjectManager"}
-    return _added(project_switch.change_folder(pm, lambda: pm.GotoParentFolder()))
+    return _change_folder(pm, "GotoParentFolder")
 
 
 @mcp.tool()
@@ -917,7 +915,7 @@ def open_project_folder(folder_name: str) -> Dict[str, Any]:
     pm = resolve.GetProjectManager()
     if not pm:
         return {"error": "Failed to get ProjectManager"}
-    return _added(project_switch.change_folder(pm, lambda: pm.OpenFolder(folder_name)), folder_name=folder_name)
+    return _change_folder(pm, "OpenFolder", folder_name, folder_name=folder_name)
 
 
 @mcp.tool()
@@ -1043,8 +1041,7 @@ def set_project_name(name: str) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.SetName(name)
-    return {"success": bool(result), "name": name}
+    return _write(project, "SetName", name, name=name)
 
 
 @mcp.tool()
@@ -1093,8 +1090,7 @@ def set_project_preset(preset_name: str) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.SetPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(project, "SetPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -1111,8 +1107,7 @@ def delete_render_job(job_id: str) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.DeleteRenderJob(job_id)
-    return {"success": bool(result), "job_id": job_id}
+    return _write(project, "DeleteRenderJob", job_id, job_id=job_id)
 
 
 @mcp.tool()
@@ -1152,7 +1147,8 @@ def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mod
     if not project:
         return {"error": "No project currently open"}
     try:
-        return {"success": start_render(project, job_ids, coerce_bool(all), coerce_bool(is_interactive_mode))}
+        started = start_render(project, job_ids, coerce_bool(all), coerce_bool(is_interactive_mode))
+        return _unread({"success": started}, "StartRendering")
     except TargetMissing as exc:
         return {"error": str(exc)}
     except StartRefused as exc:
@@ -1173,7 +1169,9 @@ def stop_rendering() -> Dict[str, Any]:
     if not stopped["safe"]:
         return {"error": "Resolve still reports a render after StopRendering. It may still be finishing: "
                          "check is_rendering_in_progress again, then look for a dialog in Resolve."}
-    return {"success": True}
+    if stopped["was_rendering"] is None:
+        return {"success": True, "verified": None, "unverified": "Resolve did not say whether it is rendering."}
+    return {"success": True, "verified": True}
 
 
 @mcp.tool()
@@ -1203,8 +1201,7 @@ def load_render_preset(preset_name: str) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.LoadRenderPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(project, "LoadRenderPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -1220,8 +1217,7 @@ def save_as_new_render_preset(preset_name: str) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.SaveAsNewRenderPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(project, "SaveAsNewRenderPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -1238,8 +1234,7 @@ def delete_render_preset(preset_name: str) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.DeleteRenderPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(project, "DeleteRenderPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -1286,8 +1281,7 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.SetRenderSettings(settings)
-    return {"success": bool(result)}
+    return _write(project, "SetRenderSettings", settings)
 
 
 @mcp.tool()
@@ -1374,9 +1368,8 @@ def set_current_render_format_and_codec(format_name: str, codec_name: str) -> Di
     # rejected for every format where label != id (QuickTime/ProRes, not mp4).
     format_id = render_format_id_from_formats(project.GetRenderFormats() or {}, format_name)
     codec_id = render_codec_id_from_codecs(project.GetRenderCodecs(format_id) or {}, codec_name)
-    result = project.SetCurrentRenderFormatAndCodec(format_id, codec_id)
     return {
-        "success": bool(result),
+        **_write(project, "SetCurrentRenderFormatAndCodec", format_id, codec_id),
         "format": format_name,
         "codec": codec_name,
         "format_id": format_id,
@@ -1414,8 +1407,7 @@ def set_current_render_mode(mode: int) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.SetCurrentRenderMode(mode)
-    return {"success": bool(result), "render_mode": mode}
+    return _write(project, "SetCurrentRenderMode", mode, render_mode=mode)
 
 
 @mcp.tool()
@@ -1448,8 +1440,7 @@ def refresh_lut_list() -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.RefreshLUTList()
-    return {"success": bool(result)}
+    return _write(project, "RefreshLUTList")
 
 
 @mcp.tool()
@@ -1495,8 +1486,7 @@ def load_burn_in_preset(preset_name: str) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.LoadBurnInPreset(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(project, "LoadBurnInPreset", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()
@@ -1546,8 +1536,7 @@ def add_color_group(group_name: str) -> Dict[str, Any]:
     project = current_project_of(resolve)
     if not project:
         return {"error": "No project currently open"}
-    result = project.AddColorGroup(group_name)
-    return {"success": bool(result), "group_name": group_name}
+    return _write(project, "AddColorGroup", group_name, group_name=group_name)
 
 
 @mcp.tool()
@@ -1574,8 +1563,7 @@ def delete_color_group(group_name: str) -> Dict[str, Any]:
                 break
     if not target:
         return {"error": f"Color group '{group_name}' not found"}
-    result = project.DeleteColorGroup(target)
-    return {"success": bool(result), "group_name": group_name}
+    return _write(project, "DeleteColorGroup", target, group_name=group_name)
 
 
 @mcp.tool()
@@ -1598,7 +1586,7 @@ def rename_color_group(group_name: str, new_name: str) -> Dict[str, Any]:
     target = next((g for g in groups if g.GetName() == group_name), None)
     if not target:
         return {"error": f"Color group '{group_name}' not found"}
-    return {"success": bool(target.SetName(new_name)), "old_name": group_name, "new_name": new_name}
+    return _write(target, "SetName", new_name, old_name=group_name, new_name=new_name)
 
 
 @mcp.tool()
@@ -1617,8 +1605,7 @@ def apply_fairlight_preset_to_current_timeline(preset_name: str) -> Dict[str, An
     missing = _requires_method(project, "ApplyFairlightPresetToCurrentTimeline", "20.2.2")
     if missing:
         return missing
-    result = project.ApplyFairlightPresetToCurrentTimeline(preset_name)
-    return {"success": bool(result), "preset_name": preset_name}
+    return _write(project, "ApplyFairlightPresetToCurrentTimeline", preset_name, preset_name=preset_name)
 
 
 @mcp.tool()

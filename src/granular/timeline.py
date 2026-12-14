@@ -222,8 +222,7 @@ def timeline_set_name(name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetName(name)
-    return {"success": bool(result), "name": name}
+    return _write(tl, "SetName", name, name=name)
 
 
 @mcp.tool()
@@ -237,8 +236,7 @@ def timeline_set_start_timecode(timecode: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetStartTimecode(timecode)
-    return {"success": bool(result), "timecode": timecode}
+    return _write(tl, "SetStartTimecode", timecode, timecode=timecode)
 
 
 @mcp.tool()
@@ -266,7 +264,9 @@ def timeline_set_current_timecode(timecode: str) -> Dict[str, Any]:
     # Drop-frame and non-drop timecodes differ only in the separator before the frames.
     landed = str(actual or "").replace(";", ":") == timecode.replace(";", ":")
     answer = {"success": result and (landed or not actual), "timecode": timecode,
-              "verified": landed, "actual": actual or None}
+              "verified": landed if actual else None, "actual": actual or None}
+    if answer["success"] and not actual:
+        answer["unverified"] = "Resolve did not say where the playhead is."
     if actual and not landed:
         answer["error"] = f"The playhead is at {actual}, not {timecode}"
     return answer
@@ -299,11 +299,7 @@ def timeline_add_track(
         options["audioType"] = audio_type
     if index is not None:
         options["index"] = index
-    if options:
-        result = tl.AddTrack(track_type, options)
-    else:
-        result = tl.AddTrack(track_type)
-    return {"success": bool(result), "track_type": track_type}
+    return _write(tl, "AddTrack", track_type, *([options] if options else []), track_type=track_type)
 
 
 @mcp.tool()
@@ -348,8 +344,7 @@ def timeline_set_track_enable(track_type: str, track_index: int, enabled: bool) 
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetTrackEnable(track_type, track_index, enabled)
-    return {"success": bool(result)}
+    return _write(tl, "SetTrackEnable", track_type, track_index, enabled)
 
 
 @mcp.tool()
@@ -380,8 +375,7 @@ def timeline_set_track_lock(track_type: str, track_index: int, locked: bool) -> 
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetTrackLock(track_type, track_index, locked)
-    return {"success": bool(result)}
+    return _write(tl, "SetTrackLock", track_type, track_index, locked)
 
 
 @mcp.tool()
@@ -431,8 +425,7 @@ def timeline_set_voice_isolation_state(track_index: int, state: Dict[str, Any]) 
     missing = _requires_method(tl, "SetVoiceIsolationState", "20.1")
     if missing:
         return missing
-    result = tl.SetVoiceIsolationState(track_index, state)
-    return {"success": bool(result)}
+    return _write(tl, "SetVoiceIsolationState", track_index, state)
 
 
 @mcp.tool()
@@ -472,7 +465,7 @@ def timeline_set_clips_linked(clip_ids: List[str], linked: bool, track_type: str
     targets, refused = track_items_by_ids(tl, clip_ids, track_type, track_index)
     if refused:
         return refused
-    return {"success": bool(tl.SetClipsLinked(targets, linked))}
+    return _write(tl, "SetClipsLinked", targets, linked)
 
 
 @mcp.tool()
@@ -491,8 +484,7 @@ def timeline_add_marker(frame_id: int, color: str, name: str, note: str = "", du
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.AddMarker(frame_id, color, name, note, duration, custom_data)
-    return {"success": bool(result)}
+    return _write(tl, "AddMarker", frame_id, color, name, note, duration, custom_data)
 
 
 @mcp.tool()
@@ -530,8 +522,7 @@ def timeline_update_marker_custom_data(frame_id: int, custom_data: str) -> Dict[
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.UpdateMarkerCustomData(frame_id, custom_data)
-    return {"success": bool(result)}
+    return _write(tl, "UpdateMarkerCustomData", frame_id, custom_data)
 
 
 @mcp.tool()
@@ -559,8 +550,7 @@ def timeline_delete_markers_by_color(color: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.DeleteMarkersByColor(every_color(color))
-    return {"success": bool(result)}
+    return _write(tl, "DeleteMarkersByColor", every_color(color))
 
 
 @mcp.tool()
@@ -574,8 +564,7 @@ def timeline_delete_marker_at_frame(frame_id: int) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.DeleteMarkerAtFrame(frame_id)
-    return {"success": bool(result)}
+    return _write(tl, "DeleteMarkerAtFrame", frame_id)
 
 
 @mcp.tool()
@@ -591,8 +580,7 @@ def timeline_delete_marker_by_custom_data(custom_data: str) -> Dict[str, Any]:
         return err
     if not custom_data:
         return {"error": "custom_data is empty: every marker without custom data would match"}
-    result = tl.DeleteMarkerByCustomData(custom_data)
-    return {"success": bool(result)}
+    return _write(tl, "DeleteMarkerByCustomData", custom_data)
 
 
 @mcp.tool()
@@ -623,8 +611,7 @@ def timeline_set_track_name(track_type: str, track_index: int, name: str) -> Dic
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetTrackName(track_type, track_index, name)
-    return {"success": bool(result)}
+    return _write(tl, "SetTrackName", track_type, track_index, name)
 
 
 @mcp.tool()
@@ -696,10 +683,8 @@ def timeline_create_fusion_clip(clip_ids: List[str], track_type: str = "video", 
     targets, refused = track_items_by_ids(tl, clip_ids, track_type, track_index)
     if refused:
         return refused
-    result = tl.CreateFusionClip(targets)
-    if result:
-        return {"success": True}
-    return {"success": False, "error": "Failed to create Fusion clip"}
+    result = _write(tl, "CreateFusionClip", targets)
+    return result if result["success"] else {"success": False, "error": "Failed to create Fusion clip"}
 
 
 @mcp.tool()
@@ -713,11 +698,7 @@ def timeline_import_into(file_path: str, import_options: Optional[Dict[str, Any]
     _, tl, err = _get_timeline()
     if err:
         return err
-    if import_options:
-        result = tl.ImportIntoTimeline(file_path, import_options)
-    else:
-        result = tl.ImportIntoTimeline(file_path)
-    return {"success": bool(result)}
+    return _write(tl, "ImportIntoTimeline", file_path, *([import_options] if import_options else []))
 
 
 @mcp.tool()
@@ -751,7 +732,7 @@ def timeline_export(file_path: str, export_type: str, export_subtype: str = "EXP
         if refused:
             return refused
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        result = bool(tl.Export(file_path, etype, esub))
+        result = bool(tl.Export(file_path, etype, esub)) and os.path.isfile(file_path)
     else:
         result, refused = native_export(
             file_path, lambda staged: tl.Export(staged, etype, esub), field="file_path", overwrite=overwrite)
@@ -773,8 +754,7 @@ def timeline_insert_generator(generator_name: str, duration: Optional[int] = Non
     if duration:
         return {"success": False, "error": "duration cannot be set: Resolve inserts a generator at its default length. "
                                            "Nothing was inserted; call again without duration and trim the result."}
-    result = tl.InsertGeneratorIntoTimeline(generator_name)
-    return {"success": bool(result)}
+    return _write(tl, "InsertGeneratorIntoTimeline", generator_name)
 
 
 @mcp.tool()
@@ -788,8 +768,7 @@ def timeline_insert_fusion_generator(generator_name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertFusionGeneratorIntoTimeline(generator_name)
-    return {"success": bool(result)}
+    return _write(tl, "InsertFusionGeneratorIntoTimeline", generator_name)
 
 
 @mcp.tool()
@@ -799,8 +778,7 @@ def timeline_insert_fusion_composition() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertFusionCompositionIntoTimeline()
-    return {"success": bool(result)}
+    return _write(tl, "InsertFusionCompositionIntoTimeline")
 
 
 @mcp.tool()
@@ -814,8 +792,7 @@ def timeline_insert_ofx_generator(generator_name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertOFXGeneratorIntoTimeline(generator_name)
-    return {"success": bool(result)}
+    return _write(tl, "InsertOFXGeneratorIntoTimeline", generator_name)
 
 
 @mcp.tool()
@@ -829,8 +806,7 @@ def timeline_insert_title(title_name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertTitleIntoTimeline(title_name)
-    return {"success": bool(result)}
+    return _write(tl, "InsertTitleIntoTimeline", title_name)
 
 
 @mcp.tool()
@@ -844,8 +820,7 @@ def timeline_insert_fusion_title(title_name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertFusionTitleIntoTimeline(title_name)
-    return {"success": bool(result)}
+    return _write(tl, "InsertFusionTitleIntoTimeline", title_name)
 
 
 @mcp.tool()
@@ -854,8 +829,7 @@ def timeline_grab_still() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.GrabStill()
-    return {"success": bool(result)}
+    return _write(tl, "GrabStill")
 
 
 @mcp.tool()
@@ -871,7 +845,8 @@ def timeline_grab_all_stills(source: int = 1) -> Dict[str, Any]:
     if err:
         return err
     result = tl.GrabAllStills(source)
-    return {"success": bool(result), "count": len(result) if isinstance(result, list) else 0}
+    return _unread({"success": bool(result), "count": len(result) if isinstance(result, list) else 0},
+                   "GrabAllStills")
 
 
 @mcp.tool()
@@ -935,8 +910,7 @@ def timeline_detect_scene_cuts() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.DetectSceneCuts()
-    return {"success": bool(result)}
+    return _write(tl, "DetectSceneCuts")
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -946,8 +920,7 @@ def timeline_convert_to_stereo() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.ConvertTimelineToStereo()
-    return {"success": bool(result)}
+    return _write(tl, "ConvertTimelineToStereo")
 
 
 @mcp.tool()
@@ -969,8 +942,7 @@ def timeline_analyze_dolby_vision() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.AnalyzeDolbyVision()
-    return {"success": bool(result)}
+    return _write(tl, "AnalyzeDolbyVision")
 
 
 @mcp.tool()
@@ -1054,8 +1026,7 @@ def timeline_set_mark_in_out(mark_in: int, mark_out: int) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetMarkInOut(mark_in, mark_out)
-    return {"success": bool(result)}
+    return _write(tl, "SetMarkInOut", mark_in, mark_out)
 
 
 @mcp.tool()
@@ -1065,8 +1036,7 @@ def timeline_clear_mark_in_out() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.ClearMarkInOut()
-    return {"success": bool(result)}
+    return _write(tl, "ClearMarkInOut")
 
 
 @mcp.tool()
@@ -1171,8 +1141,7 @@ def set_timeline_setting(setting_name: str, setting_value: str) -> Dict[str, Any
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetSetting(setting_name, setting_value)
-    return {"success": bool(result), "setting_name": setting_name, "setting_value": setting_value}
+    return _write(tl, "SetSetting", setting_name, setting_value, setting_name=setting_name, setting_value=setting_value)
 
 
 @mcp.tool()

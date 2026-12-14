@@ -43,25 +43,25 @@ def graph_set_lut(node_index: int, lut_path: str, item_index: int = 0, track_typ
     graph = item.GetNodeGraph()
     if not graph:
         return {"error": "No node graph available"}
-    ok = bool(graph.SetLUT(node_index, lut_path))
-    if not ok:
+    result = _write(graph, "SetLUT", node_index, lut_path)
+    if not result["success"]:
         # SetLUT resolves LUTs only against the master LUT dir, not the per-user
         # dir dctl installs to. Relocate into the master dir and retry.
         relocated = ensure_lut_in_master(lut_path)
         if relocated:
             try:
                 project = current_project_of(resolve)
-                if project:
-                    project.RefreshLUTList()
+                if project and not _write(project, "RefreshLUTList")["success"]:
+                    logger.warning("RefreshLUTList failed; the relocated LUT may not be visible to SetLUT yet")
             except Exception:
                 pass
-            ok = bool(graph.SetLUT(node_index, relocated))
-            if ok:
-                return {"success": True, "resolved_lut": relocated,
+            result = _write(graph, "SetLUT", node_index, relocated)
+            if result["success"]:
+                return {**result, "resolved_lut": relocated,
                         "note": "LUT staged under the master LUT dir "
                                 "(MCP/ subfolder) and applied; SetLUT does "
                                 "not resolve the user LUT dir."}
-    return {"success": ok}
+    return result
 
 
 @mcp.tool()
@@ -102,8 +102,7 @@ def graph_set_node_cache_mode(node_index: int, cache_value: int, item_index: int
     graph = item.GetNodeGraph()
     if not graph:
         return {"error": "No node graph available"}
-    result = graph.SetNodeCacheMode(node_index, cache_value)
-    return {"success": bool(result)}
+    return _write(graph, "SetNodeCacheMode", node_index, cache_value)
 
 
 @mcp.tool()
@@ -190,8 +189,7 @@ def graph_set_node_enabled(node_index: int, is_enabled: bool, item_index: int = 
     graph = item.GetNodeGraph()
     if not graph:
         return {"error": "No node graph available"}
-    result = graph.SetNodeEnabled(node_index, is_enabled)
-    return {"success": bool(result)}
+    return _write(graph, "SetNodeEnabled", node_index, is_enabled)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -228,8 +226,7 @@ def graph_apply_arri_cdl_lut(item_index: int = 0, track_type: str = "video", tra
     graph = item.GetNodeGraph()
     if not graph:
         return {"error": "No node graph available"}
-    result = graph.ApplyArriCdlLut()
-    return {"success": bool(result)}
+    return _write(graph, "ApplyArriCdlLut")
 
 
 @mcp.tool()

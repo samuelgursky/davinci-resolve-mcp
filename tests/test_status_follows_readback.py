@@ -168,6 +168,24 @@ class LifecycleReadbackHookTest(unittest.TestCase):
         self.assertTrue(self._hook({"verification": {"verified": True}})["verified"])
         self.assertFalse(self._hook({"verification": {"status": "failed"}})["verified"])
 
+    def _notice(self, raw):
+        ctx = ToolCallContext("timeline", "bulk_set_item_properties")
+        ctx.risk.destructive = True
+        return ReadbackVerificationHook().after_tool_call(ctx, raw, 1).get("notice")
+
+    def test_the_notice_agrees_with_the_answer(self):
+        self.assertIsNone(self._notice({"success": True, "verified": True}))
+        self.assertIn("without readback verification", self._notice({"success": True}))
+        self.assertIn("No such call.", self._notice(
+            {"success": True, "verified": None, "unverified": "No such call."}))
+        rows = {"success": True, "results": [{"properties": {"Pan": {"success": True, "verified": True}}}]}
+        self.assertNotIn("without readback", self._notice(rows))
+        self.assertIn("part", self._notice(rows))
+
+    def test_nothing_completed_when_the_answer_is_a_failure(self):
+        for raw in ({"success": False}, {"error": {"message": "no"}}):
+            self.assertIsNone(self._notice(raw))
+
 
 class ConfirmationRequiredTest(unittest.TestCase):
     """`inspect_operation` says a confirm token is needed exactly where one is asked for."""

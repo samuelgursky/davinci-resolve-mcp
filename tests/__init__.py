@@ -78,3 +78,8 @@ offline_guard.install()
 from . import windows_tempdir  # noqa: E402
 
 windows_tempdir.install()
+
+# Stand-ins answer at once: do not wait for a change to show up late.
+from src.utils import verified_write as _verified_write  # noqa: E402
+
+_verified_write._SECOND_LOOKS = ()

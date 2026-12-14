@@ -51,7 +51,7 @@ def _set_multicam_track_names(timeline, plan):
                     "track_type": "video",
                     "track_index": video_track,
                     "name": angle_name,
-                    "success": bool(timeline.SetTrackName("video", int(video_track), str(angle_name))),
+                    **_write(timeline, "SetTrackName", "video", int(video_track), str(angle_name)),
                 })
             except Exception as exc:
                 results.append({"track_type": "video", "track_index": video_track, "success": False, "error": str(exc)})
@@ -62,7 +62,7 @@ def _set_multicam_track_names(timeline, plan):
                     "track_type": "audio",
                     "track_index": audio_track,
                     "name": angle_name,
-                    "success": bool(timeline.SetTrackName("audio", int(audio_track), str(angle_name))),
+                    **_write(timeline, "SetTrackName", "audio", int(audio_track), str(angle_name)),
                 })
             except Exception as exc:
                 results.append({"track_type": "audio", "track_index": audio_track, "success": False, "error": str(exc)})
@@ -334,11 +334,11 @@ def setup_multicam_timeline(
         # recordFrame below was computed against the requested one, so the whole
         # stack lands at the wrong absolute time. Reported, not swallowed.
         try:
-            start_timecode_set = bool(timeline.SetStartTimecode(plan["start_timecode"]))
+            start_timecode_set = _write(timeline, "SetStartTimecode", plan["start_timecode"])["success"]
         except Exception as exc:
             return {"error": f"SetStartTimecode('{plan['start_timecode']}') raised: {exc}"}
         if not start_timecode_set:
-            return {"error": f"SetStartTimecode('{plan['start_timecode']}') was refused; "
+            return {"error": f"SetStartTimecode('{plan['start_timecode']}') did not take; "
                              f"the angle stack would land at the wrong absolute time"}
 
     video_tracks = _ensure_timeline_tracks_for_multicam(timeline, "video", plan.get("max_video_track", 0))
@@ -422,7 +422,7 @@ def auto_sync_audio(
     )
     if settings_err:
         return settings_err
-    return {"success": bool(mp.AutoSyncAudio(clips, settings))}
+    return _write(mp, "AutoSyncAudio", clips, settings)
 
 
 @mcp.tool()
@@ -450,8 +450,7 @@ def refresh_media_pool_folders() -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-    result = mp.RefreshFolders()
-    return {"success": bool(result)}
+    return _write(mp, "RefreshFolders")
 
 
 @mcp.tool()
@@ -502,8 +501,7 @@ def set_current_media_pool_folder(folder_path: str) -> Dict[str, Any]:
     target = _navigate_to_folder(mp, folder_path)
     if not target:
         return {"error": f"Folder '{folder_path}' not found"}
-    result = mp.SetCurrentFolder(target)
-    return {"success": bool(result), "folder": target.GetName()}
+    return _write(mp, "SetCurrentFolder", target, folder=target.GetName())
 
 
 @mcp.tool()
@@ -536,8 +534,7 @@ def import_folder_from_file(file_path: str) -> Dict[str, Any]:
     _, mp, err = _get_mp()
     if err:
         return err
-    result = mp.ImportFolderFromFile(file_path)
-    return {"success": bool(result), "file_path": file_path}
+    return _write(mp, "ImportFolderFromFile", file_path, file_path=file_path)
 
 
 @mcp.tool()
@@ -579,8 +576,8 @@ def move_clips_to_folder(clip_ids: List[str], target_folder_path: str) -> Dict[s
     target = _navigate_to_folder(mp, target_folder_path)
     if not target:
         return {"error": f"Target folder '{target_folder_path}' not found"}
-    result = mp.MoveClips(clips, target)
-    return {"success": bool(result), "moved_count": len(clips) if result else 0}
+    result = _write(mp, "MoveClips", clips, target)
+    return {**result, "moved_count": len(clips) if result["success"] else 0}
 
 
 @mcp.tool()
@@ -655,8 +652,7 @@ def delete_clip_mattes(clip_id: str, matte_paths: List[str]) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip with ID {clip_id} not found"}
-    result = mp.DeleteClipMattes(clip, matte_paths)
-    return {"success": bool(result)}
+    return _write(mp, "DeleteClipMattes", clip, matte_paths)
 
 
 @mcp.tool()
@@ -701,8 +697,7 @@ def create_stereo_clip(left_clip_id: str, right_clip_id: str) -> Dict[str, Any]:
         return {"error": f"Left clip {left_clip_id} not found"}
     if not right:
         return {"error": f"Right clip {right_clip_id} not found"}
-    result = mp.CreateStereoClip(left, right)
-    return {"success": bool(result)}
+    return _write(mp, "CreateStereoClip", left, right)
 
 
 @mcp.tool()
@@ -738,5 +733,4 @@ def set_selected_clip(clip_id: str) -> Dict[str, Any]:
     clip = _find_clip_by_id(mp.GetRootFolder(), clip_id)
     if not clip:
         return {"error": f"Clip {clip_id} not found"}
-    result = mp.SetSelectedClip(clip)
-    return {"success": bool(result)}
+    return _write(mp, "SetSelectedClip", clip)

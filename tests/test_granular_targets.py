@@ -221,7 +221,8 @@ class ReadbackTest(OnStubResolve):
     def test_a_seek_whose_position_cannot_be_read_says_so(self):
         self.world.current.answers["GetCurrentTimecode"] = None
         answer = self.call("timeline_set_current_timecode", {"timecode": "01:00:02:00"})
-        self.assertEqual((answer["success"], answer["verified"]), (True, False))
+        self.assertEqual((answer["success"], answer["verified"]), (True, None))
+        self.assertIn("did not say where the playhead is", answer["unverified"])
 
     def test_still_grabs_report_what_came_back(self):
         self.world.current.answers["GrabAllStills"] = []
@@ -324,6 +325,8 @@ class ValuesTest(OnStubResolve):
                 ("timeline_delete_markers_by_color", {"color": ""}, "DeleteMarkersByColor")):
             with self.subTest(tool):
                 self.world.calls.clear()
+                for owner in (self.world.clips[0], self.world.items[0], self.world.current):
+                    owner.answers.update(GetFlagList=[], GetMarkers={})
                 self.assertTrue(self.call(tool, arguments)["success"])
                 self.assertIn(("All",), [args for call, args in self.world.calls if call.endswith(method)])
 

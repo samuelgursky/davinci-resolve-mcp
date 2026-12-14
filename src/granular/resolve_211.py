@@ -10,7 +10,7 @@ from src.granular.common import (
     confined_output,
     mcp, READ_ONLY_TOOL, WRITE_TOOL, DESTRUCTIVE_TOOL, get_resolve, get_current_project,
     _get_timeline, _get_timeline_item, _resolve_safe_dir, _find_clip_by_id, _requires_method, has_method,
-    granular_destructive_op,
+    granular_destructive_op, _write,
 )
 
 
@@ -205,7 +205,7 @@ def set_timeline_item_speed(options: dict, track_type: str = "video", track_inde
     missing = _requires_method(item, "SetSpeed", "21.1")
     if missing:
         return missing
-    return {"success": bool(item.SetSpeed(dict(options)))}
+    return _write(item, "SetSpeed", dict(options))
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -223,7 +223,7 @@ def set_timeline_item_fades(options: dict, track_type: str = "video", track_inde
     missing = _requires_method(item, "SetFades", "21.1")
     if missing:
         return missing
-    return {"success": bool(item.SetFades(dict(options)))}
+    return _write(item, "SetFades", dict(options))
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -275,7 +275,7 @@ def flatten_timeline_item_multicam(grade_option: str = "FLATTEN_MULTICAM_COPY_GR
     grade, error = resolve_constant(get_resolve(), grade_option, GRADES)
     if error:
         return {"error": error}
-    return {"success": bool(item.FlattenMulticam(grade))}
+    return _write(item, "FlattenMulticam", grade)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -291,7 +291,7 @@ def set_timeline_output_blanking(options: dict) -> dict:
     missing = _requires_method(tl, "SetOutputBlanking", "21.1")
     if missing:
         return missing
-    return {"success": bool(tl.SetOutputBlanking(dict(options)))}
+    return _write(tl, "SetOutputBlanking", dict(options))
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -309,7 +309,7 @@ def set_timeline_item_output_blanking(options: dict, track_type: str = "video", 
     missing = _requires_method(item, "SetOutputBlanking", "21.1")
     if missing:
         return missing
-    return {"success": bool(item.SetOutputBlanking(dict(options)))}
+    return _write(item, "SetOutputBlanking", dict(options))
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -326,7 +326,7 @@ def set_timeline_item_use_timeline_for_output_blanking(use_timeline: bool, track
     missing = _requires_method(item, "SetUseTimelineForOutputBlanking", "21.1")
     if missing:
         return missing
-    return {"success": bool(item.SetUseTimelineForOutputBlanking(use_timeline))}
+    return _write(item, "SetUseTimelineForOutputBlanking", use_timeline)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)

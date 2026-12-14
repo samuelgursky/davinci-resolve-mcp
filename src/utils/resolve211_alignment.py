@@ -1,6 +1,7 @@
 """Native alignment with strict ID resolution before any timeline mutation."""
 from src.utils.option_errors import reject_option_keys
 from src.utils.resolve211_multicam import resolve_constant
+from src.utils.verified_write import verified_write
 
 OPTIONS = {
     'SyncUsing': ('AUTO_ALIGN_CLIPS_USING_TIMECODE','AUTO_ALIGN_CLIPS_USING_WAVEFORM'),
@@ -31,4 +32,4 @@ def auto_align(r, timeline, item_ids, options):
                     found[uid]=item
     if any(uid not in found for uid in item_ids):
         return {'error':'One or more item_ids were not found in current video/audio tracks; no alignment performed'}
-    return {'success':bool(timeline.AutoAlignClips([found[uid] for uid in item_ids],normalized))}
+    return verified_write(timeline, 'AutoAlignClips', [found[uid] for uid in item_ids], normalized)

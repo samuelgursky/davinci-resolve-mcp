@@ -326,6 +326,7 @@ class GranularPageTest(_Processes):
 
     def test_switch_page_works_when_stopped(self):
         with mock.patch.object(resolve_control, "open_page_serialized", return_value=True) as opened:
+            self.resolve.GetCurrentPage = lambda: "color"
             self.assertIn("Successfully", resolve_control.switch_page("color"))
             opened.assert_called_once_with(self.resolve, "color")
 

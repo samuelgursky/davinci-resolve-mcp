@@ -15,6 +15,7 @@ class Item:
     def __init__(self, kind):
         self.kind = kind
         self.writes = []
+        self.properties = {}
 
     def GetType(self):
         return self.kind
@@ -35,10 +36,11 @@ class Item:
         return 48
 
     def GetProperty(self, name):
-        return 1.0
+        return self.properties.get(name, 1.0)
 
     def SetProperty(self, name, value):
         self.writes.append((name, value))
+        self.properties[name] = value
         return True
 
 

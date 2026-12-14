@@ -124,7 +124,7 @@ class NormalizationStillAcceptsEveryDocumentedShape(unittest.TestCase):
         ]
         for options in shapes:
             with self.subTest(options=options):
-                self.assertEqual(self._run(options), {"success": True})
+                self.assertIs(self._run(options)["success"], True)
         self.assertEqual(len(self.tl.calls), len(shapes))
 
     def test_a_json_encoded_payload_is_diagnosed_not_blamed_on_the_keys(self):

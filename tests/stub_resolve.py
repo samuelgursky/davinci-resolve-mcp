@@ -321,7 +321,7 @@ class World:
         pool, gallery, album = self.one("MediaPool"), self.one("Gallery"), self.one("GalleryStillAlbum")
         self._shared["Project"], self.project, self.pool, self.album = project, project, pool, album
         group = self.one("ColorGroup")
-        folder = {"now": self.master, "project": project}
+        folder = {"now": self.master, "project": project, "projects": "Root"}
         settings = {"timelineFrameRate": "24", "timelineResolutionWidth": "1920",
                     "timelineResolutionHeight": "1080", "timelineDropFrameTimecode": "0",
                     "timelinePlaybackFrameRate": "24"}
@@ -372,7 +372,8 @@ class World:
         manager.answers.update(
             LoadProject=load, CreateProject=load, CloseProject=close,
             GetCurrentProject=lambda: folder["project"], GetProjectListInCurrentFolder=["Demo", "Old"],
-            GetFolderListInCurrentFolder=["Archive"], GetCurrentFolder="Root",
+            GetFolderListInCurrentFolder=["Archive"], GetCurrentFolder=lambda: folder["projects"],
+            OpenFolder=lambda name: folder.update(projects=name) or True,
             ExportProject=lambda name, path, stills=True: _write_file(path),
             ArchiveProject=lambda name, path, *rest: _write_file(path),
             GetCurrentDatabase={"DbType": "Disk", "DbName": "Local Database"},
@@ -400,7 +401,8 @@ class World:
             DeleteTimelines=drop, ExportMetadata=lambda path, clips=None: _write_file(path),
             AddSubFolder=lambda parent, name: self.folder("folder-new", name),
             AppendToTimeline=lambda rows: self.items[:len(rows)])
-        gallery.answers.update(GetAlbumName=lambda which: which.name)
+        gallery.answers.update(GetAlbumName=lambda which: which.name,
+                               SetAlbumName=lambda which, name: setattr(which, "name", name) or True)
         album.answers.update(
             GetLabel="Hero",
             ExportStills=lambda stills, folder_path, prefix, kind: _write_file(os.path.join(folder_path, f"{prefix}.{kind}")))

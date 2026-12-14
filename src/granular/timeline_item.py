@@ -325,11 +325,9 @@ def set_timeline_item_transform(timeline_item_id: str,
         # Set the property
         # 'Rotation' is this tool's name for it; Resolve's key is 'RotationAngle'.
         key = "RotationAngle" if property_name == "Rotation" else property_name
-        result = timeline_item.SetProperty(key, property_value)
-        if result:
-            return f"Successfully set {property_name} to {property_value} for timeline item '{timeline_item.GetName()}'"
-        else:
-            return f"Failed to set {property_name} for timeline item '{timeline_item.GetName()}'"
+        return _sentence(_write(timeline_item, "SetProperty", key, property_value),
+                         f"Successfully set {property_name} to {property_value} for timeline item '{timeline_item.GetName()}'",
+                         f"Failed to set {property_name} for timeline item '{timeline_item.GetName()}'")
     except Exception as e:
         return f"Error setting timeline item property: {str(e)}"
 
@@ -386,11 +384,9 @@ def set_timeline_item_crop(timeline_item_id: str,
             return f"Error: Timeline item with ID '{timeline_item_id}' is not a video item"
         
         # Set the property
-        result = timeline_item.SetProperty(property_name, crop_value)
-        if result:
-            return f"Successfully set crop {crop_type.lower()} to {crop_value} for timeline item '{timeline_item.GetName()}'"
-        else:
-            return f"Failed to set crop {crop_type.lower()} for timeline item '{timeline_item.GetName()}'"
+        return _sentence(_write(timeline_item, "SetProperty", property_name, crop_value),
+                         f"Successfully set crop {crop_type.lower()} to {crop_value} for timeline item '{timeline_item.GetName()}'",
+                         f"Failed to set crop {crop_type.lower()} for timeline item '{timeline_item.GetName()}'")
     except Exception as e:
         return f"Error setting timeline item crop: {str(e)}"
 
@@ -457,30 +453,24 @@ def set_timeline_item_composite(timeline_item_id: str,
         if not _is_video(timeline_item):
             return f"Error: Timeline item with ID '{timeline_item_id}' is not a video item"
         
-        success = True
+        writes = []
         
         # Set composite mode if specified
         if composite_mode:
-            result = timeline_item.SetProperty("CompositeMode", _COMPOSITE_MODES[composite_mode])
-            if not result:
-                success = False
+            writes.append(_write(timeline_item, "SetProperty", "CompositeMode", _COMPOSITE_MODES[composite_mode]))
         
         # Set opacity if specified
         if opacity is not None:
-            result = timeline_item.SetProperty("Opacity", opacity * 100.0)
-            if not result:
-                success = False
-        
-        if success:
-            changes = []
-            if composite_mode:
-                changes.append(f"composite mode to '{composite_mode}'")
-            if opacity is not None:
-                changes.append(f"opacity to {opacity}")
-            
-            return f"Successfully set {' and '.join(changes)} for timeline item '{timeline_item.GetName()}'"
-        else:
-            return f"Failed to set some composite properties for timeline item '{timeline_item.GetName()}'"
+            writes.append(_write(timeline_item, "SetProperty", "Opacity", opacity * 100.0))
+
+        changes = []
+        if composite_mode:
+            changes.append(f"composite mode to '{composite_mode}'")
+        if opacity is not None:
+            changes.append(f"opacity to {opacity}")
+
+        return _sentence(writes, f"Successfully set {' and '.join(changes)} for timeline item '{timeline_item.GetName()}'",
+                         f"Failed to set some composite properties for timeline item '{timeline_item.GetName()}'")
     except Exception as e:
         return f"Error setting timeline item composite properties: {str(e)}"
 
@@ -542,30 +532,24 @@ def set_timeline_item_retime(timeline_item_id: str,
                 return (f"Error: {missing['error']}. Older builds have no scripting call for clip speed. "
                         "Nothing was changed.")
         
-        success = True
+        writes = []
         
         # Set speed if specified
         if speed is not None:
-            result = timeline_item.SetSpeed({"Percentage": speed * 100.0})
-            if not result:
-                success = False
+            writes.append(_write(timeline_item, "SetSpeed", {"Percentage": speed * 100.0}))
         
         # Set retime process if specified
         if process:
-            result = timeline_item.SetProperty("RetimeProcess", _RETIME_PROCESSES[process])
-            if not result:
-                success = False
-        
-        if success:
-            changes = []
-            if speed is not None:
-                changes.append(f"speed to {speed}x")
-            if process:
-                changes.append(f"retime process to '{process}'")
-            
-            return f"Successfully set {' and '.join(changes)} for timeline item '{timeline_item.GetName()}'"
-        else:
-            return f"Failed to set some retime properties for timeline item '{timeline_item.GetName()}'"
+            writes.append(_write(timeline_item, "SetProperty", "RetimeProcess", _RETIME_PROCESSES[process]))
+
+        changes = []
+        if speed is not None:
+            changes.append(f"speed to {speed}x")
+        if process:
+            changes.append(f"retime process to '{process}'")
+
+        return _sentence(writes, f"Successfully set {' and '.join(changes)} for timeline item '{timeline_item.GetName()}'",
+                         f"Failed to set some retime properties for timeline item '{timeline_item.GetName()}'")
     except Exception as e:
         return f"Error setting timeline item retime properties: {str(e)}"
 
@@ -626,38 +610,30 @@ def set_timeline_item_stabilization(timeline_item_id: str,
         if not _is_video(timeline_item):
             return f"Error: Timeline item with ID '{timeline_item_id}' is not a video item"
         
-        success = True
+        writes = []
         
         # Set enabled if specified
         if enabled is not None:
-            result = timeline_item.SetProperty("StabilizationEnable", 1 if enabled else 0)
-            if not result:
-                success = False
+            writes.append(_write(timeline_item, "SetProperty", "StabilizationEnable", 1 if enabled else 0))
         
         # Set method if specified
         if method:
-            result = timeline_item.SetProperty("StabilizationMethod", method)
-            if not result:
-                success = False
+            writes.append(_write(timeline_item, "SetProperty", "StabilizationMethod", method))
         
         # Set strength if specified
         if strength is not None:
-            result = timeline_item.SetProperty("StabilizationStrength", strength)
-            if not result:
-                success = False
-        
-        if success:
-            changes = []
-            if enabled is not None:
-                changes.append(f"stabilization {'enabled' if enabled else 'disabled'}")
-            if method:
-                changes.append(f"stabilization method to '{method}'")
-            if strength is not None:
-                changes.append(f"stabilization strength to {strength}")
-            
-            return f"Successfully set {' and '.join(changes)} for timeline item '{timeline_item.GetName()}'"
-        else:
-            return f"Failed to set some stabilization properties for timeline item '{timeline_item.GetName()}'"
+            writes.append(_write(timeline_item, "SetProperty", "StabilizationStrength", strength))
+
+        changes = []
+        if enabled is not None:
+            changes.append(f"stabilization {'enabled' if enabled else 'disabled'}")
+        if method:
+            changes.append(f"stabilization method to '{method}'")
+        if strength is not None:
+            changes.append(f"stabilization strength to {strength}")
+
+        return _sentence(writes, f"Successfully set {' and '.join(changes)} for timeline item '{timeline_item.GetName()}'",
+                         f"Failed to set some stabilization properties for timeline item '{timeline_item.GetName()}'")
     except Exception as e:
         return f"Error setting timeline item stabilization properties: {str(e)}"
 
@@ -744,48 +720,40 @@ def set_timeline_item_audio(timeline_item_id: str,
         if not is_audio and not _has_audio_type(timeline_item):
             return f"Error: Timeline item with ID '{timeline_item_id}' does not have audio properties"
         
-        success = True
+        writes = []
         
         # Set volume if specified
         if volume is not None:
-            result = timeline_item.SetProperty("Volume", volume)
-            if not result:
-                success = False
+            writes.append(_write(timeline_item, "SetProperty", "Volume", volume))
         
         # Set pan if specified
         if pan is not None:
-            result = timeline_item.SetProperty("Pan", pan)
-            if not result:
-                success = False
+            writes.append(_write(timeline_item, "SetProperty", "Pan", pan))
         
         # Set EQ enabled if specified
         if eq_enabled is not None:
-            result = timeline_item.SetProperty("EQEnable", 1 if eq_enabled else 0)
-            if not result:
-                success = False
-        
-        if success:
-            changes = []
-            if volume is not None:
-                changes.append(f"volume to {volume}")
-            if pan is not None:
-                changes.append(f"pan to {pan}")
-            if eq_enabled is not None:
-                changes.append(f"EQ {'enabled' if eq_enabled else 'disabled'}")
-            
-            return f"Successfully set {' and '.join(changes)} for timeline item '{timeline_item.GetName()}'"
-        else:
-            return (
-                f"Failed to set audio properties for timeline item "
-                f"'{timeline_item.GetName()}'. Resolve's scripting API has no "
-                "write path for audio level, pan, or EQ — SetProperty covers "
-                "the video transform only, so 'Volume'/'Gain' return False and "
-                "'Pan' moves the video transform, not the audio pan. Work "
-                "around it by baking the gain into a rendered copy of the "
-                "source (ffmpeg volume=NdB) and importing that, or (Resolve "
-                "20.2.2+) by saving a Fairlight preset in the UI and applying "
-                "it with project_settings apply_fairlight_preset."
-            )
+            writes.append(_write(timeline_item, "SetProperty", "EQEnable", 1 if eq_enabled else 0))
+
+        changes = []
+        if volume is not None:
+            changes.append(f"volume to {volume}")
+        if pan is not None:
+            changes.append(f"pan to {pan}")
+        if eq_enabled is not None:
+            changes.append(f"EQ {'enabled' if eq_enabled else 'disabled'}")
+
+        return _sentence(writes, f"Successfully set {' and '.join(changes)} for timeline item '{timeline_item.GetName()}'",
+                         (
+                             f"Failed to set audio properties for timeline item "
+                             f"'{timeline_item.GetName()}'. Resolve's scripting API has no "
+                             "write path for audio level, pan, or EQ — SetProperty covers "
+                             "the video transform only, so 'Volume'/'Gain' return False and "
+                             "'Pan' moves the video transform, not the audio pan. Work "
+                             "around it by baking the gain into a rendered copy of the "
+                             "source (ffmpeg volume=NdB) and importing that, or (Resolve "
+                             "20.2.2+) by saving a Fairlight preset in the UI and applying "
+                             "it with project_settings apply_fairlight_preset."
+                         ))
     except Exception as e:
         return f"Error setting timeline item audio properties: {str(e)}"
 
@@ -1010,13 +978,10 @@ def add_keyframe(timeline_item_id: str, property_name: str, frame: int, value: f
             return f"Error: Frame {frame} is outside the item's range ({start_frame} to {end_frame})"
         
         # Add the keyframe
-        result = timeline_item.AddKeyframe(property_name, frame, value)
-        
-        if result:
-            return f"Successfully added keyframe for {property_name} at frame {frame} with value {value}"
-        else:
-            return f"Failed to add keyframe for {property_name} at frame {frame}"
-        
+        return _sentence(_write(timeline_item, "AddKeyframe", property_name, frame, value),
+                         f"Successfully added keyframe for {property_name} at frame {frame} with value {value}",
+                         f"Failed to add keyframe for {property_name} at frame {frame}")
+
     except Exception as e:
         return f"Error adding keyframe: {str(e)}"
 
@@ -1109,33 +1074,33 @@ def modify_keyframe(timeline_item_id: str, property_name: str, frame: int, new_v
             # succeeds at the new frame and the tool reports "moved" for what is
             # actually a copy.
             current_value = timeline_item.GetPropertyAtKeyframeIndex(property_name, keyframe_index)
-            if not timeline_item.DeleteKeyframe(property_name, frame):
-                return (f"Failed to move keyframe for {property_name}: DeleteKeyframe "
-                        f"refused frame {frame}, so the original is still there and "
+            if not _write(timeline_item, "DeleteKeyframe", property_name, frame)["success"]:
+                return (f"Failed to move keyframe for {property_name}: DeleteKeyframe did not "
+                        f"remove frame {frame}, so the original is still there and "
                         f"nothing was moved")
             
             # Add a new keyframe at the new frame position with the current value (or new value if specified)
             value = new_value if new_value is not None else current_value
-            result = timeline_item.AddKeyframe(property_name, new_frame, value)
-            
-            if result:
-                return f"Successfully moved keyframe for {property_name} from frame {frame} to frame {new_frame}"
-            else:
-                return f"Failed to move keyframe for {property_name}"
+            return _sentence(
+                _write(timeline_item, "AddKeyframe", property_name, new_frame, value),
+                f"Successfully moved keyframe for {property_name} from frame {frame} to frame {new_frame}",
+                f"Failed to move keyframe for {property_name}: the one at frame {frame} was deleted "
+                f"and none was added at frame {new_frame}")
         else:
             # Only changing the value, not the frame position: delete and
             # re-add. A discarded False leaves the OLD value in place and
             # AddKeyframe on an occupied frame is not a value update.
-            if not timeline_item.DeleteKeyframe(property_name, frame):
+            if not _write(timeline_item, "DeleteKeyframe", property_name, frame)["success"]:
                 return (f"Failed to update keyframe value for {property_name} at frame "
-                        f"{frame}: DeleteKeyframe refused, so the old value is still "
+                        f"{frame}: DeleteKeyframe did not remove it, so the old value is still "
                         f"there and nothing was changed")
-            result = timeline_item.AddKeyframe(property_name, frame, new_value)
-            
-            if result:
-                return f"Successfully updated keyframe value for {property_name} at frame {frame} to {new_value}"
-            else:
-                return f"Failed to update keyframe value for {property_name} at frame {frame}"
+            result = _write(timeline_item, "AddKeyframe", property_name, frame, new_value)
+            if result["success"]:
+                result["unverified"] = "The keyframe's value was not read back."
+            return _sentence(
+                result, f"Successfully updated keyframe value for {property_name} at frame {frame} to {new_value}",
+                f"Failed to update keyframe value for {property_name} at frame {frame}: "
+                f"the old keyframe was deleted and no new one was added")
         
     except Exception as e:
         return f"Error modifying keyframe: {str(e)}"
@@ -1212,13 +1177,10 @@ def delete_keyframe(timeline_item_id: str, property_name: str, frame: int) -> st
             return f"Error: No keyframe found at frame {frame} for property '{property_name}'"
         
         # Delete the keyframe
-        result = timeline_item.DeleteKeyframe(property_name, frame)
-        
-        if result:
-            return f"Successfully deleted keyframe for {property_name} at frame {frame}"
-        else:
-            return f"Failed to delete keyframe for {property_name} at frame {frame}"
-        
+        return _sentence(_write(timeline_item, "DeleteKeyframe", property_name, frame),
+                         f"Successfully deleted keyframe for {property_name} at frame {frame}",
+                         f"Failed to delete keyframe for {property_name} at frame {frame}")
+
     except Exception as e:
         return f"Error deleting keyframe: {str(e)}"
 
@@ -1317,19 +1279,20 @@ def set_keyframe_interpolation(timeline_item_id: str, property_name: str, frame:
         
         # Delete the old keyframe. A discarded False leaves the original
         # interpolation in place and the tool still reports success.
-        if not timeline_item.DeleteKeyframe(property_name, frame):
+        if not _write(timeline_item, "DeleteKeyframe", property_name, frame)["success"]:
             return (f"Failed to set interpolation for {property_name} at frame {frame}: "
-                    f"DeleteKeyframe refused, so the original keyframe and its "
+                    f"DeleteKeyframe did not remove it, so the original keyframe and its "
                     f"interpolation are unchanged")
         
         # Add a new keyframe with the same value but different interpolation
-        result = timeline_item.AddKeyframe(property_name, frame, value, interpolation_map[interpolation_type])
-        
-        if result:
-            return f"Successfully set interpolation for {property_name} keyframe at frame {frame} to {interpolation_type}"
-        else:
-            return f"Failed to set interpolation for {property_name} keyframe at frame {frame}"
-        
+        result = _write(timeline_item, "AddKeyframe", property_name, frame, value,
+                        interpolation_map[interpolation_type])
+        return _sentence(
+            _unread(result, "SetKeyframeInterpolation"),
+            f"Successfully set interpolation for {property_name} keyframe at frame {frame} to {interpolation_type}",
+            f"Failed to set interpolation for {property_name} keyframe at frame {frame}: "
+            f"the old keyframe was deleted and no new one was added")
+
     except Exception as e:
         return f"Error setting keyframe interpolation: {str(e)}"
 
@@ -1385,13 +1348,10 @@ def enable_keyframes(timeline_item_id: str, keyframe_mode: str = "All") -> str:
             'Sizing': 2
         }
         
-        result = timeline_item.SetProperty("KeyframeMode", keyframe_mode_map[keyframe_mode])
-        
-        if result:
-            return f"Successfully enabled {keyframe_mode} keyframe mode for timeline item '{timeline_item.GetName()}'"
-        else:
-            return f"Failed to enable {keyframe_mode} keyframe mode for timeline item '{timeline_item.GetName()}'"
-        
+        return _sentence(_write(timeline_item, "SetProperty", "KeyframeMode", keyframe_mode_map[keyframe_mode]),
+                         f"Successfully enabled {keyframe_mode} keyframe mode for timeline item '{timeline_item.GetName()}'",
+                         f"Failed to enable {keyframe_mode} keyframe mode for timeline item '{timeline_item.GetName()}'")
+
     except Exception as e:
         return f"Error enabling keyframe mode: {str(e)}"
 
@@ -1434,8 +1394,7 @@ def ti_set_name(name: str, item_index: int = 0, track_type: str = "video", track
     missing = _requires_method(item, "SetName", "20.2")
     if missing:
         return missing
-    result = item.SetName(name)
-    return {"success": bool(result), "name": name}
+    return _write(item, "SetName", name, name=name)
 
 
 @mcp.tool()
@@ -1472,8 +1431,7 @@ def ti_set_property(property_name: str, property_value: Any, item_index: int = 0
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    result = item.SetProperty(property_name, coerce_property_value(property_value))
-    return {"success": bool(result)}
+    return _write(item, "SetProperty", property_name, coerce_property_value(property_value))
 
 
 @mcp.tool()
@@ -1514,8 +1472,7 @@ def ti_add_marker(frame_id: int, color: str, name: str, note: str = "", duration
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    result = item.AddMarker(frame_id, color, name, note, duration, custom_data)
-    return {"success": bool(result)}
+    return _write(item, "AddMarker", frame_id, color, name, note, duration, custom_data)
 
 
 @mcp.tool()
@@ -1545,7 +1502,7 @@ def ti_delete_markers_by_color(color: str, item_index: int = 0, track_type: str 
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.DeleteMarkersByColor(every_color(color)))}
+    return _write(item, "DeleteMarkersByColor", every_color(color))
 
 
 @mcp.tool()
@@ -1560,7 +1517,7 @@ def ti_delete_marker_at_frame(frame_id: int, item_index: int = 0, track_type: st
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.DeleteMarkerAtFrame(frame_id))}
+    return _write(item, "DeleteMarkerAtFrame", frame_id)
 
 
 @mcp.tool()
@@ -1575,7 +1532,7 @@ def ti_delete_marker_by_custom_data(custom_data: str, item_index: int = 0, track
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.DeleteMarkerByCustomData(custom_data))}
+    return _write(item, "DeleteMarkerByCustomData", custom_data)
 
 
 @mcp.tool()
@@ -1604,7 +1561,7 @@ def ti_update_marker_custom_data(frame_id: int, custom_data: str, item_index: in
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.UpdateMarkerCustomData(frame_id, custom_data))}
+    return _write(item, "UpdateMarkerCustomData", frame_id, custom_data)
 
 
 @mcp.tool()
@@ -1632,7 +1589,7 @@ def ti_add_flag(color: str, item_index: int = 0, track_type: str = "video", trac
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.AddFlag(color))}
+    return _write(item, "AddFlag", color)
 
 
 @mcp.tool()
@@ -1660,7 +1617,7 @@ def ti_clear_flags(color: str = "", item_index: int = 0, track_type: str = "vide
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.ClearFlags(every_color(color)))}
+    return _write(item, "ClearFlags", every_color(color))
 
 
 @mcp.tool()
@@ -1688,9 +1645,9 @@ def ti_set_clip_color(color: str, item_index: int = 0, track_type: str = "video"
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    returned = bool(item.SetClipColor(color))
+    result = _write(item, "SetClipColor", color)
     readback = item.GetClipColor() or ""
-    if not returned:
+    if not result["success"] and "verified" not in result:
         refusal = clip_color_refusal(color)
         return {
             "success": False,
@@ -1707,13 +1664,14 @@ def ti_set_clip_color(color: str, item_index: int = 0, track_type: str = "video"
             "success": False,
             "color": color,
             "readback": readback,
+            "verified": False,
             "error": "SetClipColor returned True but the colour did not persist",
             "remediation": (
                 "Generator and title items accept and discard clip colours; colour "
                 "a media-backed item, or use a timeline marker instead."
             ),
         }
-    return {"success": True, "color": color, "readback": readback}
+    return {"success": True, "verified": True, "color": color, "readback": readback}
 
 
 @mcp.tool()
@@ -1727,7 +1685,7 @@ def ti_clear_clip_color(item_index: int = 0, track_type: str = "video", track_in
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.ClearClipColor())}
+    return _write(item, "ClearClipColor")
 
 
 @mcp.tool()
@@ -1740,7 +1698,7 @@ def ti_add_fusion_comp(item_index: int = 0, track_type: str = "video", track_ind
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.AddFusionComp())}
+    return _write(item, "AddFusionComp")
 
 
 @mcp.tool()
@@ -1764,7 +1722,7 @@ def ti_import_fusion_comp(file_path: str, item_index: int = 0, track_type: str =
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.ImportFusionComp(file_path))}
+    return _write(item, "ImportFusionComp", file_path)
 
 
 @mcp.tool()
@@ -1800,7 +1758,7 @@ def ti_delete_fusion_comp(comp_name: str, item_index: int = 0, track_type: str =
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.DeleteFusionCompByName(comp_name))}
+    return _write(item, "DeleteFusionCompByName", comp_name)
 
 
 @mcp.tool()
@@ -1815,7 +1773,7 @@ def ti_load_fusion_comp(comp_name: str, item_index: int = 0, track_type: str = "
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.LoadFusionCompByName(comp_name))}
+    return _write(item, "LoadFusionCompByName", comp_name)
 
 
 @mcp.tool()
@@ -1830,7 +1788,7 @@ def ti_rename_fusion_comp(old_name: str, new_name: str, item_index: int = 0, tra
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.RenameFusionCompByName(old_name, new_name))}
+    return _write(item, "RenameFusionCompByName", old_name, new_name)
 
 
 @mcp.tool()
@@ -1862,7 +1820,7 @@ def ti_add_version(version_name: str, version_type: int = 0, item_index: int = 0
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.AddVersion(version_name, version_type))}
+    return _write(item, "AddVersion", version_name, version_type)
 
 
 @mcp.tool()
@@ -1891,7 +1849,7 @@ def ti_delete_version(version_name: str, version_type: int = 0, item_index: int 
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.DeleteVersionByName(version_name, version_type))}
+    return _write(item, "DeleteVersionByName", version_name, version_type)
 
 
 @mcp.tool()
@@ -1907,7 +1865,7 @@ def ti_load_version(version_name: str, version_type: int = 0, item_index: int = 
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.LoadVersionByName(version_name, version_type))}
+    return _write(item, "LoadVersionByName", version_name, version_type)
 
 
 @mcp.tool()
@@ -1923,7 +1881,7 @@ def ti_rename_version(old_name: str, new_name: str, version_type: int = 0, item_
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.RenameVersionByName(old_name, new_name, version_type))}
+    return _write(item, "RenameVersionByName", old_name, new_name, version_type)
 
 
 @mcp.tool()
@@ -1956,7 +1914,7 @@ def ti_set_cdl(cdl: Dict[str, Any], item_index: int = 0, track_type: str = "vide
     errors, _ = check_cdl_payload(cdl)
     if errors:
         return {"error": "Invalid CDL: " + "; ".join(errors)}
-    return {"success": bool(item.SetCDL(_normalize_cdl(cdl)))}
+    return _write(item, "SetCDL", _normalize_cdl(cdl))
 
 
 @mcp.tool()
@@ -1978,7 +1936,7 @@ def ti_add_take(media_pool_item_id: str, start_frame: int = 0, end_frame: int = 
     mpi = _find_clip_by_id(mp.GetRootFolder(), media_pool_item_id)
     if not mpi:
         return {"error": f"MediaPoolItem {media_pool_item_id} not found"}
-    return {"success": bool(item.AddTake(mpi, *((start_frame, end_frame) if start_frame or end_frame else ())))}
+    return _write(item, "AddTake", mpi, *((start_frame, end_frame) if start_frame or end_frame else ()))
 
 
 @mcp.tool()
@@ -2014,7 +1972,7 @@ def ti_select_take(take_index: int, item_index: int = 0, track_type: str = "vide
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.SelectTakeByIndex(take_index))}
+    return _write(item, "SelectTakeByIndex", take_index)
 
 
 @mcp.tool()
@@ -2029,7 +1987,7 @@ def ti_delete_take(take_index: int, item_index: int = 0, track_type: str = "vide
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.DeleteTakeByIndex(take_index))}
+    return _write(item, "DeleteTakeByIndex", take_index)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -2043,7 +2001,7 @@ def ti_finalize_take(item_index: int = 0, track_type: str = "video", track_index
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.FinalizeTake())}
+    return _write(item, "FinalizeTake")
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -2153,8 +2111,7 @@ def ti_copy_grades(
         **gate_params, "confirm_token": confirm_token}, target_timeline=tl_ref, bound_state=clips)
     if blocked:
         return blocked
-    return {"success": bool(source.CopyGrades(targets)),
-            "target_count": len(targets)}
+    return _write(source, "CopyGrades", targets, target_count=len(targets))
 
 
 @mcp.tool()
@@ -2169,7 +2126,7 @@ def ti_set_clip_enabled(enabled: bool, item_index: int = 0, track_type: str = "v
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.SetClipEnabled(enabled))}
+    return _write(item, "SetClipEnabled", enabled)
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -2223,7 +2180,7 @@ def ti_update_sidecar(
     )
     if blocked:
         return blocked
-    return {"success": bool(item.UpdateSidecar()), "item": target}
+    return _write(item, "UpdateSidecar", item=target)
 
 
 @mcp.tool()
@@ -2238,7 +2195,7 @@ def ti_load_burn_in_preset(preset_name: str, item_index: int = 0, track_type: st
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.LoadBurnInPreset(preset_name))}
+    return _write(item, "LoadBurnInPreset", preset_name)
 
 
 @mcp.tool()
@@ -2264,7 +2221,7 @@ def ti_create_magic_mask(mode: str = "F", item_index: int = 0, track_type: str =
     if err:
         return err
     if bool(item.CreateMagicMask(normalized)):
-        return {"success": True, "mode": normalized}
+        return _unread({"success": True, "mode": normalized}, "CreateMagicMask")
     return {
         "success": False,
         "needs_hitl": True,
@@ -2284,7 +2241,7 @@ def ti_regenerate_magic_mask(item_index: int = 0, track_type: str = "video", tra
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.RegenerateMagicMask())}
+    return _write(item, "RegenerateMagicMask")
 
 
 @mcp.tool()
@@ -2298,7 +2255,7 @@ def ti_stabilize(item_index: int = 0, track_type: str = "video", track_index: in
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.Stabilize())}
+    return _write(item, "Stabilize")
 
 
 @mcp.tool()
@@ -2312,7 +2269,7 @@ def ti_smart_reframe(item_index: int = 0, track_type: str = "video", track_index
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.SmartReframe())}
+    return _write(item, "SmartReframe")
 
 
 @mcp.tool()
@@ -2351,8 +2308,7 @@ def ti_set_voice_isolation_state(state: Dict[str, Any], item_index: int = 0, tra
     missing = _requires_method(item, "SetVoiceIsolationState", "20.1")
     if missing:
         return missing
-    result = item.SetVoiceIsolationState(state)
-    return {"success": bool(result)}
+    return _write(item, "SetVoiceIsolationState", state)
 
 
 @mcp.tool()
@@ -2371,8 +2327,7 @@ def ti_reset_all_node_colors(item_index: int = 0, track_type: str = "video", tra
     missing = _requires_method(item, "ResetAllNodeColors", "20.2")
     if missing:
         return missing
-    result = item.ResetAllNodeColors()
-    return {"success": bool(result)}
+    return _write(item, "ResetAllNodeColors")
 
 
 @mcp.tool()
@@ -2431,7 +2386,7 @@ def ti_assign_to_color_group(group_name: str, item_index: int = 0, track_type: s
                 break
     if not target:
         return {"error": f"Color group '{group_name}' not found"}
-    return {"success": bool(item.AssignToColorGroup(target))}
+    return _write(item, "AssignToColorGroup", target)
 
 
 @mcp.tool()
@@ -2445,7 +2400,7 @@ def ti_remove_from_color_group(item_index: int = 0, track_type: str = "video", t
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.RemoveFromColorGroup())}
+    return _write(item, "RemoveFromColorGroup")
 
 
 @mcp.tool()
@@ -2602,7 +2557,7 @@ def ti_set_color_output_cache(enabled: bool, item_index: int = 0, track_type: st
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.SetColorOutputCache(enabled))}
+    return _write(item, "SetColorOutputCache", enabled)
 
 
 @mcp.tool()
@@ -2617,7 +2572,7 @@ def ti_set_fusion_output_cache(enabled: bool, item_index: int = 0, track_type: s
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.SetFusionOutputCache(enabled))}
+    return _write(item, "SetFusionOutputCache", enabled)
 
 
 @mcp.tool()

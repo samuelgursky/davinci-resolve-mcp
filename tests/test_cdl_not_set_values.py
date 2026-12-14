@@ -49,7 +49,7 @@ class CdlValuesAreNumbers(unittest.TestCase):
     def test_granular_control_passes_the_values_given(self):
         for cdl in (GOOD, {"saturation": 1.2}):
             out, item = self._granular(cdl)
-            self.assertEqual(out, {"success": True})
+            self.assertIs(out["success"], True)
             self.assertIn("1.2", item.SetCDL.call_args.args[0]["Saturation"])
 
 

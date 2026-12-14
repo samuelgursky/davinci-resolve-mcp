@@ -55,8 +55,7 @@ def set_gallery_album_name(name: str) -> Dict[str, Any]:
     album = gallery.GetCurrentStillAlbum()
     if not album:
         return {"error": "No current gallery album"}
-    result = gallery.SetAlbumName(album, name)
-    return {"success": bool(result)}
+    return _write(gallery, "SetAlbumName", album, name)
 
 
 @mcp.tool()
@@ -127,8 +126,7 @@ def set_current_still_album(album_index: int) -> Dict[str, Any]:
     albums = gallery.GetGalleryStillAlbums()
     if not albums or album_index < 0 or album_index >= len(albums):
         return {"error": f"No album at index {album_index}"}
-    result = gallery.SetCurrentStillAlbum(albums[album_index])
-    return {"success": bool(result)}
+    return _write(gallery, "SetCurrentStillAlbum", albums[album_index])
 
 
 @mcp.tool()
@@ -150,7 +148,7 @@ def create_gallery_still_album(album_name: str = "") -> Dict[str, Any]:
     album = gallery.CreateGalleryStillAlbum()
     if not album:
         return {"success": False, "error": "Resolve did not create the album"}
-    if album_name and not gallery.SetAlbumName(album, album_name):
+    if album_name and not _write(gallery, "SetAlbumName", album, album_name)["success"]:
         return {"success": False, "error": f"The album was created but could not be named {album_name!r}; "
                                           f"it is called {gallery.GetAlbumName(album)!r}"}
     return {"success": True, "album_name": gallery.GetAlbumName(album) or ""}
@@ -175,7 +173,7 @@ def create_gallery_power_grade_album(album_name: str = "") -> Dict[str, Any]:
     album = gallery.CreateGalleryPowerGradeAlbum()
     if not album:
         return {"success": False, "error": "Resolve did not create the album"}
-    if album_name and not gallery.SetAlbumName(album, album_name):
+    if album_name and not _write(gallery, "SetAlbumName", album, album_name)["success"]:
         return {"success": False, "error": f"The album was created but could not be named {album_name!r}; "
                                           f"it is called {gallery.GetAlbumName(album)!r}"}
     return {"success": True, "album_name": gallery.GetAlbumName(album) or ""}
@@ -252,8 +250,7 @@ def set_still_label(album_index: int, still_index: int, label: str) -> Dict[str,
     stills = albums[album_index].GetStills()
     if not stills or still_index < 0 or still_index >= len(stills):
         return {"error": f"No still at index {still_index}"}
-    result = albums[album_index].SetLabel(stills[still_index], label)
-    return {"success": bool(result)}
+    return _write(albums[album_index], "SetLabel", stills[still_index], label)
 
 
 @mcp.tool()
@@ -274,8 +271,7 @@ def import_stills_to_album(album_index: int, file_paths: List[str]) -> Dict[str,
     albums = gallery.GetGalleryStillAlbums()
     if not albums or album_index < 0 or album_index >= len(albums):
         return {"error": f"No album at index {album_index}"}
-    result = albums[album_index].ImportStills(file_paths)
-    return {"success": bool(result)}
+    return _write(albums[album_index], "ImportStills", file_paths)
 
 
 @mcp.tool()
@@ -342,5 +338,4 @@ def delete_stills_from_album(album_index: int, still_indices: List[int]) -> Dict
     if invalid:
         return {"error": f"still_indices out of range for {len(stills)} stills: {invalid}"}
     to_delete = [stills[i] for i in still_indices]
-    result = albums[album_index].DeleteStills(to_delete)
-    return {"success": bool(result)}
+    return _write(albums[album_index], "DeleteStills", to_delete)

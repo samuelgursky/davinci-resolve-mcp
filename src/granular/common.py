@@ -63,6 +63,7 @@ from src.utils import resolve_runtime as _resolve_runtime
 from src.utils.proc import launch_detached
 from src.utils.resolve_probe import api_constant as _api_constant, has_method
 from src.utils.resolve_versions import availability, gates_unavailable_on
+from src.utils.verified_write import READBACKS, checked_write, verified_write
 from src.utils.project_properties import (
     get_all_project_properties,
     get_color_settings,
@@ -1023,13 +1024,43 @@ def _ai_result(returned):
         return False, returned.strip() or None
     return bool(returned), None
 
-def _ai_result_payload(returned):
+def _ai_result_payload(returned, method):
     """`{"success": ...}` plus the Resolve-supplied reason when there is one."""
     ok, message = _ai_result(returned)
     payload = {"success": ok}
     if message:
         payload["error"] = message
-    return payload
+    return _unread(payload, method)
+
+
+# ── Writes ───────────────────────────────────────────────────────────────────
+
+def _with_error(result, what):
+    """Say in words that Resolve accepted a write and did not do it."""
+    if result.get("verified") is False and "error" not in result:
+        result["error"] = f"Resolve answered {what} with success, but reading it back shows no change"
+        result["code"] = "WRITE_NOT_APPLIED"
+    return result
+
+def _write(obj, method, *args, **details):
+    """One Resolve write and its readback, plus the tool's own keys. See utils/verified_write."""
+    return {**_with_error(verified_write(obj, method, *args), method), **details}
+
+def _unread(answer, method):
+    """Add to a success that its result could not be checked, and why (the READBACKS reason)."""
+    if answer.get("success"):
+        answer.update(verified=None, unverified=READBACKS[method])
+    return answer
+
+def _sentence(results, done, failed):
+    """The answer of a tool that replies in words, for one write result or several."""
+    results = [results] if isinstance(results, dict) else list(results)
+    if not all(result["success"] for result in results):
+        unchanged = any(result.get("verified") is False for result in results)
+        return (f"Error: {failed.rstrip('.')}. Resolve accepted the call, but reading it back shows no change"
+                if unchanged else failed)
+    reasons = list(dict.fromkeys(result["unverified"] for result in results if result.get("unverified")))
+    return f"{done}. It could not be checked: {' '.join(reasons)}" if reasons else done
 
 
 # ── Confirmation gate ────────────────────────────────────────────────────────

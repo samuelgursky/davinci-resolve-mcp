@@ -64,8 +64,7 @@ def reveal_in_media_storage(file_path: str) -> Dict[str, Any]:
     ms = resolve.GetMediaStorage()
     if not ms:
         return {"error": "Failed to get MediaStorage"}
-    result = ms.RevealInStorage(file_path)
-    return {"success": bool(result), "file_path": file_path}
+    return _write(ms, "RevealInStorage", file_path, file_path=file_path)
 
 
 @mcp.tool()
@@ -131,8 +130,7 @@ def add_clip_mattes_to_media_pool(media_pool_item_id: str, matte_paths: List[str
     if not clip:
         return {"error": f"MediaPoolItem with ID {media_pool_item_id} not found"}
 
-    result = ms.AddClipMattesToMediaPool(clip, matte_paths, *([stereo_eye] if stereo_eye else []))
-    return {"success": bool(result)}
+    return _write(ms, "AddClipMattesToMediaPool", clip, matte_paths, *([stereo_eye] if stereo_eye else []))
 
 
 @mcp.tool()
@@ -152,4 +150,4 @@ def add_timeline_mattes_to_media_pool(timeline_item_index: int, matte_paths: Lis
     if not ms:
         return {"error": "Failed to get MediaStorage"}
     added = ms.AddTimelineMattesToMediaPool(matte_paths) or []
-    return {"success": bool(added), "added_count": len(added)}
+    return _unread({"success": bool(added), "added_count": len(added)}, "AddTimelineMattesToMediaPool")

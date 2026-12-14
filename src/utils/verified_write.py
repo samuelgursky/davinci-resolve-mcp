@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Union
 
 from . import readback as _stats
@@ -25,6 +26,9 @@ from . import readback as _stats
 logger = logging.getLogger("davinci-resolve-mcp")
 
 _UNREAD = object()
+
+#: Seconds to wait before reading again, when a read says that nothing changed.
+_SECOND_LOOKS = (0.1, 0.4)
 
 
 class Readback(NamedTuple):
@@ -89,13 +93,16 @@ def checked_write(write: Callable[[], Any], method: str, obj: Any, *args: Any) -
     before = _read(row, obj, args)
     if not write():
         return {"success": False}
-    after = _read(row, obj, args)
-    verdict: Optional[bool] = None
-    if after is not _UNREAD:
-        try:
-            verdict = row.landed(None if before is _UNREAD else before, after, *args)
-        except Exception as exc:
-            logger.debug("readback of %s could not be compared: %s", method, exc)
+    for wait in (*_SECOND_LOOKS, None):
+        after, verdict = _read(row, obj, args), None
+        if after is not _UNREAD:
+            try:
+                verdict = row.landed(None if before is _UNREAD else before, after, *args)
+            except Exception as exc:
+                logger.debug("readback of %s could not be compared: %s", method, exc)
+        if verdict is not False or wait is None:
+            break
+        time.sleep(wait)  # a list can lag behind the change; only a lasting "no change" is a failure
     return report(method, verdict, observed=None if after is _UNREAD else after,
                   requested=[arg for arg in args if _plain(arg)], unread=after is _UNREAD)
 
@@ -177,6 +184,11 @@ def _grew_or_unknown(before, after, *args) -> Optional[bool]:
     return True if _grew(before, after) else None
 
 
+def _moved(before, after, *args) -> Optional[bool]:
+    """A change is evidence. No change is not: it may have been there already."""
+    return True if before is not None and before != after else None
+
+
 def _is_cache(before, after, *args) -> Optional[bool]:
     """The getter answers with a boolean, a number or a word, and 'Auto' has no fixed reading."""
     wanted = str(args[-1]).strip().casefold()
@@ -248,6 +260,10 @@ def _item_count(timeline: Any, kinds=("video", "audio", "subtitle")) -> int:
                for kind in kinds for index in range(1, int(timeline.GetTrackCount(kind) or 0) + 1))
 
 
+def _placed(timeline, *args) -> int:
+    return _item_count(timeline)
+
+
 def _links(timeline, items, linked) -> List[bool]:
     ids = set(_ids(items))
     return [bool(ids & set(_ids(item.GetLinkedItems()))) for item in items]
@@ -279,6 +295,19 @@ def _clip_paths(pool, clips, *_) -> List[Any]:
     return [clip.GetClipProperty("File Path") for clip in clips]
 
 
+def _synced(pool, clips, *_) -> List[Optional[bool]]:
+    """Whether each clip has synced audio linked; None where Resolve does not say."""
+    found = [clip.GetClipProperty("Synced Audio") for clip in clips]
+    return [None if value is None else str(value).strip() not in ("", "None", "False", "0", "Off", "No")
+            for value in found]
+
+
+def _newly_synced(before, after, *_) -> Optional[bool]:
+    if any(now and not was for was, now in zip(before or (), after)):
+        return True
+    return None if None in after or any(after) else False  # a link that was there before proves nothing
+
+
 def _path_is(before: Any, after: Any, path: Any) -> Optional[bool]:
     wanted, got = _clip_path_key(path), _clip_path_key(after)
     if got and (wanted == got or os.path.basename(wanted) == os.path.basename(got)):
@@ -308,6 +337,12 @@ def _metadata(clip, key, *value) -> Any:
         return {name: _metadata(clip, name) for name in key}
     found = clip.GetMetadata(key)
     return found if found not in (None, "") else clip.GetClipProperty(key) or found
+
+
+def _third_party_metadata(clip, key, *value) -> Any:
+    if isinstance(key, dict):
+        return {name: clip.GetThirdPartyMetadata(name) for name in key}
+    return clip.GetThirdPartyMetadata(key)
 
 
 def _metadata_is(before, after, key, *value) -> Optional[bool]:
@@ -384,6 +419,9 @@ _FILE_PRESET = "Resolve does not name the preset it read from the file."
 _ANALYSIS = "Resolve starts this work and has no call that reads its result."
 _GRADE = "Resolve has no call that reads a grade's values back."
 
+_NEW_OBJECT = "Resolve answered with the new object. Nothing else was read."
+
+_INSERTED = Readback(_placed, _grew_or_unknown)
 _SPAN = Readback(_marks, _marks_set)
 _FOLDER_LIST = (lambda manager, *args: manager.GetFolderListInCurrentFolder())
 _VERSIONS = (lambda item, *args: item.GetVersionNameList(args[-1]))
@@ -406,6 +444,11 @@ READBACKS: Dict[str, Union[Readback, str]] = {
     "ClearMarkInOut": Readback(_marks, _marks_gone),
     # Resolve and the project manager
     "OpenPage": Readback(lambda resolve, page: resolve.GetCurrentPage(), _is()),
+    "OpenFolder": Readback(lambda manager, name: manager.GetCurrentFolder(), _is()),
+    "GotoRootFolder": Readback(lambda manager: manager.GetCurrentFolder(), _moved),
+    "GotoParentFolder": Readback(lambda manager: manager.GetCurrentFolder(), _moved),
+    "DeleteProject": Readback(lambda manager, name: manager.GetProjectListInCurrentFolder(), _lacks()),
+    "SaveProject": "Resolve has no call that says whether a project is saved.",
     "SetKeyframeMode": Readback(lambda resolve, mode: resolve.GetKeyframeMode(), _is()),
     "SaveUserPreferencesPreset": Readback(lambda resolve, name: resolve.GetUserPreferencesPresetList(),
                                           _newly_contains()),
@@ -418,6 +461,9 @@ READBACKS: Dict[str, Union[Readback, str]] = {
     "ImportLayoutPreset": _FILE_PRESET,
     "ImportRenderPreset": _FILE_PRESET,
     "ImportBurnInPreset": _FILE_PRESET,
+    "ImportUserPreferencesPreset": _FILE_PRESET,
+    "SetHighPriority": _NO_READ,
+    "DisableBackgroundTasksForCurrentResolveSession": _NO_READ,
     "DeleteBurnInPreset": Readback(lambda resolve, name: resolve.GetBurnInPresetList(), _lacks()),
     "CreateFolder": Readback(_FOLDER_LIST, _newly_contains()),
     "DeleteFolder": Readback(_FOLDER_LIST, _lacks()),
@@ -428,12 +474,18 @@ READBACKS: Dict[str, Union[Readback, str]] = {
     "ApplyFairlightPresetToCurrentTimeline": _PRESET,
     "InsertAudioToCurrentTrackAtPlayhead": Readback(
         lambda project, *args: _item_count(project.GetCurrentTimeline(), ("audio",)), _grew),
+    "AddColorGroup": Readback(lambda project, name: [group.GetName() for group in project.GetColorGroupsList() or ()],
+                              _newly_contains()),
     "DeleteColorGroup": Readback(lambda project, group: len(project.GetColorGroupsList() or ()), _shrank),
     "DeleteRenderJob": Readback(lambda project, job: [row.get("JobId") for row in project.GetRenderJobList()],
                                 _lacks()),
     "DeleteAllRenderJobs": Readback(lambda project: len(project.GetRenderJobList()),
                                     lambda before, after: after == 0),
     "SetCurrentRenderMode": Readback(lambda project, mode: project.GetCurrentRenderMode(), _is()),
+    "StartRendering": "Resolve only said that it started. The render job status shows how it ends.",
+    "SetCurrentRenderFormatAndCodec": Readback(
+        lambda project, *args: [project.GetCurrentRenderFormatAndCodec()[key] for key in ("format", "codec")],
+        lambda before, after, *wanted: _is(0)(before, after, list(wanted))),
     "SetRenderSettings": "Resolve has no call that reads the render settings back.",
     "LoadRenderPreset": _PRESET,
     "SaveAsNewRenderPreset": Readback(lambda project, name: project.GetRenderPresetList(), _newly_contains()),
@@ -446,8 +498,19 @@ READBACKS: Dict[str, Union[Readback, str]] = {
     "SetTrackEnable": Readback(lambda timeline, kind, index, on: timeline.GetIsTrackEnabled(kind, index), _is()),
     "SetTrackLock": Readback(lambda timeline, kind, index, on: timeline.GetIsTrackLocked(kind, index), _is()),
     "SetTrackName": Readback(lambda timeline, kind, index, name: timeline.GetTrackName(kind, index), _is()),
+    "AutoAlignClips": Readback(lambda timeline, items, *args: [item.GetStart() for item in items], _moved),
+    "NormalizeAudioLevel": _NO_READ,
     "SetClipsLinked": Readback(_links, _links_match),
     "ImportIntoTimeline": Readback(lambda timeline, *args: _item_count(timeline), _grew_or_unknown),
+    "InsertGeneratorIntoTimeline": _INSERTED,
+    "InsertFusionGeneratorIntoTimeline": _INSERTED,
+    "InsertFusionCompositionIntoTimeline": _INSERTED,
+    "InsertOFXGeneratorIntoTimeline": _INSERTED,
+    "InsertTitleIntoTimeline": _INSERTED,
+    "InsertFusionTitleIntoTimeline": _INSERTED,
+    "CreateFusionClip": _NEW_OBJECT,
+    "GrabStill": _NEW_OBJECT,
+    "GrabAllStills": _NEW_OBJECT,
     "ConvertTimelineToStereo": _NO_READ,
     "SetVoiceIsolationState": Readback(lambda obj, *args: obj.GetVoiceIsolationState(*args[:-1]), _is()),
     "DetectSceneCuts": "The number of cuts found is not reported, and none may have been there.",
@@ -466,6 +529,9 @@ READBACKS: Dict[str, Union[Readback, str]] = {
     "DeleteKeyframe": Readback(_keyframes, lambda *args: not _has_frame(*args)),
     "ModifyKeyframe": Readback(_keyframes, lambda before, after, prop, frame, *_: None),
     "SetKeyframeInterpolation": _NO_READ,
+    "AddFusionComp": Readback(lambda item: item.GetFusionCompCount(), _grew),
+    "ImportFusionComp": Readback(lambda item, path: item.GetFusionCompCount(), _grew),
+    "LoadFusionCompByName": "Resolve does not say which Fusion composition is in use.",
     "DeleteFusionCompByName": Readback(lambda item, name: item.GetFusionCompNameList(), _lacks()),
     "RenameFusionCompByName": Readback(lambda item, *names: item.GetFusionCompNameList(), _newly_contains(1)),
     "SetFusionOutputCache": Readback(lambda item, value: item.GetIsFusionOutputCacheEnabled(), _is_cache),
@@ -481,6 +547,8 @@ READBACKS: Dict[str, Union[Readback, str]] = {
     "ResetAllNodeColors": _NO_READ,
     "Stabilize": _ANALYSIS,
     "SmartReframe": _ANALYSIS,
+    "CreateMagicMask": _ANALYSIS,
+    "RegenerateMagicMask": _ANALYSIS,
     "AddVersion": Readback(_VERSIONS, _newly_contains()),
     "LoadVersionByName": Readback(_version, _version_is),
     "RenameVersionByName": Readback(_VERSIONS, _newly_contains(1)),
@@ -503,12 +571,15 @@ READBACKS: Dict[str, Union[Readback, str]] = {
     # media storage and media pool
     "RevealInStorage": "Resolve does not say what its Media Storage page shows.",
     "AddClipMattesToMediaPool": _NO_READ,
+    "AddTimelineMattesToMediaPool": _NEW_OBJECT,
     "SetCurrentFolder": Readback(lambda pool, folder: [pool.GetCurrentFolder().GetUniqueId(), folder.GetUniqueId()],
                                  lambda before, after, folder: after[0] == after[1]),
     "DeleteFolders": Readback(lambda pool, folders: _folder_ids(pool.GetRootFolder()), _as_many_fewer),
     "MoveFolders": Readback(lambda pool, folders, target: _ids(target.GetSubFolderList()), _all_in_folder),
     "RefreshFolders": _NO_READ,
     "MoveClips": Readback(lambda pool, clips, target: _ids(target.GetClipList()), _all_in_folder),
+    "AutoSyncAudio": Readback(_synced, _newly_synced),
+    "CreateStereoClip": _NEW_OBJECT,
     "RelinkClips": Readback(_clip_paths, _relinked),
     "UnlinkClips": _NO_READ,
     "SetSelectedClip": Readback(lambda pool, clip: [clip.GetUniqueId() in _ids(pool.GetSelectedClips())],
@@ -521,7 +592,7 @@ READBACKS: Dict[str, Union[Readback, str]] = {
     "SetAttrs": Readback(_attrs, _is()),
     # media pool item
     "SetMetadata": Readback(_metadata, _metadata_is),
-    "SetThirdPartyMetadata": Readback(lambda clip, key, value: clip.GetThirdPartyMetadata(key), _is()),
+    "SetThirdPartyMetadata": Readback(_third_party_metadata, _metadata_is),
     "SetClipProperty": Readback(lambda clip, key, value: clip.GetClipProperty(key), _is()),
     "LinkFullResolutionMedia": _NO_READ,
     "MonitorGrowingFile": _NO_READ,
@@ -532,4 +603,8 @@ READBACKS: Dict[str, Union[Readback, str]] = {
                                  lambda before, after: None if not before else after in ("", "None")),
     "ClearTranscription": _NO_READ,
     "TranscribeAudio": _ANALYSIS,
+    "PerformAudioClassification": _ANALYSIS,
+    "ClearAudioClassification": _NO_READ,
+    "AnalyzeForIntellisearch": _ANALYSIS,
+    "AnalyzeForSlate": _ANALYSIS,
 }

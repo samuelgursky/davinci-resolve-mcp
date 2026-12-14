@@ -76,14 +76,10 @@ def transcribe_folder_audio(folder_name: str, use_speaker_detection: Optional[bo
     # Resolve 21's signature is TranscribeAudio(useSpeakerDetection=None); pass the
     # bool only when supplied so older Resolve builds (no arg) keep working.
     try:
-        if use_speaker_detection is None:
-            result = target_folder.TranscribeAudio()
-        else:
-            result = target_folder.TranscribeAudio(use_speaker_detection)
-        if result:
-            return f"Successfully started audio transcription for folder '{folder_name}'"
-        else:
-            return f"Failed to start audio transcription for folder '{folder_name}'"
+        speakers = () if use_speaker_detection is None else (use_speaker_detection,)
+        return _sentence(_write(target_folder, "TranscribeAudio", *speakers),
+                         f"Successfully started audio transcription for folder '{folder_name}'",
+                         f"Failed to start audio transcription for folder '{folder_name}'")
     except Exception as e:
         return f"Error during audio transcription: {str(e)}"
 
@@ -111,11 +107,9 @@ def clear_folder_transcription(folder_name: str) -> str:
     
     # Clear transcription for the folder
     try:
-        result = target_folder.ClearTranscription()
-        if result:
-            return f"Successfully cleared audio transcription for folder '{folder_name}'"
-        else:
-            return f"Failed to clear audio transcription for folder '{folder_name}'"
+        return _sentence(_write(target_folder, "ClearTranscription"),
+                         f"Successfully cleared audio transcription for folder '{folder_name}'",
+                         f"Failed to clear audio transcription for folder '{folder_name}'")
     except Exception as e:
         return f"Error clearing audio transcription: {str(e)}"
 
@@ -225,8 +219,7 @@ def folder_transcribe_audio(folder_path: str = "") -> Dict[str, Any]:
     refused = studio_refusal(resolve, "Audio transcription")
     if refused:
         return {"success": False, "error": refused, "code": "STUDIO_ONLY"}
-    result = folder.TranscribeAudio()
-    return {"success": bool(result)}
+    return _write(folder, "TranscribeAudio")
 
 
 @mcp.tool()
@@ -243,8 +236,7 @@ def folder_clear_transcription(folder_path: str = "") -> Dict[str, Any]:
     folder, err = _resolve_folder(mp, folder_path)
     if err:
         return err
-    result = folder.ClearTranscription()
-    return {"success": bool(result)}
+    return _write(folder, "ClearTranscription")
 
 
 def _resolve_folder(mp, folder_path):
@@ -280,7 +272,7 @@ def folder_perform_audio_classification(folder_path: str = "") -> Dict[str, Any]
     missing = _requires_method(folder, "PerformAudioClassification", "21.0")
     if missing:
         return missing
-    return _ai_result_payload(folder.PerformAudioClassification())
+    return _ai_result_payload(folder.PerformAudioClassification(), "PerformAudioClassification")
 
 
 @mcp.tool()
@@ -300,7 +292,7 @@ def folder_clear_audio_classification(folder_path: str = "") -> Dict[str, Any]:
     missing = _requires_method(folder, "ClearAudioClassification", "21.0")
     if missing:
         return missing
-    return _ai_result_payload(folder.ClearAudioClassification())
+    return _ai_result_payload(folder.ClearAudioClassification(), "ClearAudioClassification")
 
 
 @mcp.tool()
@@ -321,7 +313,8 @@ def folder_analyze_for_intellisearch(folder_path: str = "", identify_faces: bool
     missing = _requires_method(folder, "AnalyzeForIntellisearch", "21.0")
     if missing:
         return missing
-    return _ai_result_payload(folder.AnalyzeForIntellisearch(bool(identify_faces), bool(is_better_mode)))
+    return _ai_result_payload(folder.AnalyzeForIntellisearch(bool(identify_faces), bool(is_better_mode)),
+                              "AnalyzeForIntellisearch")
 
 
 @mcp.tool()
@@ -345,7 +338,7 @@ def folder_analyze_for_slate(folder_path: str = "", marker_color: str = "Blue") 
     if marker_color not in _MARKER_COLORS:
         return {"error": f"Invalid marker_color '{marker_color}'. Valid: {', '.join(_MARKER_COLORS)}"}
     returned, details = _slate_analysis.analyze(folder, get_resolve(), marker_color)
-    return {**details, **_ai_result_payload(returned)}
+    return {**details, **_ai_result_payload(returned, "AnalyzeForSlate")}
 
 
 @mcp.tool()
