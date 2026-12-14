@@ -9,60 +9,19 @@ A timeline spanning frames 86400..87000 has 600 frames; the buggy path
 reports 601.
 """
 
-import types
 import unittest
 
 import src.granular.timeline as gtimeline
 import src.granular.common  as gcommon
 import src.utils.project_properties as pp
+from tests.fake_resolve import FakeResolve
 
 
-# ── Stubs ────────────────────────────────────────────────────────────────────
-
-
-class _FakeTimeline:
-    def GetName(self):
-        return "Main"
-
-    def GetUniqueId(self):
-        return "tl-main"
-
-    def GetStartFrame(self):
-        return 86400
-
-    def GetEndFrame(self):
-        return 87000
-
-    def GetSetting(self, key):
-        return {"timelineFrameRate": "24.0",
-                "timelineResolutionWidth": "1920",
-                "timelineResolutionHeight": "1080"}.get(key)
-
-    def GetStartTimecode(self):
-        return "01:00:00:00"
-
-
-class _FakeProject:
-    def __init__(self, tl):
-        self._tl = tl
-
-    def GetCurrentTimeline(self):
-        return self._tl
-
-    def GetName(self):
-        return "TestProject"
-
-    def GetTimelineCount(self):
-        return 1
-
-    def GetTimelineByIndex(self, idx):
-        return self._tl if idx == 1 else None
-
-    def GetSetting(self, key):
-        return None
-
-    def GetCurrentRenderFormatAndCodec(self):
-        return {"format": "mp4", "codec": "H264"}
+def _project():
+    """One timeline spanning frames 86400..87000."""
+    project = FakeResolve().project
+    project.current.add_item("shot", 86400, 600)
+    return project
 
 
 # ── Tests ────────────────────────────────────────────────────────────────────
@@ -72,8 +31,8 @@ class GranularTimelineDurationTest(unittest.TestCase):
     """get_current_timeline must report duration == EndFrame - StartFrame."""
 
     def setUp(self):
-        self._tl = _FakeTimeline()
-        self._proj = _FakeProject(self._tl)
+        self._proj = _project()
+        self._tl = self._proj.current
         self._orig = gcommon.get_current_project
         gcommon.get_current_project = lambda: (object(), self._proj)
         # The granular module imports get_current_project via star-import,
@@ -95,8 +54,8 @@ class ProjectPropertiesDurationTest(unittest.TestCase):
     """get_project_info must report duration == EndFrame - StartFrame."""
 
     def setUp(self):
-        self._tl = _FakeTimeline()
-        self._proj = _FakeProject(self._tl)
+        self._proj = _project()
+        self._tl = self._proj.current
 
     def test_duration_equals_end_minus_start(self):
         info = pp.get_project_info(self._proj)

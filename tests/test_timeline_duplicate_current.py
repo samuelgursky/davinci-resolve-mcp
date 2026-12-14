@@ -11,27 +11,13 @@ import unittest
 from unittest import mock
 
 import src.server as server
-from tests.test_timeline_pinning import _Project, _Timeline
-
-
-class _DuplicatingTimeline(_Timeline):
-    def __init__(self, name, uid, project):
-        super().__init__(name, uid)
-        self.project = project
-
-    def DuplicateTimeline(self, name):
-        copy = _DuplicatingTimeline(name, f"{self.uid}-copy", self.project)
-        self.project.timelines.append(copy)
-        self.project.current = copy  # what Resolve does
-        return copy
+from tests.fake_resolve import FakeResolve
 
 
 class DuplicateKeepsCurrentTest(unittest.TestCase):
     def setUp(self):
-        self.proj = _Project([], current=None)
-        self.a = _DuplicatingTimeline("A", "uid-a", self.proj)
-        self.proj.timelines.append(self.a)
-        self.proj.current = self.a
+        self.proj = FakeResolve(timeline=None).project
+        self.a = self.proj.add_timeline("A", uid="uid-a")
         patcher = mock.patch.object(server, "_check", return_value=(object(), self.proj, None))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -40,7 +26,8 @@ class DuplicateKeepsCurrentTest(unittest.TestCase):
         result = server.timeline("duplicate", {"name": "A dup"})
         self.assertTrue(result["success"])
         self.assertEqual(result["name"], "A dup")
-        self.assertEqual(result["id"], "uid-a-copy")
+        self.assertEqual(self.proj.timelines[-1].name, "A dup")
+        self.assertEqual(result["id"], self.proj.timelines[-1].uid)
         self.assertEqual(result["current"], "A")
         self.assertIs(self.proj.current, self.a)
 
@@ -50,19 +37,15 @@ class DuplicateKeepsCurrentTest(unittest.TestCase):
         self.assertEqual(self.proj.current.GetName(), "A dup")
 
     def test_a_pinned_duplicate_returns_to_the_callers_timeline(self):
-        b = _DuplicatingTimeline("B", "uid-b", self.proj)
-        self.proj.timelines.append(b)
-        self.proj.current = b
+        b = self.proj.add_timeline("B", uid="uid-b", current=True)
         result = server.timeline("duplicate", {"name": "A dup", "timeline_id": "uid-a"})
-        self.assertEqual(result["id"], "uid-a-copy")
+        self.assertEqual(result["id"], self.proj.timelines[-1].uid)
         self.assertIs(self.proj.current, b)
         # Found live on 19.1.3.7: `current` was read inside the pin and said "A".
         self.assertEqual(result["current"], "B")
 
     def test_a_pinned_make_current_duplicate_keeps_the_copy(self):
-        b = _DuplicatingTimeline("B", "uid-b", self.proj)
-        self.proj.timelines.append(b)
-        self.proj.current = b
+        b = self.proj.add_timeline("B", uid="uid-b", current=True)
         result = server.timeline("duplicate", {"name": "A dup", "timeline_id": "uid-a", "make_current": True})
         self.assertEqual(result["current"], "A dup")
         self.assertEqual(self.proj.current.GetName(), "A dup")

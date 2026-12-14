@@ -18,47 +18,19 @@ dropped the alternate somewhere else, and the handler still returned
 import unittest
 
 from src.server import _set_current_timeline_checked
+from tests.fake_resolve import FakeResolve
 
 
-class _Timeline:
-    def __init__(self, timeline_id):
-        self.timeline_id = timeline_id
-
-    def GetUniqueId(self):
-        return self.timeline_id
-
-
-class _Project:
-    """SetCurrentTimeline as Resolve implements it: a bare bool, and on a
-    failure the current timeline does not move."""
-
-    def __init__(self, current=None, *, returns=True, moves=True, raises=False,
-                 has_getter=True):
-        self.current = current
-        self.returns = returns
-        self.moves = moves
-        self.raises = raises
-        self.has_getter = has_getter
-        self.calls = []
-
-    def SetCurrentTimeline(self, timeline):
-        self.calls.append(timeline)
-        if self.raises:
-            raise RuntimeError("bridge is wedged")
-        if self.moves:
-            self.current = timeline
-        return self.returns
-
-    def GetCurrentTimeline(self):
-        if not self.has_getter:
-            raise AttributeError("GetCurrentTimeline")
-        return self.current
+def _switching():
+    """A project on "tl-old", and the timeline "tl-new" to switch to."""
+    resolve = FakeResolve(timeline=None)
+    resolve.project.add_timeline("Old", uid="tl-old")
+    return resolve, resolve.project, resolve.project.add_timeline("New", uid="tl-new")
 
 
 class SetCurrentTimelineCheckedTest(unittest.TestCase):
     def test_a_real_switch_returns_no_error(self):
-        wanted = _Timeline("tl-new")
-        project = _Project(current=_Timeline("tl-old"))
+        _, project, wanted = _switching()
 
         self.assertIsNone(
             _set_current_timeline_checked(project, wanted, what="the test")
@@ -66,8 +38,8 @@ class SetCurrentTimelineCheckedTest(unittest.TestCase):
         self.assertIs(project.current, wanted)
 
     def test_a_false_return_is_a_structured_error(self):
-        wanted = _Timeline("tl-new")
-        project = _Project(current=_Timeline("tl-old"), returns=False, moves=False)
+        resolve, project, wanted = _switching()
+        resolve.answer("Project.SetCurrentTimeline", False)
 
         out = _set_current_timeline_checked(project, wanted, what="assembling the selects")
 
@@ -80,33 +52,37 @@ class SetCurrentTimelineCheckedTest(unittest.TestCase):
 
     def test_a_true_that_did_not_take_is_caught_by_the_readback(self):
         """Observed on a Resolve attached to no database: True, no switch."""
-        wanted = _Timeline("tl-new")
-        project = _Project(current=_Timeline("tl-old"), returns=True, moves=False)
+        resolve, project, wanted = _switching()
+        resolve.accept_only("Project.SetCurrentTimeline")
 
         out = _set_current_timeline_checked(project, wanted, what="the test")
 
         self.assertEqual(out["error"]["code"], "TIMELINE_SWITCH_FAILED")
 
     def test_an_exception_is_reported_not_swallowed(self):
-        project = _Project(raises=True)
+        resolve, project, wanted = _switching()
+        resolve.answer("Project.SetCurrentTimeline", RuntimeError("bridge is wedged"))
 
-        out = _set_current_timeline_checked(project, _Timeline("tl-new"), what="the test")
+        out = _set_current_timeline_checked(project, wanted, what="the test")
 
         self.assertEqual(out["error"]["code"], "TIMELINE_SWITCH_FAILED")
         self.assertIn("bridge is wedged", out["error"]["message"])
 
     def test_a_missing_getter_falls_back_to_the_bool(self):
         """A weaker check, not a reason to refuse the work."""
-        project = _Project(has_getter=False)
+        resolve, project, wanted = _switching()
+        resolve.without("Project.GetCurrentTimeline")
 
         self.assertIsNone(
-            _set_current_timeline_checked(project, _Timeline("tl-new"), what="the test")
+            _set_current_timeline_checked(project, wanted, what="the test")
         )
 
     def test_a_missing_getter_plus_a_false_still_fails(self):
-        project = _Project(has_getter=False, returns=False, moves=False)
+        resolve, project, wanted = _switching()
+        resolve.without("Project.GetCurrentTimeline")
+        resolve.answer("Project.SetCurrentTimeline", False)
 
-        out = _set_current_timeline_checked(project, _Timeline("tl-new"), what="the test")
+        out = _set_current_timeline_checked(project, wanted, what="the test")
 
         self.assertEqual(out["error"]["code"], "TIMELINE_SWITCH_FAILED")
 

@@ -4,39 +4,15 @@ import unittest
 from unittest import mock
 
 import src.server as compound
-
-
-class _TimelineItemStub:
-    def __init__(self, uid):
-        self._uid = uid
-        self.copy_grades_calls = []
-
-    def GetUniqueId(self):
-        return self._uid
-
-    def CopyGrades(self, targets):
-        self.copy_grades_calls.append([target.GetUniqueId() for target in targets])
-        return True
-
-
-class _TimelineStub:
-    def __init__(self, items):
-        self._items = items
-
-    def GetTrackCount(self, track_type):
-        return 1 if track_type == "video" else 0
-
-    def GetItemListInTrack(self, track_type, index):
-        if track_type != "video" or index != 1:
-            return []
-        return self._items
+from tests.fake_resolve import FakeResolve
 
 
 class RawCopyGradesConfirmationTest(unittest.TestCase):
     def setUp(self):
-        self.source = _TimelineItemStub("source-1")
-        self.target = _TimelineItemStub("target-1")
-        self.timeline = _TimelineStub([self.source, self.target])
+        self.resolve = FakeResolve(page="color")
+        self.timeline = self.resolve.timeline
+        self.source = self.timeline.add_item("source", 86400, 24, uid="source-1")
+        self.target = self.timeline.add_item("target", 86424, 24, uid="target-1")
         compound._CONFIRM_TOKENS.clear()
         self.patches = [
             mock.patch.object(compound, "_check", return_value=(mock.Mock(), mock.Mock(), None)),
@@ -52,6 +28,10 @@ class RawCopyGradesConfirmationTest(unittest.TestCase):
             patch.stop()
         compound._CONFIRM_TOKENS.clear()
 
+    def _copies(self):
+        return [[target.uid for target in args[0]] for name, args in self.resolve.log
+                if name == "TimelineItem.CopyGrades"]
+
     def _params(self, **extra):
         return {
             "target_ids": ["target-1"],
@@ -66,7 +46,7 @@ class RawCopyGradesConfirmationTest(unittest.TestCase):
         self.assertEqual(out["error"]["code"], "CONFIRMATION_REQUIRED")
         self.assertEqual(out["preview"]["operation"], "timeline_item_color.copy_grades")
         self.assertEqual(out["preview"]["target_ids"], ["target-1"])
-        self.assertEqual(self.source.copy_grades_calls, [])
+        self.assertEqual(self._copies(), [])
 
     def test_raw_copy_grades_with_token_mutates_once(self):
         first = compound.timeline_item_color("copy_grades", self._params())
@@ -78,7 +58,7 @@ class RawCopyGradesConfirmationTest(unittest.TestCase):
         )
 
         self.assertTrue(second["success"])
-        self.assertEqual(self.source.copy_grades_calls, [["target-1"]])
+        self.assertEqual(self._copies(), [["target-1"]])
 
     def test_raw_copy_grades_rejects_token_when_params_change(self):
         first = compound.timeline_item_color("copy_grades", self._params())
@@ -94,7 +74,7 @@ class RawCopyGradesConfirmationTest(unittest.TestCase):
         )
 
         self.assertEqual(changed["error"]["code"], "CONFIRM_TOKEN_FINGERPRINT_MISMATCH")
-        self.assertEqual(self.source.copy_grades_calls, [])
+        self.assertEqual(self._copies(), [])
 
     def test_raw_copy_grades_with_no_resolved_targets_refuses_before_token(self):
         out = compound.timeline_item_color(
@@ -106,14 +86,14 @@ class RawCopyGradesConfirmationTest(unittest.TestCase):
         self.assertEqual(out["error"]["category"], "invalid_input")
         self.assertEqual(out["error"]["state"]["missing"], ["missing-1"])
         self.assertNotIn("confirm_token", out)
-        self.assertEqual(self.source.copy_grades_calls, [])
+        self.assertEqual(self._copies(), [])
 
     def test_trap_acknowledgement_is_still_required_before_confirmation(self):
         out = compound.timeline_item_color("copy_grades", {"target_ids": ["target-1"]})
 
         self.assertEqual(out["retry_with"], {"acknowledge_trap": True})
         self.assertNotIn("confirm_token", out)
-        self.assertEqual(self.source.copy_grades_calls, [])
+        self.assertEqual(self._copies(), [])
 
 
 if __name__ == "__main__":
