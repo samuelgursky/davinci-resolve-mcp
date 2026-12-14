@@ -257,7 +257,8 @@ a check stops it early. Where you moved one of them yourself in the meantime, it
 stays where you put it. `not_restored` (a list of sentences; `warnings` beside an
 image) is present only when something is not back where it was: pass it on.
 
-A failed call (an `{"error": {...}}` body) also comes back with MCP
+A failed call (an `{"error": {...}}` body, or a granular tool's sentence that
+starts with "Error" or "Failed to") also comes back with MCP
 `isError: true`, so hooks and retry policies that follow the spec see the
 failure without parsing the body.
 
@@ -389,6 +390,11 @@ already domain keys on this server (a background job's `status` is `"done"`, a
 confirm gate's is `"confirmation_required"`). The payload is passed through
 untouched; read domain values where you always read them.
 
+`_operation.status` follows the readback: `failed` when it contradicts the call or
+finds the change missing, `partial` when the tool could confirm only some of it
+(a bare `verified: false`). A result nobody could read back keeps its status and
+has `verification.status: "unverified"`, which is not a pass.
+
 Change the shape with `setup(action="set_defaults", params={"result_envelope": "pure" | "legacy" | "dual"})`,
 per call with `params={"envelope": "pure"}`, or per process with
 `RESOLVE_MCP_RESULT_ENVELOPE`. `pure` returns only the envelope with the payload
@@ -466,6 +472,11 @@ Example trace shape returned by `resolve_control(action="get_execution_trace")`:
   defaults rather than a finding; `snapshot_available: null` means rollback
   availability was not determined, never that there is none; and
   `pre_state_available` separates "no project open" from "state never read".
+  `confirmation_required` says whether the server asks for a confirm token
+  before this call. It does not follow from the risk: `timeline.move_clips` is
+  high and runs at once. `media_pool.apply_clip_data` and
+  `media_pool_item.set_clip_property` also ask when the clip is in use, which
+  is not known beforehand.
   For an actual preview, use the action's own `dry_run` where it has one.
   `dry_run` and `dryRun` mean the same thing; send one of them, as true or
   false (`"true"`/`"false"`/`1`/`0` are read the same way). Both spellings
@@ -1251,7 +1262,8 @@ lifecycle, settings, database, preset, and archive boundary helpers:
 
 - `project_capabilities`
 - `probe_project_lifecycle`
-- `probe_project_settings(keys?, try_write?, dry_run?)`
+- `probe_project_settings(keys?, try_write?, dry_run?)` — `try_write=true` sets each
+  setting and puts it back, so it counts as a write
 - `safe_project_create(name, media_location_path?, dry_run?)`
 - `safe_project_export(name, path, with_stills_and_luts?, dry_run?)`
 - `safe_project_import(path, name, dry_run?)`
@@ -1268,7 +1280,7 @@ lifecycle, settings, database, preset, and archive boundary helpers:
 - `database_capabilities`
 - `safe_set_current_database(db_info, dry_run?, allow_switch?)`
 - `preset_lifecycle_probe`
-- `project_boundary_report`
+- `project_boundary_report` — takes `keys` and `try_write` like the probe above
 
 Health check and declarative spec (v2.28.0+):
 
@@ -2370,7 +2382,8 @@ structure, interchange, comparison, missing-media, and relink-planning helpers:
 - `export_timeline_checked(path, format?|type?, subtype?, require_temp_path?)`
 - `import_timeline_checked(path, options?, timeline_name?, import_source_clips?, require_temp_path?, dry_run?)`
 - `compare_timelines(right_timeline_id?|right_timeline_index?|left_snapshot?, right_snapshot?)`
-- `probe_interchange_roundtrip(format?, output_dir?, cleanup_imported?)`
+- `probe_interchange_roundtrip(format?, output_dir?, cleanup_imported?)` — a write: it
+  imports the exported file as a new timeline and deletes that timeline again
 - `detect_missing_media(sanitized?|sanitize_paths?, omit_raw_paths?)`
 - `build_relink_plan(search_roots, max_depth?, max_seconds?, max_files_scanned?, skip_search_when_volume_missing?, sanitized?)`
 - `conform_boundary_report`

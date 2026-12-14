@@ -282,7 +282,7 @@ def _exit_cleanly_on_sigterm():
 
     uvicorn catches SIGTERM, shuts down gracefully, then restores the handler it
     found and re-raises the signal. With the default handler that kills the
-    process inside uvicorn.run, so the `finally` never ran and the state file,
+    process inside uvicorn, so the `finally` never ran and the state file,
     bearer token included, stayed on disk after every SIGTERM. The control
     panel's stop button sends SIGTERM and deleted the file itself, which hid
     this. Raising SystemExit from the handler uvicorn restores lets the cleanup
@@ -306,10 +306,30 @@ def _exit_cleanly_on_sigterm():
     return restore
 
 
-def run_networked(mcp, transport, host=None, port=None):
-    """Serve `mcp` over an authenticated HTTP transport ('sse'|'streamable-http')."""
+def _serve(app, host, port, on_started):
+    """`uvicorn.run`, plus a call once the server is listening.
+
+    A port already in use ends in SystemExit without the call.
+    """
     import uvicorn
 
+    class _Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets)
+            if self.started:
+                on_started()
+
+    server = _Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        sys.exit(3)  # what uvicorn.run exits with when the app does not start
+
+
+def run_networked(mcp, transport, host=None, port=None):
+    """Serve `mcp` over an authenticated HTTP transport ('sse'|'streamable-http')."""
     host = host or os.environ.get("DAVINCI_MCP_HOST") or mcp.settings.host or "127.0.0.1"
     port = int(port or os.environ.get("DAVINCI_MCP_PORT") or mcp.settings.port or 8000)
     mcp.settings.host = host
@@ -361,11 +381,15 @@ def run_networked(mcp, transport, host=None, port=None):
             print(f"davinci-resolve-mcp: bearer token for this session: {token}",
                   file=sys.stderr, flush=True)
 
-    _warn_if_other_instance_recorded()
-    write_transport_state(transport, host, port, token)
+    def record():
+        # Only once the port is ours: a start that fails must leave the record of
+        # the server already running there, or its clients lose the token.
+        _warn_if_other_instance_recorded()
+        write_transport_state(transport, host, port, token)
+
     restore_sigterm = _exit_cleanly_on_sigterm()
     try:
-        uvicorn.run(app, host=host, port=port, log_level="warning")
+        _serve(app, host, port, record)
     finally:
         clear_transport_state(pid=os.getpid())
         restore_sigterm()

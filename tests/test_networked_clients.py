@@ -88,10 +88,10 @@ class NetworkedClientsTests(unittest.TestCase):
         app = _build_server()
         captured = {}
 
-        def fake_run(asgi, host, port, log_level):
+        def fake_serve(asgi, host, port, on_started):
             captured["config"] = uvicorn.Config(asgi, host=host, port=port, log_level="error")
 
-        with mock.patch("uvicorn.run", fake_run):
+        with mock.patch.object(T, "_serve", fake_serve):
             T.run_networked(app, "streamable-http", host="127.0.0.1", port=cls.port)
         cls.uv = uvicorn.Server(captured["config"])
         cls.thread = threading.Thread(target=cls.uv.run, daemon=True)
@@ -278,6 +278,53 @@ class StateFileOwnershipTests(unittest.TestCase):
         self.assertFalse(os.path.exists(T.TRANSPORT_STATE_PATH))
 
 
+class OccupiedPortTests(unittest.TestCase):
+    """A start that never gets its port must not touch the running server's record."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {"DAVINCI_MCP_TOKEN": TOKEN})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(T.clear_transport_state)
+
+    def test_the_running_servers_record_survives(self):
+        from mcp.server.fastmcp import FastMCP
+
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            port = taken.getsockname()[1]
+            with mock.patch.object(os, "getpid", lambda: os.getppid()):  # another live process
+                T.write_transport_state("streamable-http", "127.0.0.1", port, "the-running-servers")
+            with open(T.TRANSPORT_STATE_PATH, encoding="utf-8") as handle:
+                before = handle.read()
+            with self.assertRaises(SystemExit):
+                T.run_networked(FastMCP("late"), "streamable-http", host="127.0.0.1", port=port)
+            self.assertTrue(os.path.exists(T.TRANSPORT_STATE_PATH), "the running server's record is gone")
+            with open(T.TRANSPORT_STATE_PATH, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), before)
+
+    def test_the_port_answers_when_the_record_is_written(self):
+        from mcp.server.fastmcp import FastMCP
+
+        class Stop(Exception):
+            pass
+
+        answered = []
+
+        def write(transport, host, port, token):
+            try:
+                with socket.create_connection((host, port), timeout=10):
+                    answered.append(True)
+            except OSError:
+                answered.append(False)
+            raise Stop
+
+        with mock.patch.object(T, "write_transport_state", write), self.assertRaises(Stop):
+            T.run_networked(FastMCP("normal"), "streamable-http", host="127.0.0.1", port=_free_port())
+        self.assertEqual(answered, [True])
+
+
 _SIGTERM_CHILD = r"""
 import os, sys
 sys.path.insert(0, os.getcwd())
@@ -308,11 +355,9 @@ class SigtermCleanupTests(unittest.TestCase):
                 state = os.path.join(state_dir, "mcp_transport.json")
                 deadline = time.time() + 30
                 while time.time() < deadline:
-                    try:
-                        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                            break
-                    except OSError:
-                        time.sleep(0.1)
+                    if os.path.exists(state):  # written once the port answers
+                        break
+                    time.sleep(0.1)
                 self.assertTrue(os.path.exists(state), "server never wrote its state file")
                 child.send_signal(signal.SIGTERM)
                 child.wait(timeout=20)

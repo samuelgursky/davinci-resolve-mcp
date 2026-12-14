@@ -213,7 +213,9 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
                                   "safe_set_current_database", "safe_set_project_settings",
                                   "import_project", "safe_project_import", "restore",
                                   "safe_project_restore", "safe_project_export", "save",
-                                  "close"}),
+                                  "close",
+                                  # Only with try_write=true.
+                                  "probe_project_settings", "project_boundary_report"}),
     "project_settings": frozenset({"delete_color_group", "set_setting", "set_preset",
                                    "apply_fairlight_preset", "load_burnin_preset",
                                    "insert_audio", "reset_intellisearch_analysis",
@@ -340,6 +342,10 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "bulk_set_item_properties",
         "bulk_set_title_text",
         "apply_look_to_items",
+        # Probes that write: the subtitle one only with allow_generate=true
+        # (WRITE_FLAG_DEFAULT_FALSE_ACTIONS), the round trip always.
+        "subtitle_generation_probe",
+        "probe_interchange_roundtrip",
     }),
     "timeline_markers": frozenset({
         "copy_annotations",
@@ -521,6 +527,8 @@ NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     # Files written from the timeline and stills grabbed into the gallery:
     # the cut is unchanged.
     ("timeline", "author_offline"),
+    # Adds a timeline from the exported file and deletes it again.
+    ("timeline", "probe_interchange_roundtrip"),
     ("timeline_ai", "grab_still"),
     ("timeline_ai", "grab_all_stills"),
     ("edit_engine", "generate_captions"),
@@ -697,6 +705,10 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("project_manager", "safe_project_restore"),
     ("project_manager", "safe_set_current_database"),
     ("project_manager", "safe_set_project_settings"),
+    ("project_manager", "probe_project_settings"),
+    ("project_manager", "project_boundary_report"),
+    ("timeline", "subtitle_generation_probe"),
+    ("timeline", "probe_interchange_roundtrip"),
     ("render", "safe_quick_export"),
     ("render", "safe_set_render_settings"),
     ("resolve_control", "clear_executions"),

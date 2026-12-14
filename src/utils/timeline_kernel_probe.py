@@ -8,6 +8,8 @@ import json
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
+from src.utils.bool_params import coerce_bool
+
 
 PROBE_STATUSES = {
     "supported",
@@ -76,7 +78,7 @@ def ordered_unique(values: Iterable[str]) -> List[str]:
 
 def values_match(actual: Any, expected: Any) -> bool:
     if isinstance(expected, bool):
-        return bool(actual) is expected
+        return coerce_bool(actual, bool(actual)) is expected
     try:
         return abs(float(actual) - float(expected)) <= 0.001
     except (TypeError, ValueError):

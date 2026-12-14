@@ -81,3 +81,25 @@ test('skin_match stamps an AUTO provenance label the DRX carries (queryable)', a
   assert.equal(p.tool, 'skin_match');
   assert.equal(p.source, 'hero:hero');
 });
+
+test('a label full of spaces is read in one pass', () => {
+  // Backtracking over the spaces took minutes; a single pass takes milliseconds.
+  const label = `AUTO:skin_match v2 → a${' '.repeat(300000)}b`;
+  const started = process.cpuUsage();
+  const parsed = parseProvenanceLabel(label);
+  const used = process.cpuUsage(started);
+  assert.equal(parsed.tool, 'skin_match');
+  assert.ok((used.user + used.system) / 1e6 < 10, 'parsing grew with the square of the label');
+});
+
+test('parts of a label keep their meaning around the separators', () => {
+  const parts = (label) => {
+    const { tool, version, source, gist: text } = parseProvenanceLabel(label);
+    return [tool, version, source, text];
+  };
+  assert.deepEqual(parts('AUTO:a v1'), ['a', 1, null, null]);
+  assert.deepEqual(parts('AUTO:a v1 | g | h'), ['a', 1, null, 'g | h']);
+  assert.deepEqual(parts('AUTO:a v1 → hero: CU 02  |  g'), ['a', 1, 'hero: CU 02', 'g']);
+  assert.deepEqual(parts('AUTO:a v1 → s |'), ['a', 1, 's', null]);
+  assert.deepEqual(parts('AUTO:a one'), [null, null, null, null]);
+});

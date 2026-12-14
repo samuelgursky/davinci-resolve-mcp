@@ -34,9 +34,9 @@ def _declared(advanced: Path) -> Dict[str, str]:
 
 
 def _installed(advanced: Path, name: str) -> bool:
-    return (advanced / "node_modules" / name / "package.json").is_file() or (
-        advanced.parent / "node_modules" / name / "package.json"
-    ).is_file()
+    """Found where Node looks: the package's own folder and every folder above it."""
+    return any((folder / "node_modules" / name / "package.json").is_file()
+               for folder in (advanced, *advanced.parents))
 
 
 def install_command(advanced: Path, name: str, version_range: Optional[str]) -> str:

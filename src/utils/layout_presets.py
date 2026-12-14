@@ -78,13 +78,7 @@ def get_layout_preset_path(platform: str = None) -> str:
     preset_path = DEFAULT_PRESET_PATHS.get(platform, DEFAULT_PRESET_PATHS["darwin"])
     
     # Expand user directory if needed
-    preset_path = os.path.expanduser(preset_path)
-    
-    # Ensure directory exists
-    if not os.path.exists(preset_path):
-        os.makedirs(preset_path, exist_ok=True)
-    
-    return preset_path
+    return os.path.expanduser(preset_path)
 
 def get_ui_layout_path(preset_path: str = None) -> str:
     """
@@ -100,13 +94,7 @@ def get_ui_layout_path(preset_path: str = None) -> str:
         preset_path = get_layout_preset_path()
     
     # UI layouts are in a specific subdirectory
-    ui_layout_path = os.path.join(preset_path, "UILayouts")
-    
-    # Ensure directory exists
-    if not os.path.exists(ui_layout_path):
-        os.makedirs(ui_layout_path, exist_ok=True)
-    
-    return ui_layout_path
+    return os.path.join(preset_path, "UILayouts")
 
 def list_layout_presets(layout_type: str = "ui") -> List[Dict[str, Any]]:
     """

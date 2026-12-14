@@ -16,11 +16,11 @@ from typing import Any, Dict, Optional, Tuple
 
 
 def unique_id(obj: Any) -> Optional[str]:
-    """`obj.GetUniqueId()`, or None. Never raises."""
+    """`obj.GetUniqueId()`, or None when it names nothing. Never raises."""
     if obj is None:
         return None
     try:
-        return obj.GetUniqueId()
+        return obj.GetUniqueId() or None
     except Exception:
         return None
 
@@ -38,12 +38,14 @@ def set_current_timeline(project: Any, timeline: Any) -> Tuple[bool, Dict[str, A
     used. That is a weaker check, not a reason to refuse the work.
 
     `detail` always carries `returned`, `wanted_timeline_id`,
-    `current_timeline_id` and, on an exception, `exception`.
+    `current_timeline_id`, `verified` (the readback confirmed the switch, not
+    only the bool) and, on an exception, `exception`.
     """
     detail: Dict[str, Any] = {
         "returned": None,
         "wanted_timeline_id": unique_id(timeline),
         "current_timeline_id": None,
+        "verified": False,
     }
     try:
         detail["returned"] = project.SetCurrentTimeline(timeline)
@@ -59,7 +61,8 @@ def set_current_timeline(project: Any, timeline: Any) -> Tuple[bool, Dict[str, A
     wanted = detail["wanted_timeline_id"]
     current = detail["current_timeline_id"]
     if wanted is not None and current is not None:
-        return wanted == current, detail
+        detail["verified"] = wanted == current
+        return detail["verified"], detail
     return bool(detail["returned"]), detail
 
 

@@ -85,9 +85,20 @@ def _envelope(result: Any) -> Dict[str, Any]:
     nested = result.get(operation_result.ENVELOPE_KEY)
     if isinstance(nested, dict):
         return nested
-    if {"operation", "execution_id", "status"}.intersection(result):
+    if _is_pure_envelope(result):
         return result
     return {}
+
+
+def _is_pure_envelope(result: Dict[str, Any]) -> bool:
+    """`pure` mode's shape, whole. Tools use `status` and `operation` for their own."""
+    return ({"operation", "execution_id", "status", "result"} <= result.keys()
+            and isinstance(result.get("verification"), dict))
+
+
+def _payload(result: Any) -> Any:
+    """What the tool itself returned, in every envelope mode."""
+    return result["result"] if isinstance(result, dict) and _is_pure_envelope(result) else result
 
 
 def _operation_id(result: Any, envelope: Dict[str, Any]) -> str:
@@ -147,10 +158,11 @@ def build_record(
     risk: Dict[str, Any],
 ) -> Dict[str, Any]:
     env = _envelope(result)
-    status = _status(result, env)
-    dry_run = _dry_run_requested(params, result)
+    payload = _payload(result)
+    status = _status(payload, env)
+    dry_run = _dry_run_requested(params, payload)
     record = {
-        "operation_id": _operation_id(result, env),
+        "operation_id": _operation_id(payload, env),
         "tool": tool_name,
         "action": action,
         "operation": f"{tool_name}.{action}",
@@ -203,11 +215,14 @@ def build_exception_record(
     }
 
 
-def write_record(record: Dict[str, Any]) -> None:
+def write_record(record: Dict[str, Any]) -> bool:
+    """Append one record. True only when it reached the file."""
     if not operation_log_enabled():
-        return
+        return False
     path = operation_log_path()
     try:
         log_paths.append_line(path, json.dumps(record, sort_keys=True, default=str) + "\n")
     except Exception as exc:
         logger.warning("operation log write failed: %s", exc)
+        return False
+    return True

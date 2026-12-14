@@ -8,7 +8,8 @@ or the preferences file must:
 
 - sit under the server's own ``logs/`` directory or the system temp directory;
 - end in ``.jsonl`` or ``.log``;
-- not be a symlink (the append opens with ``O_NOFOLLOW``).
+- not be a symlink (the append opens with ``O_NOFOLLOW``), nor a second name for
+  a file elsewhere (a hard link).
 
 An operator can still send a log anywhere with an environment variable
 (``RESOLVE_MCP_AUDIT_LOG_FILE`` / ``RESOLVE_MCP_OPERATION_LOG_FILE``), because
@@ -103,6 +104,9 @@ def append_line(path: str, line: str, *, shared: bool = False) -> None:
             raise OSError(errno.ELOOP, "a symbolic link", path)
         if not shared and hasattr(os, "getuid") and info.st_uid != os.getuid():
             raise OSError(errno.EPERM, "the file belongs to another user", path)
+        if not shared and info.st_nlink > 1:
+            # The same file has a name somewhere else, perhaps outside the log folders.
+            raise OSError(errno.EPERM, "the file has more than one name (a hard link)", path)
     except BaseException:
         os.close(fd)
         raise

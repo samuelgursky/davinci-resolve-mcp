@@ -11,13 +11,19 @@
 // corrupts the protocol. Several vendored libs (e.g. drx-generator) use
 // console.log for debug output. Redirect the stdout-bound console methods to
 // stderr BEFORE anything else loads, so vendored chatter can't break the wire.
+const asText = (value) => {
+  try {
+    return String(value);
+  } catch {
+    return Object.prototype.toString.call(value); // no toString of its own, such as Object.create(null)
+  }
+};
 for (const m of ['log', 'info', 'debug']) {
-  const orig = console[m].bind(console);
   console[m] = (...a) => {
     try {
-      process.stderr.write(a.map(String).join(' ') + '\n');
+      process.stderr.write(a.map(asText).join(' ') + '\n');
     } catch {
-      orig(...a);
+      // A lost debug line. The original method would print it into the protocol.
     }
   };
 }

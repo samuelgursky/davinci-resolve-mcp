@@ -97,6 +97,31 @@ class TestPlanToEvents(unittest.TestCase):
         with self.assertRaises(offline_fallback.OfflineFallbackError):
             offline_fallback.plan_to_events([{"start_frame": 0, "end_frame": 24}])
 
+    def _tracks(self, *clips):
+        rows = [{"path": f"/m/{i}.mov", "start_frame": 0, "end_frame": 24, **clip} for i, clip in enumerate(clips)]
+        return [(e["track"], e["recIn"]) for e in offline_fallback.plan_to_events(rows)]
+
+    def test_media_type_numbers_mean_what_resolve_means(self):
+        self.assertEqual(self._tracks({"media_type": 1}, {"media_type": 2}, {"mediaType": "2"}),
+                         [("V", 0), ("A", 0), ("A", 24)])
+
+    def test_a_media_type_it_does_not_know_is_refused(self):
+        for value in ("subtitle", 3, "2.5"):
+            with self.subTest(value=value), self.assertRaises(offline_fallback.OfflineFallbackError) as caught:
+                self._tracks({"media_type": value})
+            self.assertIn("media_type", str(caught.exception))
+
+    def test_clips_stay_on_the_track_they_name(self):
+        self.assertEqual(
+            self._tracks({}, {"track_index": 2}, {"trackIndex": "2"}, {"track_index": 1}, {"track_index": 2, "media_type": "audio"}),
+            [("V", 0), ("V2", 0), ("V2", 24), ("V", 24), ("A2", 0)])
+
+    def test_a_track_index_that_names_no_track_is_refused(self):
+        for value in (0, -1, "two", 1.5, 1000):
+            with self.subTest(value=value), self.assertRaises(offline_fallback.OfflineFallbackError) as caught:
+                self._tracks({"track_index": value})
+            self.assertIn("track_index", str(caught.exception))
+
     def test_empty_plan_is_refused(self):
         with self.assertRaises(offline_fallback.OfflineFallbackError):
             offline_fallback.plan_to_events([])
@@ -208,6 +233,47 @@ class TestAuthoring(unittest.TestCase):
                 result = self._author(target)
                 self.assertIn("not in any project", result["note"])
                 self.assertTrue(result["import_with"])
+
+    TWO_TRACKS = [
+        {"path": "/media/A.mov", "start_frame": 0, "end_frame": 48, "media_start_tc_frame": 0},
+        {"path": "/media/B.mov", "start_frame": 0, "end_frame": 24, "media_start_tc_frame": 0, "track_index": 2},
+        {"path": "/media/C.wav", "start_frame": 0, "end_frame": 48, "media_start_tc_frame": 0, "media_type": 2},
+    ]
+
+    def test_otio_keeps_the_tracks_apart(self):
+        result = self._author("otio", self.TWO_TRACKS)
+        document = json.loads(pathlib.Path(result["output_path"]).read_text(encoding="utf-8"))
+        self.assertEqual([(t["kind"], [c["name"] for c in t["children"] if c["OTIO_SCHEMA"].startswith("Clip")])
+                          for t in document["tracks"]["children"]],
+                         [("Video", ["A.mov"]), ("Video", ["B.mov"]), ("Audio", ["C.wav"])])
+        self.assertEqual((result["event_count"], result["warnings"]), (3, []))
+
+    def test_an_edl_counts_and_names_only_what_it_wrote(self):
+        result = self._author("edl", self.TWO_TRACKS)
+        self.assertEqual(result["event_count"], 1)
+        warning = next(w for w in result["warnings"] if w["id"] == "events_not_written")
+        self.assertEqual({event["name"].rsplit("/", 1)[-1] for event in warning["events"]}, {"B.mov", "C.wav"})
+
+    def test_an_edl_that_would_hold_nothing_is_refused(self):
+        path = os.path.join(self.dir, "audio.edl")
+        with self.assertRaises(offline_fallback.OfflineFallbackError) as caught:
+            offline_fallback.author([self.TWO_TRACKS[2]], path, target="edl")
+        self.assertIn("picture only", str(caught.exception))
+        self.assertFalse(os.path.exists(path))
+
+    def test_the_start_timecode_reaches_every_format(self):
+        path = os.path.join(self.dir, "start")
+        offline_fallback.author(self.clips, path, target="otio", start_timecode="10:00:00:00")
+        document = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+        self.assertEqual(document["global_start_time"]["value"], 10 * 3600 * 24)
+        offline_fallback.author(self.clips, path, target="edl", start_timecode="10:00:00:00")
+        self.assertIn("10:00:00:00 10:00:02:00", pathlib.Path(path).read_text(encoding="utf-8"))
+
+    def test_a_start_timecode_that_is_none_is_refused(self):
+        for target in offline_fallback.TARGETS:
+            with self.subTest(target=target), self.assertRaises(offline_fallback.OfflineFallbackError) as caught:
+                offline_fallback.author(self.clips, os.path.join(self.dir, "x"), target=target, start_timecode="ten")
+            self.assertIn("start_timecode", str(caught.exception))
 
     def test_unknown_target_lists_the_real_ones(self):
         with self.assertRaises(offline_fallback.OfflineFallbackError) as caught:

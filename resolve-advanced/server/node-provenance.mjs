@@ -78,7 +78,9 @@ export function provenanceRecord(p) {
   };
 }
 
-const LABEL_RE = new RegExp(`^${AUTO_PREFIX}(\\S+)\\s+v(\\d+)(?:\\s+→\\s+([^|]+?))?(?:\\s*\\|\\s*(.*))?$`);
+// The part before the gist. No two neighbouring pieces can match the same character, so a
+// long run of spaces is read once; the gist is cut off at the first `|` beforehand.
+const HEAD_RE = new RegExp(`^${AUTO_PREFIX}(\\S+)\\s+v(\\d+)(?:\\s+→\\s+(\\S[^]*))?$`);
 
 /**
  * Parse an AUTO provenance label back into its parts (for grade_provenance / verify_grade).
@@ -86,14 +88,15 @@ const LABEL_RE = new RegExp(`^${AUTO_PREFIX}(\\S+)\\s+v(\\d+)(?:\\s+→\\s+([^|]
  */
 export function parseProvenanceLabel(label) {
   if (typeof label !== 'string' || !label.startsWith(AUTO_PREFIX)) return { auto: false, label: label ?? null };
-  const m = LABEL_RE.exec(label.trim());
+  const bar = label.indexOf('|');
+  const m = HEAD_RE.exec((bar < 0 ? label : label.slice(0, bar)).trim());
   if (!m) return { auto: true, tool: null, version: null, source: null, gist: null, label };
   return {
     auto: true,
     tool: m[1],
     version: Number(m[2]),
-    source: m[3] ? m[3].trim() : null,
-    gist: m[4] ? m[4].trim() : null,
+    source: m[3] ?? null,
+    gist: (bar < 0 ? '' : label.slice(bar + 1).trim()) || null,
     label,
   };
 }

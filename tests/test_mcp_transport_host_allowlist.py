@@ -92,7 +92,7 @@ class RealAppTests(unittest.TestCase):
             built["app"] = real()
             return built["app"]
 
-        with mock.patch("uvicorn.run"), \
+        with mock.patch.object(T, "_serve"), \
                 mock.patch.object(mcp, "streamable_http_app", capture):
             T.run_networked(mcp, "streamable-http")
         return mcp, built["app"]

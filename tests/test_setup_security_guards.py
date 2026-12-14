@@ -88,6 +88,25 @@ class LogPathConfinement(_Sandbox):
         with open(victim, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "original\n")
 
+    def test_a_hard_linked_log_is_refused_and_the_other_name_is_untouched(self) -> None:
+        victim = os.path.join(self.tmp.name, "victim.txt")
+        with open(victim, "w", encoding="utf-8") as fh:
+            fh.write("original\n")
+        second = os.path.join(self.tmp.name, "audit.jsonl")
+        try:
+            os.link(victim, second)
+        except OSError as exc:
+            self.skipTest(f"no hard links here: {exc}")
+        with self.assertRaises(OSError):
+            log_paths.append_line(second, "{}\n")
+        with open(victim, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "original\n")
+        plain = os.path.join(self.tmp.name, "plain.jsonl")
+        log_paths.append_line(plain, "{}\n")
+        log_paths.append_line(plain, "{}\n")
+        with open(plain, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "{}\n{}\n")
+
     def test_temp_and_server_log_dir_paths_are_accepted_from_the_operator(self) -> None:
         from src.utils.operator_settings import operator_context
 

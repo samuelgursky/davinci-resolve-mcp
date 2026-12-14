@@ -106,7 +106,9 @@ def gate_required_from(preferences: Optional[Dict[str, Any]]) -> bool:
     section = preferences.get(PREFERENCE_SECTION)
     if not isinstance(section, dict):
         return True
-    value = section.get(PREFERENCE_KEY, True)
+    value = section.get(PREFERENCE_KEY)
+    if value is None:  # absent, or a JSON null: not a choice to turn it off
+        return True
     if isinstance(value, str):
         return value.strip().lower() not in {"0", "false", "no", "off"}
     return bool(value)

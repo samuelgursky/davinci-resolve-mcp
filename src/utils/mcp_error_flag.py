@@ -12,7 +12,9 @@ in-process callers that chain one action into another all read those dicts, and
 none of them should start receiving `CallToolResult` objects. The JSON body is
 sent unchanged, so callers that parse it keep working.
 
-Only a top-level `error` key counts. `{"success": false}` is deliberately not
+An `error` key counts at the top level, or inside `result` in the `pure` envelope
+mode; so does the text of a granular tool that answers in one sentence and starts
+it with "Error" or "Failed to". `{"success": false}` is deliberately not
 flagged: some actions use it for a truthful negative answer (a check that did
 not pass), which is a result, not a failed call.
 """
@@ -20,9 +22,18 @@ not pass), which is a result, not a failed call.
 from __future__ import annotations
 
 import json
+import logging
+import re
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+
+
+logger = logging.getLogger("resolve-mcp.mcp-error-flag")
+
+#: How the granular tools that return a sentence begin a refusal.
+_TEXT_REFUSAL = re.compile(r"Error[: ]|Failed to ")
+_PURE_ENVELOPE_KEYS = {"status", "operation", "execution_id", "verification"}
 
 
 def is_error_payload(payload: Any) -> bool:
@@ -33,7 +44,10 @@ def is_error_payload(payload: Any) -> bool:
         return True
     # FastMCP wraps non-object return types as {"result": ...}.
     inner = payload.get("result")
-    return isinstance(inner, dict) and bool(inner.get("error")) and len(payload) == 1
+    if len(payload) == 1 and isinstance(inner, str):
+        return _TEXT_REFUSAL.match(inner) is not None
+    return (isinstance(inner, dict) and bool(inner.get("error"))
+            and (len(payload) == 1 or _PURE_ENVELOPE_KEYS <= payload.keys()))
 
 
 def _payload_from_content(content: Any) -> Any:
@@ -92,7 +106,10 @@ def refuse_unknown_arguments(server: Any, name: str, arguments: Any) -> Any:
 
     try:
         tool = server._tool_manager.get_tool(name)
-    except Exception:
+    except Exception as exc:
+        # Private to the SDK. Without it calls still work, but a misspelled
+        # argument is dropped in silence again.
+        logger.warning("Unknown arguments are not checked: the tool table is not readable (%s)", exc)
         return None
     unknown = mcp_arg_guard.unknown_arguments(tool, arguments)
     if not unknown:

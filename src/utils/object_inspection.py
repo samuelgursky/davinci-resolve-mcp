@@ -410,6 +410,8 @@ def convert_lua_to_python(lua_obj: Any) -> Any:
             while True:
                 try:
                     value = lua_obj[index]
+                    if value is None:  # where a Lua table ends
+                        break
                     result.append(convert_lua_to_python(value))
                     index += 1
                 except Exception:

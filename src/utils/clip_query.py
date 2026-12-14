@@ -15,7 +15,10 @@ Each clip dict is expected to carry (best-effort; missing keys are tolerated):
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+from src.utils.bool_params import recognised_bool
 
 # Supported filter keys and a one-line description (also used to validate input
 # and to document the surface in the tool docstring).
@@ -33,24 +36,44 @@ SUPPORTED_FILTERS: Dict[str, str] = {
 
 
 def validate_filters(filters: Dict[str, Any]) -> Tuple[bool, List[str]]:
-    """Return (ok, unknown_keys). Unknown filter keys are rejected, not ignored,
-    so a typo never silently widens the match set."""
-    unknown = [k for k in filters if k not in SUPPORTED_FILTERS]
-    return (not unknown, unknown)
+    """Return (ok, problems). Unknown filter keys are rejected, not ignored, so a
+    typo never silently widens the match set. A known key whose value it cannot
+    use is listed with the reason, before any clip is compared with it."""
+    problems = [k for k in filters if k not in SUPPORTED_FILTERS]
+    for key, value in filters.items():
+        if key not in SUPPORTED_FILTERS or value is None or value == "":
+            continue
+        number = _number(value)
+        if key in _NUMBERS and number is None:
+            problems.append(f"{key} (needs a number, got {value!r})")
+        elif key in _WHOLE_NUMBERS and (number is None or not number.is_integer()):
+            problems.append(f"{key} (needs a whole number, got {value!r})")
+        elif key in _BOOLS and _bool(value) is None:
+            problems.append(f"{key} (needs true or false, got {value!r})")
+    return (not problems, problems)
 
 
-def _as_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "y"}
-    return bool(value)
+_NUMBERS = {"duration_lt", "duration_gt"}
+_WHOLE_NUMBERS = {"track_index"}
+_BOOLS = {"analyzed", "has_transcription"}
+
+
+def _number(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and not isinstance(value, bool) else None
+
+
+def _bool(value: Any) -> Optional[bool]:
+    return recognised_bool({"y": True, "n": False}.get(str(value).strip().lower(), value))
 
 
 def _matches(clip: Dict[str, Any], filters: Dict[str, Any]) -> bool:
     if "track_type" in filters and clip.get("track_type") != filters["track_type"]:
         return False
-    if "track_index" in filters and clip.get("track_index") != int(filters["track_index"]):
+    if "track_index" in filters and clip.get("track_index") != int(float(filters["track_index"])):
         return False
     if "name_contains" in filters:
         needle = str(filters["name_contains"]).lower()
@@ -67,9 +90,9 @@ def _matches(clip: Dict[str, Any], filters: Dict[str, Any]) -> bool:
         return False
     if "shot_type" in filters and clip.get("shot_type") != filters["shot_type"]:
         return False
-    if "analyzed" in filters and bool(clip.get("analyzed")) != _as_bool(filters["analyzed"]):
+    if "analyzed" in filters and bool(clip.get("analyzed")) != _bool(filters["analyzed"]):
         return False
-    if "has_transcription" in filters and bool(clip.get("has_transcription")) != _as_bool(
+    if "has_transcription" in filters and bool(clip.get("has_transcription")) != _bool(
         filters["has_transcription"]
     ):
         return False

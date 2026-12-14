@@ -49,11 +49,27 @@ async function main() {
   );
   const authored = await module.authorInterchange(events, target, opts);
 
+  // What the format could not hold. A plan with nothing left is a failure, not an
+  // empty timeline that opens without a word.
+  const dropped = authored.dropped || [];
+  const written = events.length - dropped.reduce((n, d) => n + (d.count ?? 1), 0);
+  if (written <= 0) {
+    throw new Error(`no event could be written to ${authored.target}: ${[...new Set(dropped.map((d) => d.reason))].join('; ')}`);
+  }
+
   const payload = authored.buffer || Buffer.from(authored.content, 'utf8');
   await fs.mkdir(path.dirname(path.resolve(outputPath)), { recursive: true });
   await fs.writeFile(outputPath, payload);
 
   const warnings = [];
+  if (dropped.length) {
+    warnings.push({
+      id: 'events_not_written',
+      detail: `${events.length - written} of ${events.length} event(s) are not in the ${authored.target} file`,
+      remedy: 'Author a drt or otio file: both carry audio and more than one video track.',
+      events: dropped,
+    });
+  }
   // An OTIO event with no media timecode origin imports as an EMPTY timeline in Resolve
   // — the file looks fine and nothing appears. Name the events that are guessing rather
   // than letting the caller discover it as a silent no-op.
@@ -87,7 +103,7 @@ async function main() {
       target: authored.target,
       outputPath,
       bytes: payload.length,
-      eventCount: events.length,
+      eventCount: written,
       warnings,
     }),
   );

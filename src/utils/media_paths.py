@@ -24,27 +24,41 @@ import os
 import re
 from typing import Any, Dict, Optional, Tuple
 
-_BRACKET_RANGE = re.compile(r"^(?P<head>.*)\[(?P<first>\d+)-(?P<last>\d+)\](?P<tail>[^\[\]]*)$")
-_PRINTF = re.compile(r"%0?(?P<width>\d*)d")
-_HASHES = re.compile(r"#+")
+# The tail holds no separator: a range in a folder's name is not the clip's.
+_BRACKET_RANGE = re.compile(r"^(?P<head>.*)\[(?P<first>\d+)-(?P<last>\d+)\](?P<tail>[^\[\]\\/]*)$")
+# A frame token stands right before the extension. A lone `#` is also ordinary
+# punctuation ("Take #.mov"), so it needs a separator in front.
+_FRAME_TOKEN = re.compile(
+    r"(?P<head>.*?)(?:%0?(?P<width>\d*)d|(?P<hashes>##+|(?:(?<=[._-])|(?<![\s\S]))#))(?P<tail>\.[^.]+)")
+#: One file is the whole clip here, so nothing in the name can count frames.
+_SINGLE_FILE_MEDIA = frozenset({
+    ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mts", ".m2ts", ".mpg", ".mpeg", ".wmv",
+    ".braw", ".r3d", ".nev", ".crm",
+    ".wav", ".aif", ".aiff", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".caf",
+})
 
 
 def _frame_path(head: str, number: int, width: int, tail: str) -> str:
     return f"{head}{number:0{width}d}{tail}"
 
 
+def _frame_token(name: str) -> Optional[re.Match]:
+    """The printf/hash frame token of a file name, or None for an ordinary name."""
+    match = _FRAME_TOKEN.fullmatch(name)
+    return match if match and match.group("tail").lower() not in _SINGLE_FILE_MEDIA else None
+
+
 def _any_frame_matches(pattern: str) -> bool:
     """True when the folder holds a file matching a printf/hash frame pattern."""
     folder, name = os.path.split(pattern)
-    printf = _PRINTF.search(name)
-    match = printf or _HASHES.search(name)
+    match = _frame_token(name)
     if not match:
         return False
-    width = printf.group("width") if printf else str(len(match.group(0)))
-    digits = rf"\d{{{width},}}" if width else r"\d+"
-    regex = re.compile(re.escape(name[:match.start()]) + digits + re.escape(name[match.end():]) + r"$")
+    hashes = match.group("hashes")
+    width = len(hashes) if hashes else int(match.group("width") or 1)
+    regex = re.compile(re.escape(match.group("head")) + rf"\d{{{width},}}" + re.escape(match.group("tail")))
     try:
-        return any(regex.match(entry) for entry in os.listdir(folder or "."))
+        return any(regex.fullmatch(entry) for entry in os.listdir(folder or "."))
     except OSError:
         return False
 
@@ -70,7 +84,7 @@ def media_exists(path: Any) -> Tuple[bool, Optional[Dict[str, Any]]]:
             "last_exists": os.path.exists(last_path),
         }
         return sequence["first_exists"] and sequence["last_exists"], sequence
-    if _PRINTF.search(os.path.basename(text)) or _HASHES.search(os.path.basename(text)):
+    if _frame_token(os.path.basename(text)):
         found = _any_frame_matches(text)
         return found, {"pattern": True, "any_frame_exists": found}
     return False, None

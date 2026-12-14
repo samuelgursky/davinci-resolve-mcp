@@ -155,3 +155,13 @@ test('stage resume: rerunStage resets a stage + downstream back to pending', asy
   assert.equal(r2.stopped, 'complete');
   db.close();
 });
+
+test('a deliverable passes only on a result that says so', () => {
+  const rep = episodeReport({
+    deliverables: [true, 'pass', 'PASSED', false, 'failed', 'false', 'pending', null, 1].map((pass, i) => ({ name: `d${i}`, pass })),
+  });
+  assert.deepEqual(rep.deliverables.map((d) => d.pass), [true, true, true, false, false, false, false, false, false]);
+  assert.equal(rep.summary.allDeliverablesPass, false);
+  assert.match(rep.markdown, /- d4: FAIL/);
+  assert.match(rep.markdown, /- d7: NOT RECORDED/);
+});

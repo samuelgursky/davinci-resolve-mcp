@@ -9,6 +9,7 @@ run before anything reaches AppendToTimeline.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional, Tuple
 
 MEDIA_TYPES = {1: "video", 2: "audio"}
@@ -32,7 +33,7 @@ def _as_int(value: Any) -> Optional[int]:
         return int(value) if value.is_integer() else None
     if isinstance(value, str):
         text = value.strip()
-        if text.lstrip("+-").isdigit():
+        if re.fullmatch(r"[+-]?[0-9]{1,18}", text):
             return int(text)
     return None
 
@@ -132,15 +133,30 @@ def needed_tracks(rows: Any) -> Tuple[Optional[dict], Optional[str]]:
     return needed, None
 
 
+def _track_format(timeline: Any, track_type: str, index: int) -> tuple:
+    """The AddTrack argument that matches an existing audio track, if it can be read.
+
+    Without it Resolve adds a mono track, and stereo or 5.1 clips lose channels on it.
+    """
+    if track_type != "audio" or index < 1:
+        return ()
+    try:
+        sub_type = timeline.GetTrackSubType(track_type, index)
+    except Exception:
+        return ()
+    return (sub_type,) if isinstance(sub_type, str) and sub_type else ()
+
+
 def ensure_tracks(timeline: Any, needed: dict) -> Optional[str]:
     """Add tracks until `timeline` has `needed` of each type; an error message or None."""
     for track_type, count in needed.items():
         current = track_count(timeline, track_type)
         if current is None:
             return f"GetTrackCount({track_type}) failed"
+        track_format = _track_format(timeline, track_type, current) if current < count else ()
         while current < count:
             try:
-                ok = timeline.AddTrack(track_type)
+                ok = timeline.AddTrack(track_type, *track_format)
             except Exception as exc:
                 return f"AddTrack({track_type}) failed: {exc}"
             if not ok:

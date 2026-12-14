@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # Tuple of (scope_key, action_name) -> list of failure timestamps (epoch seconds).
 _FAILURES: Dict[Tuple[str, str], List[float]] = {}
@@ -27,6 +27,7 @@ _LOCK = threading.Lock()
 
 DEFAULT_THRESHOLD = 3
 DEFAULT_WINDOW_SECONDS = 600
+MAX_SHOWN_SCOPE = 200
 _NO_SCOPE = "__no_scope__"
 
 
@@ -39,13 +40,26 @@ def _prune_outside_window(timestamps: List[float], now: float, window: float) ->
     return [t for t in timestamps if t >= cutoff]
 
 
+def _key(scope_key: Any, action_name: str) -> Tuple[str, str]:
+    """A caller's scope may be any JSON value; a dict or list is no dict key."""
+    return (str(scope_key) if scope_key else _NO_SCOPE, action_name)
+
+
+def _shown(scope_key: Any) -> str:
+    """The scope for a sentence the agent reads: quoted, on one line, and short."""
+    if not scope_key:
+        return "(no scope)"
+    text = str(scope_key)
+    return repr(text if len(text) <= MAX_SHOWN_SCOPE else text[:MAX_SHOWN_SCOPE] + "…")
+
+
 def record_failure(scope_key: Optional[str], action_name: str,
                    *, now: Optional[float] = None,
                    window_seconds: int = DEFAULT_WINDOW_SECONDS) -> int:
     """Record a failure for (scope_key, action_name). Returns the current
     failure count within the rolling window after recording.
     """
-    key = (scope_key or _NO_SCOPE, action_name)
+    key = _key(scope_key, action_name)
     when = now if now is not None else _now()
     with _LOCK:
         timestamps = _prune_outside_window(_FAILURES.get(key, []), when, window_seconds)
@@ -56,7 +70,7 @@ def record_failure(scope_key: Optional[str], action_name: str,
 
 def record_success(scope_key: Optional[str], action_name: str) -> None:
     """A success on the same (scope_key, action_name) clears the failure counter."""
-    key = (scope_key or _NO_SCOPE, action_name)
+    key = _key(scope_key, action_name)
     with _LOCK:
         _FAILURES.pop(key, None)
 
@@ -65,7 +79,7 @@ def get_failure_state(scope_key: Optional[str], action_name: str,
                       *, now: Optional[float] = None,
                       window_seconds: int = DEFAULT_WINDOW_SECONDS) -> Dict[str, object]:
     """Return current failure state for (scope_key, action_name) without mutating."""
-    key = (scope_key or _NO_SCOPE, action_name)
+    key = _key(scope_key, action_name)
     when = now if now is not None else _now()
     with _LOCK:
         timestamps = _prune_outside_window(_FAILURES.get(key, []), when, window_seconds)
@@ -102,7 +116,7 @@ def build_escalation_block(scope_key: Optional[str], action_name: str,
         "suggested_action": (
             f"Ask the user for guidance; do not auto-retry. "
             f"The last {state['failure_count']} attempts on {action_name!r} "
-            f"for scope={scope_key or '(no scope)'} all returned {error_category!r}."
+            f"for scope={_shown(scope_key)} all returned {error_category!r}."
         ),
     }
 

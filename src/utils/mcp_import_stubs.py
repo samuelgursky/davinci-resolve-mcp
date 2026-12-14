@@ -37,6 +37,9 @@ MCP_STUB_NAMES: Dict[str, Tuple[str, ...]] = {
 }
 
 
+_STUB_MARK = "__resolve_mcp_stub__"
+
+
 def _real_mcp_is_importable() -> bool:
     """True when the genuine SDK is installed and exposes what the server needs."""
     try:
@@ -81,6 +84,7 @@ def _build_stub_modules(*, stdio_note: str) -> Dict[str, types.ModuleType]:
     anyio.run = lambda func: func()
 
     mcp = types.ModuleType("mcp")
+    setattr(mcp, _STUB_MARK, True)
     server = types.ModuleType("mcp.server")
     fastmcp = types.ModuleType("mcp.server.fastmcp")
     stdio = types.ModuleType("mcp.server.stdio")
@@ -111,9 +115,14 @@ def install_mcp_stubs(*, stdio_note: str = "stdio_server is not used by this liv
     Returns True when stand-ins were installed, False when the real package was
     found and left in place — so a harness can say which one it ran against.
     """
+    if getattr(sys.modules.get("mcp"), _STUB_MARK, False):
+        return True  # these import cleanly, so they would pass for the SDK
     if _real_mcp_is_importable():
         return False
 
     for name, module in _build_stub_modules(stdio_note=stdio_note).items():
-        sys.modules.setdefault(name, module)
+        if name == "anyio":  # its own package: a working one stays
+            sys.modules.setdefault(name, module)
+        else:  # a half-imported SDK is why we are here, so all of it goes
+            sys.modules[name] = module
     return True

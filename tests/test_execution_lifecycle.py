@@ -43,7 +43,7 @@ class TestExecutionLifecycle(unittest.TestCase):
         assessment = classify_operation_risk("timeline", "delete_clips", {"timeline_item_ids": ["c1", "c2", "c3"]})
         self.assertEqual(assessment.level, RiskLevel.HIGH)
         self.assertTrue(assessment.destructive)
-        self.assertTrue(assessment.confirmation_required)
+        self.assertFalse(assessment.confirmation_required)  # only a ripple delete is gated
         self.assertEqual(assessment.blast_radius, BlastRadius.ITEM)
         self.assertTrue(any("delete_clips" in r for r in assessment.reasons))
 
@@ -205,7 +205,7 @@ class TestExecutionLifecycle(unittest.TestCase):
         self.assertEqual(res["tool"], "timeline")
         self.assertEqual(res["action"], "delete_clips")
         self.assertTrue(res["destructive"])
-        self.assertTrue(res["confirmation_required"])
+        self.assertFalse(res["confirmation_required"])
         self.assertEqual(res["blast_radius"], "item")
         self.assertEqual(res["risk"]["level"], "high")
 
@@ -213,12 +213,13 @@ class TestExecutionLifecycle(unittest.TestCase):
         assessment = classify_operation_risk("project_manager", "delete", {"project_name": "Old"})
         self.assertEqual(assessment.level, RiskLevel.CRITICAL)
         self.assertTrue(assessment.destructive)
-        self.assertTrue(assessment.confirmation_required)
+        self.assertFalse(assessment.confirmation_required)  # no token gate on this action
         self.assertEqual(assessment.blast_radius, BlastRadius.PROJECT)
 
     def test_classify_operation_risk_ripple_delete(self):
         assessment = classify_operation_risk("timeline", "delete_clips", {"timeline_item_ids": ["c1"], "ripple": True})
         self.assertEqual(assessment.level, RiskLevel.HIGH)
+        self.assertTrue(assessment.confirmation_required)
         self.assertEqual(assessment.blast_radius, BlastRadius.TIMELINE)
         self.assertTrue(any("Ripple" in r for r in assessment.reasons))
 
@@ -238,7 +239,7 @@ class TestExecutionLifecycle(unittest.TestCase):
                 assessment = classify_operation_risk("graph", action, params)
                 self.assertEqual(assessment.level, RiskLevel.HIGH)
                 self.assertTrue(assessment.destructive)
-                self.assertTrue(assessment.confirmation_required)
+                self.assertFalse(assessment.confirmation_required)  # no token gate on these
                 self.assertEqual(assessment.blast_radius, radius)
 
     def test_raw_graph_lut_mutations_stay_medium_for_item_source(self):

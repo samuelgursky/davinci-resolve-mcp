@@ -11,7 +11,8 @@ from mcp.server.stdio import stdio_server
 
 def create_text_stdio():
     """Wrap stdio in UTF-8 text mode without platform newline translation."""
-    stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", newline=""))
+    # A byte that is not UTF-8 spoils its own message; raising ended the connection.
+    stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace", newline=""))
     stdout = anyio.wrap_file(TextIOWrapper(sys.stdout.buffer, encoding="utf-8", newline=""))
     return stdin, stdout
 

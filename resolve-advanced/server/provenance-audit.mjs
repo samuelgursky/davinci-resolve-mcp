@@ -198,7 +198,10 @@ export function episodeReport(data = {}) {
     approvedBy: s.approvedBy || null,
     approvedAt: s.approvedAt || null,
   }));
-  const deliverables = (data.deliverables || []).map((d) => ({ name: d.name, pass: !!d.pass }));
+  // `pass` comes from whoever ran the check, as a bool or a word; "failed" is a word too.
+  const recorded = (d) => d.pass !== undefined && d.pass !== null && d.pass !== '';
+  const passed = (d) => d.pass === true || /^(pass|passed|true|ok|yes)$/i.test(String(d.pass ?? '').trim());
+  const deliverables = (data.deliverables || []).map((d) => ({ name: d.name, pass: passed(d), recorded: recorded(d) }));
   const drift = data.drift || [];
   const gatesApproved = stages.filter((s) => s.approvedBy).length;
   const gatesPending = stages.filter((s) => s.gate && !s.approvedBy).length;
@@ -218,7 +221,7 @@ export function episodeReport(data = {}) {
   md.push(drift.length ? drift.map((d) => `- ${JSON.stringify(d)}`).join('\n') : '- none');
   md.push('');
   md.push('## Deliverables');
-  for (const d of deliverables) md.push(`- ${d.name}: ${d.pass ? 'PASS' : 'FAIL'}`);
+  for (const d of deliverables) md.push(`- ${d.name}: ${d.pass ? 'PASS' : d.recorded ? 'FAIL' : 'NOT RECORDED'}`);
   if (!deliverables.length) md.push('- none recorded');
 
   return {
@@ -228,7 +231,7 @@ export function episodeReport(data = {}) {
     summary: { stageCount: stages.length, gatesApproved, gatesPending, driftCount: drift.length, deliverableCount: deliverables.length, allDeliverablesPass },
     stages,
     drift,
-    deliverables,
+    deliverables: deliverables.map(({ name, pass }) => ({ name, pass })),
     markdown: md.join('\n'),
     gate: 'review',
   };

@@ -47,6 +47,9 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Optional, Sequence
 
+from src.utils import clip_info_tracks
+from src.utils.multicam import timecode_to_frames
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BRIDGE_SCRIPT = os.path.join(REPO_ROOT, "scripts", "author_interchange.mjs")
 AUTHORING_MODULE = os.path.join(
@@ -112,6 +115,30 @@ def _number(value: Any, field: str, clip_index: int) -> Optional[float]:
         raise OfflineFallbackError(f"clip {clip_index}: '{field}' is not a number ({value!r})")
 
 
+def _track(clip: Dict[str, Any], clip_index: int) -> str:
+    """The event track a clip names: V, V2, A, A2. Raises on a type or index it cannot place."""
+    media_type = clip.get("media_type", clip.get("mediaType"))
+    kind = str("video" if media_type is None else media_type).strip().lower()
+    if kind in {"1", "video"} or kind.startswith("video "):
+        letter = "V"
+    elif kind in {"2", "audio"} or kind.startswith("audio "):
+        letter = "A"
+    else:
+        raise OfflineFallbackError(
+            f"clip {clip_index}: media_type must be 'video' (or 1) or 'audio' (or 2), got {media_type!r}")
+    named = clip.get("track_index", clip.get("trackIndex"))
+    if named is None:
+        return letter
+    index, problem = clip_info_tracks.coerce_track_index(named, clip_index)
+    if problem:
+        raise OfflineFallbackError(problem)
+    if index > clip_info_tracks.MAX_NEW_TIMELINE_TRACKS:
+        raise OfflineFallbackError(
+            f"clip {clip_index}: track_index {index} is past the "
+            f"{clip_info_tracks.MAX_NEW_TIMELINE_TRACKS} tracks a new timeline gets")
+    return letter if index == 1 else f"{letter}{index}"
+
+
 def plan_to_events(
     clips: Sequence[Dict[str, Any]], *, fps: float = DEFAULT_FPS
 ) -> List[Dict[str, Any]]:
@@ -126,14 +153,13 @@ def plan_to_events(
     if not clips:
         raise OfflineFallbackError("supply at least one clip")
 
-    cursor: Dict[str, float] = {"V": 0.0, "A": 0.0}
+    cursor: Dict[str, float] = {}
     events: List[Dict[str, Any]] = []
     for index, clip in enumerate(clips):
         if not isinstance(clip, dict) or not clip.get("path"):
             raise OfflineFallbackError(f"clip {index}: needs a 'path'")
         path = str(clip["path"])
-        media_type = str(clip.get("media_type") or clip.get("mediaType") or "video").lower()
-        track = "A" if media_type.startswith("audio") else "V"
+        track = _track(clip, index)
 
         start = _number(clip.get("start_frame", clip.get("startFrame", 0)), "start_frame", index) or 0.0
         end = _number(clip.get("end_frame", clip.get("endFrame")), "end_frame", index)
@@ -153,7 +179,7 @@ def plan_to_events(
 
         record = _number(clip.get("record_frame", clip.get("recordFrame")), "record_frame", index)
         if record is None:
-            record = cursor[track]
+            record = cursor.get(track, 0.0)
         cursor[track] = float(record) + length
 
         event: Dict[str, Any] = {
@@ -202,6 +228,15 @@ def author(
         )
     _require()
     events = plan_to_events(clips, fps=fps)
+    # An EDL here is headed NON-DROP FRAME, so its labels count every frame.
+    start_frame = timecode_to_frames(start_timecode, fps, drop_frame=False if normalized == "edl" else None)
+    if start_frame is None:
+        raise OfflineFallbackError(
+            f"start_timecode {start_timecode!r} is not a HH:MM:SS:FF timecode at {fps} fps")
+    if normalized == "edl":  # the only one whose events carry the timecode themselves
+        for event in events:
+            event["recIn"] += start_frame
+            event["recOut"] += start_frame
 
     request = {
         "events": events,
@@ -211,6 +246,7 @@ def author(
             "name": name,
             "fps": float(fps),
             "startTimecode": start_timecode,
+            "startFrame": start_frame,
             "resolution": resolution,
         },
     }

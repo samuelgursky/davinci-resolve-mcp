@@ -89,7 +89,12 @@ actions **above** the connection check, and every not-connected error carries an
     `drt(action='downgrade')`. Verified map: 18.0.4 → 11, 19.1.x → 14, 21.0 → 17.
   - **`otio`** — round-trips through this repo's own parser and carries gaps, per-clip
     speed, and transitions. The target to pick when the plan has retimes.
-  - **`edl`** — CMX3600: video cuts and M2 speed, nothing else.
+  - **`edl`** — CMX3600: video cuts and M2 speed, nothing else. A plan with only
+    audio is refused.
+  Each clip is `{path, start_frame, end_frame, record_frame?, media_type?, track_index?}`.
+  `media_type` is `video` or `1` (default), `audio` or `2`; `track_index` defaults to 1.
+  `start_timecode` (default `01:00:00:00`) is where the timeline starts in every format;
+  `record_frame` counts from that start. `event_count` counts the clips in the file.
 - `offline_fallback_capabilities()` — whether authoring is available here, and why not
   if it is not.
 
@@ -101,8 +106,10 @@ has not succeeded because a file was written. The connection error stays an erro
 block says outright that authoring does not complete what failed, and nothing is authored
 unless someone asks for it.
 
-Two warnings the result can carry, both for failures that are otherwise silent:
+Three warnings the result can carry, all for failures that are otherwise silent:
 
+- `events_not_written` — the format could not hold these clips (an EDL has no audio and
+  one picture track). Each is named with the reason.
 - `media_tc_origin_assumed` — OTIO source frames are **timecode-absolute**. An event with
   no media timecode origin imports as an *empty* timeline: the file opens, nothing
   appears, no error is raised. Pass `media_start_tc_frame` (or an absolute

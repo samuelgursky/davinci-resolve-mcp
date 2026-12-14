@@ -10,6 +10,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from src.utils import project_switch
+from src.utils.bool_params import recognised_bool
 from src.utils.enum_settings import Constant, enum_settings
 from src.utils.resolve_probe import has_method
 
@@ -40,12 +41,15 @@ def _build_cloud_settings(
     include keys the caller explicitly set.
     """
     settings: Dict[Any, Any] = {}
+    for name, value in (("is_collab", is_collab), ("is_camera_access", is_camera_access)):
+        if value is not None and recognised_bool(value) is None:
+            return None, {"error": f"{name} must be true or false, got {value!r}"}
     if project_name is not None:
         settings["CLOUD_SETTING_PROJECT_NAME"] = project_name
     if project_media_path is not None:
         settings["CLOUD_SETTING_PROJECT_MEDIA_PATH"] = project_media_path
     if is_collab is not None:
-        settings["CLOUD_SETTING_IS_COLLAB"] = bool(is_collab)
+        settings["CLOUD_SETTING_IS_COLLAB"] = recognised_bool(is_collab)
     if sync_mode is not None:
         suffix = _SYNC_MODE_SUFFIXES.get(str(sync_mode).strip().lower())
         if not suffix:
@@ -53,7 +57,7 @@ def _build_cloud_settings(
             return None, {"error": f"Unknown sync_mode '{sync_mode}'. Valid: {valid}"}
         settings["CLOUD_SETTING_SYNC_MODE"] = Constant(f"CLOUD_SYNC_{suffix}")
     if is_camera_access is not None:
-        settings["CLOUD_SETTING_IS_CAMERA_ACCESS"] = bool(is_camera_access)
+        settings["CLOUD_SETTING_IS_CAMERA_ACCESS"] = recognised_bool(is_camera_access)
     return enum_settings(resolve_obj, settings)
 
 

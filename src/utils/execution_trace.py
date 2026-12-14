@@ -165,6 +165,17 @@ def _merge_verification(
     }
 
 
+def _rollup_status(trace: Dict[str, Any]) -> str:
+    """The worst of what the steps returned and what their readbacks found."""
+    seen = {step.get("status") for step in trace.get("steps", [])}
+    verification = trace["verification"]
+    if verification.get("contradiction") or verification.get("status") in {"failed", "contradiction"}:
+        seen.add("failed")
+    elif verification.get("status") == "partial":
+        seen.add("partial")
+    return next((status for status in ("failed", "partial", "blocked") if status in seen), "success")
+
+
 def begin_execution(
     request: Optional[str] = None,
     *,
@@ -248,19 +259,11 @@ def end_execution(
             trace["notes"] = str(notes).strip()
 
         # Deduce overall status if not explicitly passed
-        if status:
+        rolled_up = _rollup_status(trace)
+        if status and not (status == "success" and rolled_up in {"failed", "partial"}):
             trace["status"] = status
         else:
-            if trace["verification"].get("contradiction"):
-                trace["status"] = "failed"
-            elif any(s.get("status") == "failed" for s in trace.get("steps", [])):
-                trace["status"] = "failed"
-            elif any(s.get("status") == "partial" for s in trace.get("steps", [])):
-                trace["status"] = "partial"
-            elif any(s.get("status") == "blocked" for s in trace.get("steps", [])):
-                trace["status"] = "blocked"
-            else:
-                trace["status"] = "success"
+            trace["status"] = rolled_up
 
         # If this was the active session execution, clear it
         if _ACTIVE_EXECUTION_ID == target_id:
@@ -312,17 +315,15 @@ def record_step(
 
     with _LOCK:
         target_id = execution_id or _ACTIVE_EXECUTION_ID
-        is_single_step = False
-
-        if not target_id:
-            target_id = new_execution_id()
-            is_single_step = True
-            request_text = None
-            if isinstance(params, dict):
-                request_text = params.get("request") or params.get("prompt") or params.get("reason")
-            trace: Dict[str, Any] = {
+        trace = _EXECUTIONS_BY_ID.get(target_id) if target_id else None
+        if trace is None:
+            # Nobody began this execution, so nobody will end it: the call is the
+            # whole of it. The server names every call's id, so this is the
+            # ordinary case, not only the one without an id.
+            target_id = target_id or new_execution_id()
+            trace = {
                 "execution_id": target_id,
-                "request": str(request_text).strip() if request_text else None,
+                "request": None,
                 "status": step_status,
                 "started_at": now,
                 "ended_at": now,
@@ -341,30 +342,6 @@ def record_step(
                 "is_active": False,
             }
             _remember(target_id, trace)
-        else:
-            trace = _EXECUTIONS_BY_ID.get(target_id)
-            if not trace:
-                trace = {
-                    "execution_id": target_id,
-                    "request": None,
-                    "status": "running",
-                    "started_at": now,
-                    "ended_at": None,
-                    "duration_ms": 0,
-                    "tools": [],
-                    "steps": [],
-                    "changes": None,
-                    "verification": {
-                        "status": "unverified",
-                        "passed": None,  # see above: unknown, not passed
-                        "contradiction": False,
-                        "checks": [],
-                    },
-                    "warnings": [],
-                    "initiator": "agent",
-                    "is_active": True,
-                }
-                _remember(target_id, trace)
 
         # Update trace request if provided in params and currently empty
         if not trace.get("request") and isinstance(params, dict):
@@ -410,8 +387,8 @@ def record_step(
                     trace["warnings"].append(w_str)
                     existing_warnings.add(w_str)
 
-        if is_single_step:
-            trace["status"] = step_status
+        if trace["initiator"] == "tool_call":
+            trace["status"] = _rollup_status(trace)
             trace["ended_at"] = now
 
         result_copy = _clean_trace_dict(trace)

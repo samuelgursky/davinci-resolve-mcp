@@ -133,10 +133,19 @@ def normalize_status(raw: Any) -> str:
     if raw.get("partial") is True:
         return "partial"
     succeeded, failed = raw.get("succeeded"), raw.get("failed")
-    if isinstance(succeeded, int) and isinstance(failed, int) and succeeded > 0 and failed > 0:
-        return "partial"
+    if isinstance(succeeded, int) and isinstance(failed, int) and failed > 0:
+        return "partial" if succeeded > 0 else "failed"
 
-    return "success"
+    # The readback outranks the call's own `success`. A bare `verified: false`
+    # is how a tool says only part of its work came back confirmed, usually with
+    # a warning naming the part, so it is not reported as a failure of the call.
+    verification = extract_verification(raw)["status"]
+    if verification == "contradiction":
+        return "failed"
+    if verification == "failed":
+        bare = {key: value for key, value in raw.items() if key != "verified"}
+        return "failed" if extract_verification(bare)["status"] == "failed" else "partial"
+    return "partial" if verification == "partial" else "success"
 
 
 # ─── Warnings ────────────────────────────────────────────────────────────────
@@ -194,7 +203,9 @@ def extract_verification(raw: Any) -> Dict[str, Any]:
         statuses.append(existing_status)
     elif existing.get("verified") is True:
         statuses.append("passed")
-    elif existing.get("verified") is False:
+    elif existing.get("verified") is False and existing.get("contradiction") is not False:
+        # With `contradiction: false` next to it, the tool could not read the
+        # result: no evidence, which is what "unverified" means.
         statuses.append("failed")
     contradiction = existing.get("contradiction") is True or raw.get("contradiction") is True
 
@@ -205,7 +216,9 @@ def extract_verification(raw: Any) -> Dict[str, Any]:
                        "missing_items": len(missing)})
         statuses.append("failed" if missing else "passed")
 
-    if type(raw.get("verified")) is bool:
+    # `render.verify_output` names a third outcome next to its bool: a file it
+    # could not judge is neither confirmed nor wrong.
+    if type(raw.get("verified")) is bool and raw.get("verdict") != "unverified":
         checks.append({"check": "readback_post_state", "passed": raw["verified"],
                        "contradiction": contradiction, "observed": raw.get("observed")})
         statuses.append("passed" if raw["verified"] else "failed")

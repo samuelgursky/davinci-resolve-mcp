@@ -164,7 +164,7 @@ class GeneratedTokenNeverLoggedTest(unittest.TestCase):
             previous = root.level
             root.setLevel(logging.DEBUG)
             try:
-                with mock.patch("uvicorn.run"), \
+                with mock.patch.object(T, "_serve", lambda app, host, port, started: started()), \
                         mock.patch.object(T, "write_transport_state", fake_write), \
                         mock.patch("sys.stderr", stderr):
                     T.run_networked(self._FakeMCP(), "streamable-http")
