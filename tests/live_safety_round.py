@@ -845,7 +845,9 @@ def edits(r: Round) -> None:
         return {"V1": r.layout(sound), "A1": r.layout(sound, "audio"),
                 "V2": r.layout(sound, track=2), "A2": r.layout(sound, "audio", 2),
                 "the answer says it failed": bool(isinstance(answer, dict) and (
-                    answer.get("error") or answer.get("success") is False))}
+                    answer.get("error") or answer.get("success") is False)),
+                "errors": [row.get("error") or row.get("warnings") for row in (answer.get("results") or [])
+                           for row in [row, *(row.get("linked_results") or [])] if not row.get("success")]}
 
     length = round(picture.GetDuration())
     # Without target_audio_track_index the sound's copy would go on its own track at the same time.
@@ -1064,6 +1066,20 @@ def isolated(r: Round) -> None:
 def restart(r: Round) -> None:
     """Quit Resolve through the server and start it again. Runs after the user's project is back."""
     version = r.resolve.GetVersionString()
+    manager = r.resolve.GetProjectManager()
+    project = manager.GetCurrentProject()
+    name, project_id = project.GetName(), uid(project)
+    # Resolve opens no project of the user's when it starts, so the way to it is noted first.
+    folders: List[str] = []
+    navigable = all(callable(getattr(manager, each, None))
+                    for each in ("GotoParentFolder", "GotoRootFolder", "OpenFolder", "GetCurrentFolder"))
+    while navigable:
+        here = manager.GetCurrentFolder()
+        if not manager.GotoParentFolder():
+            break
+        folders.insert(0, here)
+    for each in folders:
+        manager.OpenFolder(each)
 
     def quit_it() -> bool:
         answer = r.server.resolve_control("quit", {})
@@ -1082,7 +1098,21 @@ def restart(r: Round) -> None:
         r.resolve = r.server.get_resolve()
         return r.resolve.GetVersionString()
 
-    r.check("restart: the same Resolve starts again", start_it, version, limit=SLOW)
+    if r.check("restart: the same Resolve starts again", start_it, version, limit=SLOW) != version:
+        return
+
+    def reopened() -> Optional[str]:
+        manager = r.resolve.GetProjectManager()
+        current = manager.GetCurrentProject()
+        if current is None or (current.GetName() == disposable_project.UNSAVED_DEFAULT_PROJECT
+                               and not disposable_project._has_content(current)):
+            if navigable:
+                manager.GotoRootFolder()
+            if all(manager.OpenFolder(each) for each in folders):
+                manager.LoadProject(name)
+        return uid(manager.GetCurrentProject())
+
+    r.check("restart: the user's project is opened again", reopened, project_id, limit=SLOW)
 
 
 ASK_FOR["restart"] = restart

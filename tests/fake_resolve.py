@@ -436,6 +436,12 @@ class FakeItem(Marked):
     def GetLinkedItems(self):
         return list(self.linked)
 
+    def GetTakesCount(self):  # Resolve answers 0 for an item without takes, picture or sound
+        return 0
+
+    def GetFusionCompCount(self):
+        return 0
+
     def GetTrackTypeAndIndex(self):
         return next(([kind, index] for kind, index, track in self.timeline.each_track() if self in track.items), None)
 
@@ -690,6 +696,15 @@ class FakeTimeline(Ranged):
             track.items = [item for item in track.items if item not in items]
             for item in track.items if ripple else ():
                 item.start -= sum(other.duration for other in gone if other.start < item.start)
+        return True
+
+    def SetClipsLinked(self, items, linked):
+        """Links the items to one another, or unlinks them, as Resolve's Link Clips does."""
+        items = list(items or [])
+        if not items or any(self not in (item.timeline,) for item in items if hasattr(item, "timeline")):
+            return False
+        for item in items:
+            item.linked = [other for other in items if other is not item] if linked else []
         return True
 
     def DuplicateTimeline(self, name):
