@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v10.0.1 — loudness read in one pass keeps its true peak
+
+### Fixed
+
+- When analysis measures scenes, black, silence and loudness in one ffmpeg run, a line from another measurement could land inside the loudness summary, and the true peak was then reported as missing. Such lines are now skipped.
+
 ## What's New in v10.0.0 — the full server tells the truth too
 
 The rule from 9.0.0 now covers `--full`: a tool says a change was made only after reading it back. Several places that picked the first match, or wrote where a preset pointed, now stop and ask.
