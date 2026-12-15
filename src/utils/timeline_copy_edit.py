@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.utils import drt_clip_edit
+from src.utils.frame_math import parse_frame_rate
 from src.utils.operation_spec import OperationSpec, Route, run_operation
 from src.utils.resolve_writes import set_current_timeline, describe_switch_failure
 from src.utils.timeline_imports import created_new, timeline_ids
@@ -58,12 +59,6 @@ def _int(value: Any) -> Optional[int]:
     except (TypeError, ValueError):
         return None
 
-
-def _float(value: Any) -> Optional[float]:
-    try:
-        return float(str(value).strip())
-    except (TypeError, ValueError):
-        return None
 
 
 def inventory(timeline: Any) -> Dict[str, List[List[Tuple[Any, ...]]]]:
@@ -117,7 +112,7 @@ def _describe(item: Any, timeline_fps: Optional[float]) -> Tuple[Optional[Dict[s
     start, duration, left = item.GetStart(), item.GetDuration(), item.GetLeftOffset()
     if None in (start, duration, left):
         return None, _fail(f"Resolve did not report where '{item.GetName()}' sits", "ITEM_UNREADABLE")
-    media_fps = _float(media.GetClipProperty("FPS"))
+    media_fps = parse_frame_rate(media.GetClipProperty("FPS"))
     if kind == "video" and (media_fps is None or timeline_fps is None or abs(media_fps - timeline_fps) > 1e-3):
         return None, _fail(f"'{item.GetName()}' is at {media_fps} fps on a {timeline_fps} fps timeline; "
                            "a clip at another rate than its timeline is not covered yet", "MIXED_FRAME_RATE")
@@ -136,7 +131,7 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
     if not isinstance(rows, list) or not rows:
         return None, _fail("edits must be a list of {timeline_item_id, slip_frames?, trim_tail_frames?}",
                            "INVALID_EDITS")
-    timeline_fps = _float(timeline.GetSetting("timelineFrameRate"))
+    timeline_fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
     include_linked = params.get("include_linked", True) not in (False, "false", "False", 0, "0")
     chosen: Dict[str, Dict[str, Any]] = {}
     for row in rows:
@@ -213,10 +208,9 @@ def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, An
     if refusal:
         return refusal
     name = params.get("revision_name") or f"{timeline.GetName()} - edit {uuid.uuid4().hex[:8]}"
-    for index in range(1, int(project.GetTimelineCount() or 0) + 1):
-        other = project.GetTimelineByIndex(index)
-        if other and other.GetName() == name:
-            return _fail(f"A timeline named {name!r} already exists", "NAME_TAKEN")
+    listed = (project.GetTimelineByIndex(index) for index in range(1, int(project.GetTimelineCount() or 0) + 1))
+    if any(other and other.GetName() == name for other in listed):
+        return _fail(f"A timeline named {name!r} already exists", "NAME_TAKEN")
     staging = Path(safe_dir(str(ROOT / "logs" / "timeline-copy-edit"))) / uuid.uuid4().hex
     staging.mkdir(parents=True, exist_ok=False)
     source = staging / "original.drt"

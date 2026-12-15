@@ -69,6 +69,9 @@ ALLOWED = {
     ("utils/resolve_bridge.py", "_compact", "fdopen"):
         "the bridge's own record of request ids; runs inside Resolve, where the helpers cannot be imported; O_EXCL",
     ("utils/resolve_bridge.py", "_compact", "replace"): "the same: moves that new file into place",
+    ("utils/drt_clip_edit.py", "edit_clips", "ZipFile"): "in memory (a BytesIO), read back before anything is written",
+    ("utils/drt_clip_edit.py", "edit_clips", "open"): "mode x: a new file in the staging folder its caller made",
+    ("utils/timeline_copy_edit.py", "edit_as_copy", "Export"): _TEMP,
     ("utils/subtitle_live.py", "_capture_installed_preset", "Export"): _TEMP,
     ("utils/subtitle_live.py", "_revise", "Export"): _TEMP,
     ("utils/subtitle_live.py", "_read_track", "Export"): _TEMP,

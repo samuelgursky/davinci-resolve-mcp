@@ -1046,7 +1046,7 @@ def roundtrip(r: Round) -> None:
         said = item.ExportLUT(r.resolve.EXPORT_LUT_33PTCUBE, str(path))
         if not said or not path.exists():
             return f"no LUT: ExportLUT said {said!r} on {r.resolve.GetCurrentPage()}"
-        lines = path.read_text(errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         headers.extend(line for line in lines[:6] if line[:1].isalpha() or line.startswith("#"))
         rows = [line for line in lines if line[:1].isdigit() or line[:1] in "-."]
         return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
@@ -1205,7 +1205,7 @@ def copy_edit(r: Round) -> None:
         said = item.ExportLUT(r.resolve.EXPORT_LUT_33PTCUBE, str(path))
         if not said or not path.exists():
             return f"no LUT: ExportLUT said {said!r} on {r.resolve.GetCurrentPage()}"
-        rows = [line for line in path.read_text(errors="replace").splitlines() if line[:1].isdigit() or line[:1] in "-."]
+        rows = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line[:1].isdigit() or line[:1] in "-."]
         return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
 
     def state(tl: Any) -> Dict[str, Any]:

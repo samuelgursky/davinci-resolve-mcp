@@ -30,6 +30,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from src.utils.input_limits import BoundedZipFile, LimitError
+
 _TIMELINE = re.compile(r'<Sm2Timeline DbId="[^"]+">([\s\S]*?)</Sm2Timeline>')
 _SEQUENCE = re.compile(r'<Sm2Sequence DbId="([^"]+)"')
 _TRACK = re.compile(r'<Sm2TiTrack DbId="([^"]+)">([\s\S]*?)</Sm2TiTrack>')
@@ -61,9 +63,16 @@ def _whole(value: Optional[str], what: str) -> Optional[int]:
 
 def _open(source: Source) -> zipfile.ZipFile:
     try:
-        return zipfile.ZipFile(io.BytesIO(source) if isinstance(source, bytes) else str(source))
-    except (OSError, zipfile.BadZipFile) as exc:
+        return BoundedZipFile(io.BytesIO(source) if isinstance(source, bytes) else str(source))
+    except (OSError, zipfile.BadZipFile, LimitError) as exc:
         raise DrtEditError(f"not a readable .drt: {exc}") from exc
+
+
+def _read(archive: zipfile.ZipFile, name: str) -> str:
+    try:
+        return archive.read(name).decode("utf-8")
+    except LimitError as exc:
+        raise DrtEditError(str(exc)) from exc
 
 
 def _main_sequence(archive: zipfile.ZipFile) -> str:
@@ -71,7 +80,7 @@ def _main_sequence(archive: zipfile.ZipFile) -> str:
     found = []
     for name in archive.namelist():
         if name.startswith("MediaPool/") and name.endswith("MpFolder.xml"):
-            for body in _TIMELINE.findall(archive.read(name).decode("utf-8")):
+            for body in _TIMELINE.findall(_read(archive, name)):
                 sequence = _SEQUENCE.search(body)
                 if sequence:
                     found.append(sequence.group(1))
@@ -85,7 +94,7 @@ def _container(archive: zipfile.ZipFile, sequence: str) -> Tuple[str, str]:
     owners = []
     for name in archive.namelist():
         if re.fullmatch(r"SeqContainer/[^/]+\.xml", name):
-            xml = archive.read(name).decode("utf-8")
+            xml = _read(archive, name)
             if f"<Sequence>{sequence}</Sequence>" in xml:
                 owners.append((name, xml))
     if len(owners) != 1:
@@ -241,7 +250,10 @@ def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[st
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as out:
             for info in archive.infolist():
-                data = edited.encode("utf-8") if info.filename == entry else archive.read(info.filename)
+                try:
+                    data = edited.encode("utf-8") if info.filename == entry else archive.read(info.filename)
+                except LimitError as exc:
+                    raise DrtEditError(str(exc)) from exc
                 out.writestr(info, data)
     payload = buffer.getvalue()
     _check(rows, read_clips(payload), changes)
