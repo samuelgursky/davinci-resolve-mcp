@@ -2,6 +2,17 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.1.0 — open in viewer reaches the running Resolve, and one shape for changes with several routes
+
+### Changes to know about
+
+- **`open_in_viewer` brings forward the Resolve that is running, by its process id (macOS).** Before, it named the application, which on a Mac with two Resolve installs could bring forward, or start, the one that was not running. With more than one Resolve running it now brings neither forward and says why.
+- **The "Go to In" key is sent only while that Resolve is in front.** The check and the key are in one script, so a key no longer goes to another app that came forward in between. The answer's `playhead_jump.error` says when the key was not sent.
+
+### For maintainers
+
+- New `src/utils/operation_spec.py`: one shape for a change that can be made by more than one route (API, menu, edited copy, closed database). It runs the safest available route once, never follows a started route with another, checks the result independently, and on a contradiction undoes the change and reads the state again to say whether the original is intact. No tool uses it yet; it is the base for the menu and edited-copy routes still to come.
+
 ## What's New in v11.0.0 — an original goes only after its copy is checked, tested in a live Resolve
 
 Moves, slips and swaps now delete the original only after its copy has been read back and compared. This release is the first checked in a running Resolve (Studio 19.1.3.7 on macOS) by the new live round, besides the offline tests.

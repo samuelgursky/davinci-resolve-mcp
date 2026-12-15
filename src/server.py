@@ -11,7 +11,7 @@ Usage:
     python src/server.py --full       # Start the 390-tool granular server instead
 """
 
-VERSION = "11.0.0"
+VERSION = "11.1.0"
 
 import base64
 import collections
@@ -2846,7 +2846,7 @@ def _confirm_token_redeemable(params: Optional[Dict[str, Any]]) -> bool:
 def _activate_resolve_window() -> Dict[str, Any]:
     """Bring DaVinci Resolve to the foreground.
 
-    macOS: AppleScript `tell application "DaVinci Resolve" to activate`.
+    macOS: System Events, by the process id of the one running Resolve (resolve_focus).
     Windows: PowerShell `(New-Object -ComObject WScript.Shell).AppActivate(...)`.
     Linux: wmctrl/xdotool if present.
 
@@ -2854,18 +2854,9 @@ def _activate_resolve_window() -> Dict[str, Any]:
     """
     try:
         if sys.platform == "darwin":
-            import subprocess
-            proc = subprocess.run(
-                ["osascript", "-e", 'tell application "DaVinci Resolve" to activate'],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=5,
-                stdin=subprocess.DEVNULL,
-            )
-            return {
-                "activated": proc.returncode == 0,
-                "platform": "darwin",
-                "error": proc.stderr.strip() if proc.returncode != 0 else None,
-            }
+            # By process id: the application name can reach another install (resolve_focus).
+            from src.utils import resolve_focus
+            return resolve_focus.activate()
         if sys.platform.startswith("win"):
             import subprocess
             proc = subprocess.run(
@@ -2922,26 +2913,9 @@ def _send_resolve_keystroke_go_to_mark_in() -> Dict[str, Any]:
     """
     try:
         if sys.platform == "darwin":
-            import subprocess
-            # Tiny pause lets the just-activated app settle before receiving keys.
-            script = (
-                'delay 0.15\n'
-                'tell application "System Events" to tell process "DaVinci Resolve"\n'
-                '    key code 34 using {shift down}\n'  # 34 = 'i'
-                'end tell'
-            )
-            proc = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=5,
-                stdin=subprocess.DEVNULL,
-            )
-            return {
-                "sent": proc.returncode == 0,
-                "platform": "darwin",
-                "shortcut": "Shift+I",
-                "error": proc.stderr.strip() if proc.returncode != 0 else None,
-            }
+            # Sent only while that one Resolve process is in front (resolve_focus).
+            from src.utils import resolve_focus
+            return resolve_focus.go_to_mark_in()
         if sys.platform.startswith("win"):
             import subprocess
             proc = subprocess.run(
