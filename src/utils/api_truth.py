@@ -3036,6 +3036,26 @@ API_TRUTH: List[Dict[str, Any]] = [
         "submit": "missing",
     },
     {
+        "symbol": "Timeline.GrabStill (switches to the Color page)",
+        "object": "Timeline",
+        "signature": "() -> GalleryStill",
+        "reality": "Grabbing a still moves Resolve to the Color page. Measured "
+                   "2026-12-14 on Studio 19.1.3.7 by the live safety round, from "
+                   "the Edit, Cut, Fairlight and Deliver pages: GrabStill "
+                   "returned a still each time and GetCurrentPage() read 'color' "
+                   "straight afterwards. The grade calls run in the same round "
+                   "(AddVersion, LoadVersionByName, SetCDL, CopyGrades, "
+                   "ResetAllGrades) left the page alone. GrabAllStills was not "
+                   "measured separately and is treated the same way.",
+        "recommended": "Read the page before the call and put it back after: "
+                       "src/utils/page_lock.py:restoring_page with "
+                       "moved_to=('color',).",
+        "tags": ["gallery", "color", "page", "side-effect"],
+        "submit": "missing",
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_restoring_page", "restoring_page"],
+    },
+    {
         "symbol": "Project.GetCurrentRenderMode (switches to the Deliver page)",
         "object": "Project",
         "signature": "() -> int",

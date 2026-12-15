@@ -3,7 +3,7 @@
 from src.granular.common import *  # noqa: F401,F403
 
 from src.utils import screen_notes
-from src.utils.page_lock import color_page_for_thumbnails
+from src.utils.page_lock import color_page_for_thumbnails, restoring_page
 from src.utils.resolve_writes import set_current_timeline as switch_timeline, describe_switch_failure
 from src.granular.compound import compound, counted
 from src.granular.targets import every_color, track_items_by_ids
@@ -829,7 +829,9 @@ def timeline_grab_still() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    return _write(tl, "GrabStill")
+    # Resolve opens the Color page for a still (19.1.3.7, from every page): put the user's back.
+    with restoring_page(get_resolve(), what="GrabStill", moved_to=("color",)):
+        return _write(tl, "GrabStill")
 
 
 @mcp.tool()
@@ -844,7 +846,8 @@ def timeline_grab_all_stills(source: int = 1) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.GrabAllStills(source)
+    with restoring_page(get_resolve(), what="GrabAllStills", moved_to=("color",)):
+        result = tl.GrabAllStills(source)
     return _unread({"success": bool(result), "count": len(result) if isinstance(result, list) else 0},
                    "GrabAllStills")
 

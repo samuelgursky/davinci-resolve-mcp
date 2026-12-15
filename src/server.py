@@ -32681,10 +32681,13 @@ def timeline_ai(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             lambda: _write(tl, "AnalyzeDolbyVision", items, analysis_type),
         )
     elif action == "grab_still":
-        still = tl.GrabStill()
+        # Resolve opens the Color page for a still (19.1.3.7, from every page): put the user's back.
+        with _restoring_page(get_resolve(), what="GrabStill", moved_to=("color",)):
+            still = tl.GrabStill()
         return _ok() if still else _err("Failed to grab still")
     elif action == "grab_all_stills":
-        stills = tl.GrabAllStills(p.get("source", 1))
+        with _restoring_page(get_resolve(), what="GrabAllStills", moved_to=("color",)):
+            stills = tl.GrabAllStills(p.get("source", 1))
         return {"count": len(stills) if stills else 0}
     return _unknown(action, ["list_title_presets","create_subtitles","set_subtitle_preset","list_captions_live","check_captions_live","write_captions_live","detect_scene_cuts","analyze_dolby_vision","grab_still","grab_all_stills"])
 
