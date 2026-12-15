@@ -180,6 +180,13 @@ def one_of(expected: List[Any], got: Any) -> bool:
     return got in expected
 
 
+def _ser_marks(marks: Any) -> Any:
+    """ "no mark" when every span is empty, else the marks themselves."""
+    if isinstance(marks, dict) and not any(isinstance(span, dict) and span for span in marks.values()):
+        return "no mark"
+    return marks
+
+
 def shape(value: Any) -> str:
     """What kind of answer it is: the difference between None and nothing found."""
     if value in ({}, []):
@@ -520,7 +527,9 @@ def metadata(r: Round) -> None:
               lambda: shape(timeline.GetItemListInTrack("subtitle", 1)))
     r.check("metadata: GetLinkedItems() of a clip without links", lambda: shape(item.GetLinkedItems()), none, same=one_of)
     r.check("metadata: GetMarkers() without markers", lambda: shape(timeline.GetMarkers()), some[:1], same=one_of)
-    r.check("metadata: GetMarkInOut() without marks", lambda: shape(timeline.GetMarkInOut()), some[:1], same=one_of)
+    # Measured on 19.1.3.7: a dict of empty spans, not an empty dict. What matters is that no mark is in it.
+    r.check("metadata: GetMarkInOut() without marks", lambda: _ser_marks(timeline.GetMarkInOut()), "no mark",
+            same=lambda expected, got: got == expected)
     r.check("metadata: GetProperty() without a key", lambda: shape(item.GetProperty()), some[1:], same=one_of)
     for name, thing in (("bin", r.project.GetMediaPool().GetRootFolder()), ("timeline", timeline), ("clip", bare),
                         ("timeline item", item)):
@@ -563,8 +572,14 @@ def setters(r: Round) -> None:
     for key, value in (("Scene", "12A"), ("Comments", "made by the live round")):
         r.setter(f"setters: clip metadata {key}", "media_pool_item", "set_metadata",
                  {**of_clip, "key": key, "value": value}, lambda: clip.GetMetadata(key), value)
-    r.setter("setters: clip name", "media_pool_item", "set_name", {**of_clip, "name": "Round clip"},
-             clip.GetName, "Round clip")
+    if "SetName" in dir(clip):
+        r.setter("setters: clip name", "media_pool_item", "set_name", {**of_clip, "name": "Round clip"},
+                 clip.GetName, "Round clip")
+    else:  # MediaPoolItem.SetName arrived in 20.2: the tool has to refuse, and nothing changes
+        named = clip.GetName()
+        r.check("setters: clip name, refused before 20.2", lambda: {
+            "tool": r.says("media_pool_item", "set_name", {**of_clip, "name": "Round clip"})[0] != "ok",
+            "reads": clip.GetName()}, {"tool": True, "reads": named})
     r.setter("setters: track name", "timeline", "set_track_name", {"track_type": "video", "index": 1, "name": "Plates"},
              lambda: timeline.GetTrackName("video", 1), "Plates")
     for on in (False, True):
@@ -756,6 +771,92 @@ def copy_delete(r: Round) -> None:
 
 
 @section
+def edits(r: Round) -> None:
+    """Slip, swap and a move with sound at another rate: each copy is checked before its original goes."""
+    r.page("edit")
+    timeline = r.timeline("Round edits")
+    for offset in (0, 100, 200):
+        r.put("film24", offset, 12, 60, media_type=1)
+    first, middle, last = items_of(timeline)
+    tracks = int(timeline.GetTrackCount("video") or 0)
+
+    def slipped() -> Dict[str, Any]:
+        r.tool("timeline", "replace_source_range", {"timeline_item_id": uid(first), "slip_frames": 6})
+        items = items_of(timeline)
+        return {"V1": r.layout(timeline), "in": items[0].GetLeftOffset() if items else None,
+                "neighbours": [uid(item) for item in items[1:]],
+                "tracks": int(timeline.GetTrackCount("video") or 0)}
+
+    r.check("edits: a slip of 6 frames", slipped,
+            {"V1": [[0, 48], [100, 48], [200, 48]], "in": 18, "neighbours": [uid(middle), uid(last)], "tracks": tracks},
+            limit=SLOW)
+
+    def swapped() -> Dict[str, Any]:
+        from src.utils import edit_engine, edit_inventory
+
+        first, middle, last = items_of(timeline)  # the slip made the first one anew
+        root = r.folder / "plans"
+        root.mkdir(exist_ok=True)
+        reading = edit_inventory.read_state(timeline)
+        plan = edit_engine.save_plan(str(root), {  # as plan_swap writes it: absolute frames, the pool clip's id
+            "kind": "swap", "timeline_name": timeline.GetName(), "timeline_fps": 24.0,
+            "item": {"timeline_start_frame": round(middle.GetStart()), "timeline_end_frame": round(middle.GetEnd()),
+                     "track_index": 1, "item_name": middle.GetName(), "media_ref": r.clip_id("film24")},
+            "alternates": [{"resolve_clip_id": r.clip_id("bare25"), "clip_name": "bare25.mov",
+                            "source_frame_range": [10, 58]}],
+            **edit_inventory.binding(timeline, reading)})
+        r.tool("edit_engine", "execute_swap", {"plan_id": plan["plan_id"], "alternate_index": 0,
+                                               "inherit_properties": True, "analysis_root": str(root)})
+        items = items_of(timeline)
+        pool = items[1].GetMediaPoolItem() if len(items) > 1 else None
+        return {"V1": r.layout(timeline), "the middle is": pool.GetName() if pool else None,
+                "the others stay": [uid(items[0]), uid(items[-1])] == [uid(first), uid(last)] if items else False,
+                "tracks": int(timeline.GetTrackCount("video") or 0)}
+
+    r.check("edits: the middle clip swapped", swapped,
+            {"V1": [[0, 48], [100, 48], [200, 48]], "the middle is": "bare25.mov", "the others stay": True,
+             "tracks": tracks}, limit=SLOW)
+
+    sound = r.timeline("Round sound")
+    r.put("drop2997", 0, 0, 60)
+    picture, = items_of(sound)
+    heard = items_of(sound, "audio")
+    r.says("timeline", "add_track", {"track_type": "video"})
+    r.says("timeline", "add_track", {"track_type": "audio", "audio_type": "stereo"})
+
+    def asked_wrongly() -> Dict[str, Any]:
+        """Sound named as a clip of its own: the tool takes picture only, so the answer has to say what it left."""
+        answer = r.server.timeline("move_clips", {"clip_ids": [uid(each) for each in heard], "target_track_index": 2,
+                                                  "placement": "same_time"})
+        rows = answer.get("results") or []
+        return {"moved": r.layout(sound, "audio", 2), "the answer says it failed": bool(
+            answer.get("error") or answer.get("success") is False or (rows and not any(row.get("success") for row in rows)))}
+
+    r.check("edits: sound alone is refused, and the answer says so", asked_wrongly,
+            {"moved": [], "the answer says it failed": True})
+
+    def move(**more: Any) -> Dict[str, Any]:
+        r.must_be_ours()
+        params = {"clip_ids": [uid(items_of(sound)[0])], "include_linked": True, "target_track_index": 2,
+                  "placement": "same_time", **more}
+        answer = r.server.timeline("move_clips", params)
+        if isinstance(answer, dict) and answer.get("status") == "confirmation_required":
+            answer = r.server.timeline("move_clips", {**params, "confirm_token": answer["confirm_token"]})
+        return {"V1": r.layout(sound), "A1": r.layout(sound, "audio"),
+                "V2": r.layout(sound, track=2), "A2": r.layout(sound, "audio", 2),
+                "the answer says it failed": bool(isinstance(answer, dict) and (
+                    answer.get("error") or answer.get("success") is False))}
+
+    length = round(picture.GetDuration())
+    # Without target_audio_track_index the sound's copy would go on its own track at the same time.
+    r.check("edits: a move whose sound would land on itself changes nothing, and says so", move,
+            {"V1": [[0, length]], "A1": [[0, length]], "V2": [], "A2": [], "the answer says it failed": True}, limit=SLOW)
+    r.check("edits: picture and sound at 29.97 moved together on 24", lambda: move(target_audio_track_index=2),
+            {"V1": [], "A1": [], "V2": [[0, length]], "A2": [[0, length]], "the answer says it failed": False},
+            limit=SLOW)
+
+
+@section
 def grade_pages(r: Round) -> None:
     """Which grade calls Resolve takes on which page, and whether the tools say so."""
     timeline = r.timeline("Round grades")
@@ -767,6 +868,18 @@ def grade_pages(r: Round) -> None:
     for page in ("color", "edit", "cut", "fairlight", "deliver"):
         r.page(page)
         name = f"Round {page}"
+        moved: List[str] = []
+
+        def noting(label: str, do: Callable[[], Any], page: str = page, moved: List[str] = moved) -> Callable[[], Any]:
+            def run() -> Any:
+                try:
+                    return do()
+                finally:
+                    now = r.resolve.GetCurrentPage()
+                    if now != page:
+                        moved.append(f"{label} left it on {now}")
+                        r.page(page)
+            return run
 
         def version() -> Dict[str, Any]:
             said, _ = r.says("timeline_item_color", "add_version", {**at, "name": name})
@@ -785,16 +898,36 @@ def grade_pages(r: Round) -> None:
                 return "grabbed" if album.DeleteStills([grabbed]) else "grabbed, and not deleted again"
             return "refused"
 
-        r.check(f"grade_pages: add a version on {page}", version, {"the tool tells the truth": True})
-        r.check(f"grade_pages: load a version on {page}", load, {"the tool tells the truth": True})
-        r.measure(f"grade_pages: set_cdl on {page}", lambda: r.says("timeline_item_color", "set_cdl", {**at, "cdl": cdl})[0])
-        r.measure(f"grade_pages: safe_copy_grade on {page}", lambda: r.says(
-            "timeline_item_color", "safe_copy_grade", {**at, "target_ids": [uid(second)]})[0])
-        r.measure(f"grade_pages: reset_all_grades on {page}", lambda: r.says(
-            "graph", "reset_all_grades", {**at, "source": "item"})[0])
-        r.measure(f"grade_pages: node count on {page}", lambda: first.GetNodeGraph().GetNumNodes())
-        r.measure(f"grade_pages: grab a still on {page}", still)
-        r.check(f"grade_pages: still on {page} afterwards", r.resolve.GetCurrentPage, page)
+        r.check(f"grade_pages: add a version on {page}", noting("add_version", version), {"the tool tells the truth": True})
+        r.check(f"grade_pages: load a version on {page}", noting("load_version", load), {"the tool tells the truth": True})
+        r.measure(f"grade_pages: set_cdl on {page}", noting("set_cdl", lambda: r.says(
+            "timeline_item_color", "set_cdl", {**at, "cdl": cdl})[0]))
+        r.measure(f"grade_pages: safe_copy_grade on {page}", noting("safe_copy_grade", lambda: r.says(
+            "timeline_item_color", "safe_copy_grade", {**at, "target_ids": [uid(second)]})[0]))
+        r.measure(f"grade_pages: reset_all_grades on {page}", noting("reset_all_grades", lambda: r.says(
+            "graph", "reset_all_grades", {**at, "source": "item"})[0]))
+        r.measure(f"grade_pages: node count on {page}", noting("GetNumNodes", lambda: first.GetNodeGraph().GetNumNodes()))
+        # Resolve's own GrabStill opens the Color page (19.1.3.7): a fact to record, put right below by the tool.
+        def direct() -> Dict[str, Any]:
+            try:
+                return {"still": still(), "page afterwards": r.resolve.GetCurrentPage()}
+            finally:
+                r.page(page)
+
+        r.measure(f"grade_pages: grab a still on {page}", direct)
+        r.check(f"grade_pages: nothing left {page} for another page", lambda: list(moved), [])
+
+        def tool_still() -> Dict[str, Any]:
+            r.must_be_ours()
+            album = r.project.GetGallery().GetCurrentStillAlbum()
+            count = len(album.GetStills() or [])
+            said, _ = r.says("timeline_ai", "grab_still", {})
+            stills = album.GetStills() or []
+            if len(stills) > count:  # the disposable project's album: the newest goes again
+                album.DeleteStills(stills[count:])
+            return {"tool": said, "page": r.resolve.GetCurrentPage()}
+
+        r.check(f"grade_pages: the tool's still grab keeps {page}", tool_still, {"tool": "ok", "page": page})
     r.page("edit")
 
 
@@ -820,12 +953,23 @@ def imports(r: Round) -> None:
         answer = r.tool("timeline", "import_timeline_checked", {"path": str(path), "timeline_name": name, **params})
         timeline = next((each for each in timelines_of(r.project) if uid(each) == answer["id"]), None)
         items = items_of(timeline) if timeline else []
+        linked = sum(bool(item.GetMediaPoolItem()) for item in items)
+        # Every track, as the tool counts: an EDL brings audio too.
+        everything = [each for kind in ("video", "audio")
+                      for track in range(1, int(timeline.GetTrackCount(kind) or 0) + 1)
+                      for each in (timeline.GetItemListInTrack(kind, track) or [])] if timeline else []
+        counted = sum(bool(each.GetMediaPoolItem()) for each in everything)
+        # The API does not link an imported timeline to clips already in the pool (only the GUI's relink does),
+        # so with import_source_clips=False the count is shown, and the tool has to report it as it is.
+        said = answer.get("media") or {}
         return {"new": answer["id"] not in known, "layout": r.layout(timeline) if timeline else None,
-                "in": [item.GetLeftOffset() for item in items],
-                "linked": sum(bool(item.GetMediaPoolItem()) for item in items)}
+                "in": [item.GetLeftOffset() for item in items], "linked": linked,
+                "the tool says how many are linked": said.get("linked") == counted if timeline else None,
+                "the tool warns about offline items": bool(answer.get("warning")) or counted == len(everything)}
 
     layout = [cut[:2] for cut in cuts]
-    whole = {"new": True, "layout": layout, "in": [cut[2] for cut in cuts], "linked": len(cuts)}
+    honest = {"the tool says how many are linked": True, "the tool warns about offline items": True}
+    whole = {"new": True, "layout": layout, "in": [cut[2] for cut in cuts], **honest}
 
     def authored(target: str) -> Dict[str, Any]:
         if not offline_fallback.capabilities()["available"]:
@@ -838,7 +982,7 @@ def imports(r: Round) -> None:
         return brought_in(path, f"Round {target}", import_source_clips=False)
 
     # An EDL names its source by a reel of eight letters, so whether it links is only shown.
-    r.check("imports: an EDL we wrote", lambda: authored("edl"), {"new": True, "layout": layout}, limit=SLOW)
+    r.check("imports: an EDL we wrote", lambda: authored("edl"), {"new": True, "layout": layout, **honest}, limit=SLOW)
     r.check("imports: an OTIO we wrote", lambda: authored("otio"), whole, limit=SLOW)
 
     def sent_out(kind: str, path: Path) -> Path:
@@ -863,7 +1007,8 @@ def imports(r: Round) -> None:
                 "linked": sum(bool(item.GetMediaPoolItem()) for item in items)}
 
     # Last: a DRT that Resolve refuses opens a dialog, and the call waits until a person closes it.
-    r.check("imports: a DRT back into its project", native, whole, limit=SLOW)
+    r.check("imports: a DRT back into its project", native,
+            {"new": True, "layout": layout, "in": [cut[2] for cut in cuts], "linked": len(cuts)}, limit=SLOW)
 
 
 @section
@@ -1080,8 +1225,16 @@ def play(server: Any, resolve: Any, launcher: Any, chosen: List[str], folder: Pa
         results.add("the round", "a Resolve to test", {"version": resolve.GetVersionString(), "project": scratch.name},
                     PASS, "", 0)
         if rate != RATE:
+            # Resolve reads the rate back as a number and keeps drop frame in a setting of its own (19.1.3.7).
+            def project_rate() -> str:
+                read = r.project.GetSetting
+                fps = frame_math.parse_frame_rate(read("timelineFrameRate"))
+                drop = (str(read("timelineFrameRate")).upper().endswith("DF")
+                        or str(read("timelineDropFrameTimecode") or "").strip().lower() in ("1", "true"))
+                return f"{fps:g}{' DF' if drop else ''}" if fps else str(read("timelineFrameRate"))
+
             r.setter(f"set up: the project at {rate}", "project_settings", "set_setting",
-                     {"name": "timelineFrameRate", "value": rate}, lambda: r.project.GetSetting("timelineFrameRate"), rate)
+                     {"name": "timelineFrameRate", "value": rate}, project_rate, rate)
         set_up(r)
         do_sections(r, {name: SECTIONS[name] for name in SECTIONS if name in chosen})
 
