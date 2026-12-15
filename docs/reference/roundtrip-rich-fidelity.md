@@ -28,6 +28,8 @@ Measured on Studio 19.1.3.7 (macOS) by the live round's `roundtrip` section: two
 | fcp7xml | kept | lost: the clips come back ungraded | lost |
 | aaf | kept | lost: the clips come back ungraded | lost |
 
-The original timeline was unchanged after every export and import. A DRT is named after the file it came from, and when a timeline of that name exists, Resolve answers with that existing timeline instead of a new one, so rename the original before importing its DRT.
+The original timeline was unchanged after every export and import. An imported DRT is named after its file: `slipped.drt` comes back as a timeline called `slipped`.
+
+A DRT edited outside Resolve is taken back as written, at least for a slip: rewriting one clip's `<In>` from 12 to 20 frames and importing the file gave a new timeline with that clip starting 20 frames into its source, the other clip and all record positions unchanged, and the original timeline untouched. Measured with video-only clips whose `<In>` is a plain frame count; some exports write it as `frames|hex`, and only the frames part was ever changed.
 
 So a change made to an exported copy and brought back keeps the grades only through DRT.

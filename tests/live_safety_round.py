@@ -1073,8 +1073,6 @@ def roundtrip(r: Round) -> None:
             r.tool("timeline", "set_current", {"id": uid(timeline)})
         path = Path(r.tool("timeline", "export_timeline_checked",
                            {"path": str(folder / f"graded{suffix}"), "format": kind})["primary_file"])
-        if kind == "drt":  # Resolve names it after the file, and answers with a timeline that already has the name
-            r.tool("timeline", "set_name", {"name": f"Round graded, before {kind}"})
         known = {uid(each) for each in timelines_of(r.project)}
         answer = r.tool("timeline", "import_timeline_checked",
                         {"path": str(path), "timeline_name": f"Round back {kind}", "import_source_clips": False})
@@ -1117,6 +1115,69 @@ def viewer(r: Round) -> None:
     r.measure("viewer: the Go to In key", lambda: answer.get("playhead_jump"))
     r.measure("viewer: marks read back", lambda: _ser_marks(r.clips["film24"].GetMarkInOut()))
     r.tool("media_pool_item", "clear_mark_in_out", {"clip_id": r.clip_id("film24")})
+    r.page("edit")
+
+
+@section
+def drt_slip(r: Round) -> None:
+    """Measurement: a slip written into an exported DRT, by its <In> frames only, imported back."""
+    import re
+
+    timeline = r.timeline("Round drt slip")
+    r.put("film24", 0, 12, 60, media_type=1)
+    r.put("film24", 100, 30, 78, media_type=1)
+    first = items_of(timeline)[0]
+    r.page("color")
+    first.SetCDL({"NodeIndex": "1", "Slope": "1.2 1.0 0.8", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": "0.7"})
+    folder = r.folder / "drt_slip"
+    folder.mkdir()
+    source = Path(r.tool("timeline", "export_timeline_checked",
+                         {"path": str(folder / "out.drt"), "format": "drt"})["primary_file"])
+
+    def ins() -> List[str]:
+        with zipfile.ZipFile(source) as archive:
+            found = [value for name in archive.namelist() if name.startswith("SeqContainer/")
+                     for value in re.findall(r"<In>([^<]*)</In>", archive.read(name).decode())]
+        if not found:
+            raise Skip("the exported file has no <In> to rewrite")
+        return found
+
+    found = r.measure("drt_slip: the <In> values of a 12 and a 30 frame in-point", ins)
+    edited = folder / "slipped.drt"
+
+    def write() -> int:
+        changed = 0
+        with zipfile.ZipFile(source) as archive, zipfile.ZipFile(edited, "w", zipfile.ZIP_DEFLATED) as out:
+            for name in archive.namelist():
+                data = archive.read(name)
+                if name.startswith("SeqContainer/"):
+                    text, n = re.subn(r"<In>12(\|[^<]*)?</In>", lambda m: f"<In>20{m.group(1) or ''}</In>",
+                                      data.decode(), count=1)
+                    changed += n
+                    data = text.encode()
+                out.writestr(archive.getinfo(name), data)
+        return changed
+
+    if not found or r.check("drt_slip: one <In> of 12 rewritten to 20", write, 1) != 1:
+        return
+    known = {uid(each) for each in timelines_of(r.project)}
+
+    def back() -> Dict[str, Any]:
+        r.must_be_ours()
+        made = r.project.GetMediaPool().ImportTimelineFromFile(str(edited), {"importSourceClips": False})
+        if not made:
+            return {"imported": False}
+        new = uid(made) not in known
+        r.tool("timeline", "set_current", {"id": uid(made)})
+        r.page("color")
+        items = items_of(made)
+        return {"new timeline": new, "name": made.GetName(), "layout": r.layout(made),
+                "in": [item.GetLeftOffset() for item in items],
+                "nodes": [item.GetNodeGraph().GetNumNodes() for item in items]}
+
+    r.measure("drt_slip: imported back", back)
+    r.tool("timeline", "set_current", {"id": uid(timeline)})
+    r.measure("drt_slip: the original's in-points", lambda: [item.GetLeftOffset() for item in items_of(timeline)])
     r.page("edit")
 
 

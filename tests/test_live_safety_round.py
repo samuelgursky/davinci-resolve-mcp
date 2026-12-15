@@ -57,6 +57,7 @@ def _import_timeline(pool, path, options=None):
     if path.endswith(".drt"):
         with zipfile.ZipFile(path) as archive:
             note = json.loads(archive.read("cuts.json"))
+        note["name"] = Path(path).stem  # Resolve names an imported DRT after its file
     else:
         text = Path(path).read_text(encoding="utf-8")
         note = json.loads(text[text.index("{"):text.rindex("}") + 1])
