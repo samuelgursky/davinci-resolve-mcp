@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.3.0 — trim clips from the head, or to the playhead, through the checked copy
+
+### New
+
+- **`timeline edit_as_copy` trims from the head too.** `trim_head_frames` starts a clip later in the record and in its source by the same frames, and linked audio follows. `trim_to_playhead` (`head` or `tail`) works out the frames from where the playhead sits on the item, and is refused when the playhead is not inside it. As before, the copy is compared with the plan item by item before it is made current, and the original timeline is never changed.
+
 ## What's New in v11.2.0 — slip and shorten clips on 19.x through a checked copy of the timeline
 
 ### New

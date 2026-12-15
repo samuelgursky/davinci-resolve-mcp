@@ -36,13 +36,15 @@ So a change made to an exported copy and brought back keeps the grades only thro
 
 ### Editing through a DRT copy: `timeline edit_as_copy`
 
-The `timeline` tool's `edit_as_copy` action uses this to slip clips and shorten them from the tail on 19.x, which has no API for either. It exports the timeline as DRT and changes only the named clips' `<In>` and `<Duration>`; every other byte is left as Resolve wrote it. It imports the file as a new timeline and compares every video and audio item with the plan through Resolve's own answers (record start and end, in-point, media). Only then does it make the copy current. The original timeline is never changed. A copy that does not compare is deleted, and the original stays current. Linked items get the same edit.
+The `timeline` tool's `edit_as_copy` action uses this to slip clips and shorten them from the head or the tail on 19.x, which has no API for either. `trim_to_playhead` (`head` or `tail`) works out the frames from where the playhead sits on the item. It exports the timeline as DRT and changes only the named clips' `<Start>`, `<In>` and `<Duration>`; every other byte is left as Resolve wrote it. A head trim moves all three together: the clip starts later in the record and in the source by the same frames. It imports the file as a new timeline and compares every video and audio item with the plan through Resolve's own answers (record start and end, in-point, media). Only then does it make the copy current. The original timeline is never changed. A copy that does not compare is deleted, and the original stays current. Linked items get the same edit.
 
 Measured on Studio 19.1.3.7 by the live round's `copy_edit` section:
 - A slip of 8 frames with a 10-frame tail trim on a graded clip with linked audio came back exactly as planned on both the picture and the sound.
 - A clip whose in-point is the first frame, which the file writes as `<In/>`, came back slipped 6 frames.
 - The copy's grade had the same LUT as the original's, and the original was untouched.
 - A slip past the end of the media was refused, and no timeline was added.
+- A head trim of 6 frames written into the file, on a clip and its linked audio, came back 6 frames later and 6 frames shorter, with the in-point 6 frames later and the two still linked (the `drt_split` measurement).
+- A split written as a second copy of the clip inside the same track `<Element>` was dropped on import: each clip needs its own `<Element>`, and the grade's version references (`pActive`) point at ids inside the clip. Splitting is not offered until a split written that way has been measured.
 
 Refused rather than guessed:
 - a retimed clip,

@@ -1,4 +1,4 @@
-"""Slip and tail-trim timeline items through an edited copy of the timeline.
+"""Slip and trim timeline items through an edited copy of the timeline.
 
 Resolve 19.x cannot slip or trim an item through the scripting API. This route exports the
 timeline as a native .drt, changes only the named clips' in-points and lengths in the file
@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.utils import drt_clip_edit
-from src.utils.frame_math import parse_frame_rate
+from src.utils.frame_math import parse_frame_rate, timecode_to_frames, timeline_drop_frame
 from src.utils.operation_spec import OperationSpec, Route, run_operation
 from src.utils.resolve_writes import set_current_timeline, describe_switch_failure
 from src.utils.timeline_imports import created_new, timeline_ids
@@ -42,7 +42,8 @@ _CATEGORY = {"UNSUPPORTED_TRACK_TYPE": "unsupported", "NO_MEDIA": "unsupported",
              "RETIMED": "unsupported", "DRT_EDIT_REFUSED": "unsupported", "ITEM_UNREADABLE": "resolve_api_failed",
              "EXPORT_FAILED": "resolve_api_failed", "EDIT_FAILED": "resolve_api_failed",
              "EDIT_CONTRADICTED": "resolve_api_failed", "EDIT_UNVERIFIED": "resolve_api_failed",
-             "EDIT_REFUSED": "precondition", "NAME_TAKEN": "precondition"}
+             "EDIT_REFUSED": "precondition", "NAME_TAKEN": "precondition",
+             "PLAYHEAD_UNREADABLE": "resolve_api_failed", "PLAYHEAD_OUTSIDE_ITEM": "precondition"}
 
 
 def _fail(message: str, code: str, **extra: Any) -> Dict[str, Any]:
@@ -125,12 +126,40 @@ def _describe(item: Any, timeline_fps: Optional[float]) -> Tuple[Optional[Dict[s
             "item": item}, None
 
 
+def _playhead_frame(timeline: Any, timeline_fps: Optional[float]) -> Optional[int]:
+    """The playhead as an absolute record frame, the frame space of GetStart and GetEnd."""
+    if timeline_fps is None:
+        return None
+    return timecode_to_frames(timeline.GetCurrentTimecode(), timeline_fps,
+                              drop_frame=bool(timeline_drop_frame(timeline, timeline_fps)))
+
+
+def _to_playhead(item: Any, side: Any, playhead: Optional[int]) -> Tuple[int, int, Optional[Dict[str, Any]]]:
+    """(trim_head, trim_tail, refusal) that bring one end of ``item`` to the playhead."""
+    if side not in ("head", "tail"):
+        return 0, 0, _fail("trim_to_playhead is 'head' or 'tail'", "INVALID_EDITS")
+    if playhead is None:
+        return 0, 0, _fail("The playhead could not be read as a frame", "PLAYHEAD_UNREADABLE")
+    start, end = _int(item.GetStart()), _int(item.GetEnd())
+    if start is None or end is None:
+        return 0, 0, _fail(f"Resolve did not report where '{item.GetName()}' sits", "ITEM_UNREADABLE")
+    if not start < playhead < end:
+        return 0, 0, _fail(f"The playhead (frame {playhead}) is not inside '{item.GetName()}' ({start} to {end}); "
+                           "nothing would be left to trim to", "PLAYHEAD_OUTSIDE_ITEM")
+    return (playhead - start, 0, None) if side == "head" else (0, end - playhead, None)
+
+
 def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Dict[str, Any]]]:
-    """(clip edits for drt_clip_edit, or a refusal). Linked items follow unless include_linked=false."""
+    """(clip edits for drt_clip_edit, or a refusal). Linked items follow unless include_linked=false.
+
+    Each edit row: ``timeline_item_id`` and any of ``slip_frames``, ``trim_head_frames``,
+    ``trim_tail_frames``, or ``trim_to_playhead`` ('head' or 'tail', the frames worked out from
+    where the playhead sits on that item). A linked item gets the same frames.
+    """
     rows = params.get("edits")
     if not isinstance(rows, list) or not rows:
-        return None, _fail("edits must be a list of {timeline_item_id, slip_frames?, trim_tail_frames?}",
-                           "INVALID_EDITS")
+        return None, _fail("edits must be a list of {timeline_item_id, slip_frames?, trim_head_frames?, "
+                           "trim_tail_frames?, trim_to_playhead?}", "INVALID_EDITS")
     timeline_fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
     include_linked = params.get("include_linked", True) not in (False, "false", "False", 0, "0")
     chosen: Dict[str, Dict[str, Any]] = {}
@@ -138,19 +167,29 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
         if not isinstance(row, dict) or not row.get("timeline_item_id"):
             return None, _fail("each edit needs timeline_item_id", "INVALID_EDITS")
         slip, trim = _int(row.get("slip_frames") or 0), _int(row.get("trim_tail_frames") or 0)
-        if slip is None or trim is None or trim < 0 or (slip == 0 and trim == 0):
-            return None, _fail("each edit needs a whole slip_frames and/or a trim_tail_frames above 0 "
-                               "(a tail trim shortens only)", "INVALID_EDITS")
+        head = _int(row.get("trim_head_frames") or 0)
+        side = row.get("trim_to_playhead")
+        if side is not None and (head or trim):
+            return None, _fail("trim_to_playhead works out the trim itself; give it without trim_head_frames "
+                               "or trim_tail_frames", "INVALID_EDITS")
+        if (slip is None or trim is None or head is None or trim < 0 or head < 0
+                or (slip == 0 and trim == 0 and head == 0 and side is None)):
+            return None, _fail("each edit needs a whole slip_frames, trim_head_frames or trim_tail_frames, or "
+                               "trim_to_playhead (a trim shortens only)", "INVALID_EDITS")
         item = _find_item(timeline, row["timeline_item_id"])
         if item is None:
             return None, _fail(f"No video or audio item with id {row['timeline_item_id']!r}", "ITEM_NOT_FOUND")
+        if side is not None:
+            head, trim, refusal = _to_playhead(item, side, _playhead_frame(timeline, timeline_fps))
+            if refusal:
+                return None, refusal
         group = [item]
         if include_linked:
             group += list(_ask(item, "GetLinkedItems") or [])
         for member in group:
             uid = str(member.GetUniqueId())
             if uid in chosen:
-                if (chosen[uid]["slip"], chosen[uid]["trim_tail"]) != (slip, trim):
+                if (chosen[uid]["slip"], chosen[uid]["trim_tail"], chosen[uid]["trim_head"]) != (slip, trim, head):
                     return None, _fail(f"'{member.GetName()}' is asked for two different edits "
                                        "(directly and as a linked item)", "CONFLICTING_EDITS")
                 continue
@@ -158,21 +197,22 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
             if refusal:
                 return None, refusal
             frames = described.pop("media_frames")
-            if described["in"] + slip < 0:
+            if described["in"] + slip + head < 0:
                 return None, _fail(f"'{member.GetName()}': a slip of {slip} starts before the first frame "
                                    "of its media", "SLIP_OUT_OF_MEDIA")
             if frames is not None and described["in"] + slip + described["duration"] - trim > frames:
                 return None, _fail(f"'{member.GetName()}': a slip of {slip} runs past the end of its "
                                    f"{frames}-frame media", "SLIP_OUT_OF_MEDIA")
-            if described["duration"] - trim < 1:
-                return None, _fail(f"'{member.GetName()}': a trim of {trim} leaves nothing", "TRIM_TOO_LONG")
-            chosen[uid] = {**described, "slip": slip, "trim_tail": trim, "timeline_item_id": uid,
+            if described["duration"] - trim - head < 1:
+                return None, _fail(f"'{member.GetName()}': trimming {head + trim} frames leaves nothing",
+                                   "TRIM_TOO_LONG")
+            chosen[uid] = {**described, "slip": slip, "trim_tail": trim, "trim_head": head, "timeline_item_id": uid,
                            "linked_to": None if member is item else str(item.GetUniqueId())}
     return list(chosen.values()), None
 
 
 def expected_inventory(before: Dict[str, Any], edits: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The original's inventory with each edited item's end and in-point moved."""
+    """The original's inventory with each edited item's start, end and in-point moved."""
     moved = {(e["kind"], e["track"], e["start"]): e for e in edits}
     out: Dict[str, Any] = {}
     for kind, tracks in before.items():
@@ -182,7 +222,8 @@ def expected_inventory(before: Dict[str, Any], edits: List[Dict[str, Any]]) -> D
             for name, start, end, media, left in rows:
                 edit = moved.get((kind, index, start))
                 if edit and edit["name"] == name:
-                    end, left = end - edit["trim_tail"], left + edit["slip"]
+                    start, end = start + edit.get("trim_head", 0), end - edit["trim_tail"]
+                    left = left + edit["slip"] + edit.get("trim_head", 0)
                 new_rows.append((name, start, end, media, left))
             out[kind].append(new_rows)
     return out
@@ -203,7 +244,7 @@ def _differences(want: Dict[str, Any], got: Dict[str, Any], limit: int = 8) -> L
 
 def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, Any],
                  safe_dir: Callable[[str], str]) -> Dict[str, Any]:
-    """Slip and/or tail-trim items through an edited DRT copy; the original is kept."""
+    """Slip and/or trim items through an edited DRT copy; the original is kept."""
     edits, refusal = plan(timeline, params)
     if refusal:
         return refusal
@@ -216,10 +257,10 @@ def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, An
     source = staging / "original.drt"
     # Resolve names an imported DRT after its file; this name is replaced right after.
     edited = staging / f"edit-{uuid.uuid4().hex[:12]}.drt"
-    file_edits = [{key: e[key] for key in ("kind", "track", "start", "duration", "in", "name", "slip", "trim_tail")}
-                  for e in edits]
+    file_edits = [{key: e[key] for key in ("kind", "track", "start", "duration", "in", "name", "slip", "trim_tail",
+                                          "trim_head")} for e in edits]
     public = [{key: e[key] for key in ("timeline_item_id", "kind", "track", "start", "name", "slip",
-                                         "trim_tail", "linked_to")} for e in edits]
+                                         "trim_head", "trim_tail", "linked_to")} for e in edits]
     ctx: Dict[str, Any] = {"imported": None, "mismatch": None}
     original_active = project.GetCurrentTimeline()
     original_timecode = timeline.GetCurrentTimecode()

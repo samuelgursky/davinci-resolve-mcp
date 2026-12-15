@@ -131,6 +131,45 @@ class RouteTests(unittest.TestCase):
     def run_edit(self, edits, **params):
         return tce.edit_as_copy(Resolve(), self.project, self.tl, {"edits": edits, **params}, lambda p: self.dir)
 
+    def test_head_trim_moves_start_and_in_point_with_linked_audio(self):
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "trim_head_frames": 6}], revision_name="Cut head")
+        self.assertTrue(out["success"], out)
+        copy = self.project.current
+        rows = [(i.GetStart(), i.GetDuration(), i.GetLeftOffset()) for i in copy.GetItemListInTrack("video", 1)]
+        self.assertEqual(rows, [(86406, 54, 18), (86500, 48, 30)])
+        audio = copy.GetItemListInTrack("audio", 1)[0]
+        self.assertEqual((audio.GetStart(), audio.GetDuration(), audio.GetLeftOffset()), (86406, 54, 18))
+        self.assertEqual(tce.inventory(self.tl), self.original)
+
+    def test_trim_to_playhead_takes_the_frames_from_the_playhead(self):
+        self.tl.timecode = "01:00:00:20"  # frame 86420, inside 'one' (86400 to 86460)
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "trim_to_playhead": "tail"}], dry_run=True)
+        self.assertTrue(out["success"], out)
+        self.assertEqual({(e["kind"], e["trim_head"], e["trim_tail"]) for e in out["edits"]},
+                         {("video", 0, 40), ("audio", 0, 40)})
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "trim_to_playhead": "head"}], revision_name="Cut ph")
+        self.assertTrue(out["success"], out)
+        first = self.project.current.GetItemListInTrack("video", 1)[0]
+        self.assertEqual((first.GetStart(), first.GetDuration(), first.GetLeftOffset()), (86420, 40, 32))
+
+    def test_trim_to_playhead_refusals(self):
+        self.tl.timecode = "01:00:05:00"  # frame 86520: inside 'two', not 'one'
+        count = len(self.project.timelines)
+        for edit, code in (({"trim_to_playhead": "tail"}, "PLAYHEAD_OUTSIDE_ITEM"),
+                           ({"trim_to_playhead": "middle"}, "INVALID_EDITS"),
+                           ({"trim_to_playhead": "head", "trim_tail_frames": 2}, "INVALID_EDITS"),
+                           ({"trim_head_frames": -1}, "INVALID_EDITS"),
+                           ({"trim_head_frames": 40, "trim_tail_frames": 20}, "TRIM_TOO_LONG")):
+            with self.subTest(edit=edit):
+                out = self.run_edit([{"timeline_item_id": self.a.uid, **edit}])
+                self.assertFalse(out["success"])
+                self.assertEqual(out["error"]["code"], code)
+        self.tl.timecode = "01:00:00:00"  # exactly on the start: a head trim would take nothing
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "trim_to_playhead": "head"}])
+        self.assertEqual(out["error"]["code"], "PLAYHEAD_OUTSIDE_ITEM")
+        self.assertEqual(len(self.project.timelines), count)
+        self.assertIs(self.project.current, self.tl)
+
     def test_slip_and_trim_make_a_compared_copy_and_keep_the_original(self):
         out = self.run_edit([{"timeline_item_id": self.a.uid, "slip_frames": 8, "trim_tail_frames": 10}],
                             revision_name="Cut v2")

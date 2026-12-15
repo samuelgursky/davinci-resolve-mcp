@@ -31459,9 +31459,11 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         off (mixed-fps) is corrected and retried. Locked track: TRACK_LOCKED unless
         unlock_track=true (re-locked after). Confirm-token gated, timeline archived first.
         Not carried: retime, Inspector keyframes, Fusion comps (refused), linked audio.
-      edit_as_copy(edits:[{timeline_item_id, slip_frames?, trim_tail_frames?}], include_linked?, revision_name?, dry_run?) -> {success, timeline, timeline_id, edits, file_changes, operation}
-        Slip and/or shorten items from the tail through a NEW copy of the timeline: export .drt,
-        change only those clips' in-point and length in the file, import it as a new timeline,
+      edit_as_copy(edits:[{timeline_item_id, slip_frames?, trim_head_frames?, trim_tail_frames?, trim_to_playhead?}], include_linked?, revision_name?, dry_run?) -> {success, timeline, timeline_id, edits, file_changes, operation}
+        Slip and/or shorten items from the head or the tail through a NEW copy of the timeline:
+        trim_to_playhead='head'|'tail' takes the frames from where the playhead sits on the item
+        (PLAYHEAD_OUTSIDE_ITEM when it is not strictly inside). Export .drt,
+        change only those clips' start, in-point and length in the file, import it as a new timeline,
         compare every item (record bounds, in-points, media ids) with the plan through Resolve,
         then make the copy current. The original is never changed and stays current on any
         refusal or failure; a copy that does not compare is deleted. DRT keeps grades, versions,

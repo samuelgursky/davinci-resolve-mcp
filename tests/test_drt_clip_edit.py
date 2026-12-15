@@ -1,4 +1,4 @@
-"""The DRT clip edit changes only the named clips' <In> and <Duration>, and refuses what it cannot read."""
+"""The DRT clip edit changes only the named clips' <In>, <Duration> and (head trim) <Start>, and refuses what it cannot read."""
 import io
 import tempfile
 import unittest
@@ -74,6 +74,40 @@ class EditTests(unittest.TestCase):
             "<Duration>50</Duration><In>20</In><MediaRef>m1</MediaRef><Grade>keep me</Grade></Sm2TiVideoClip>", 1)
         self.assertEqual(after["SeqContainer/c.xml"].decode(), expected)
 
+    def test_head_trim_moves_start_and_in_together(self):
+        source = two_clips()
+        report = d.edit_clips(source, self.out, [want("video", 1, 86400, 60, 12, "one", trim_head=6),
+                                                 want("audio", 1, 86400, 60, 12, "one", trim_head=6)])
+        self.assertEqual([(c["start_after"], c["in_after"], c["duration_after"]) for c in report["changes"]],
+                         [(86406, 18, 54), (86406, 18, 54)])
+        rows = d.read_clips(self.out)
+        self.assertEqual([(r["start"], r["duration"], r["in"]) for r in rows],
+                         [("86406", "54", "18"), ("86500", "48", ""), ("86406", "54", "18")])
+        expected = self.entries(source)["SeqContainer/c.xml"].decode().replace(
+            "<Start>86400</Start><Duration>60</Duration><In>12</In>",
+            "<Start>86406</Start><Duration>54</Duration><In>18</In>")
+        self.assertEqual(self.entries(self.out)["SeqContainer/c.xml"].decode(), expected)
+
+    def test_head_trim_from_a_blank_in_and_with_the_other_edits(self):
+        d.edit_clips(two_clips(), self.out, [want("video", 1, 86500, 48, 0, "two", trim_head=4, trim_tail=3, slip=2)])
+        row = d.read_clips(self.out)[1]
+        self.assertEqual((row["start"], row["duration"], row["in"]), ("86504", "41", "6"))
+
+    def test_head_trim_refusals(self):
+        source = two_clips()
+        for edit, text in (
+                (want("video", 1, 86400, 60, 12, "one", trim_head=-1), "shorten only"),
+                (want("video", 1, 86400, 60, 12, "one", trim_head=40, trim_tail=20), "leaves nothing"),
+                (want("video", 1, 86400, 60, 12, "one", trim_head=2, slip=-15), "before the first frame")):
+            with self.subTest(edit=edit), self.assertRaises(d.DrtEditError) as caught:
+                d.edit_clips(source, self.out, [edit])
+            self.assertIn(text, str(caught.exception))
+            self.assertFalse(self.out.exists())
+        doubled = drt([track("t1", "video", [clip(V, "a", "one", 86400, 60, 12, extra="<Start>1</Start>")])])
+        with self.assertRaises(d.DrtEditError) as caught:
+            d.edit_clips(doubled, self.out, [want("video", 1, 86400, 60, 12, "one", trim_head=2)])
+        self.assertIn("<Start> tags", str(caught.exception))
+
     def test_blank_in_becomes_a_value(self):
         d.edit_clips(two_clips(), self.out, [want("video", 1, 86500, 48, 0, "two", slip=5)])
         self.assertEqual(d.read_clips(self.out)[1]["in"], "5")
@@ -93,8 +127,8 @@ class EditTests(unittest.TestCase):
         source = two_clips()
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", slip=-13)], "before the first frame")
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", trim_tail=60)], "leaves nothing")
-        self.refused(source, [want("video", 1, 86400, 60, 12, "one", trim_tail=-1)], "shortens only")
-        self.refused(source, [want("video", 1, 86400, 60, 12, "one")], "slip or trim_tail")
+        self.refused(source, [want("video", 1, 86400, 60, 12, "one", trim_tail=-1)], "shorten only")
+        self.refused(source, [want("video", 1, 86400, 60, 12, "one")], "slip, trim_tail or trim_head")
         self.refused(source, [want("video", 1, 86400, 60, 11, "one", slip=1)], "0 clips")
         self.refused(source, [want("video", 2, 86400, 60, 12, "one", slip=1)], "0 clips")
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", slip=1),

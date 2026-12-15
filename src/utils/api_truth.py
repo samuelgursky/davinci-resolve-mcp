@@ -4343,7 +4343,8 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "lock. Start, end and duration are verified exactly; an "
                        "endFrame that lands a frame off is corrected and retried. "
                        "Or timeline edit_as_copy: export .drt, change only the "
-                       "clips' <In> and <Duration>, import it as a new timeline and "
+                       "clips' <Start>, <In> and <Duration> (slip, head or tail "
+                       "trim, or trim to the playhead), import it as a new timeline and "
                        "compare every item; DRT keeps the grade, its versions and "
                        "linked audio, and the original timeline is kept.",
         "tags": ["missing-method", "timeline", "edit", "mixed-fps"],
