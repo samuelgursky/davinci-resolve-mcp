@@ -48,7 +48,7 @@ class TestSummaryBlock(unittest.TestCase):
         block = loudness_parse.summary_block(PROGRESS + "\n" + SUMMARY)
         self.assertTrue(block.startswith("[Parsed_ebur128_0 @ 0x1] Summary:"))
 
-    def test_block_ends_at_the_next_ffmpeg_log_line(self):
+    def test_block_leaves_out_the_ffmpeg_log_lines_after_it(self):
         """The body is indented plain text; every log line carries a bracketed prefix."""
         block = loudness_parse.summary_block(SUMMARY + TRAILER + "\n")
         self.assertIn("Peak:      -2.5 dBFS", block)
@@ -81,6 +81,14 @@ class TestParseLoudness(unittest.TestCase):
         """Not only progress lines: nothing outside the block is a measurement."""
         stray = SUMMARY + "[some_other_filter @ 0x3] I: -50.0 LUFS  LRA: 22.0 LU\n"
         self.assertEqual(loudness_parse.parse_loudness(stray)["integrated_lufs"], -19.4)
+
+    def test_another_filters_line_inside_the_summary_does_not_cut_it_short(self):
+        """One ffmpeg run can carry several filters, and their lines interleave with this one's."""
+        cut = "    LRA high:  -18.4 LUFS\n"
+        stray = "[silencedetect @ 0x4] silence_end: 4.0 | silence_duration: 2.0 I: -50.0 LUFS  LRA: 22.0 LU\n"
+        interleaved = SUMMARY.replace(cut, cut + stray)
+        self.assertEqual(loudness_parse.parse_loudness(interleaved),
+                         {"integrated_lufs": -19.4, "loudness_range_lu": 3.7, "true_peak_dbtp": -2.5})
 
     def test_a_progress_line_is_never_read_however_it_is_formatted(self):
         """The two steps guard independent assumptions, so both have to stay.

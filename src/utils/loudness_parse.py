@@ -17,9 +17,10 @@ presented as a programme measurement. There is no error to notice.
 So the summary block is *bounded*, not merely located:
 
 1. Seek the last `Summary:`.
-2. Take lines until the next ffmpeg log line — the block's body is indented plain text,
-   while every log line carries a `[component @ address]` prefix. That ends the block at
-   `[out#0/null …]`, at a trailing progress line, and at anything else ffmpeg appends.
+2. Take the lines after it that are not ffmpeg log lines — the block's body is indented
+   plain text, while every log line carries a `[component @ address]` prefix. That leaves
+   out `[out#0/null …]`, trailing progress lines, anything else ffmpeg appends, and the
+   lines of other filters that land inside the block when one run carries several.
 3. Drop any remaining `TARGET:` line, which is the field on every progress line and on
    nothing in the summary. This is what protects the fallback path when no summary was
    printed at all: there, reading a progress line would be the worst possible answer, so
@@ -39,7 +40,7 @@ LRA_RE = r"LRA:\s*(-?\d+(?:\.\d+)?)\s*LU"
 PEAK_RE = r"Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS"
 
 #: ffmpeg prefixes every log line with `[component @ 0xaddr]`. The summary body does not
-#: carry one, so this is where the block ends.
+#: carry one, so no such line is part of the block.
 _LOG_LINE_PREFIX = "["
 
 
@@ -55,9 +56,10 @@ def summary_block(stderr: str) -> str:
     lines = stderr[line_start:].splitlines()
     block = [lines[0]] if lines else []
     for line in lines[1:]:
-        if line.startswith(_LOG_LINE_PREFIX):
-            break
-        block.append(line)
+        # Skipped, not a stop: when one run carries several filters, another filter's line
+        # can land between the summary's lines, and stopping there loses the rest of it.
+        if not line.startswith(_LOG_LINE_PREFIX):
+            block.append(line)
     return "\n".join(line for line in block if "TARGET:" not in line)
 
 
