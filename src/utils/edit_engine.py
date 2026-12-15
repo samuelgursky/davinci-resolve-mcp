@@ -1839,6 +1839,7 @@ def plan_transcript_tighten(
     plan["handle_report"] = _edit_handles_mod.check_seconds_ranges(
         plan.get("keep_ranges") or [],
         source_duration_seconds=duration,
+        fps=_parse_fps(clip.get("fps")) or 24.0,
     )
     # The class this planner is structurally blind to. Its false-start heuristic
     # only sees restarts the transcript actually reports; an immediate re-read is

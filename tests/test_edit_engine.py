@@ -209,6 +209,21 @@ class PlanTightenTests(EditEngineBase):
             plan = edit_engine.plan_transcript_tighten(self.root, clip_ref="resolve-clip-t")
         self.assertEqual(plan["keep_ranges"], [{"start": 0.0, "end": 20.0}])
 
+    def test_transcript_handles_count_frames_at_the_clips_rate(self) -> None:
+        conn = timeline_brain_db.connect(self.root)
+        conn.execute("UPDATE clips SET fps = 60.0 WHERE clip_uuid = ?", (self.clip,))
+        conn.commit()
+        words = [
+            {"word": "we", "start_seconds": 0.0, "end_seconds": 0.5},
+            {"word": "left", "start_seconds": 0.6, "end_seconds": 19.8},
+        ]
+        with mock.patch("src.utils.strata.read_words", return_value=words):
+            report = edit_engine.plan_transcript_tighten(self.root, clip_ref="resolve-clip-t")["handle_report"]
+        # The 0.2s left after the last word is 12 frames at 60fps, past the 8-frame picture floor.
+        self.assertEqual(report["required_seconds"], 0.133)
+        self.assertEqual([v["short_at"] for v in report["violations"]], ["head"])
+        self.assertEqual(report["audio"]["required_seconds"], 0.8)
+
     def test_ranked_takes_are_identified_by_clip_not_by_name(self) -> None:
         other = self._ingest_deep_clip(
             clip_id="resolve-clip-u", name="Talk.mp4", path="/media/b/talk.mp4", clip_dir="u-uuuuuuuuuuuu",
