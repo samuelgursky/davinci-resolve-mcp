@@ -4341,11 +4341,15 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "track, CopyGrades from the temporary copy, re-apply the "
                        "properties, delete the temporary copy, restore the track "
                        "lock. Start, end and duration are verified exactly; an "
-                       "endFrame that lands a frame off is corrected and retried.",
+                       "endFrame that lands a frame off is corrected and retried. "
+                       "Or timeline edit_as_copy: export .drt, change only the "
+                       "clips' <In> and <Duration>, import it as a new timeline and "
+                       "compare every item; DRT keeps the grade, its versions and "
+                       "linked audio, and the original timeline is kept.",
         "tags": ["missing-method", "timeline", "edit", "mixed-fps"],
         "submit": "missing",
         "verified_on": "DaVinci Resolve Studio 19.1.3.7",
-        "mitigation": ["_timeline_replace_source_range_impl"],
+        "mitigation": ["_timeline_replace_source_range_impl", "timeline_copy_edit.edit_as_copy"],
     },
     {
         "symbol": "BezierSpline.SetKeyFrames (handle coordinates)",

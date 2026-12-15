@@ -686,6 +686,9 @@ class RiskClassificationHook(LifecycleHook):
         ("media_pool", "move_folders"),
         ("media_pool", "auto_sync_audio"),
         ("media_pool", "setup_multicam_timeline"),
+        # A slip or tail trim through an edited copy: the original timeline is kept, a new one
+        # is imported and made current.
+        ("timeline", "edit_as_copy"),
         # Analysis passes that write their results back onto the timeline.
         ("timeline_ai", "create_subtitles"),
         ("timeline_ai", "set_subtitle_preset"),
@@ -1327,7 +1330,7 @@ class DriftDetectionHook(LifecycleHook):
     _DURATION_ALTERING_ACTIONS: Set[Tuple[str, str]] = {
         *(("timeline", action) for action in (
             "delete_clips", "move_clips", "copy_clips", "duplicate_clips",
-            "ripple_insert", "apply_cuts", "replace_source_range",
+            "ripple_insert", "apply_cuts", "replace_source_range", "edit_as_copy",
             "copy_range", "duplicate_range", "overwrite_range", "lift_range",
             "insert_generator", "insert_fusion_generator", "insert_fusion_composition",
             "insert_ofx_generator", "insert_title", "insert_fusion_title",

@@ -33,3 +33,21 @@ The original timeline was unchanged after every export and import. An imported D
 A DRT edited outside Resolve is taken back as written, at least for a slip: rewriting one clip's `<In>` from 12 to 20 frames and importing the file gave a new timeline with that clip starting 20 frames into its source, the other clip and all record positions unchanged, and the original timeline untouched. Measured with video-only clips whose `<In>` is a plain frame count; some exports write it as `frames|hex`, and only the frames part was ever changed.
 
 So a change made to an exported copy and brought back keeps the grades only through DRT.
+
+### Editing through a DRT copy: `timeline edit_as_copy`
+
+The `timeline` tool's `edit_as_copy` action uses this to slip clips and shorten them from the tail on 19.x, which has no API for either. It exports the timeline as DRT and changes only the named clips' `<In>` and `<Duration>`; every other byte is left as Resolve wrote it. It imports the file as a new timeline and compares every video and audio item with the plan through Resolve's own answers (record start and end, in-point, media). Only then does it make the copy current. The original timeline is never changed. A copy that does not compare is deleted, and the original stays current. Linked items get the same edit.
+
+Measured on Studio 19.1.3.7 by the live round's `copy_edit` section:
+- A slip of 8 frames with a 10-frame tail trim on a graded clip with linked audio came back exactly as planned on both the picture and the sound.
+- A clip whose in-point is the first frame, which the file writes as `<In/>`, came back slipped 6 frames.
+- The copy's grade had the same LUT as the original's, and the original was untouched.
+- A slip past the end of the media was refused, and no timeline was added.
+
+Refused rather than guessed:
+- a retimed clip,
+- a clip at another frame rate than its timeline,
+- a clip without media,
+- a value the file writes as `frames|hex`, whose second field has not been measured.
+
+Grade values are compared only in the live round, not by the action itself.

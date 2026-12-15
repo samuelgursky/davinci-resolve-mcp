@@ -42,9 +42,7 @@ def _export(timeline, path, kind, subtype=None):
             for item in timeline.tracks["video"][0].items]
     note, suffix = json.dumps({"name": timeline.name, "cuts": cuts}), Path(path).suffix
     if suffix == ".drt":
-        with zipfile.ZipFile(path, "w") as archive:
-            archive.writestr("project.xml", "<project/>")
-            archive.writestr("cuts.json", note)
+        _export_drt(timeline, path)
         return True
     text = {".otio": json.dumps({"OTIO_SCHEMA": "Timeline.1", "note": note}), ".edl": f"TITLE: cut\n{note}",
             ".fcpxml": f"<fcpxml/><!--{note}-->"}.get(suffix, f"<xmeml/><!--{note}-->")
@@ -52,12 +50,57 @@ def _export(timeline, path, kind, subtype=None):
     return True
 
 
+def _export_drt(timeline, path):
+    """A native timeline file in the shape drt_clip_edit reads: every video and audio clip, with
+    its absolute start, length, in-point (a blank <In/> at the first frame) and media."""
+    tracks = []
+    for kind, tag, code in (("video", "Sm2TiVideoClip", 0), ("audio", "Sm2TiAudioClip", 1)):
+        for index, track in enumerate(timeline.tracks.get(kind, []), 1):
+            clips = "".join(
+                f'<{tag} DbId="{item.uid}"><Name>{item.name}</Name><Start>{item.start}</Start>'
+                f"<Duration>{item.duration}</Duration>{'<In/>' if not item.left else f'<In>{item.left}</In>'}"
+                f"<MediaRef>{item.clip.uid if item.clip else ''}</MediaRef>"
+                f"<Grade>{json.dumps([item.version, item.versions], default=str).encode().hex()}</Grade></{tag}>"
+                for item in track.items)
+            tracks.append(f'<Sm2TiTrack DbId="{kind}{index}"><Type>{code}</Type><Sequence>S</Sequence>'
+                          f"<Items>{clips}</Items></Sm2TiTrack>")
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("project.xml", "<project/>")
+        archive.writestr("MediaPool/Master/MpFolder.xml", f'<Sm2Timeline DbId="T"><Name>{timeline.name}</Name>'
+                         '<Sequence><Sm2Sequence DbId="S"/></Sequence></Sm2Timeline>')
+        archive.writestr("SeqContainer/c.xml", f"<SeqContainer>{''.join(tracks)}</SeqContainer>")
+
+
+def _import_drt(pool, path):
+    """Resolve names an imported DRT after its file; clips of one media at one start stay linked."""
+    import re
+
+    from src.utils.drt_clip_edit import read_clips
+
+    timeline = pool.CreateEmptyTimeline(Path(path).stem)
+    clips = {clip.uid: clip for clip in pool.root.clips}
+    placed = {}
+    for row in read_clips(path):
+        item = timeline.add_item(row["name"], int(row["start"]), int(row["duration"].split("|")[0]),
+                                 kind=row["kind"], track=row["track"], clip=clips.get(row["media_ref"]),
+                                 left=int((row["in"] or "0").split("|")[0]))
+        placed.setdefault((row["media_ref"], row["start"]), []).append(item)
+    # DRT is the exchange that keeps the grade and its versions (measured on 19.1.3.7).
+    with zipfile.ZipFile(path) as archive:
+        grades = re.findall(r"<Grade>([0-9a-f]*)</Grade>", archive.read("SeqContainer/c.xml").decode())
+    for item, grade in zip([i for kind in ("video", "audio") for track in timeline.tracks.get(kind, [])
+                            for i in track.items], grades):
+        item.version, item.versions = json.loads(bytes.fromhex(grade))
+    for group in placed.values():
+        for item in group:
+            item.linked = [other for other in group if other is not item]
+    return timeline
+
+
 def _import_timeline(pool, path, options=None):
     """Brings in what the scripted writers below wrote, or the note of `_export`."""
     if path.endswith(".drt"):
-        with zipfile.ZipFile(path) as archive:
-            note = json.loads(archive.read("cuts.json"))
-        note["name"] = Path(path).stem  # Resolve names an imported DRT after its file
+        return _import_drt(pool, path)
     else:
         text = Path(path).read_text(encoding="utf-8")
         note = json.loads(text[text.index("{"):text.rindex("}") + 1])
@@ -127,6 +170,7 @@ def _export_lut(item, kind, path):
 MODELLED = (
     (FakeItem, "ExportLUT", _export_lut),
     (FakePool, "SetSelectedClip", lambda pool, clip: True),
+    (fake_resolve.FakeClip, "GetMediaId", lambda clip: clip.uid),
     (FakePool, "ImportMedia", _import_media), (FakePool, "ImportTimelineFromFile", _import_timeline),
     (FakeTimeline, "Export", _export), (FakeItem, "SetProperty", _set_property),
     (fake_resolve.FakeManager, "ExportProject", _export_project), (FakeProject, "ExportCurrentFrameAsStill", _still),

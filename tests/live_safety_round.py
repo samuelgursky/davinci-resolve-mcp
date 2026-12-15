@@ -1182,6 +1182,82 @@ def drt_slip(r: Round) -> None:
 
 
 @section
+def copy_edit(r: Round) -> None:
+    """Slip and tail trim through an edited DRT copy (timeline edit_as_copy): the copy has the
+    edit and the grade, linked audio follows, and the original is untouched and kept."""
+    import hashlib
+
+    timeline = r.timeline("Round copy edit")
+    r.put("film24", 0, 12, 60)  # video and its linked audio
+    r.put("film24", 100, 0, 48, media_type=1)  # in-point at the first frame: the file writes <In/>
+    placed = items_of(timeline)
+    if len(placed) != 2:
+        raise AssertionError(f"{len(placed)} video items on the new timeline")
+    first, second = placed
+    folder = r.folder / "copy_edit"
+    folder.mkdir()
+    counter = [0]
+
+    def look_of(item: Any) -> Optional[str]:
+        r.must_be_ours()
+        counter[0] += 1
+        path = folder / f"look-{counter[0]}.cube"
+        said = item.ExportLUT(r.resolve.EXPORT_LUT_33PTCUBE, str(path))
+        if not said or not path.exists():
+            return f"no LUT: ExportLUT said {said!r} on {r.resolve.GetCurrentPage()}"
+        rows = [line for line in path.read_text(errors="replace").splitlines() if line[:1].isdigit() or line[:1] in "-."]
+        return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+
+    def state(tl: Any) -> Dict[str, Any]:
+        return {kind: [[item.GetStart() - tl.GetStartFrame(), item.GetDuration(), item.GetLeftOffset()]
+                       for item in items_of(tl, kind)] for kind in ("video", "audio")}
+
+    r.page("color")
+    first.SetCDL({"NodeIndex": "1", "Slope": "1.2 1.0 0.8", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": "0.7"})
+    look = r.measure("copy_edit: the graded clip's look", lambda: look_of(first))
+    r.page("edit")
+    before = r.measure("copy_edit: the original, [start, length, in] per item", lambda: state(timeline))
+    count = len(timelines_of(r.project))
+
+    def refused() -> Dict[str, Any]:
+        try:
+            r.tool("timeline", "edit_as_copy", {"edits": [{"timeline_item_id": uid(first), "slip_frames": 500}]})
+            return {"refused": None, "timelines added": len(timelines_of(r.project)) - count}
+        except ToolError as exc:
+            return {"refused": exc.code, "timelines added": len(timelines_of(r.project)) - count}
+
+    r.check("copy_edit: a slip past the media is refused and adds nothing", refused,
+            {"refused": "SLIP_OUT_OF_MEDIA", "timelines added": 0})
+
+    def edit() -> Dict[str, Any]:
+        try:
+            answer = r.tool("timeline", "edit_as_copy", {
+                "edits": [{"timeline_item_id": uid(first), "slip_frames": 8, "trim_tail_frames": 10},
+                          {"timeline_item_id": uid(second), "slip_frames": 6}],
+                "revision_name": "Round copy edit v2"})
+        except ToolError as exc:
+            return {"error": exc.code, "message": exc.args[-1] if exc.args else None}
+        copy = r.project.GetCurrentTimeline()
+        return {"status": answer["operation"]["status"], "current": copy.GetName(), "is the original": uid(copy) == uid(timeline),
+                "timelines added": len(timelines_of(r.project)) - count, "state": state(copy)}
+
+    audio_after = [[start, length - 10, source_in + 8] for start, length, source_in in before["audio"]]
+    got = r.check("copy_edit: slip 8 + trim 10 and a slip 6 from the first frame, as a new current timeline", edit, {
+        "status": "done", "current": "Round copy edit v2", "is the original": False, "timelines added": 1,
+        "state": {"video": [[0, 38, 20], [100, 48, 6]], "audio": audio_after}})
+    if not got or got.get("error"):
+        r.measure("copy_edit: what refused it", lambda: got)
+        r.check("copy_edit: the original after a refused edit", lambda: state(timeline), before)
+        return
+    copy = r.project.GetCurrentTimeline()
+    r.page("color")
+    r.check("copy_edit: the copy's graded clip has the original's look", lambda: look_of(items_of(copy)[0]), look)
+    r.page("edit")
+    r.check("copy_edit: the original is untouched", lambda: state(timeline), before)
+    r.tool("timeline", "set_current", {"id": uid(timeline)})
+
+
+@section
 def isolated(r: Round) -> None:
     """The connection in a process of its own: same answers, its cost, and what is left of it after its end."""
     from src.utils import resolve_isolated

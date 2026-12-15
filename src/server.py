@@ -66,6 +66,7 @@ from src.utils.resolve211_alignment import auto_align
 from src.utils.resolve211_dctl import native_dctl_result
 from src.utils.resolve211_normalization import normalize_audio
 from src.utils.subtitle_live import set_subtitle_preset as _set_live_subtitle_preset
+from src.utils.timeline_copy_edit import edit_as_copy as _timeline_edit_as_copy
 from src.utils.subtitle_live import list_captions_live as _list_live_captions
 from src.utils.subtitle_live import check_captions_live as _check_live_captions
 from src.utils.subtitle_live import write_captions_live as _write_live_captions
@@ -31334,7 +31335,7 @@ _TIMELINE_ACTIONS = [
     "add_track", "delete_track", "get_track_sub_type", "set_track_enable",
     "get_track_enabled", "set_track_lock", "get_track_locked", "get_track_name",
     "set_track_name", "get_items", "delete_clips", "set_clips_linked", "duplicate",
-    "duplicate_clips", "copy_clips", "move_clips", "ripple_insert", "replace_source_range", "copy_range", "duplicate_range",
+    "duplicate_clips", "copy_clips", "move_clips", "ripple_insert", "replace_source_range", "edit_as_copy", "copy_range", "duplicate_range",
     "overwrite_range", "lift_range", "story_spine_report", "create_variant_from_ranges",
     "bulk_set_item_properties", "apply_look_to_items", "thumbnail_contact_sheet",
     "marker_thumbnail_review", "edit_kernel_capabilities", "probe_edit_kernel_item",
@@ -31458,6 +31459,15 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         off (mixed-fps) is corrected and retried. Locked track: TRACK_LOCKED unless
         unlock_track=true (re-locked after). Confirm-token gated, timeline archived first.
         Not carried: retime, Inspector keyframes, Fusion comps (refused), linked audio.
+      edit_as_copy(edits:[{timeline_item_id, slip_frames?, trim_tail_frames?}], include_linked?, revision_name?, dry_run?) -> {success, timeline, timeline_id, edits, file_changes, operation}
+        Slip and/or shorten items from the tail through a NEW copy of the timeline: export .drt,
+        change only those clips' in-point and length in the file, import it as a new timeline,
+        compare every item (record bounds, in-points, media ids) with the plan through Resolve,
+        then make the copy current. The original is never changed and stays current on any
+        refusal or failure; a copy that does not compare is deleted. DRT keeps grades, versions,
+        Fusion and keyframes (grade values are not compared). Linked items get the same edit unless
+        include_linked=false. Refused: retimed clips, clips at another rate than the timeline,
+        clips without media, a slip outside the media, a value the file writes as 'frames|hex'.
       ripple_insert(clip_infos, record_frame|record_timecode, record_frame_mode?, dry_run?, confirm_token?) -> {success, plan | readback}
         Insert media-pool source ranges at a record point and shift ALL later video/audio
         items right by the inserted duration. DRY-RUN by default (returns the full plan);
@@ -32007,6 +32017,9 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         return _timeline_ripple_insert_impl(proj, tl, p, resolve=get_resolve())
     elif action == "replace_source_range":
         return _timeline_replace_source_range_impl(proj, tl, p, resolve=get_resolve())
+    elif action == "edit_as_copy":
+        return _timeline_edit_as_copy(get_resolve(), proj, tl,
+                                      {**p, "dry_run": _coerce_bool(p.get("dry_run", p.get("dryRun")))}, _resolve_safe_dir)
     elif action in {"copy_range", "duplicate_range"}:
         return _timeline_copy_range_impl(proj, tl, p)
     elif action == "overwrite_range":

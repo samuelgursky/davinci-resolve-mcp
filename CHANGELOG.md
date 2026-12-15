@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.2.0 — slip and shorten clips on 19.x through a checked copy of the timeline
+
+### New
+
+- **`timeline edit_as_copy` slips clips and shortens them from the tail, keeping grades.** Resolve 19.x has no scripting call for either. The action exports the timeline as DRT and changes only the named clips' in-point and length. It imports the file as a new timeline and compares every video and audio item with the plan through Resolve's own answers. Only then does it make the copy current. The original timeline is never changed. When the copy does not match, it is deleted and the original stays current. Linked audio gets the same edit (`include_linked=false` to leave it). `dry_run=true` shows the planned file changes and imports nothing.
+- Checked in a running Resolve (Studio 19.1.3.7, macOS). An 8-frame slip with a 10-frame tail trim on a graded clip with linked audio, and a 6-frame slip of a clip that started at its first frame, came back exactly as planned. The copy's grade matched the original's, and the original was untouched.
+- Refused rather than guessed: retimed clips, clips at another frame rate than the timeline, clips without media, a slip outside the media, and a value the exported file writes as `frames|hex`.
+
+### Measured
+
+- Of the four exchange formats, only DRT brings a timeline back with its grades and grade versions. FCPXML, FCP 7 XML and AAF return the clips ungraded. The cut survives all four, and the original is untouched. See `docs/reference/roundtrip-rich-fidelity.md`.
+- An imported DRT is named after its file.
+
 ## What's New in v11.1.1 — transcript handles counted at the clip's own frame rate
 
 ### Fixed
