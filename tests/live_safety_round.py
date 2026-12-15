@@ -29,6 +29,7 @@ import faulthandler
 import json
 import os
 import sys
+import subprocess
 import tempfile
 import threading
 import time
@@ -1183,6 +1184,206 @@ def drt_slip(r: Round) -> None:
     r.page("edit")
 
 
+def _drt_variant(source: Path, target: Path, start: int, change: Callable[[str], str]) -> int:
+    """Write ``target``: ``source`` with ``change`` applied to every clip element at record frame ``start``."""
+    import re
+
+    changed = 0
+
+    def each(match: Any) -> str:
+        nonlocal changed
+        if re.search(r"<Start>([^<]*)</Start>", match.group(0)).group(1) != str(start):
+            return match.group(0)
+        changed += 1
+        return change(match.group(0))
+
+    with zipfile.ZipFile(source) as archive, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as out:
+        for name in archive.namelist():
+            data = archive.read(name)
+            if name.startswith("SeqContainer/"):
+                data = re.sub(r'<(Sm2TiVideoClip|Sm2TiAudioClip) DbId="[^"]+">[\s\S]*?</\1>', each,
+                              data.decode("utf-8")).encode("utf-8")
+            out.writestr(archive.getinfo(name), data)
+    return changed
+
+
+def _drt_moved(element: str, frames: int, keep: Optional[int] = None) -> str:
+    """The clip ``frames`` later in record and source, ``keep`` frames long (default: what is left)."""
+    import re
+
+    def number(tag: str) -> int:
+        value = re.search(rf"<{tag}>([^<]*)</{tag}>", element)
+        if value is None:
+            return 0
+        if not re.fullmatch(r"-?\d+", value.group(1)):
+            raise Skip(f"<{tag}> is {value.group(1)!r}, not a plain frame count")
+        return int(value.group(1))
+
+    start, length = number("Start"), number("Duration")
+    source_in = 0 if "<In/>" in element else number("In")
+    out = re.sub(r"<Start>[^<]*</Start>", f"<Start>{start + frames}</Start>", element, count=1)
+    out = re.sub(r"<Duration>[^<]*</Duration>", f"<Duration>{keep if keep is not None else length - frames}</Duration>",
+                 out, count=1)
+    return (out.replace("<In/>", f"<In>{source_in + frames}</In>", 1) if "<In/>" in out
+            else re.sub(r"<In>[^<]*</In>", f"<In>{source_in + frames}</In>", out, count=1))
+
+
+def _drt_fresh_ids(element: str) -> str:
+    import re
+    import uuid
+
+    for old in set(re.findall(r'DbId="([^"]+)"', element)):
+        element = element.replace(old, str(uuid.uuid4()))  # and every reference to it, such as pActive
+    return element
+
+
+@section
+def drt_split(r: Round) -> None:
+    """Measurement: a head trim and a split written into an exported DRT (linked sound, a grade), imported back."""
+    import re
+    import shutil
+
+    timeline = r.timeline("Round drt split")
+    r.put("film24", 0, 12, 60)  # video and its linked audio
+    r.put("film24", 100, 0, 48, media_type=1)
+    first = items_of(timeline)[0]
+    r.page("color")
+    first.SetCDL({"NodeIndex": "1", "Slope": "1.2 1.0 0.8", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": "0.7"})
+    r.page("edit")
+    folder = r.folder / "drt_split"
+    folder.mkdir()
+    source = Path(r.tool("timeline", "export_timeline_checked",
+                         {"path": str(folder / "out.drt"), "format": "drt"})["primary_file"])
+    keep = REPO / "logs" / "live-runs" / f"drt-split-{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    keep.mkdir(parents=True, exist_ok=True)
+    origin = timeline.GetStartFrame()
+
+    def linked(item: Any) -> Any:
+        try:
+            return sorted(f"{other.GetName()}@{other.GetStart() - origin}" for other in (item.GetLinkedItems() or []))
+        except Exception as exc:  # noqa: BLE001 - a measurement: say what came back
+            return f"{type(exc).__name__}: {exc}"
+
+    r.measure("drt_split: the original's linked items", lambda: linked(first))
+    counter = [0]
+
+    def look_of(item: Any) -> Optional[str]:
+        import hashlib
+
+        counter[0] += 1
+        path = folder / f"look-{counter[0]}.cube"
+        said = item.ExportLUT(r.resolve.EXPORT_LUT_33PTCUBE, str(path))
+        if not said or not path.exists():
+            return None
+        rows = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line[:1].isdigit() or line[:1] in "-."]
+        return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+
+    r.page("color")
+    r.measure("drt_split: the original's looks", lambda: [look_of(item) for item in items_of(timeline)])
+    r.page("edit")
+
+    def in_where() -> Dict[str, Any]:
+        with zipfile.ZipFile(source) as archive:
+            names = archive.namelist()
+            clip_id = first.GetUniqueId()
+            return {"entries": names,
+                    "item id in": [name for name in names if clip_id in archive.read(name).decode("utf-8", "replace")],
+                    "ins": [value for name in names if name.startswith("SeqContainer/")
+                            for value in re.findall(r"<In>([^<]*)</In>", archive.read(name).decode("utf-8"))]}
+
+    r.measure("drt_split: what the file holds", in_where)
+
+    def split(element: str) -> str:
+        return (_drt_moved(element, 0, keep=20) + "\n</Element>\n<Element>\n"
+                + _drt_fresh_ids(_drt_moved(element, 20)))
+
+    variants = {"head trim 6": lambda element: _drt_moved(element, 6), "split at 20": split}
+    for label, change in variants.items():
+        target = folder / f"{label.replace(' ', '-')}.drt"
+        try:
+            count = _drt_variant(source, target, origin, change)
+        except Skip as exc:
+            r.results.add(f"drt_split: {label}", "a file", None, SKIPPED, str(exc), 0)
+            continue
+        shutil.copy2(target, keep / target.name)
+        known = {uid(each) for each in timelines_of(r.project)}
+
+        def back(target: Path = target, count: int = count) -> Dict[str, Any]:
+            r.must_be_ours()
+            made = r.project.GetMediaPool().ImportTimelineFromFile(str(target), {"importSourceClips": False})
+            if not made:
+                return {"clips changed": count, "imported": False}
+            r.tool("timeline", "set_current", {"id": uid(made)})
+            start = made.GetStartFrame()
+            out = {"clips changed": count, "new timeline": uid(made) not in known}
+            for kind in ("video", "audio"):
+                out[kind] = [[item.GetStart() - start, item.GetDuration(), item.GetLeftOffset()]
+                             for item in items_of(made, kind)]
+            r.page("color")
+            out["nodes"] = [item.GetNodeGraph().GetNumNodes() for item in items_of(made)]
+            out["looks"] = [look_of(item) for item in items_of(made)]
+            r.page("edit")
+            out["linked"] = [linked(item) for item in items_of(made)]
+            out["ids distinct"] = len({uid(item) for item in items_of(made)}) == len(items_of(made))
+            return out
+
+        r.measure(f"drt_split: {label}, imported back", back)
+    shutil.copy2(source, keep / "original.drt")
+    r.tool("timeline", "set_current", {"id": uid(timeline)})
+    r.measure("drt_split: the original afterwards",
+              lambda: [[item.GetStart() - origin, item.GetDuration(), item.GetLeftOffset()] for item in items_of(timeline)])
+    r.measure("drt_split: the files are kept in", lambda: str(keep))
+
+
+@section
+def undo_probe(r: Round) -> None:
+    """Measurement: does Cmd+Z in Resolve take back an edit made through the scripting API?"""
+    if sys.platform != "darwin":
+        raise Skip("keys are sent by process id on macOS only")
+    from src.utils import resolve_focus
+
+    timeline = r.timeline("Round undo probe")
+    r.put("film24", 0, 0, 48, media_type=1)
+    r.page("edit")
+
+    def undo() -> Dict[str, Any]:
+        r.must_be_ours()
+        said = resolve_focus.activate()
+        time.sleep(0.6)
+        pid, _ = resolve_focus.target_pid()
+        proc = subprocess.run(["osascript", "-e", resolve_focus.key_script(pid, 6, "command down")],
+                              capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+        time.sleep(1.0)
+        return {"activated": said.get("activated"), "key": (proc.stdout or proc.stderr).strip()}
+
+    def menu() -> Any:
+        pid, why = resolve_focus.target_pid()
+        if pid is None:
+            return why
+        script = ('tell application "System Events"\n'
+                  f'  set p to first process whose unix id is {pid}\n'
+                  '  return name of every menu item of menu 1 of menu bar item "Edit" of menu bar 1 of p\n'
+                  'end tell')
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5,
+                              stdin=subprocess.DEVNULL)
+        return (proc.stdout or proc.stderr).strip()[:300]
+
+    item = items_of(timeline)[0]
+    r.measure("undo_probe: the Edit menu before", menu)
+    item.SetClipColor("Orange")
+    r.measure("undo_probe: the Edit menu after an API clip colour", menu)
+    r.measure("undo_probe: clip colour set through the API", item.GetClipColor)
+    r.measure("undo_probe: Cmd+Z sent", undo)
+    r.measure("undo_probe: clip colour after Cmd+Z", lambda: items_of(timeline)[0].GetClipColor())
+    r.put("film24", 100, 0, 24, media_type=1)
+    r.measure("undo_probe: items after an API append", lambda: len(items_of(timeline)))
+    r.measure("undo_probe: the Edit menu after an API append", menu)
+    r.measure("undo_probe: Cmd+Z sent again", undo)
+    r.measure("undo_probe: items after Cmd+Z", lambda: len(items_of(timeline)))
+    r.measure("undo_probe: clip colour after the second Cmd+Z", lambda: items_of(timeline)[0].GetClipColor())
+
+
 @section
 def copy_edit(r: Round) -> None:
     """Slip and tail trim through an edited DRT copy (timeline edit_as_copy): the copy has the
@@ -1257,6 +1458,31 @@ def copy_edit(r: Round) -> None:
     r.page("edit")
     r.check("copy_edit: the original is untouched", lambda: state(timeline), before)
     r.tool("timeline", "set_current", {"id": uid(timeline)})
+
+    def to_playhead() -> Dict[str, Any]:
+        fps = frame_math.parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
+        drop = bool(frame_math.timeline_drop_frame(timeline, fps))
+        mark = frame_math.frames_to_timecode(timeline.GetStartFrame() + 5, fps, drop_frame=drop)
+        if not timeline.SetCurrentTimecode(mark):
+            raise Skip(f"the playhead could not be put at {mark}")
+        try:
+            r.tool("timeline", "edit_as_copy", {"edits": [{"timeline_item_id": uid(first), "trim_to_playhead": "head"}],
+                                                "revision_name": "Round copy edit head"})
+        except ToolError as exc:
+            return {"error": exc.code}
+        return {"current": r.project.GetCurrentTimeline().GetName(), "state": state(r.project.GetCurrentTimeline())}
+
+    audio_head = [[start + 5, length - 5, source_in + 5] if start == 0 else [start, length, source_in]
+                  for start, length, source_in in before["audio"]]
+    if r.check("copy_edit: trim the head to the playhead, 5 frames in", to_playhead, {
+            "current": "Round copy edit head",
+            "state": {"video": [[5, 43, 17], [100, 48, 0]], "audio": audio_head}}):
+        r.page("color")
+        r.check("copy_edit: the head-trimmed copy keeps the look",
+                lambda: look_of(items_of(r.project.GetCurrentTimeline())[0]), look)
+        r.page("edit")
+        r.check("copy_edit: the original is still untouched", lambda: state(timeline), before)
+        r.tool("timeline", "set_current", {"id": uid(timeline)})
 
 
 @section
