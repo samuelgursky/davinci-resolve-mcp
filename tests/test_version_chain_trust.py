@@ -618,6 +618,9 @@ class TimelineDeletionGuard(unittest.TestCase):
         ("src/server.py", "media_pool"),  # the caller names ids
         ("src/server.py", "_delete_timeline_checked"),  # one timeline the calling action made itself
         ("src/utils/subtitle_live.py", "_capture_installed_preset"),  # its own capture
+        # the copy its own import returned, deleted when it does not compare
+        ("src/utils/timeline_copy_edit.py", "edit_as_copy"),
+        ("src/utils/timeline_copy_edit.py", "undo"),
         ("src/utils/timeline_versioning.py", "prune_archived_versions"),
     }
 
