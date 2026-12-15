@@ -1014,6 +1014,113 @@ def imports(r: Round) -> None:
 
 
 @section
+def roundtrip(r: Round) -> None:
+    """A graded timeline sent out and brought back: what of the grade survives, per format.
+
+    The grade is read as the 33-point LUT Resolve exports for an item, so two items with
+    the same file have the same look. The original timeline must be untouched at the end.
+    """
+    import hashlib
+
+    timeline = r.timeline("Round graded")
+    for offset in (0, 100):
+        r.put("film24", offset, media_type=1)
+    placed = items_of(timeline)
+    if len(placed) != 2:
+        now = r.project.GetCurrentTimeline()
+        raise AssertionError(f"{len(placed)} items on the new timeline; the current one is "
+                             f"{now.GetName() if now else None!r} with {len(items_of(now)) if now else 0}")
+    first, second = placed
+    r.page("color")
+    folder = r.folder / "roundtrip"
+    folder.mkdir()
+    counter = [0]
+
+    headers: List[str] = []
+
+    def look_of(item: Any) -> Optional[str]:
+        """A hash of the LUT's numbers only: its title and comments name the clip and timeline."""
+        r.must_be_ours()
+        counter[0] += 1
+        path = folder / f"look-{counter[0]}.cube"
+        said = item.ExportLUT(r.resolve.EXPORT_LUT_33PTCUBE, str(path))
+        if not said or not path.exists():
+            return f"no LUT: ExportLUT said {said!r} on {r.resolve.GetCurrentPage()}"
+        lines = path.read_text(errors="replace").splitlines()
+        headers.extend(line for line in lines[:6] if line[:1].isalpha() or line.startswith("#"))
+        rows = [line for line in lines if line[:1].isdigit() or line[:1] in "-."]
+        return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+
+    def print_of(item: Any) -> Dict[str, Any]:
+        return {"look": look_of(item), "nodes": item.GetNodeGraph().GetNumNodes(),
+                "versions": sorted(item.GetVersionNameList(0) or []),
+                "current": (item.GetCurrentVersion() or {}).get("versionName")}
+
+    plain = look_of(first)
+    cdl = {"NodeIndex": "1", "Slope": "1.2 1.0 0.8", "Offset": "0.02 0.0 -0.02", "Power": "1.0 1.0 1.0", "Saturation": "0.7"}
+    r.check("roundtrip: a CDL is set", lambda: bool(first.SetCDL(cdl)), True)
+    r.check("roundtrip: a second version on the other clip", lambda: bool(second.AddVersion("Round B", 0)), True)
+    r.check("roundtrip: its grade is set", lambda: bool(second.SetCDL({**cdl, "Slope": "0.8 1.0 1.2"})), True)
+    original = [print_of(first), print_of(second)]
+    r.check("roundtrip: the LUT read tells a graded clip from a plain one",
+            lambda: bool(plain and not plain.startswith("no LUT") and plain != original[0]["look"]
+                         and original[0]["look"] != original[1]["look"]), True)
+    layout = r.layout(timeline)
+
+    def back(kind: str, suffix: str) -> Dict[str, Any]:
+        r.must_be_ours()
+        if uid(r.project.GetCurrentTimeline()) != uid(timeline):
+            r.tool("timeline", "set_current", {"id": uid(timeline)})
+        path = Path(r.tool("timeline", "export_timeline_checked",
+                           {"path": str(folder / f"graded{suffix}"), "format": kind})["primary_file"])
+        if kind == "drt":  # Resolve names it after the file, and answers with a timeline that already has the name
+            r.tool("timeline", "set_name", {"name": f"Round graded, before {kind}"})
+        known = {uid(each) for each in timelines_of(r.project)}
+        answer = r.tool("timeline", "import_timeline_checked",
+                        {"path": str(path), "timeline_name": f"Round back {kind}", "import_source_clips": False})
+        if answer["id"] in known:
+            raise AssertionError(f"the {kind} import answered with a timeline that was already there")
+        copy = next(each for each in timelines_of(r.project) if uid(each) == answer["id"])
+        r.tool("timeline", "set_current", {"id": answer["id"]})
+        r.page("color")
+        items = items_of(copy)
+        prints = [print_of(item) for item in items]
+        return {"layout kept": r.layout(copy) == layout,
+                "look kept": [p["look"] == o["look"] for p, o in zip(prints, original)],
+                "looks like plain": [p["look"] == plain for p in prints],
+                "versions": [p["versions"] for p in prints], "nodes": [p["nodes"] for p in prints]}
+
+    for kind, suffix in (("drt", ".drt"), ("fcpxml", ".fcpxml"), ("fcp7xml", ".xml"), ("aaf", ".aaf")):
+        r.measure(f"roundtrip: {kind} keeps the grade", lambda kind=kind, suffix=suffix: back(kind, suffix))
+    r.tool("timeline", "set_current", {"id": uid(timeline)})
+    r.page("color")
+    r.check("roundtrip: the original is untouched", lambda: [print_of(item) for item in items_of(timeline)], original)
+    r.measure("roundtrip: what a LUT file says besides its numbers", lambda: sorted(set(headers))[:12])
+    r.page("edit")
+
+
+@section
+def viewer(r: Round) -> None:
+    """open_in_viewer brings the one running Resolve forward by process id and sends Go to In."""
+    from src.utils import resolve_runtime
+
+    pids = resolve_runtime.running_pids() or set()
+    if len(pids) != 1:
+        raise Skip(f"{len(pids)} Resolve processes are running; the tool sends nothing then")
+    answer = r.check("viewer: open a clip with a mark", lambda: r.tool("media_pool_item", "open_in_viewer", {
+        "clip_id": r.clip_id("film24"), "page": "media", "mark_in_seconds": 0.5, "mark_out_seconds": 1.5}),
+        "any answer", same=lambda expected, got: isinstance(got, dict))
+    answer = answer or {}
+    r.check("viewer: Resolve was brought forward by its process id",
+            lambda: {k: (answer.get("focus") or {}).get(k) for k in ("activated", "pid")},
+            {"activated": True, "pid": next(iter(pids))})
+    r.measure("viewer: the Go to In key", lambda: answer.get("playhead_jump"))
+    r.measure("viewer: marks read back", lambda: _ser_marks(r.clips["film24"].GetMarkInOut()))
+    r.tool("media_pool_item", "clear_mark_in_out", {"clip_id": r.clip_id("film24")})
+    r.page("edit")
+
+
+@section
 def isolated(r: Round) -> None:
     """The connection in a process of its own: same answers, its cost, and what is left of it after its end."""
     from src.utils import resolve_isolated

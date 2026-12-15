@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -19,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 from src import server
-from src.utils import frame_math, offline_fallback, resolve_isolated, timeline_brain_db
+from src.utils import frame_math, offline_fallback, resolve_focus, resolve_isolated, resolve_runtime, timeline_brain_db
 from tests import fake_resolve, live_safety_round as live
 from tests._analysis_folder import analysis_folder
 from tests.fake_resolve import FakeItem, FakePool, FakeProject, FakeResolve, FakeTimeline
@@ -112,8 +113,19 @@ def _set_cache(graph, index, mode):
     return True
 
 
+def _export_lut(item, kind, path):
+    """The grade as a file: the same nodes write the same text."""
+    grade = json.dumps(item.nodes, sort_keys=True, default=str)
+    rows = "\n".join(f"{ord(char) / 255:.6f} 0.000000 0.000000" for char in grade)
+    # The title differs per item here, so a fingerprint that read it would tell two same grades apart.
+    Path(path).write_text(f'TITLE "{item.uid}"\nLUT_3D_SIZE 33\n{rows}\n', encoding="utf-8")
+    return True
+
+
 #: What the shared stand-in does not model and the round asks for.
 MODELLED = (
+    (FakeItem, "ExportLUT", _export_lut),
+    (FakePool, "SetSelectedClip", lambda pool, clip: True),
     (FakePool, "ImportMedia", _import_media), (FakePool, "ImportTimelineFromFile", _import_timeline),
     (FakeTimeline, "Export", _export), (FakeItem, "SetProperty", _set_property),
     (fake_resolve.FakeManager, "ExportProject", _export_project), (FakeProject, "ExportCurrentFrameAsStill", _still),
@@ -166,6 +178,10 @@ class LiveRoundTest(unittest.TestCase):
             mock.patch.object(offline_fallback, "author", side_effect=_author),
             mock.patch.object(resolve_isolated, "connect", side_effect=self.isolated),
             mock.patch.object(resolve_isolated, "close", side_effect=self.end_isolated),
+            # One Resolve, in front: nothing reaches the real one through osascript.
+            mock.patch.object(resolve_runtime, "running_pids", return_value={4242}),
+            mock.patch.object(resolve_focus, "_osascript",
+                              return_value=subprocess.CompletedProcess([], 0, "sent\n", "")),
         ):
             patch.start()
             self.addCleanup(patch.stop)

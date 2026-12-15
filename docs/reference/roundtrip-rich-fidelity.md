@@ -16,3 +16,18 @@ Two video tracks, audio, a per-item transform, clip colours, flags, item and tim
 | otio | headless | lost:source | kept | kept | lost | lost | kept | kept | offline:4 |
 | edl | gui | lost | lost:1v1a!=2v2a | lost:item-count | lost | lost | lost | lost | kept |
 | edl | headless | lost | lost:1v1a!=2v2a | lost:item-count | lost | lost | lost | lost | kept |
+
+## Grades
+
+Measured on Studio 19.1.3.7 (macOS) by the live round's `roundtrip` section: two clips, one with a CDL, the other with a second grade version holding another CDL. Each format was exported, imported back into the same project as a new timeline, and each clip's grade read as the 33-point LUT Resolve exports for it (the numbers only; the file's title says nothing about the clip). Two runs, same answers.
+
+| format | cut | grade | grade versions |
+| --- | --- | --- | --- |
+| drt | kept | kept | kept |
+| fcpxml_1_10 | kept | lost: the clips come back ungraded | lost |
+| fcp7xml | kept | lost: the clips come back ungraded | lost |
+| aaf | kept | lost: the clips come back ungraded | lost |
+
+The original timeline was unchanged after every export and import. A DRT is named after the file it came from, and when a timeline of that name exists, Resolve answers with that existing timeline instead of a new one, so rename the original before importing its DRT.
+
+So a change made to an exported copy and brought back keeps the grades only through DRT.
