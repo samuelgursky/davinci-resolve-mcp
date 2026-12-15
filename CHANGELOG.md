@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.1.1 — transcript handles counted at the clip's own frame rate
+
+### Fixed
+
+- The handle check after a transcript tighten turned its 8-frame picture and 48-frame audio floors into seconds at 24 fps whatever the clip's rate. On 25, 30, 50 or 60 fps clips it asked for the wrong length and could report a side as short when it was not. It now uses the clip's analysed rate, and 24 only when the clip has none. Thanks to @Dev-next-gen ([#459](https://github.com/samuelgursky/davinci-resolve-mcp/pull/459)).
+
 ## What's New in v11.1.0 — open in viewer reaches the running Resolve, and one shape for changes with several routes
 
 ### Changes to know about
