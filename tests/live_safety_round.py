@@ -1102,6 +1102,8 @@ def viewer(r: Round) -> None:
     """open_in_viewer brings the one running Resolve forward by process id and sends Go to In."""
     from src.utils import resolve_runtime
 
+    if sys.platform != "darwin":
+        raise Skip("bringing Resolve forward by its process id is macOS only")
     pids = resolve_runtime.running_pids() or set()
     if len(pids) != 1:
         raise Skip(f"{len(pids)} Resolve processes are running; the tool sends nothing then")
