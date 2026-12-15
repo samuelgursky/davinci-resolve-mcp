@@ -2,6 +2,30 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.0.0 — an original goes only after its copy is checked, tested in a live Resolve
+
+Moves, slips and swaps now delete the original only after its copy has been read back and compared. This release is the first checked in a running Resolve (Studio 19.1.3.7 on macOS) by the new live round, besides the offline tests.
+
+### Changes to know about
+
+- **A move with linked sound no longer turns into a copy.** In 10.0.1, a `move_clips` whose sound copy could not be placed (for example on its own track at the same time, without `target_audio_track_index`) left the picture copy on the new track, kept the originals, and did not report a failure. It now fails, removes its copy, and leaves the timeline as it was.
+- **Moving, slipping and swapping delete the original only after its copy is read back and compared.** When the copy does not match, the original stays or, in a swap, is put back. A slip that fails at the last step leaves the checked copy on a temporary track and says where.
+- `move_clips` refuses retimed clips, and clips with linked items the call does not mention.
+- Batches with an unknown clip id are refused whole.
+- Deleting markers by colour refuses an empty colour, and `clear_annotations_by_scope` refuses a call that does not say which markers; use `All` (or `all=true`) to clear every marker. The full server's marker deletes by colour and by custom data refuse empty values too.
+- Creating a timeline from clips reports failure (`TIMELINE_BUILD_INCOMPLETE`) when only some clips were placed.
+- `move_annotations` moves markers one at a time and lists any it left behind.
+- Import clean-up, relinking and renaming touch only a timeline the import created.
+- `overwrite_range` checks that every segment can be copied before it clears anything.
+
+### Fixed
+
+- Grabbing a still no longer leaves Resolve on the Color page. Resolve opens it for every still; `timeline_ai` `grab_still` and `grab_all_stills`, and the full server's still grabs, now put the user's page back.
+
+### For maintainers
+
+- The live round (`tests/live_safety_round.py --run`) gains an `edits` section: a slip, a swap between two neighbours, and moves of picture and sound at 29.97 on a 24 fps timeline. Its other checks now match what Resolve 19.1 answers: empty mark spans, a clip rename refused before 20.2, drop frame in a setting of its own, and imported timelines that the API does not link to clips already in the pool.
+
 ## What's New in v10.0.1 — loudness read in one pass keeps its true peak
 
 ### Fixed

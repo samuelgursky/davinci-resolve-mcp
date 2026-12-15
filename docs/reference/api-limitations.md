@@ -12,7 +12,7 @@ that none exists).
 
 **Verified on:** DaVinci Resolve Studio 21.0.2
 
-**Totals:** 42 missing capabilities, 61 bugs / unreliable behaviors.
+**Totals:** 43 missing capabilities, 61 bugs / unreliable behaviors.
 
 The authoritative source is the runtime-queryable `api_truth` ledger
 (`resolve_control api_truth "<query>"`); this document is generated from
@@ -254,6 +254,14 @@ equivalent, blocking full automation.
 - **Behavior:** Some render formats expose NO codecs at all, and the call then rejects every codec value — the empty string, the format id itself, and any plausible name ('Linear PCM'). Which formats are affected varies by build: 'wav' and 'gif' on Studio 19.1.3.7; 'braw', 'mts' and 'wav' on 21.0.4.5 (gif gained codecs, BRAW and MTS lost them). 'wav' is affected on both, so there is no documented way to select it through this API and an audio-only WAV deliverable is not expressible in scripting.
 - **Workaround / current handling:** Check GetRenderCodecs(format) first; when it is empty, treat the format as unreachable through this API rather than guessing a codec value. Render audio-only via ExportVideo=False on a format that does expose codecs, or drive it from a saved render preset.
 - **Tags:** render, deliver, audio, unsupported
+
+### Timeline.GrabStill (switches to the Color page)
+
+- **Object:** `Timeline`
+- **Signature:** `() -> GalleryStill`
+- **Behavior:** Grabbing a still moves Resolve to the Color page. Measured 2026-12-14 on Studio 19.1.3.7 by the live safety round, from the Edit, Cut, Fairlight and Deliver pages: GrabStill returned a still each time and GetCurrentPage() read 'color' straight afterwards. The grade calls run in the same round (AddVersion, LoadVersionByName, SetCDL, CopyGrades, ResetAllGrades) left the page alone. GrabAllStills was not measured separately and is treated the same way.
+- **Workaround / current handling:** Read the page before the call and put it back after: src/utils/page_lock.py:restoring_page with moved_to=('color',).
+- **Tags:** gallery, color, page, side-effect
 
 ### Project.AddRenderJob (the only readback for render settings)
 
