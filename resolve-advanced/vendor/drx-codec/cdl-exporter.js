@@ -314,6 +314,9 @@ function readNumbers(content, tag, count, id) {
  */
 function parseCDL(cdlContent) {
   checkXml(cdlContent, 'the CDL document');
+  // A commented-out correction or value is not part of the look. CDATA and processing
+  // instructions are matched first and kept, since a `<!--` inside them opens nothing.
+  cdlContent = cdlContent.replace(/(<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>)|<!--[\s\S]*?-->/g, (all, keep) => keep || '');
   const results = [];
 
   // Simple XML parsing for CDL (avoid external dependencies)
