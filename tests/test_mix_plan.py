@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -150,6 +151,26 @@ class TestRegionMerging(unittest.TestCase):
         merged = mix_plan._merge_regions(
             [{"start": 3.0, "end": 4.0}, {"start": 0.0, "end": 1.0}], hold=0.35)
         self.assertEqual(merged[0]["start"], 0.0)
+
+
+class TestSpeechRegions(unittest.TestCase):
+    def _regions(self, start):
+        stderr = (
+            f"[silencedetect @ 0x1] silence_start: {start}\n"
+            "[silencedetect @ 0x1] silence_end: 5.00002 | silence_duration: 5\n"
+        )
+        with mock.patch.object(mix_plan, "_stem", return_value=["-i", "stem.wav"]), \
+                mock.patch.object(mix_plan, "_run", return_value=(0, b"", stderr)):
+            return mix_plan._speech_regions("stem.wav", 7.0)
+
+    def test_a_silence_start_in_exponent_form_is_read_whole(self):
+        """FFmpeg 5 and 6 print one sample in as 2.08333e-05, which is not 2.08 seconds."""
+        self.assertEqual(self._regions("2.08333e-05"), [{"start": 5.0, "end": 7.0}])
+        self.assertEqual(self._regions("-2.08333e-05"), [{"start": 5.0, "end": 7.0}])
+
+    def test_a_plain_silence_start_is_unchanged(self):
+        self.assertEqual(self._regions("1.5"),
+                         [{"start": 0.0, "end": 1.5}, {"start": 5.0, "end": 7.0}])
 
 
 @unittest.skipUnless(HAVE_FFMPEG and HAVE_NUMPY, REQUIREMENTS)

@@ -172,8 +172,8 @@ def _speech_regions(path: str, duration: float) -> List[Dict[str, float]]:
          f"silencedetect=noise={SILENCE_NOISE_DB}dB:d={SILENCE_MIN_S}", "-f", "null", "-"]
     )
     _require_finished(code, path)
-    starts = [float(value) for value in re.findall(r"silence_start:\s*(-?[0-9.]+)", stderr)]
-    ends = [float(value) for value in re.findall(r"silence_end:\s*([0-9.]+)", stderr)]
+    starts = [float(value) for value in re.findall(r"silence_start:\s*(-?[0-9.]+(?:[eE][-+]?[0-9]+)?)", stderr)]
+    ends = [float(value) for value in re.findall(r"silence_end:\s*([0-9.]+(?:[eE][-+]?[0-9]+)?)", stderr)]
 
     silences: List[Tuple[float, float]] = []
     for index, start in enumerate(starts):
