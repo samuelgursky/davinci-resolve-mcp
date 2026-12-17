@@ -2,6 +2,14 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.3.3 — the 11.3.2 fixes, published
+
+11.3.2 was tagged but never reached npm: its Windows test job failed on the new test helper. This release carries the same fixes, with the helper corrected.
+
+### For maintainers
+
+- `tests/_child_python.py` no longer uses `taskkill`. Without a venv launcher it stops a child exactly as before; behind one it also ends the interpreter the child reported and waits until that process no longer counts as running.
+
 ## What's New in v11.3.2 — commented-out CDL values and exponent silence times are read correctly
 
 ### Fixed
