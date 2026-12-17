@@ -2,6 +2,17 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.3.2 — commented-out CDL values and exponent silence times are read correctly
+
+### Fixed
+
+- **`drx` CDL import skips XML comments.** A correction or value inside `<!-- -->` was read as part of the look, so a commented-out correction became a second grade and a commented-out slope, offset, power or saturation replaced the real one, with no warning. Comments are now removed before reading; CDATA sections and processing instructions are kept. Thanks to @SanderYaz ([#460](https://github.com/samuelgursky/davinci-resolve-mcp/pull/460)).
+- **Silence splitting reads a start time in exponent form.** ffmpeg 5 and 6 print a silence that starts a few samples in as `8.33333e-05`, and the splitter read it as 8.3 seconds, so a split could land inside the sound after the gap. The exponent is now read too, for the silence splitter and the tone-burst trim that shares its reader. Thanks to @Dev-next-gen ([#461](https://github.com/samuelgursky/davinci-resolve-mcp/pull/461)).
+
+### For maintainers
+
+- The offline suite passes from a Windows venv. Tests that start a second interpreter compare the process id the child reports, not `Popen.pid` (a venv's launcher), and stop the whole process tree on Windows. Two 2025 scripts in `tests/` that called a removed HTTP API and imported `requests` are gone. Thanks to @veridian69 ([#462](https://github.com/samuelgursky/davinci-resolve-mcp/issues/462)).
+
 ## What's New in v11.3.1 — "Go to In" is not typed into a text field or a dialog
 
 ### Fixed
