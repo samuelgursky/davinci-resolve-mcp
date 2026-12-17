@@ -53,10 +53,11 @@ async function getDuration(inputPath) {
 /**
  * Silence start times from silencedetect's stderr. A file that is silent from the
  * first sample can report a slightly negative start; skipping that line would pair
- * every later start with the wrong end, so read it and clamp it to 0.
+ * every later start with the wrong end, so read it and clamp it to 0. A start a few
+ * samples in prints in exponent form ("8.33333e-05"), so the exponent is read too.
  */
 function parseSilenceStarts(stderr) {
-  return [...stderr.matchAll(/silence_start:\s*(-?[\d.]+)/g)].map(m => Math.max(0, parseFloat(m[1])));
+  return [...stderr.matchAll(/silence_start:\s*(-?[\d.]+(?:[eE][-+]?\d+)?)/g)].map(m => Math.max(0, parseFloat(m[1])));
 }
 
 /** Time for ffmpeg to read a whole file: no slower than it plays, and two minutes at least. */
