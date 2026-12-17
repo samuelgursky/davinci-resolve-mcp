@@ -11,9 +11,15 @@ So both go through the process id of the one Resolve that is running:
   cannot be told from the process list.
 - The key is sent only if that process is in front at the moment of sending, checked in the
   same script that sends it.
+- In that same script, the key is not sent while keyboard focus is in a text entry (a typed
+  Shift+I lands there as a capital I) or while a modal window has focus (Resolve's own
+  dialogs; the key would reach the dialog, not the viewer). If focus cannot be read, the
+  key is not sent either. Measured on Resolve Studio 19.1.3.7 (2026-12-16): with New
+  Timeline Properties open, focus was in its name field and the dialog window reported
+  AXModal = true; with no dialog, focus was an AXGroup and the main window AXModal = false.
 
 Sending keys needs the Accessibility permission for the app that runs the server, as before.
-Nothing here clicks a menu or closes a dialog.
+Nothing here clicks a menu or closes a dialog, and nothing reads more than focus.
 """
 from __future__ import annotations
 
@@ -27,6 +33,12 @@ KEY_I = 34
 
 NOT_FRONT = "not_front"
 SENT = "sent"
+TEXT_FOCUS = "text_focus"
+MODAL = "modal"
+FOCUS_UNKNOWN = "focus_unknown"
+
+#: Roles whose focus means typing: Shift+I would enter a capital I.
+TEXT_ROLES = ("AXTextField", "AXTextArea", "AXComboBox", "AXSearchField")
 
 
 def target_pid(pids_reader: Optional[Callable[[], Optional[set]]] = None) -> Tuple[Optional[int], Optional[str]]:
@@ -59,11 +71,35 @@ def activate_script(pid: int) -> str:
 
 
 def key_script(pid: int, key_code: int = KEY_I, modifiers: str = "shift down") -> str:
-    """Sends the key only if the process is in front when the script runs."""
+    """Sends the key only if the process is in front, focus is not in a text entry and no
+    modal window has focus, all checked in the script that sends it.
+
+    Answers: "sent", "not_front", "focus_unknown", "text_focus<TAB>role" or
+    "modal<TAB>window title".
+    """
+    roles = ", ".join(f'"{r}"' for r in TEXT_ROLES)
     return (
         'tell application "System Events"\n'
         f'    set p to first process whose unix id is {int(pid)}\n'
         f'    if frontmost of p is false then return "{NOT_FRONT}"\n'
+        '    try\n'
+        '        set r to role of (value of attribute "AXFocusedUIElement" of p)\n'
+        '    on error\n'
+        f'        return "{FOCUS_UNKNOWN}"\n'
+        '    end try\n'
+        f'    if r is in {{{roles}}} then return "{TEXT_FOCUS}" & tab & r\n'
+        '    set m to false\n'
+        '    try\n'
+        '        set w to value of attribute "AXFocusedWindow" of p\n'
+        '        set m to ((value of attribute "AXModal" of w) is true)\n'
+        '    end try\n'
+        '    if m then\n'
+        '        set t to ""\n'
+        '        try\n'
+        '            set t to (name of w) as text\n'
+        '        end try\n'
+        f'        return "{MODAL}" & tab & t\n'
+        '    end if\n'
         f'    key code {int(key_code)} using {{{modifiers}}}\n'
         f'    return "{SENT}"\n'
         'end tell'
@@ -91,10 +127,22 @@ def go_to_mark_in(pids_reader: Optional[Callable[[], Optional[set]]] = None,
     out["pid"] = pid
     proc = (run or _osascript)(key_script(pid))
     answer = (proc.stdout or "").strip()
+    kind, _, detail = answer.partition("\t")
     if proc.returncode != 0:
         out["error"] = (proc.stderr or "").strip() or "osascript failed"
     elif answer == NOT_FRONT:
         out["error"] = "DaVinci Resolve was not in front, so the key was not sent."
+    elif kind == TEXT_FOCUS:
+        out["focus_role"] = detail
+        out["error"] = (f"Keyboard focus in DaVinci Resolve is in a text entry ({detail}), so the key "
+                        "was not sent: Shift+I would have typed a capital I there.")
+    elif kind == MODAL:
+        out["modal_window"] = detail
+        out["error"] = (f"A dialog has focus in DaVinci Resolve ({detail!r}), so the key was not "
+                        "sent. Close the dialog, then try again.")
+    elif answer == FOCUS_UNKNOWN:
+        out["error"] = ("Which control has keyboard focus in DaVinci Resolve could not be read, "
+                        "so the key was not sent.")
     elif answer == SENT:
         out["sent"] = True
         out["error"] = None

@@ -2,6 +2,17 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.3.1 — "Go to In" is not typed into a text field or a dialog
+
+### Fixed
+
+- **`media_pool_item open_in_viewer` no longer types a capital I into Resolve.** On macOS, jumping the viewer to Mark In sends Shift+I. The script that sends it already checked that Resolve was in front. It now also checks, in the same script, which control has keyboard focus. The key is not sent when focus is in a text entry (text field, text area, combo box, search field), when a modal window such as Project Settings or New Timeline Properties has focus, or when focus cannot be read. `playhead_jump` then carries `sent: false` with the reason, and `focus_role` or `modal_window`.
+- Checked in a running Resolve (Studio 19.1.3.7, macOS) in a disposable project. With New Timeline Properties open, focus was in its name field: the key was refused and the field kept its text. With Project Settings open, the key was refused, naming that window. With no dialog, it was sent.
+
+### Measured
+
+- While a Resolve modal is open, scripting calls do not hang. They return `None` at once: `GetCurrentPage()` gave `None` instead of `'deliver'`, and `SetCurrentRenderFormatAndCodec` gave `None` instead of `True` (19.1.3.7). The modal shows in the macOS accessibility tree as a second window with `AXModal` true.
+
 ## What's New in v11.3.0 — trim clips from the head, or to the playhead, through the checked copy
 
 ### New

@@ -48,6 +48,42 @@ class TestGoToMarkIn(unittest.TestCase):
         self.assertLess(script.index("frontmost of p is false"), script.index("key code 34"))
         self.assertIn("unix id is 4242", script)
 
+    def test_the_same_script_checks_the_focused_control_and_a_modal_before_the_key(self):
+        script = resolve_focus.key_script(4242)
+        key = script.index("key code 34")
+        self.assertLess(script.index('"AXFocusedUIElement"'), key)
+        self.assertLess(script.index('"AXModal"'), key)
+        for role in resolve_focus.TEXT_ROLES:
+            self.assertIn(f'"{role}"', script[:key])
+        # An unreadable focused control refuses; it does not fall through to the key.
+        self.assertIn(f'return "{resolve_focus.FOCUS_UNKNOWN}"', script[:key])
+
+    def test_a_modal_whose_title_cannot_be_read_still_refuses(self):
+        script = resolve_focus.key_script(4242)
+        modal_return = script.index(f'return "{resolve_focus.MODAL}"')
+        # The title read is guarded on its own, inside the branch that returns.
+        self.assertLess(script.index("if m then"), script.index("name of w"))
+        self.assertLess(script.index("name of w"), modal_return)
+        self.assertLess(modal_return, script.index("key code 34"))
+
+    def test_not_sent_when_focus_is_in_a_text_entry(self):
+        out = resolve_focus.go_to_mark_in(lambda: {4242}, mock.Mock(return_value=_done("text_focus\tAXTextField\n")))
+        self.assertFalse(out["sent"])
+        self.assertEqual(out["focus_role"], "AXTextField")
+        self.assertIn("text entry", out["error"])
+
+    def test_not_sent_when_a_dialog_has_focus(self):
+        out = resolve_focus.go_to_mark_in(
+            lambda: {4242}, mock.Mock(return_value=_done("modal\tNew Timeline Properties\n")))
+        self.assertFalse(out["sent"])
+        self.assertEqual(out["modal_window"], "New Timeline Properties")
+        self.assertIn("dialog", out["error"])
+
+    def test_not_sent_when_focus_cannot_be_read(self):
+        out = resolve_focus.go_to_mark_in(lambda: {4242}, mock.Mock(return_value=_done("focus_unknown\n")))
+        self.assertFalse(out["sent"])
+        self.assertIn("could not be read", out["error"])
+
     def test_sent_when_resolve_is_in_front(self):
         out = resolve_focus.go_to_mark_in(lambda: {4242}, mock.Mock(return_value=_done("sent\n")))
         self.assertTrue(out["sent"])
