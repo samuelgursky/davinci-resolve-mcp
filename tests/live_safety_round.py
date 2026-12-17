@@ -1636,6 +1636,17 @@ def put_back(r: Round, before: Before) -> None:
     if r.scratch.created:
         r.check("put back: the disposable project is deleted", r.scratch.close, {"success": True}, limit=SLOW,
                 explain=lambda got: str(got.get("error")))
+    if before.name == disposable_project.UNSAVED_DEFAULT_PROJECT:
+        # The round starts on an unsaved Untitled Project only when it is empty, and Resolve gives
+        # every new Untitled Project a new id: an empty one is what was there.
+        def untitled() -> Dict[str, Any]:
+            current = manager.GetCurrentProject()
+            return {"name": current and current.GetName(),
+                    "empty": bool(current) and not disposable_project._has_content(current)}
+
+        r.check("put back: an empty Untitled Project, as at the start", untitled,
+                {"name": disposable_project.UNSAVED_DEFAULT_PROJECT, "empty": True}, limit=SLOW)
+        return
     if r.check("put back: the project", project, before.project, limit=SLOW) != before.project:
         return  # another project is open: the user switched, and it is left as it is
     opened = manager.GetCurrentProject()
