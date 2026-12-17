@@ -95,3 +95,30 @@ test('cdl_io writes one .drx per correction when two ids sanitize to the same na
   assert.notEqual(a, b);
   assert.notEqual(fs.readFileSync(a, 'utf8'), fs.readFileSync(b, 'utf8'));
 });
+
+test('importCDL ignores corrections and values that are commented out', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdl-'));
+  const ccc = `<ColorCorrectionCollection xmlns="urn:ASC:CDL:v1.2">
+ <!-- <ColorCorrection id="old"><SOPNode><Slope>3 3 3</Slope></SOPNode></ColorCorrection> -->
+ <ColorCorrection id="A001">
+ <SOPNode>
+ <!-- <Slope>2 2 2</Slope> -->
+ <Slope>1.1 1.0 0.9</Slope>
+ <Offset>0 0 0</Offset>
+ <Power>1 1 1</Power>
+ </SOPNode>
+ <SatNode><!-- <Saturation>0</Saturation> --><Saturation>1.2</Saturation></SatNode>
+ </ColorCorrection>
+</ColorCorrectionCollection>`;
+  assert.deepEqual(drxCdl().parseCDL(ccc), [{
+    id: 'A001',
+    cdlValues: {
+      slope: { r: 1.1, g: 1.0, b: 0.9 },
+      offset: { r: 0, g: 0, b: 0 },
+      power: { r: 1, g: 1, b: 1 },
+      saturation: 1.2,
+    },
+  }]);
+  const r = await importCDL(ccc, { outDir: dir });
+  assert.deepEqual(r.grades.map((g) => g.id), ['A001']);
+});
