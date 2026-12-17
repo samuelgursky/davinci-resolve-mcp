@@ -44,7 +44,7 @@ Measured on Studio 19.1.3.7 by the live round's `copy_edit` section:
 - The copy's grade had the same LUT as the original's, and the original was untouched.
 - A slip past the end of the media was refused, and no timeline was added.
 - A head trim of 6 frames written into the file, on a clip and its linked audio, came back 6 frames later and 6 frames shorter, with the in-point 6 frames later and the two still linked (the `drt_split` measurement).
-- A split written as a second copy of the clip inside the same track `<Element>` was dropped on import: each clip needs its own `<Element>`, and the grade's version references (`pActive`) point at ids inside the clip. Splitting is not offered until a split written that way has been measured.
+- A split written as a second copy of the clip inside the same track `<Element>` was dropped on import. Written as its own `<Element>`, with every DbId in the copy given a new value and each reference to it (the grade's `pActive` included) changed to match, a split at frame 20 came back as two clips, 0–20 and 20–48 with the in-point carried on, each piece still linked to its audio and with the original's grade (the `drt_split` measurement, Studio 19.1.3.7). `edit_as_copy` does not offer splitting yet.
 
 Refused rather than guessed:
 - a retimed clip,
