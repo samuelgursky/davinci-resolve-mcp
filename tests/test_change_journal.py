@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from src.utils import destructive_hook, timeline_brain_db
+from tests import _child_python
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -62,12 +63,11 @@ class JournalCase(unittest.TestCase):
         """Start a process, end it in the middle of a change."""
         code = _STUCK.format(name=name, call=call.format(name=name),
                              signature="action, params=None" if call is _COMPOUND else "")
-        child = subprocess.Popen([sys.executable, "-c", code], cwd=REPO, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        child = _child_python.start(code, cwd=REPO, stdin=subprocess.DEVNULL, encoding="utf-8")
         try:
             self.assertEqual(child.stdout.readline().strip(), "inside")
         finally:
-            child.kill()
+            _child_python.stop(child)
             child.wait()
             child.stdout.close()
 

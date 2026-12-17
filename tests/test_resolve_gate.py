@@ -23,6 +23,7 @@ from unittest import mock
 
 from src import server
 from src.utils import resolve_gate
+from tests import _child_python
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -74,11 +75,10 @@ def _hold_in_child(label: str, seconds: float) -> subprocess.Popen:
             print("held", flush=True)
             time.sleep({seconds})
     """)
-    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, env=dict(os.environ))
+    proc = _child_python.start(code, stderr=subprocess.PIPE, env=dict(os.environ))
     line = proc.stdout.readline().strip()
     if line != "held":
-        proc.kill()
+        _child_python.stop(proc)
         raise AssertionError(f"child never took the gate: {line!r} {proc.stderr.read()}")
     return proc
 
@@ -148,7 +148,7 @@ class CrossProcessTest(GateTestBase):
                 with resolve_gate.hold("parent", timeout=0.4):
                     pass
             self.assertGreaterEqual(time.monotonic() - start, 0.35)
-            self.assertEqual((caught.exception.holder or {}).get("pid"), child.pid)
+            self.assertEqual((caught.exception.holder or {}).get("pid"), child.own_pid)
             self.assertEqual((caught.exception.holder or {}).get("label"), "child.long_op")
         finally:
             child.wait(30)

@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from src.utils import client_session, resolve_runtime, running_servers, timeline_locks
+from tests import _child_python
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HANG = 60
@@ -70,14 +71,14 @@ class RunningServersCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def server(self, code=SERVER):
-        child = subprocess.Popen(
-            [sys.executable, "-c", f"import os, sys\nsys.path.insert(0, {REPO!r})\n" + textwrap.dedent(code)],
-            cwd=self.state, text=True, encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        child = _child_python.start(
+            f"import os, sys\nsys.path.insert(0, {REPO!r})\n" + textwrap.dedent(code),
+            cwd=self.state, encoding="utf-8", stdin=subprocess.PIPE)
         try:
             self.assertEqual(child.stdout.readline().strip(), "ready")
             yield child
         finally:
-            child.kill()
+            _child_python.stop(child)
             child.wait(HANG)
             child.stdin.close()
             child.stdout.close()
@@ -89,7 +90,7 @@ class ListTests(RunningServersCase):
         with self.server() as child:
             rows = running_servers.report()["servers"]
             self.assertEqual({(row["pid"], row["version"], row["kind"]) for row in rows},
-                             {(child.pid, "1.2.3", "server"), (os.getpid(), "1.2.3", "control-panel")})
+                             {(child.own_pid, "1.2.3", "server"), (os.getpid(), "1.2.3", "control-panel")})
             self.assertEqual(running_servers.report()["warnings"], [])
 
     def test_a_killed_server_leaves_the_list_and_its_file_is_tidied_away(self):
@@ -172,7 +173,7 @@ class DoctorTests(RunningServersCase):
 
         with self.server() as child:
             rows = doctor.server_checks()
-            self.assertIn(str(child.pid), rows[0]["detail"])
+            self.assertIn(str(child.own_pid), rows[0]["detail"])
             self.assertIn("1.2.3", rows[0]["detail"])
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(cli._cmd_doctor(True), 0)
@@ -192,7 +193,7 @@ class SharedTimelineLockTests(RunningServersCase):
             self.assertTrue(timeline_locks.any_locks())
             held = timeline_locks.holder("uid-a")
             self.assertEqual((held["client"]["name"], held["server_pid"], held["yours"]),
-                             ("other-agent", child.pid, False))
+                             ("other-agent", child.own_pid, False))
             self.assertIsNone(timeline_locks.holder("uid-b"))
             self.assertFalse(timeline_locks.acquire(TIMELINE, None, me)["acquired"])
             self.assertEqual(timeline_locks.release("uid-a", me["id"])["reason"], "held_by_another_client")
