@@ -1474,14 +1474,46 @@ def copy_edit(r: Round) -> None:
 
     audio_head = [[start + 5, length - 5, source_in + 5] if start == 0 else [start, length, source_in]
                   for start, length, source_in in before["audio"]]
-    if r.check("copy_edit: trim the head to the playhead, 5 frames in", to_playhead, {
-            "current": "Round copy edit head",
-            "state": {"video": [[5, 43, 17], [100, 48, 0]], "audio": audio_head}}):
+    head_wanted = {"current": "Round copy edit head", "state": {"video": [[5, 43, 17], [100, 48, 0]], "audio": audio_head}}
+    if r.check("copy_edit: trim the head to the playhead, 5 frames in", to_playhead, head_wanted) == head_wanted:
         r.page("color")
         r.check("copy_edit: the head-trimmed copy keeps the look",
                 lambda: look_of(items_of(r.project.GetCurrentTimeline())[0]), look)
         r.page("edit")
         r.check("copy_edit: the original is still untouched", lambda: state(timeline), before)
+        r.tool("timeline", "set_current", {"id": uid(timeline)})
+
+    def split_here() -> Dict[str, Any]:
+        fps = frame_math.parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
+        drop = bool(frame_math.timeline_drop_frame(timeline, fps))
+        mark = frame_math.frames_to_timecode(timeline.GetStartFrame() + 20, fps, drop_frame=drop)
+        if not timeline.SetCurrentTimecode(mark):
+            raise Skip(f"the playhead could not be put at {mark}")
+        try:
+            r.tool("timeline", "edit_as_copy", {"edits": [{"timeline_item_id": uid(first), "split_at_playhead": True}],
+                                                "revision_name": "Round copy edit split"})
+        except ToolError as exc:
+            return {"error": exc.code, "message": exc.args[-1] if exc.args else None}
+        copy = r.project.GetCurrentTimeline()
+        origin = copy.GetStartFrame()
+        return {"current": copy.GetName(), "state": state(copy),
+                "links": [sorted(other.GetStart() - origin for other in (item.GetLinkedItems() or []))
+                          for item in items_of(copy)]}
+
+    audio_split = []
+    for start, length, source_in in before["audio"]:
+        audio_split += ([[start, 20, source_in], [start + 20, length - 20, source_in + 20]] if start == 0
+                        else [[start, length, source_in]])
+    split_wanted = {"current": "Round copy edit split",
+                    "state": {"video": [[0, 20, 12], [20, 28, 32], [100, 48, 0]], "audio": audio_split},
+                    "links": [[0], [20], []]}
+    if r.check("copy_edit: split at the playhead, 20 frames in, each piece linked to its own sound", split_here,
+               split_wanted) == split_wanted:
+        r.page("color")
+        r.check("copy_edit: both pieces keep the look",
+                lambda: [look_of(item) for item in items_of(r.project.GetCurrentTimeline())[:2]], [look, look])
+        r.page("edit")
+        r.check("copy_edit: the original is untouched after the split", lambda: state(timeline), before)
         r.tool("timeline", "set_current", {"id": uid(timeline)})
 
 

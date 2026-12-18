@@ -50,17 +50,33 @@ def _export(timeline, path, kind, subtype=None):
     return True
 
 
+def _db_id(item):
+    """Resolve's DbIds are uuids; the file gives each item one made from its id."""
+    import uuid
+
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, str(item.uid)))
+
+
+def _link_blob(item):
+    """A plain version-2 FieldsBlob naming each linked item's DbId (UTF-16), as Resolve records a link."""
+    data = b"".join(b"\x0a\x48" + _db_id(other).encode("utf-16-be") for other in item.linked) + b"\x20\x01"
+    return (b"\0\0\0\x02" + (len(data) + 1).to_bytes(4, "big") + b"\x80" + data).hex()
+
+
 def _export_drt(timeline, path):
-    """A native timeline file in the shape drt_clip_edit reads: every video and audio clip, with
-    its absolute start, length, in-point (a blank <In/> at the first frame) and media."""
+    """A native timeline file in the shape drt_clip_edit reads: every video and audio clip, each in
+    its own <Element>, with its absolute start, length, in-point (a blank <In/> at the first
+    frame), media and links."""
     tracks = []
     for kind, tag, code in (("video", "Sm2TiVideoClip", 0), ("audio", "Sm2TiAudioClip", 1)):
         for index, track in enumerate(timeline.tracks.get(kind, []), 1):
             clips = "".join(
-                f'<{tag} DbId="{item.uid}"><Name>{item.name}</Name><Start>{item.start}</Start>'
+                f'<Element><{tag} DbId="{_db_id(item)}"><FieldsBlob>{_link_blob(item)}</FieldsBlob>'
+                f"<Name>{item.name}</Name><Start>{item.start}</Start>"
                 f"<Duration>{item.duration}</Duration>{'<In/>' if not item.left else f'<In>{item.left}</In>'}"
                 f"<MediaRef>{item.clip.uid if item.clip else ''}</MediaRef>"
                 f"<Grade>{json.dumps([item.version, item.versions], default=str).encode().hex()}</Grade></{tag}>"
+                "</Element>"
                 for item in track.items)
             tracks.append(f'<Sm2TiTrack DbId="{kind}{index}"><Type>{code}</Type><Sequence>S</Sequence>'
                           f"<Items>{clips}</Items></Sm2TiTrack>")
@@ -72,28 +88,31 @@ def _export_drt(timeline, path):
 
 
 def _import_drt(pool, path):
-    """Resolve names an imported DRT after its file; clips of one media at one start stay linked."""
+    """Resolve names an imported DRT after its file; items are linked as the file's link records say."""
     import re
 
-    from src.utils.drt_clip_edit import read_clips
+    from src.utils.drt_clip_edit import _blob_refs, _clips, _main_sequence
 
     timeline = pool.CreateEmptyTimeline(Path(path).stem)
     clips = {clip.uid: clip for clip in pool.root.clips}
-    placed = {}
-    for row in read_clips(path):
-        item = timeline.add_item(row["name"], int(row["start"]), int(row["duration"].split("|")[0]),
-                                 kind=row["kind"], track=row["track"], clip=clips.get(row["media_ref"]),
-                                 left=int((row["in"] or "0").split("|")[0]))
-        placed.setdefault((row["media_ref"], row["start"]), []).append(item)
+    with zipfile.ZipFile(path) as archive:
+        xml = archive.read("SeqContainer/c.xml").decode()
+        rows = _clips(xml, _main_sequence(archive))
+    made = {}
+    for row in rows:
+        made[row["id"]] = timeline.add_item(row["name"], int(row["start"]), int(row["duration"].split("|")[0]),
+                                            kind=row["kind"], track=row["track"], clip=clips.get(row["media_ref"]),
+                                            left=int((row["in"] or "0").split("|")[0]))
     # DRT is the exchange that keeps the grade and its versions (measured on 19.1.3.7).
     with zipfile.ZipFile(path) as archive:
         grades = re.findall(r"<Grade>([0-9a-f]*)</Grade>", archive.read("SeqContainer/c.xml").decode())
     for item, grade in zip([i for kind in ("video", "audio") for track in timeline.tracks.get(kind, [])
                             for i in track.items], grades):
         item.version, item.versions = json.loads(bytes.fromhex(grade))
-    for group in placed.values():
-        for item in group:
-            item.linked = [other for other in group if other is not item]
+    for row in rows:
+        begin, end = row["clip_span"]
+        made[row["id"]].linked = [made[one] for one in _blob_refs(xml[begin:end], list(made), row["name"])
+                                  if one != row["id"]]
     return timeline
 
 
