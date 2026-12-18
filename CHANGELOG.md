@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.3.4 — mix plans read exponent silence times
+
+### Fixed
+
+- **Mix planning reads a silence start in exponent form.** ffmpeg 5 and 6 print a silence that starts one sample in as `2.08333e-05`, and the dialogue-region reader took it as 2.08 seconds, so the music bed was ducked under silence. Silence starts and ends in exponent form are now read whole, as the silence splitter has done since 11.3.2. Thanks to @SanderYaz ([#463](https://github.com/samuelgursky/davinci-resolve-mcp/pull/463)).
+
 ## What's New in v11.3.3 — the 11.3.2 fixes, published
 
 11.3.2 was tagged but never reached npm: its Windows test job failed on the new test helper. This release carries the same fixes, with the helper corrected.
