@@ -128,7 +128,7 @@ class EditTests(unittest.TestCase):
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", slip=-13)], "before the first frame")
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", trim_tail=60)], "leaves nothing")
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", trim_tail=-1)], "shorten only")
-        self.refused(source, [want("video", 1, 86400, 60, 12, "one")], "slip, trim_tail or trim_head")
+        self.refused(source, [want("video", 1, 86400, 60, 12, "one")], "slip, trim_tail, trim_head or split")
         self.refused(source, [want("video", 1, 86400, 60, 11, "one", slip=1)], "0 clips")
         self.refused(source, [want("video", 2, 86400, 60, 12, "one", slip=1)], "0 clips")
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", slip=1),
@@ -169,6 +169,127 @@ class EditTests(unittest.TestCase):
         d.edit_clips(FIXTURE, self.out, [want("video", 1, 86448, 48, 0, "E57_OUT", slip=4, trim_tail=3)])
         self.assertEqual((d.read_clips(self.out)[1]["in"], d.read_clips(self.out)[1]["duration"]), ("4", "45"))
 
+
+
+VID = "a06a3458-2b05-4bb3-98d2-55d5030d8b1a"
+AUD = "5c5c4323-f044-4bfc-8e30-7ace6e06491a"
+VER = "11111111-2222-4333-8444-555555555555"
+OTHER = "e8b1e1c3-0000-4000-8000-000000000000"
+
+
+def blob(partner, compressed=True):
+    """A version-2 FieldsBlob naming ``partner`` as Resolve writes a link (UTF-16)."""
+    data = b"\x0a\x65\x0a\x61" + partner.encode("utf-16-be") + b"\x20\x01"
+    flag = b"\x80"
+    if compressed:
+        from compression import zstd
+        data, flag = zstd.compress(data), b"\x81"
+    return (b"\0\0\0\x02" + (len(data) + 1).to_bytes(4, "big") + flag + data).hex()
+
+
+def linked(compressed=True, audio_partner=VID):
+    """A graded video clip and its linked audio, each alone in its <Element>, as Resolve writes them."""
+    version = (f'<Element><Sm2LmVersion DbId="{VER}"><Name>Version 1</Name></Sm2LmVersion></Element>'
+               f"<pActive>{VER}</pActive>")
+    video = f"<Element>{clip(V, VID, 'one', 86400, 60, 12, extra=f'<FieldsBlob>{blob(AUD, compressed)}</FieldsBlob>' + version)}</Element>"
+    other = f"<Element>{clip(V, OTHER, 'two', 86500, 48, None, 'm2')}</Element>"
+    audio = f"<Element>{clip(A, AUD, 'one', 86400, 60, 12, extra=f'<FieldsBlob>{blob(audio_partner, compressed)}</FieldsBlob>')}</Element>"
+    return drt([track("t1", "video", [video, other]), track("t2", "audio", [audio])])
+
+
+def names_in_blob(text):
+    import re
+
+    found = []
+    for hex_text in re.findall(r"<FieldsBlob>([0-9a-f]*)</FieldsBlob>", text):
+        data, _ = d._blob_data(hex_text)
+        found += [data.decode("utf-16-be", "replace")]
+    return found
+
+
+@unittest.skipIf(d._zstd() is None, "zstd is in the standard library from Python 3.14")
+class SplitTests(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp()) / "out.drt"
+
+    def xml(self):
+        with zipfile.ZipFile(self.out) as z:
+            return z.read("SeqContainer/c.xml").decode()
+
+    def split_both(self, source, at=20):
+        return d.edit_clips(source, self.out, [want("video", 1, 86400, 60, 12, "one", split=at),
+                                               want("audio", 1, 86400, 60, 12, "one", split=at)])
+
+    def test_split_makes_two_clips_each_linked_to_its_own_partner(self):
+        import re
+
+        report = self.split_both(linked())
+        rows = d.read_clips(self.out)
+        self.assertEqual([(r["kind"], r["start"], r["duration"], r["in"], r["name"]) for r in rows],
+                         [("video", "86400", "20", "12", "one"), ("video", "86420", "40", "32", "one"),
+                          ("video", "86500", "48", "", "two"),
+                          ("audio", "86400", "20", "12", "one"), ("audio", "86420", "40", "32", "one")])
+        self.assertEqual([(c["split"], c["copy"]) for c in report["changes"]],
+                         [(20, {"start": 86420, "in": 32, "duration": 40})] * 2)
+        xml = self.xml()
+        ids = re.findall(r'<(Sm2TiVideoClip|Sm2TiAudioClip) DbId="([^"]+)"', xml)
+        video_copy, audio_copy = ids[1][1], ids[4][1]
+        self.assertEqual((ids[0][1], ids[2][1], ids[3][1]), (VID, OTHER, AUD))
+        self.assertNotIn(video_copy, (VID, AUD))
+        self.assertEqual(len({one for _, one in ids}), 5)
+        # the copy's grade version has a new id, and its pActive names it
+        versions = re.findall(r'<Sm2LmVersion DbId="([^"]+)"', xml)
+        actives = re.findall(r"<pActive>([^<]+)</pActive>", xml)
+        self.assertEqual(versions[0], VER)
+        self.assertNotEqual(versions[1], VER)
+        self.assertEqual(actives, versions)
+        # each piece names its own partner: the first pieces as before, the copies each other
+        blobs = names_in_blob(xml)
+        self.assertIn(AUD, blobs[0])
+        self.assertIn(audio_copy, blobs[1])
+        self.assertIn(VID, blobs[2])
+        self.assertIn(video_copy, blobs[3])
+        self.assertEqual(xml.count("<Element>"), 7)  # five clips, two grade versions
+        self.assertEqual(xml.count("<Grade>keep me</Grade>"), 5)
+
+    def test_a_plain_blob_is_renamed_too(self):
+        self.split_both(linked(compressed=False))
+        blobs = names_in_blob(self.xml())
+        self.assertIn(AUD, blobs[0])
+        self.assertNotIn(AUD, blobs[1])
+
+    def test_an_unlinked_clip_splits_alone(self):
+        d.edit_clips(linked(), self.out, [want("video", 1, 86500, 48, 0, "two", split=8)])
+        rows = d.read_clips(self.out)
+        self.assertEqual([(r["start"], r["duration"], r["in"]) for r in rows[1:3]],
+                         [("86500", "8", ""), ("86508", "40", "8")])
+
+    def test_split_refusals_write_nothing(self):
+        source = linked()
+        for edits, text in (
+                ([want("video", 1, 86400, 60, 12, "one", split=20)], "not split at the same frame"),
+                ([want("video", 1, 86400, 60, 12, "one", split=20), want("audio", 1, 86400, 60, 12, "one", split=21)],
+                 "not split at the same frame"),
+                ([want("video", 1, 86400, 60, 12, "one", split=60)], "not inside"),
+                ([want("video", 1, 86400, 60, 12, "one", split=-1)], "not inside"),
+                ([want("video", 1, 86400, 60, 12, "one", split=20, slip=1)], "given alone")):
+            with self.subTest(edits=edits), self.assertRaises(d.DrtEditError) as caught:
+                d.edit_clips(source, self.out, edits)
+            self.assertIn(text, str(caught.exception))
+            self.assertFalse(self.out.exists())
+
+    def test_a_clip_outside_an_element_is_not_split(self):
+        with self.assertRaises(d.DrtEditError) as caught:
+            d.edit_clips(two_clips(), self.out, [want("video", 1, 86500, 48, 0, "two", split=8)])
+        self.assertIn("not alone in an <Element>", str(caught.exception))
+
+    def test_without_zstd_a_compressed_link_is_refused(self):
+        from unittest import mock
+
+        with mock.patch.object(d, "_zstd", return_value=None), self.assertRaises(d.DrtEditError) as caught:
+            self.split_both(linked())
+        self.assertIn("no zstd", str(caught.exception))
+        self.assertFalse(self.out.exists())
 
 if __name__ == "__main__":
     unittest.main()

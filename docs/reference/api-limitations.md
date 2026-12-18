@@ -104,7 +104,7 @@ equivalent, blocking full automation.
 
 - **Object:** `Timeline / TimelineItem`
 - **Behavior:** There is no method to split/cut/blade a clip at a given frame. Verified absent on Timeline and TimelineItem (dir(), 21.0.0).
-- **Workaround / current handling:** Split in the Resolve UI, or construct the cut up-front by appending two clipInfos with the desired in/out points. Do not expect timeline overwrite_range or lift_range to cut inside an item: they remove whole items, and refuse one they only partly cover unless told to delete all of it. The 21.1 typed stub still lists no split method.
+- **Workaround / current handling:** Use timeline edit_as_copy with split_frames or split_at_playhead: it splits the clip (and its linked items) in an exported DRT, imports a new timeline with the grade kept, and checks every piece and its links before making it current. Or split in the Resolve UI, or construct the cut up-front by appending two clipInfos with the desired in/out points. Do not expect timeline overwrite_range or lift_range to cut inside an item: they remove whole items, and refuse one they only partly cover unless told to delete all of it. The 21.1 typed stub still lists no split method.
 - **Tags:** missing-method, timeline, edit
 
 ### Clip speed / retime ratio and speed ramps

@@ -1279,7 +1279,12 @@ API_TRUTH: List[Dict[str, Any]] = [
         "object": "Timeline / TimelineItem",
         "reality": "There is no method to split/cut/blade a clip at a given frame. "
                    "Verified absent on Timeline and TimelineItem (dir(), 21.0.0).",
-        "recommended": "Split in the Resolve UI, or construct the cut up-front by "
+        "recommended": "Use timeline edit_as_copy with split_frames or "
+                       "split_at_playhead: it splits the clip (and its linked "
+                       "items) in an exported DRT, imports a new timeline with the "
+                       "grade kept, and checks every piece and its links before "
+                       "making it current. Or split in the Resolve UI, or construct "
+                       "the cut up-front by "
                        "appending two clipInfos with the desired in/out points. Do "
                        "not expect timeline overwrite_range or lift_range to cut "
                        "inside an item: they remove whole items, and refuse one they "

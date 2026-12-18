@@ -1,6 +1,6 @@
-"""Slip and trim timeline items through an edited copy of the timeline.
+"""Slip, trim and split timeline items through an edited copy of the timeline.
 
-Resolve 19.x cannot slip or trim an item through the scripting API. This route exports the
+Resolve 19.x cannot slip, trim or split an item through the scripting API. This route exports the
 timeline as a native .drt, changes only the named clips' in-points and lengths in the file
 (``drt_clip_edit``), imports it as a NEW timeline, and compares every item of the new
 timeline with what was planned, through Resolve's own answers (GetStart, GetEnd,
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger("davinci-resolve-mcp.timeline_copy_edit")
 
 COVERED = ["track_counts", "item_names", "item_record_bounds", "item_source_in_points", "media_ids",
-           "original_timeline_unchanged"]
+           "split_links", "original_timeline_unchanged"]
 NOT_COMPARED = ["grade_values", "inspector_keyframes", "fusion_compositions", "markers", "transitions",
                 "subtitle_tracks"]
 
@@ -43,7 +43,8 @@ _CATEGORY = {"UNSUPPORTED_TRACK_TYPE": "unsupported", "NO_MEDIA": "unsupported",
              "EXPORT_FAILED": "resolve_api_failed", "EDIT_FAILED": "resolve_api_failed",
              "EDIT_CONTRADICTED": "resolve_api_failed", "EDIT_UNVERIFIED": "resolve_api_failed",
              "EDIT_REFUSED": "precondition", "NAME_TAKEN": "precondition",
-             "PLAYHEAD_UNREADABLE": "resolve_api_failed", "PLAYHEAD_OUTSIDE_ITEM": "precondition"}
+             "PLAYHEAD_UNREADABLE": "resolve_api_failed", "PLAYHEAD_OUTSIDE_ITEM": "precondition",
+             "SPLIT_OUTSIDE_ITEM": "precondition"}
 
 
 def _fail(message: str, code: str, **extra: Any) -> Dict[str, Any]:
@@ -154,12 +155,15 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
 
     Each edit row: ``timeline_item_id`` and any of ``slip_frames``, ``trim_head_frames``,
     ``trim_tail_frames``, or ``trim_to_playhead`` ('head' or 'tail', the frames worked out from
-    where the playhead sits on that item). A linked item gets the same frames.
+    where the playhead sits on that item); or, alone, ``split_frames`` (frames from the item's
+    start) or ``split_at_playhead: true``. A linked item gets the same frames, and is split at
+    the same record frame.
     """
     rows = params.get("edits")
     if not isinstance(rows, list) or not rows:
         return None, _fail("edits must be a list of {timeline_item_id, slip_frames?, trim_head_frames?, "
-                           "trim_tail_frames?, trim_to_playhead?}", "INVALID_EDITS")
+                           "trim_tail_frames?, trim_to_playhead?, split_frames?, split_at_playhead?}",
+                           "INVALID_EDITS")
     timeline_fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
     include_linked = params.get("include_linked", True) not in (False, "false", "False", 0, "0")
     chosen: Dict[str, Dict[str, Any]] = {}
@@ -169,13 +173,21 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
         slip, trim = _int(row.get("slip_frames") or 0), _int(row.get("trim_tail_frames") or 0)
         head = _int(row.get("trim_head_frames") or 0)
         side = row.get("trim_to_playhead")
+        split = _int(row.get("split_frames") or 0)
+        split_here = row.get("split_at_playhead") in (True, "true", "True", 1, "1")
+        if split is None or ((split or split_here) and (slip or trim or head or side is not None)):
+            return None, _fail("a split is given alone, as a whole split_frames or split_at_playhead; slip or "
+                               "trim the pieces in another call", "INVALID_EDITS")
+        if split and split_here:
+            return None, _fail("give split_frames or split_at_playhead, not both", "INVALID_EDITS")
         if side is not None and (head or trim):
             return None, _fail("trim_to_playhead works out the trim itself; give it without trim_head_frames "
                                "or trim_tail_frames", "INVALID_EDITS")
         if (slip is None or trim is None or head is None or trim < 0 or head < 0
-                or (slip == 0 and trim == 0 and head == 0 and side is None)):
-            return None, _fail("each edit needs a whole slip_frames, trim_head_frames or trim_tail_frames, or "
-                               "trim_to_playhead (a trim shortens only)", "INVALID_EDITS")
+                or (slip == 0 and trim == 0 and head == 0 and side is None and not split and not split_here)):
+            return None, _fail("each edit needs a whole slip_frames, trim_head_frames or trim_tail_frames, "
+                               "trim_to_playhead, split_frames or split_at_playhead (a trim shortens only)",
+                               "INVALID_EDITS")
         item = _find_item(timeline, row["timeline_item_id"])
         if item is None:
             return None, _fail(f"No video or audio item with id {row['timeline_item_id']!r}", "ITEM_NOT_FOUND")
@@ -183,13 +195,24 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
             head, trim, refusal = _to_playhead(item, side, _playhead_frame(timeline, timeline_fps))
             if refusal:
                 return None, refusal
+        split_at = None  # the absolute record frame of a split, the same for every linked item
+        if split_here:
+            split, _, refusal = _to_playhead(item, "head", _playhead_frame(timeline, timeline_fps))
+            if refusal:
+                return None, refusal
+        if split:
+            start = _int(item.GetStart())
+            if start is None:
+                return None, _fail(f"Resolve did not report where '{item.GetName()}' sits", "ITEM_UNREADABLE")
+            split_at = start + split
         group = [item]
         if include_linked:
             group += list(_ask(item, "GetLinkedItems") or [])
         for member in group:
             uid = str(member.GetUniqueId())
             if uid in chosen:
-                if (chosen[uid]["slip"], chosen[uid]["trim_tail"], chosen[uid]["trim_head"]) != (slip, trim, head):
+                if ((chosen[uid]["slip"], chosen[uid]["trim_tail"], chosen[uid]["trim_head"], chosen[uid]["split_at"])
+                        != (slip, trim, head, split_at)):
                     return None, _fail(f"'{member.GetName()}' is asked for two different edits "
                                        "(directly and as a linked item)", "CONFLICTING_EDITS")
                 continue
@@ -197,6 +220,13 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
             if refusal:
                 return None, refusal
             frames = described.pop("media_frames")
+            member_split = 0
+            if split_at is not None:
+                member_split = split_at - described["start"]
+                if not 0 < member_split < described["duration"]:
+                    return None, _fail(f"'{member.GetName()}' ({described['start']} to "
+                                       f"{described['start'] + described['duration']}) does not span frame "
+                                       f"{split_at}, where it would be split", "SPLIT_OUTSIDE_ITEM")
             if described["in"] + slip + head < 0:
                 return None, _fail(f"'{member.GetName()}': a slip of {slip} starts before the first frame "
                                    "of its media", "SLIP_OUT_OF_MEDIA")
@@ -206,7 +236,8 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
             if described["duration"] - trim - head < 1:
                 return None, _fail(f"'{member.GetName()}': trimming {head + trim} frames leaves nothing",
                                    "TRIM_TOO_LONG")
-            chosen[uid] = {**described, "slip": slip, "trim_tail": trim, "trim_head": head, "timeline_item_id": uid,
+            chosen[uid] = {**described, "slip": slip, "trim_tail": trim, "trim_head": head, "split": member_split,
+                           "split_at": split_at, "timeline_item_id": uid,
                            "linked_to": None if member is item else str(item.GetUniqueId())}
     return list(chosen.values()), None
 
@@ -221,12 +252,50 @@ def expected_inventory(before: Dict[str, Any], edits: List[Dict[str, Any]]) -> D
             new_rows = []
             for name, start, end, media, left in rows:
                 edit = moved.get((kind, index, start))
+                if edit and edit["name"] == name and edit.get("split"):
+                    cut = start + edit["split"]
+                    new_rows += [(name, start, cut, media, left), (name, cut, end, media, left + edit["split"])]
+                    continue
                 if edit and edit["name"] == name:
                     start, end = start + edit.get("trim_head", 0), end - edit["trim_tail"]
                     left = left + edit["slip"] + edit.get("trim_head", 0)
                 new_rows.append((name, start, end, media, left))
             out[kind].append(new_rows)
     return out
+
+
+def _item_at(timeline: Any, kind: str, track: int, start: int) -> Optional[Any]:
+    return next((item for item in timeline.GetItemListInTrack(kind, track) or [] if item.GetStart() == start), None)
+
+
+def split_links(imported: Any, edits: List[Dict[str, Any]]) -> List[str]:
+    """Each piece of a split item is linked to the same piece of each item split with it, and only to those.
+
+    Measured on Studio 19.1.3.7: a split copy whose link record was left alone came back linked to
+    the first piece's partner, so the links are compared, not assumed.
+    """
+    found = []
+    groups: Dict[Any, List[Dict[str, Any]]] = {}
+    for edit in edits:
+        if edit.get("split"):
+            groups.setdefault((edit["linked_to"] or edit["timeline_item_id"], edit["split_at"]), []).append(edit)
+    for members in groups.values():
+        for piece, frame in (("first", lambda e: e["start"]), ("second", lambda e: e["split_at"])):
+            places = {(e["kind"], e["track"], frame(e)) for e in members}
+            for edit in members:
+                where = (edit["kind"], edit["track"], frame(edit))
+                item = _item_at(imported, *where)
+                if item is None:
+                    found.append(f"no {piece} piece of '{edit['name']}' at {where}")
+                    continue
+                linked = set()
+                for other in _ask(item, "GetLinkedItems") or []:
+                    kind, track = _ask(other, "GetTrackTypeAndIndex") or (None, None)
+                    linked.add((str(kind).lower(), _int(track), _int(other.GetStart())))
+                if linked != places - {where}:
+                    found.append(f"the {piece} piece of '{edit['name']}' at {where} is linked to {sorted(linked)}, "
+                                 f"not {sorted(places - {where})}")
+    return found
 
 
 def _differences(want: Dict[str, Any], got: Dict[str, Any], limit: int = 8) -> List[str]:
@@ -244,7 +313,7 @@ def _differences(want: Dict[str, Any], got: Dict[str, Any], limit: int = 8) -> L
 
 def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, Any],
                  safe_dir: Callable[[str], str]) -> Dict[str, Any]:
-    """Slip and/or trim items through an edited DRT copy; the original is kept."""
+    """Slip, trim or split items through an edited DRT copy; the original is kept."""
     edits, refusal = plan(timeline, params)
     if refusal:
         return refusal
@@ -258,9 +327,9 @@ def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, An
     # Resolve names an imported DRT after its file; this name is replaced right after.
     edited = staging / f"edit-{uuid.uuid4().hex[:12]}.drt"
     file_edits = [{key: e[key] for key in ("kind", "track", "start", "duration", "in", "name", "slip", "trim_tail",
-                                          "trim_head")} for e in edits]
+                                          "trim_head", "split")} for e in edits]
     public = [{key: e[key] for key in ("timeline_item_id", "kind", "track", "start", "name", "slip",
-                                         "trim_head", "trim_tail", "linked_to")} for e in edits]
+                                         "trim_head", "trim_tail", "split", "linked_to")} for e in edits]
     ctx: Dict[str, Any] = {"imported": None, "mismatch": None}
     original_active = project.GetCurrentTimeline()
     original_timecode = timeline.GetCurrentTimecode()
@@ -306,7 +375,8 @@ def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, An
             if new_ids != {str(imported.GetUniqueId())}:
                 ctx["mismatch"] = [f"timelines added by this call: {sorted(new_ids)}"]
                 return False
-            mismatch = _differences(expected_inventory(before["original"], edits), inventory(imported))
+            mismatch = (_differences(expected_inventory(before["original"], edits), inventory(imported))
+                        or split_links(imported, edits))
             if mismatch:
                 ctx["mismatch"] = mismatch
                 return False

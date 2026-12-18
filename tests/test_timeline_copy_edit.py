@@ -25,11 +25,17 @@ class Media:
         return {"Frames": str(self.frames), "FPS": self.fps}.get(key)
 
 
+def blob(partners):
+    """A plain version-2 FieldsBlob naming each partner, as Resolve writes a link (UTF-16)."""
+    data = b"".join(b"\x0a\x48" + uid.encode("utf-16-be") for uid in partners) + b"\x20\x01"
+    return (b"\0\0\0\x02" + (len(data) + 1).to_bytes(4, "big") + b"\x80" + data).hex()
+
+
 class Item:
-    def __init__(self, name, start, duration, left, media, kind="video", track=1, speed=1):
+    def __init__(self, name, start, duration, left, media, kind="video", track=1, speed=1, uid=None):
         self.name, self.start, self.duration, self.left, self.media = name, start, duration, left, media
         self.kind, self.track, self.speed, self.linked = kind, track, speed, []
-        self.uid = f"item{next(_ids)}"
+        self.uid = uid or f"00000000-0000-4000-8000-{next(_ids):012d}"
 
     def GetName(self): return self.name
     def GetStart(self): return self.start
@@ -63,8 +69,10 @@ class Timeline:
         for kind_name, tag, code in (("video", "Sm2TiVideoClip", 0), ("audio", "Sm2TiAudioClip", 1)):
             for n, items in enumerate(self.tracks.get(kind_name, []), 1):
                 clips = "".join(
-                    f'<{tag} DbId="{i.uid}"><Name>{i.name}</Name><Start>{i.start}</Start><Duration>{i.duration}</Duration>'
+                    f'<Element><{tag} DbId="{i.uid}"><FieldsBlob>{blob([o.uid for o in i.linked])}</FieldsBlob>'
+                    f"<Name>{i.name}</Name><Start>{i.start}</Start><Duration>{i.duration}</Duration>"
                     f"{'<In/>' if i.left == 0 else f'<In>{i.left}</In>'}<MediaRef>{i.media.uid}</MediaRef></{tag}>"
+                    "</Element>"
                     for i in items)
                 tracks.append(f'<Sm2TiTrack DbId="{kind_name}{n}"><Type>{code}</Type><Sequence>S</Sequence>'
                               f"<Items>{clips}</Items></Sm2TiTrack>")
@@ -84,10 +92,20 @@ class Pool:
         assert options == {"importSourceClips": False}
         media = {m.uid: m for tl in self.project.timelines for k in tl.tracks.values() for t in k for m in [i.media for i in t]}
         video, audio = {}, {}
-        for row in drt_clip_edit.read_clips(path):
+        with zipfile.ZipFile(path) as archive:
+            xml = archive.read("SeqContainer/c.xml").decode()
+        rows = drt_clip_edit._clips(xml, "S")
+        made_items = {}
+        for row in rows:
             item = Item(row["name"], int(row["start"]), int(row["duration"]), int(row["in"] or 0),
-                        media[row["media_ref"]], row["kind"], row["track"])
+                        media[row["media_ref"]], row["kind"], row["track"], uid=row["id"])
+            made_items[row["id"]] = item
             (video if row["kind"] == "video" else audio).setdefault(row["track"], []).append(item)
+        ids = list(made_items)
+        for row in rows:  # links as the file records them, like Resolve
+            begin, end = row["clip_span"]
+            made_items[row["id"]].linked = [made_items[one] for one in drt_clip_edit._blob_refs(xml[begin:end], ids, "")
+                                            if one != row["id"]]
         made = Timeline(Path(path).stem, video.get(1, []), audio.get(1, []))
         if self.import_hook:
             self.import_hook(made)
@@ -168,6 +186,59 @@ class RouteTests(unittest.TestCase):
         out = self.run_edit([{"timeline_item_id": self.a.uid, "trim_to_playhead": "head"}])
         self.assertEqual(out["error"]["code"], "PLAYHEAD_OUTSIDE_ITEM")
         self.assertEqual(len(self.project.timelines), count)
+        self.assertIs(self.project.current, self.tl)
+
+    def pieces(self, timeline, kind):
+        return [(i.GetStart(), i.GetDuration(), i.GetLeftOffset()) for i in timeline.GetItemListInTrack(kind, 1)]
+
+    def test_split_makes_two_items_each_linked_to_its_own_audio(self):
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "split_frames": 20}], revision_name="Cut split")
+        self.assertTrue(out["success"], out)
+        self.assertIn("split_links", out["verified_components"])
+        copy = self.project.current
+        self.assertEqual(self.pieces(copy, "video"), [(86400, 20, 12), (86420, 40, 32), (86500, 48, 30)])
+        self.assertEqual(self.pieces(copy, "audio"), [(86400, 20, 12), (86420, 40, 32)])
+        first, second = copy.GetItemListInTrack("audio", 1)
+        self.assertEqual([i.GetStart() for i in copy.GetItemListInTrack("video", 1)[1].GetLinkedItems()], [86420])
+        self.assertEqual([i.GetStart() for i in first.GetLinkedItems()], [86400])
+        self.assertEqual({(e["kind"], e["split"]) for e in out["edits"]}, {("video", 20), ("audio", 20)})
+        self.assertEqual(tce.inventory(self.tl), self.original)
+
+    def test_split_at_playhead(self):
+        self.tl.timecode = "01:00:00:20"  # frame 86420
+        out = self.run_edit([{"timeline_item_id": self.a_audio.uid, "split_at_playhead": True}])
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.pieces(self.project.current, "video")[:2], [(86400, 20, 12), (86420, 40, 32)])
+
+    def test_split_refusals(self):
+        count = len(self.project.timelines)
+        for edit, params, code in (
+                ({"split_frames": 60}, {}, "SPLIT_OUTSIDE_ITEM"),
+                ({"split_frames": -3}, {}, "SPLIT_OUTSIDE_ITEM"),
+                ({"split_frames": 20, "slip_frames": 1}, {}, "INVALID_EDITS"),
+                ({"split_frames": 20, "split_at_playhead": True}, {}, "INVALID_EDITS"),
+                ({"split_at_playhead": True, "trim_to_playhead": "head"}, {}, "INVALID_EDITS"),
+                ({"split_frames": 20}, {"include_linked": False}, "DRT_EDIT_REFUSED")):
+            with self.subTest(edit=edit, params=params):
+                out = self.run_edit([{"timeline_item_id": self.a.uid, **edit}], **params)
+                self.assertFalse(out["success"])
+                self.assertEqual(out["error"]["code"], code)
+        self.tl.timecode = "01:00:05:00"  # inside 'two', not 'one'
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "split_at_playhead": True}])
+        self.assertEqual(out["error"]["code"], "PLAYHEAD_OUTSIDE_ITEM")
+        self.assertEqual(len(self.project.timelines), count)
+        self.assertIs(self.project.current, self.tl)
+
+    def test_a_split_that_comes_back_linked_to_the_wrong_piece_is_caught(self):
+        def relink(made):  # what the first measurement saw: the copy linked to the first piece's partner
+            video = made.tracks["video"][0][1]
+            audio_first = made.tracks["audio"][0][0]
+            video.linked = [audio_first]
+        self.project.pool.import_hook = relink
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "split_frames": 20}])
+        self.assertEqual(out["error"]["code"], "EDIT_CONTRADICTED")
+        self.assertTrue(any("second piece" in line and "linked" in line for line in out["differences"]))
+        self.assertEqual(self.project.timelines, [self.tl])
         self.assertIs(self.project.current, self.tl)
 
     def test_slip_and_trim_make_a_compared_copy_and_keep_the_original(self):

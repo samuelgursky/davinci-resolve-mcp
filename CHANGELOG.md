@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.4.0 — split clips through the checked copy
+
+### New
+
+- **`timeline edit_as_copy` splits clips.** Resolve's scripting API has no split. `split_frames` (counted from the item's start) or `split_at_playhead: true` cuts an item in two in the exported `.drt`; the action imports the file as a new timeline, compares it with the plan and only then makes it current. The original timeline is never changed. Linked items are split at the same frame.
+- A split clip keeps its grade on both pieces. The second piece is a copy of the clip with new ids, and the link record inside it is pointed at its partner's second piece. After the import, each piece's links are read back from Resolve: a piece linked to the wrong partner fails the comparison, the copy is deleted and the original stays current.
+- Refused rather than guessed: a split outside the item, a split given with another edit on the same item, and a split of a linked item whose partner would not be split with it (`include_linked=false`). Reading a compressed link record needs Python 3.14 or later; an older Python refuses a split of a linked clip and says why.
+
+### For maintainers
+
+- The live round's `copy_edit` section splits at the playhead and checks the pieces, their links and their looks. Its head-trim and split follow-up checks now run only when the edit itself came back as planned.
+
 ## What's New in v11.3.4 — mix plans read exponent silence times
 
 ### Fixed
