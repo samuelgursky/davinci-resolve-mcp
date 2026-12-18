@@ -2866,6 +2866,12 @@ def _fraction_to_float(value: Any) -> Optional[float]:
         return None
 
 
+#: ffmpeg prints very small values as "8.33333e-05".
+_FFMPEG_NUMBER = r"-?[0-9.]+(?:[eE][-+]?[0-9]+)?"
+#: The same without a sign, for the fields that were never read when negative.
+_FFMPEG_UNSIGNED = r"[0-9.]+(?:[eE][-+]?[0-9]+)?"
+
+
 def _parse_float(value: Any) -> Optional[float]:
     if value in (None, ""):
         return None
@@ -3018,7 +3024,7 @@ def _parse_loudness(stderr: str) -> Dict[str, Any]:
 
 def _parse_scene_changes(stderr: str) -> List[Dict[str, Any]]:
     scenes = []
-    for match in re.finditer(r"pts_time:([0-9.]+)", stderr):
+    for match in re.finditer(rf"pts_time:({_FFMPEG_UNSIGNED})", stderr):
         t = _parse_float(match.group(1))
         if t is not None:
             scenes.append({"time_seconds": t})
@@ -3035,11 +3041,11 @@ def _parse_scene_score_pairs(stderr: str) -> List[Tuple[float, float]]:
     pairs: List[Tuple[float, float]] = []
     current_time: Optional[float] = None
     for line in stderr.splitlines():
-        m = re.search(r"pts_time:([0-9.]+)", line)
+        m = re.search(rf"pts_time:({_FFMPEG_UNSIGNED})", line)
         if m:
             current_time = _parse_float(m.group(1))
             continue
-        m = re.search(r"lavfi\.scene_score=([0-9.]+)", line)
+        m = re.search(rf"lavfi\.scene_score=({_FFMPEG_UNSIGNED})", line)
         if m and current_time is not None:
             score = _parse_float(m.group(1))
             if score is not None:
@@ -3100,7 +3106,9 @@ def _adaptive_scene_threshold(
 
 def _parse_blackdetect(stderr: str) -> List[Dict[str, Any]]:
     out = []
-    pattern = r"black_start:([0-9.]+)\s+black_end:([0-9.]+)\s+black_duration:([0-9.]+)"
+    pattern = (
+        rf"black_start:({_FFMPEG_UNSIGNED})\s+black_end:({_FFMPEG_UNSIGNED})\s+black_duration:({_FFMPEG_UNSIGNED})"
+    )
     for start, end, duration in re.findall(pattern, stderr):
         out.append({
             "start": _parse_float(start),
@@ -3109,9 +3117,6 @@ def _parse_blackdetect(stderr: str) -> List[Dict[str, Any]]:
         })
     return out
 
-
-#: ffmpeg prints very small values as "8.33333e-05".
-_FFMPEG_NUMBER = r"-?[0-9.]+(?:[eE][-+]?[0-9]+)?"
 
 
 def _parse_silencedetect(stderr: str) -> List[Dict[str, Any]]:
