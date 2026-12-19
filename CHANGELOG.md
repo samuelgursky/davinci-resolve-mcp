@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.4.1 — scene and black-frame detection read exponent times
+
+### Fixed
+
+- **Scene-change and black-frame detection read times in exponent form.** ffmpeg prints a time a few samples in as `8.33333e-05`, and the scene-change, scene-score and black-frame readers took it as 8.3 seconds. They now read the exponent too, as the silence readers already do. Thanks to @SanderYaz ([#464](https://github.com/samuelgursky/davinci-resolve-mcp/pull/464)).
+
 ## What's New in v11.4.0 — split clips through the checked copy
 
 ### New
