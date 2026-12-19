@@ -630,6 +630,9 @@ class RiskClassificationHook(LifecycleHook):
         # MEDIUM: a real write to state nothing can read back, but no content
         # is touched, so safe mode should not block it.
         ("resolve_control", "set_high_priority"),
+        # Takes back one step of Resolve's undo list, only the caller's own (checked by the
+        # Edit > History steps before and after). Redo puts it back; content changes.
+        ("resolve_control", "undo_last_edit"),
         # 21.0 AI deblur renders NEW media and never touches the source (it is
         # confirm-token gated for that reason). The `remove_` prefix rule rated
         # it HIGH on its name alone, which would make safe mode block a create.

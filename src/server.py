@@ -21521,6 +21521,19 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           finished (it was killed or crashed): check the timeline before
           repeating one. crashes lists Resolve's crashes with the change each one
           happened in, and refused_calls, the calls refused for it.
+      get_edit_history() -> {steps: [{name, current}], current, done}
+        — Edit > History, read by process id (macOS). Edits made through the API are named
+          steps there ("Change Clip Color", "Append <clip>"); current is the checked step,
+          done is it and every step below it. Brings Resolve to the front to read it.
+          Read it BEFORE an edit you may want to take back, and keep done.
+      undo_last_edit(since, expect?) -> {undone, verified, step, before, after}
+        — Take back the one edit made since get_edit_history returned since (its done list):
+          refused (UNDO_NOT_OURS) unless exactly one new step is current now, and it is
+          named expect when given. Step names say nothing about who made them, so a change
+          made by hand in between makes two new steps and is never undone. Clicks
+          Edit > Undo after re-checking the current step in the same script, then reads
+          the history again: verified false (UNDO_UNCONFIRMED) means check the timeline
+          before anything else. macOS only.
       observe(target?) -> {summary, process, log, render, settings, library, ports}
         — What Resolve is doing, read from outside it: the process list, its own log,
           its settings files, the render target's disk and the open ports. No connection
@@ -22001,6 +22014,32 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         from src.utils import resolve_ui_state
         return _ok(**resolve_ui_state.read())
 
+    if action in ("get_edit_history", "undo_last_edit"):
+        if sys.platform != "darwin":
+            return _err(f"{action} reads Resolve's Edit menu through System Events: macOS only.",
+                        code="UNSUPPORTED_PLATFORM", category="unsupported")
+        from src.utils import resolve_edit_history
+        if action == "get_edit_history":
+            got = resolve_edit_history.read()
+            if got.get("error"):
+                return _err(got["error"], code="HISTORY_UNREADABLE", category="precondition")
+            return _ok(steps=got["steps"], current=got["current"], done=got["done"])
+        since = p.get("since")
+        if not isinstance(since, list) or not since or not all(isinstance(s, str) for s in since):
+            return _err("since is required: the done list get_edit_history returned before the edit.",
+                        code="INVALID_PARAMETER", category="invalid_input")
+        expect = p.get("expect")
+        if expect is not None and not isinstance(expect, str):
+            return _err("expect must be a step name.", code="INVALID_PARAMETER", category="invalid_input")
+        got = resolve_edit_history.undo_last(since, expect)
+        if got.get("error") and not got.get("undone"):
+            return _err(got["error"], code=got.get("code"), category="precondition", state={
+                k: got[k] for k in ("step", "before") if k in got})
+        if got.get("error"):
+            return _err(got["error"], code=got.get("code"), category="precondition", retryable=False, state={
+                k: got[k] for k in ("undone", "step", "before", "after", "verified") if k in got})
+        return _ok(undone=True, verified=True, step=got["step"], before=got["before"], after=got["after"])
+
     if action == "observe":
         problem = _resolve_observer.target_problem(p.get("target"))
         if problem:
@@ -22258,7 +22297,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             return _err(err)
         return {"success": _native_export(
             p, "path", lambda staged: r.ExportUserPreferencesPreset(clean["name"], staged))}
-    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","observe","ui_state","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state"])
+    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","observe","ui_state","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state","get_edit_history","undo_last_edit"])
 
 
 # ─── V2 C4: Per-field corrections with provenance + changelog ────────────────

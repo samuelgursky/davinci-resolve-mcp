@@ -1294,6 +1294,25 @@ API_TRUTH: List[Dict[str, Any]] = [
         "submit": "missing",
     },
     {
+        "symbol": "Undo of an edit made through the scripting API",
+        "object": "Resolve (Edit > History)",
+        "reality": "There is no undo method, but API edits do enter Resolve's undo list as "
+                   "named steps: SetClipColor shows as 'Change Clip Color', AppendToTimeline "
+                   "as 'Append <clip>'. Edit > History lists them newest first with the "
+                   "current step checked; undone steps stay listed above it until the next "
+                   "edit. Cmd+Z and a click on Edit > Undo each took back exactly one API "
+                   "edit. Names carry no author: an append by hand looks the same. Read "
+                   "before Resolve had been brought forward once, the menu missed the newest "
+                   "step.",
+        "recommended": "resolve_control get_edit_history before the edit, then "
+                       "undo_last_edit(since=<its done list>, expect?): it undoes only when "
+                       "exactly one new step is current, and reads the history again after. "
+                       "macOS only. Never send Cmd+Z blind: it takes back whatever step is "
+                       "on top, the editor's included.",
+        "verified_on": "Studio 19.1.3.7",
+        "tags": ["missing-method", "edit", "undo", "macos"],
+    },
+    {
         "symbol": "Clip speed / retime ratio and speed ramps",
         "object": "TimelineItem",
         "reality": "SetProperty exposes only retime *quality* (RetimeProcess, "

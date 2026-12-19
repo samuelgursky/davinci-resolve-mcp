@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.6.0 — take back the server's own last edit
+
+### New
+
+- **`resolve_control get_edit_history` and `undo_last_edit` (macOS).** The scripting API has no undo, but edits made through it are named steps in Resolve's Edit > History ("Change Clip Color", "Append <clip>"). Read the history before an edit and pass its `done` list as `since`: `undo_last_edit` clicks Edit > Undo only if exactly one new step is current since that reading, and it is named `expect` when given. It re-checks the current step in the script that clicks, then reads the history again and reports `verified`.
+- Step names say nothing about who made a step, so an edit by hand in between makes two new steps and the undo is refused (`UNDO_NOT_OURS`) rather than taking back the editor's work. An undo the history does not show afterwards is reported as `UNDO_UNCONFIRMED`.
+- Checked in a running Resolve Studio 19.1.3.7: an API clip colour and an API append were each undone and confirmed; a wrong expected name, two steps since the reading, and a click script told a step that was not current all changed nothing.
+
+### For maintainers
+
+- The live round has an `edit_undo` section; its offline run plays Edit > History from the stand-in's colour and append calls.
+
 ## What's New in v11.5.0 — see whether a dialog is open in Resolve
 
 ### New

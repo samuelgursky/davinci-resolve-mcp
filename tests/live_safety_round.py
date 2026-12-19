@@ -1385,6 +1385,63 @@ def undo_probe(r: Round) -> None:
 
 
 @section
+def edit_undo(r: Round) -> None:
+    """resolve_control undo_last_edit takes back the caller's own last edit, and only that:
+    two steps since the reading, a wrong name and a step that moved before the click are refused."""
+    if sys.platform != "darwin":
+        raise Skip("Edit > History is read through System Events: macOS only")
+    from src.utils import resolve_edit_history
+
+    timeline = r.timeline("Round edit undo")
+    r.put("film24", 0, 0, 48, media_type=1)
+    r.page("edit")
+    colour = lambda: items_of(timeline)[0].GetClipColor()
+
+    def since() -> List[str]:
+        return r.tool("resolve_control", "get_edit_history", {})["done"]
+
+    before = since()
+    items_of(timeline)[0].SetClipColor("Orange")
+    r.check("edit_undo: a wrong expected name is refused and nothing changes",
+            lambda: [r.says("resolve_control", "undo_last_edit", {"since": before, "expect": "Ripple Delete"})[0],
+                     colour()],
+            ["UNDO_NOT_OURS", "Orange"])
+    r.check("edit_undo: the API clip colour is undone",
+            lambda: {k: v for k, v in r.tool("resolve_control", "undo_last_edit",
+                                             {"since": before, "expect": "Change Clip Color"}).items()
+                     if k in ("undone", "verified", "step")},
+            {"undone": True, "verified": True, "step": "Change Clip Color"})
+    r.check("edit_undo: the clip colour afterwards", colour, "")
+
+    before = since()
+    items_of(timeline)[0].SetClipColor("Orange")
+    r.put("film24", 100, 0, 24, media_type=1)
+    r.check("edit_undo: two steps since the reading are refused, nothing changes",
+            lambda: [r.says("resolve_control", "undo_last_edit", {"since": before})[0],
+                     colour(), len(items_of(timeline))],
+            ["UNDO_NOT_OURS", "Orange", 2])
+
+    def moved() -> Any:
+        # The check inside the click script: told a different current step, it must not click.
+        pid, _ = resolve_focus_pid()
+        proc = resolve_edit_history._osascript(resolve_edit_history._UNDO, str(pid), "Not the current step")
+        return [(proc.stdout or proc.stderr).strip().split("\t")[0], len(items_of(timeline)), colour()]
+
+    def resolve_focus_pid():
+        from src.utils import resolve_focus
+        return resolve_focus.target_pid()
+
+    r.check("edit_undo: the click script does not click when the current step is not the one named",
+            moved, ["moved", 2, "Orange"])
+    before = since()
+    r.put("film24", 200, 0, 24, media_type=1)
+    r.check("edit_undo: an API append is undone without naming it",
+            lambda: [r.tool("resolve_control", "undo_last_edit", {"since": before}).get("verified"),
+                     len(items_of(timeline)), colour()],
+            [True, 2, "Orange"])
+
+
+@section
 def copy_edit(r: Round) -> None:
     """Slip and tail trim through an edited DRT copy (timeline edit_as_copy): the copy has the
     edit and the grade, linked audio follows, and the original is untouched and kept."""

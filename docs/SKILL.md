@@ -3288,6 +3288,18 @@ Resolve API returned `False`. This usually means a precondition was not met
 (wrong page, wrong state, context missing). Check the API reference in
 `docs/reference/resolve_scripting_api.txt` for the specific method.
 
+### Taking back the server's own last edit
+
+There is no undo in the scripting API, but edits made through it are named steps in
+Edit > History (macOS). To make an edit you can take back, read
+`resolve_control(action="get_edit_history")` first and keep its `done` list; after the
+edit, `resolve_control(action="undo_last_edit", params={"since": done, "expect": "Change Clip Color"})`
+undoes it only if it is the one new step since that reading. `UNDO_NOT_OURS` means the
+editor (or another client) changed something in between, or the edit made no step: do
+not retry, check the timeline. `UNDO_UNCONFIRMED` means Edit > Undo was clicked but the
+history does not show it: check the timeline before anything else. Never send Cmd+Z
+yourself: it takes back whatever is on top, the editor's work included.
+
 ---
 
 ## Known Gotchas

@@ -234,7 +234,8 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
                                   "load_user_preferences_preset", "import_user_preferences_preset",
                                   "save_user_preferences_preset", "set_mcp_update_policy",
                                   "clear_mcp_update_preferences", "clear_executions",
-                                  "quit", "ignore_mcp_update", "snooze_mcp_update"}),
+                                  "quit", "ignore_mcp_update", "snooze_mcp_update",
+                                  "undo_last_edit"}),
     "media_pool": frozenset({
         "delete_clips",
         "delete_folders",

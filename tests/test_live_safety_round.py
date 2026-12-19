@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 from src import server
-from src.utils import frame_math, offline_fallback, resolve_focus, resolve_isolated, resolve_runtime, timeline_brain_db
+from src.utils import frame_math, offline_fallback, resolve_edit_history, resolve_focus, resolve_isolated, resolve_runtime, timeline_brain_db
 from tests import fake_resolve, live_safety_round as live
 from tests._analysis_folder import analysis_folder
 from tests.fake_resolve import FakeItem, FakePool, FakeProject, FakeResolve, FakeTimeline
@@ -186,7 +186,59 @@ def _export_lut(item, kind, path):
 
 
 #: What the shared stand-in does not model and the round asks for.
+class EditHistory:
+    """Resolve's undo list as Edit > History shows it (newest first, the current step checked),
+    fed by the two edits the round's undo checks make, and undone by a click on Edit > Undo."""
+
+    def __init__(self):
+        self.steps = []  # (name, inverse), oldest first, all done
+
+    def record(self, name, inverse):
+        self.steps.append((name, inverse))
+
+    def menu(self):
+        lines = [f"{name}\t{'✓' if i == 0 else 'missing value'}"
+                 for i, (name, _) in enumerate(reversed(self.steps))]
+        lines.append(f"Original\t{'✓' if not self.steps else ''}")
+        return "\n".join(lines + ["missing value\t", "Open History Window\t"]) + "\n"
+
+    def __call__(self, script, *args):
+        from src.utils import resolve_edit_history as h
+        out = ""
+        if script is h._READ:
+            out = self.menu()
+        elif script is h._UNDO:
+            current = self.steps[-1][0] if self.steps else "Original"
+            if current != args[1]:
+                out = f"moved\t{current}"
+            else:
+                self.steps.pop()[1]()
+                out = "clicked"
+        return subprocess.CompletedProcess([], 0, out, "")
+
+
+HISTORY = EditHistory()
+_set_color, _append = FakeItem.SetClipColor, FakePool.AppendToTimeline
+
+
+def _recorded_color(item, color):
+    old = item.GetClipColor()
+    done = _set_color(item, color)
+    if done:
+        HISTORY.record("Change Clip Color", lambda: setattr(item, "color", old))
+    return done
+
+
+def _recorded_append(pool, *clips):
+    timeline = pool.project.current
+    made = _append(pool, *clips)
+    if made:
+        HISTORY.record("Append film24.mov", lambda: timeline.DeleteClips(made))
+    return made
+
+
 MODELLED = (
+    (FakeItem, "SetClipColor", _recorded_color), (FakePool, "AppendToTimeline", _recorded_append),
     (FakeItem, "ExportLUT", _export_lut),
     (FakePool, "SetSelectedClip", lambda pool, clip: True),
     (fake_resolve.FakeClip, "GetMediaId", lambda clip: clip.uid),
@@ -246,6 +298,7 @@ class LiveRoundTest(unittest.TestCase):
             mock.patch.object(resolve_runtime, "running_pids", return_value={4242}),
             mock.patch.object(resolve_focus, "_osascript",
                               return_value=subprocess.CompletedProcess([], 0, "sent\n", "")),
+            mock.patch.object(resolve_edit_history, "_osascript", HISTORY),
         ):
             patch.start()
             self.addCleanup(patch.stop)
