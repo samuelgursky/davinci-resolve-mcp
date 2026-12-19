@@ -2,6 +2,14 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.5.0 — see whether a dialog is open in Resolve
+
+### New
+
+- **`resolve_control ui_state` (macOS) says whether a dialog is open in Resolve's window, and which one.** While a Resolve dialog is open, scripting calls return `None` at once and give no reason. `ui_state` reads Resolve's window through the macOS accessibility tree, by the process id of the one running Resolve. It reports whether Resolve is in front, how many windows it has, the role of the focused control, and for each modal window its title, static texts and button names. Texts and buttons are capped in number and length, and can carry what the dialog shows, such as a project or file name. It needs no connection to Resolve and never clicks, types or closes anything: the user closes the dialog. It needs the Accessibility permission, the same one "Go to In" already uses. Elsewhere, or without that permission, it answers `status: "unknown"` with the reason.
+- Checked in a running Resolve (Studio 19.1.3.7, macOS), through the server. With Project Settings open: the dialog by title, its buttons (Cancel, Save, Browse) and 35 texts, in 0.39 s. With New Timeline Properties open: its title, Cancel and Create, its field labels, and focus in a text field, in 0.41 s. With no dialog: one window and no dialog, in 0.31 s. Each dialog was then cancelled.
+- Reading every element of a dialog one at a time took over 6 s on Project Settings, so buttons and texts are read as whole lists, from the dialog and one level of groups inside it.
+
 ## What's New in v11.4.1 — scene and black-frame detection read exponent times
 
 ### Fixed

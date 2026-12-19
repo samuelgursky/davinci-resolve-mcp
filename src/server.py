@@ -21535,6 +21535,14 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           format was seen on Studio 19.1.3.7 on macOS. With
           RESOLVE_MCP_ISOLATED_CONNECTION=1 there is also connection: the call being
           waited for (working_on) and the last one that was given up (last_stuck).
+      ui_state() -> {status, frontmost, windows, focus_role, dialog_open, dialogs: [{title, texts, buttons,
+        truncated}], summary}; status "unknown" with a reason when it cannot be read
+        — Is a dialog open in Resolve's window? Call it when scripting calls return None or
+          null for no clear reason: while a Resolve dialog is open they return None at once
+          (19.1.3.7). Reads the macOS accessibility tree by Resolve's process id: no
+          connection needed, and it never clicks, types or closes anything, so the user has
+          to close the dialog. macOS only; needs the Accessibility permission. Texts are what
+          the dialog shows, capped, and can include project or file names.
       get_version() -> {product, version, version_string, mcp: {version, update, update_decision}}
         — mcp.update_decision piggybacks the cached update check: if its action is
           "notify" or "prompt", mention the available MCP update to the user ONCE
@@ -21989,6 +21997,10 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         clear_update_prompt_preferences(project_dir, env=_setup_update_env())
         return _ok(**_mcp_update_status_payload())
 
+    if action == "ui_state":
+        from src.utils import resolve_ui_state
+        return _ok(**resolve_ui_state.read())
+
     if action == "observe":
         problem = _resolve_observer.target_problem(p.get("target"))
         if problem:
@@ -22246,7 +22258,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             return _err(err)
         return {"success": _native_export(
             p, "path", lambda staged: r.ExportUserPreferencesPreset(clean["name"], staged))}
-    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","observe","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state"])
+    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","observe","ui_state","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state"])
 
 
 # ─── V2 C4: Per-field corrections with provenance + changelog ────────────────
