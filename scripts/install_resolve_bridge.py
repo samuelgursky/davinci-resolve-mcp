@@ -2,6 +2,7 @@
 
     python scripts/install_resolve_bridge.py --probe-only    # settle the host model first
     python scripts/install_resolve_bridge.py                 # probe + bridge launcher
+    python scripts/install_resolve_bridge.py --lua-bridge    # free 21.1+: opt-in Lua mailbox (unsupported)
 
 Deploys to every applicable macOS/Windows/Linux location, including the sandboxed
 App Store container used by the free edition — which is why the free edition can
@@ -302,12 +303,35 @@ _LUA_CANARY = """-- Installed by davinci-resolve-mcp as an enumeration canary.
 -- already looks, which persists:
 --   sudo ln -s "$(command -v python3)" /usr/local/bin/python3
 -- A python.org build creates that symlink for you. Restart Resolve after.
+-- It prints only the advice that fits the build it runs in: a free 21.1 user
+-- told to set PYTHON3HOME is chasing a setting that cannot help.
+local app = rawget(_G, "resolve")
+local version = app and app.GetVersionString and app:GetVersionString() or nil
+local product = app and app.GetProductName and app:GetProductName() or ""
+local major, minor = tostring(version or ""):match("^(%d+)%.(%d+)")
+major, minor = tonumber(major), tonumber(minor)
+local free_21_1 = major and (major > 21 or (major == 21 and minor >= 1))
+  and not tostring(product):lower():find("studio", 1, true)
+local mac = type(jit) == "table" and jit.os == "OSX"
 print("Resolve is enumerating scripts. If the Python probe is missing:")
-print("- Resolve 21.1+ FREE: Python scripting moved to Studio, so .py scripts")
-print("  no longer list at all (issue #203). No Python setting changes that.")
-print("- Studio, or 21.0.x and earlier: Resolve cannot find a Python 3. Set")
-print("  PYTHON3HOME with launchctl setenv, or install a python.org build.")
-print("  Homebrew/pyenv/uv/conda are not looked at directly.")
+if free_21_1 then
+  print("- This is " .. tostring(product) .. " " .. tostring(version) .. ", the FREE edition: Resolve 21.1")
+  print("  moved Python scripting to Studio, so .py scripts no longer list at all")
+  print("  (issue #203). No Python setting changes that. For an opt-in, unsupported")
+  print("  Lua bridge from Workspace > Console: install_resolve_bridge.py --lua-bridge")
+elseif version and mac then
+  print("- Resolve cannot find a Python 3. Set PYTHON3HOME with launchctl setenv,")
+  print("  or install a python.org build. Homebrew/pyenv/uv/conda are not looked at directly.")
+elseif version then
+  print("- Resolve cannot find a Python 3: install a python.org build (Windows: the")
+  print("  registry entry it writes is what Resolve reads).")
+else
+  print("- Resolve 21.1+ FREE: Python scripting moved to Studio, so .py scripts")
+  print("  no longer list at all (issue #203). No Python setting changes that.")
+  print("- Studio, or 21.0.x and earlier: Resolve cannot find a Python 3. Set")
+  print("  PYTHON3HOME with launchctl setenv, or install a python.org build.")
+  print("  Homebrew/pyenv/uv/conda are not looked at directly.")
+end
 """
 
 
@@ -461,6 +485,124 @@ def fallback_python3() -> dict:
     return result
 
 
+#: The first release whose FREE edition no longer runs Python scripts (#203).
+_FREE_PYTHON_SCRIPTING_REMOVED = (21, 1)
+#: Uninstall entries Resolve writes on Windows (both registry views).
+_WINDOWS_UNINSTALL_KEYS = (
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+)
+
+
+def _parse_windows_display_version(value: object) -> tuple[int, ...] | None:
+    """Resolve's uninstall DisplayVersion folds patch and build into one field.
+
+    Measured on Windows 11: free 21.1.1.10 registers "21.1.10010" (patch * 10000
+    + build) while Resolve.exe's own version resource reads 21.1.1.10.
+    """
+    parts = str(value or "").strip().split(".")
+    try:
+        numbers = [int(p) for p in parts if p != ""]
+    except ValueError:
+        return None
+    if len(numbers) == 3 and numbers[2] >= 10000:
+        return (numbers[0], numbers[1], numbers[2] // 10000, numbers[2] % 10000)
+    return tuple(numbers) or None
+
+
+def _windows_installed_resolve() -> list[dict]:
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return []
+    found = []
+    for key_path in _WINDOWS_UNINSTALL_KEYS:
+        try:
+            root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path)
+        except OSError:
+            continue
+        with root:
+            index = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(root, name) as entry:
+                        display = str(winreg.QueryValueEx(entry, "DisplayName")[0])
+                        version = winreg.QueryValueEx(entry, "DisplayVersion")[0]
+                except OSError:
+                    continue
+                # "DaVinci Resolve" or "DaVinci Resolve Studio" — not the panels or the keyboard.
+                if display not in ("DaVinci Resolve", "DaVinci Resolve Studio"):
+                    continue
+                found.append({
+                    "product": display,
+                    "version": _parse_windows_display_version(version),
+                    "edition": "studio" if "studio" in display.lower() else "free",
+                    "source": "Windows uninstall registry",
+                })
+    return found
+
+
+def _macos_installed_resolve() -> list[dict]:
+    import plistlib
+    found = []
+    for bundle in installed_app_bundles():
+        try:
+            with open(Path(bundle) / "Contents" / "Info.plist", "rb") as handle:
+                info = plistlib.load(handle)
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        name = str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or Path(bundle).stem)
+        raw = str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "")
+        try:
+            version = tuple(int(p) for p in raw.split(".") if p.isdigit()) or None
+        except ValueError:
+            version = None
+        found.append({
+            "product": name,
+            "version": version,
+            # The bundle name is a hint, not proof: the direct download may be either.
+            "edition": "studio" if "studio" in name.lower() else "unknown",
+            "source": f"{bundle}/Contents/Info.plist",
+        })
+    return found
+
+
+def installed_resolve() -> list[dict]:
+    """Resolve installs this machine records, without Resolve running.
+
+    Windows reads the uninstall registry; macOS reads app bundles; Linux has no
+    fixed place, so it returns [] and nothing is claimed either way.
+    """
+    if sys.platform == "win32":
+        return _windows_installed_resolve()
+    if sys.platform == "darwin":
+        return _macos_installed_resolve()
+    return []
+
+
+def free_without_python(installs: list[dict]) -> dict | None:
+    """The install that will not list .py scripts at all: free edition, 21.1 or later."""
+    for item in installs:
+        version = item.get("version")
+        if item.get("edition") == "free" and version and tuple(version[:2]) >= _FREE_PYTHON_SCRIPTING_REMOVED:
+            return item
+    return None
+
+
+_FREE_21_1_ADVICE = (
+    "{product} {version} is the FREE edition, and Resolve 21.1 moved Python scripting "
+    "to Studio (issue #203): Workspace > Scripts will not list resolve_bridge_probe or "
+    "resolve_bridge at all, and no Python setting changes that. The opt-in, unsupported "
+    "Lua mailbox bridge runs from Workspace > Console instead: "
+    "python scripts/install_resolve_bridge.py --lua-bridge"
+)
+
+
 def python_preflight() -> dict:
     """Will Resolve list the Python probe we are about to install?
 
@@ -480,6 +622,21 @@ def python_preflight() -> dict:
     where free Resolve 21.0.4.5 ran the bridge on uv-managed CPython 3.12.13
     with no python.org Python on the machine at all.
     """
+    blocked = free_without_python(installed_resolve())
+    if blocked is not None:
+        # Checked first and on every OS: no interpreter detail matters on a build
+        # that does not run Python scripts (#203). Before this, Windows and Linux
+        # answered True unconditionally and the next steps pointed at a menu
+        # entry that cannot exist.
+        return {
+            "framework_pythons": [],
+            "python3_home": None,
+            "fallback_python3": None,
+            "resolve_will_list_python_scripts": False,
+            "detected_install": blocked,
+            "advice": _FREE_21_1_ADVICE.format(
+                product=blocked["product"], version=".".join(str(p) for p in blocked["version"])),
+        }
     if sys.platform != "darwin":
         return {
             "framework_pythons": [],
@@ -703,6 +860,122 @@ def _install_to(target: Path, *, probe_only: bool, installed: list[str]) -> None
     installed.append(str(launcher_path))
 
 
+def _lua_mailbox_module():
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from src.utils import resolve_lua_mailbox
+    return resolve_lua_mailbox
+
+
+def install_lua_bridge(*, rotate: bool) -> dict:
+    """Opt in to the UNSUPPORTED Lua mailbox bridge for free Resolve 21.1+.
+
+    Creates the private mailbox (POSIX 0700; on Windows inheritance removed and
+    one full-control entry for this user, inherited by what is created inside),
+    writes the token twice — `bridge.json` for this client, `config.lua` for the
+    Lua loop, both private — copies the runtime with the mailbox path written in,
+    and finally the `enabled` marker the loop requires. Nothing is started.
+    """
+    lua = _lua_mailbox_module()
+    folder = lua.mailbox_dir()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    restricted, how = lua.restrict_folder(folder)
+    private, why = lua.check_privacy(folder)
+    marker = folder / lua.ENABLED_MARKER
+    if not private:
+        # An earlier enable must not outlive the check that just failed: a
+        # running loop stops within a second of its marker going.
+        _unlink_quietly(marker)
+        raise SystemExit(
+            f"Could not make {folder} private to this user ({how}; {why}). The Lua bridge "
+            "acts on signed requests that land in that folder, so it is disabled.")
+    stopped = False
+    if rotate and marker.exists():
+        # A loop still holding the old key could no longer be stopped by a
+        # signed request; take its marker away and let it see that first.
+        _unlink_quietly(marker)
+        stopped = _wait_for_loop_to_stop(lua, folder)
+    config_file = folder / lua.CONFIG_JSON
+    token = None
+    if config_file.exists() and not rotate:
+        try:
+            token = json.loads(config_file.read_text(encoding="utf-8")).get("token")
+        except (OSError, ValueError):
+            token = None
+    if not isinstance(token, str) or len(token) < 43:
+        token = secrets.token_urlsafe(32)
+    skew = 60
+    _write_private(config_file, json.dumps({"auth_clock_skew_seconds": skew, "token": token}, indent=2, sort_keys=True))
+    _write_private(folder / lua.CONFIG_LUA, lua.render_config_lua(token, skew))
+    _write_private(folder / lua.RUNTIME_FILE, lua.render_runtime(folder))
+    _write_private(folder / lua.ENABLED_MARKER,
+                   "The Lua mailbox bridge is enabled. Delete this file to disable it;\n"
+                   "a running loop stops within a second.\n")
+    return {
+        "lua_bridge": {
+            "mailbox": str(folder),
+            "privacy": why,
+            "tier": lua.TIER,
+            "warning": lua.WARNING,
+            "start_line": lua.start_line(folder),
+            "operations": list(lua.OPERATIONS),
+            "detected_installs": installed_resolve(),
+            "stopped_running_loop": stopped,
+        }
+    }
+
+
+def _unlink_quietly(path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _wait_for_loop_to_stop(lua, folder, seconds: float = 5.0) -> bool:
+    """True once the loop's heartbeat says it stopped (or there is none to read)."""
+    import time
+
+    deadline = time.monotonic() + seconds
+    while True:
+        report = lua.status(folder)
+        if not report.get("alive"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
+def disable_lua_bridge() -> dict:
+    lua = _lua_mailbox_module()
+    marker = lua.mailbox_dir() / lua.ENABLED_MARKER
+    existed = marker.exists()
+    _unlink_quietly(marker)
+    return {"lua_bridge": {"enabled": False, "was_enabled": existed, "mailbox": str(marker.parent)}}
+
+
+def lua_next_steps(result: dict) -> list:
+    info = result["lua_bridge"]
+    restart = (["A loop that was running stopped for the new key; start it again (step 2).", ""]
+               if info.get("stopped_running_loop") else
+               ["A loop already running keeps the code it started with: stop it and start it",
+                "again to pick up a new version.", ""])
+    return [
+        "Lua mailbox bridge enabled (opt-in, UNSUPPORTED tier):",
+        "  " + info["warning"],
+        "",
+        *restart,
+        "Next:",
+        "  1. In DaVinci Resolve open Workspace > Console (Lua).",
+        "  2. Paste this line and press Enter; the Console stays busy while it runs:",
+        "       " + info["start_line"],
+        "  3. Check it from here:  python scripts/resolve_lua_bridge.py status",
+        "",
+        "Stop it with  python scripts/resolve_lua_bridge.py stop  (or disable it with",
+        "--disable-lua-bridge, which a running loop notices within a second).",
+    ]
+
+
 def canary_count(result: dict) -> int:
     """How many identical `resolve_bridge_canary` entries Resolve will list.
 
@@ -733,6 +1006,16 @@ def next_steps(result: dict) -> list:
         # directory, so the guidance must not follow the override.
         "  4. Read ~/.config/davinci-resolve-mcp/host-model-probe.json",
     ]
+    detected = (result.get("python") or {}).get("detected_install")
+    if detected:
+        lines += [
+            "",
+            f"This machine has {detected['product']} "
+            f"{'.'.join(str(p) for p in detected['version'])}: the FREE edition, 21.1 or",
+            "later. Step 3 will not find resolve_bridge_probe there (issue #203). The",
+            "opt-in, unsupported alternative is the Lua mailbox bridge:",
+            "  python scripts/install_resolve_bridge.py --lua-bridge",
+        ]
     count = canary_count(result)
     if count > 1:
         lines += [
@@ -763,14 +1046,31 @@ def next_steps(result: dict) -> list:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--probe-only", action="store_true",
                         help="install only the host-model probe (run this first)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--rotate-token", action="store_true")
+    parser.add_argument("--lua-bridge", action="store_true",
+                        help="opt in to the UNSUPPORTED Lua mailbox bridge for free Resolve 21.1+ "
+                             "(started from Workspace > Console); installs nothing into Scripts")
+    parser.add_argument("--disable-lua-bridge", action="store_true",
+                        help="turn the Lua mailbox bridge off again (keeps its files)")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         raise SystemExit("--port must be 1024..65535")
+    if args.lua_bridge and args.disable_lua_bridge:
+        raise SystemExit("--lua-bridge and --disable-lua-bridge contradict each other")
+    if args.disable_lua_bridge:
+        print(json.dumps(disable_lua_bridge(), indent=2, sort_keys=True))
+        return 0
+    if args.lua_bridge:
+        result = install_lua_bridge(rotate=args.rotate_token)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        print()
+        for line in lua_next_steps(result):
+            print(line)
+        return 0
 
     result = install(probe_only=args.probe_only, port=args.port, rotate=args.rotate_token)
     print(json.dumps(result, indent=2, sort_keys=True))
@@ -788,7 +1088,6 @@ def main() -> int:
     for line in next_steps(result):
         print(line)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
