@@ -69,6 +69,10 @@ ALLOWED = {
     ("utils/resolve_bridge.py", "_compact", "fdopen"):
         "the bridge's own record of request ids; runs inside Resolve, where the helpers cannot be imported; O_EXCL",
     ("utils/resolve_bridge.py", "_compact", "replace"): "the same: moves that new file into place",
+    ("utils/resolve_lua_mailbox.py", "_write_mailbox_file", "fdopen"):
+        "a request into the Lua bridge's private mailbox (mkstemp, O_EXCL, in a folder only this user can "
+        "open); not write_private_file, which runs icacls per file and writes CRLF into signed bytes",
+    ("utils/resolve_lua_mailbox.py", "_write_mailbox_file", "replace"): "the same: moves that new file into place",
     ("utils/drt_clip_edit.py", "edit_clips", "ZipFile"): "in memory (a BytesIO), read back before anything is written",
     ("utils/drt_clip_edit.py", "edit_clips", "open"): "mode x: a new file in the staging folder its caller made",
     ("utils/timeline_copy_edit.py", "edit_as_copy", "Export"): _TEMP,

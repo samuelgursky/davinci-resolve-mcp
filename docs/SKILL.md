@@ -27,7 +27,10 @@ transport reaches it — a script run from **Workspace ▸ Scripts** is handed t
 live `resolve` object (measured on free 21.0.3.7) and re-exports it over an
 authenticated loopback listener. Resolve 21.1 moved Python scripting to Studio:
 on free 21.1 the Scripts menu no longer lists `.py` files (#203), so on that
-build expect the bridge to have no launch path until the Console is checked. Install with `python scripts/install_resolve_bridge.py` and
+build expect the bridge to have no launch path. On free 21.1 an opt-in, unsupported Lua
+mailbox (`install_resolve_bridge.py --lua-bridge`, started from Workspace ▸ Console) answers
+a few read-only questions — version, project, timelines — but does not carry the MCP tools;
+see [reference/free-211-lua-bridge.md](reference/free-211-lua-bridge.md). Install with `python scripts/install_resolve_bridge.py` and
 start it from that menu; once running it is used automatically when external
 scripting is unavailable, with no environment variable needed.
 `DAVINCI_RESOLVE_BRIDGE=1` *forces* it — the bridge becomes the only transport

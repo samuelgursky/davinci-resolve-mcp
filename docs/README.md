@@ -24,6 +24,8 @@ ignored scratch folders such as `docs/_scratch/`.
   Resolve scripting API text used for parity checks.
 - [Resolve 21.1 Typed API](reference/resolve-211-typed-api.md) — vendor stub,
   scripting changelog, provenance and an executable-reference inventory.
+- [Free Resolve 21.1 Lua Mailbox Bridge](reference/free-211-lua-bridge.md) — opt-in,
+  unsupported read-only tier for free 21.1: setup, security model, limits.
 - [Contributing and Project Layout](contributing.md) — contribution workflow,
   platform support, security notes, and repository structure.
 - [Release Process](process/release-process.md) — maintainer release checklist.
