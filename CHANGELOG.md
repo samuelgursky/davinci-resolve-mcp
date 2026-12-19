@@ -12,6 +12,7 @@ Release history for the DaVinci Resolve MCP Server. The latest release is summar
 
 ### For maintainers
 
+- Checked in a running Resolve Studio 19.1.3.7: a clip with linked sound and a grade, split at the playhead 20 frames in, came back as two pieces each linked to its own sound, both keeping the look, with the original timeline unchanged.
 - The live round's `copy_edit` section splits at the playhead and checks the pieces, their links and their looks. Its head-trim and split follow-up checks now run only when the edit itself came back as planned.
 
 ## What's New in v11.3.4 — mix plans read exponent silence times
