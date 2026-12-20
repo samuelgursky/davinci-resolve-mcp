@@ -98,11 +98,12 @@ jobs:
         # requirements.txt plus what the suite itself imports. Kept explicit
         # rather than pulled from the venv install.py builds: this job must
         # fail when a test grows an undeclared dependency, not paper over it.
-        # lupa embeds LuaJIT so the free-21.1 Lua bridge runs offline here.
+        # lupa (pinned) embeds LuaJIT 2.1, so the free-21.1 Lua bridge's own Lua runs
+        # offline here; the import check fails the job if a wheel ever lacks it.
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest pyflakes numpy pillow requests lupa
+          pip install pytest pyflakes numpy pillow requests lupa==2.9
           python -c "from lupa import luajit21"
 
       - name: Run the offline test suite
@@ -223,7 +224,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest pyflakes numpy pillow requests lupa
+          pip install pytest pyflakes numpy pillow requests lupa==2.9
           python -c "from lupa import luajit21"
 
       - name: Run the offline test suite
@@ -278,8 +279,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest pyflakes numpy pillow requests lupa
-          python -c "from lupa import luajit21"
+          # No lupa here: its macOS wheels (2.9, the latest) build no LuaJIT, only
+          # PUC Lua, so the Lua-bridge tests that need it skip with that reason.
+          # Linux and Windows run them.
+          pip install pytest pyflakes numpy pillow requests
 
       - name: Run the offline test suite
         run: python -m pytest tests -q

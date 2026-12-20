@@ -41,14 +41,16 @@ mailbox and its ``enabled`` marker — and everything that reports it says
 ## Not hidden
 
 - **Latency.** A call is a file round trip through Resolve's UI thread: about
-  0.05-0.5 s, not milliseconds. Fine for orienting, wrong for enumerating.
+  26 ms median and under 60 ms measured on an idle free 21.1.1.10, more while
+  Resolve is busy. Fine for orienting, wrong for enumerating.
 - **No `call` proxy yet.** The MCP tools need the generic `call` operation, so
   they do not run over this transport; it is reachable through `connect()` and
   `scripts/resolve_lua_bridge.py`.
 - **Prefs side effects.** Each reply passes through one Fusion pref, which is
   blanked afterwards (``""``, because ``SetPrefs(key, nil)`` does not clear one),
   and ``SavePrefs`` writes the user's whole Fusion prefs into the reply file.
-  That is one reason the folder is private and replies are deleted once read.
+  That is one reason the folder is private and replies are deleted when the
+  call ends.
 """
 
 from __future__ import annotations
@@ -110,8 +112,12 @@ ALIVE_SECONDS = 10.0
 #: Reply polling: fast at first, then backing off.
 POLL_FIRST_S = 0.005
 POLL_MAX_S = 0.05
-#: A lock older than this was left by a client that died.
-LOCK_STALE_S = 120.0
+#: A lock older than this was left by a client that died. It is held only while
+#: a number is chosen and two small files are written (milliseconds).
+LOCK_STALE_S = 10.0
+#: A temp file, or a reply below the loop's next number, older than this was
+#: left by a client that died.
+LEFTOVER_S = 120.0
 #: Request numbers the Lua loop looks ahead past the one it expects.
 LUA_LOOKAHEAD = 8
 #: The prefs file around a reply carries the user's whole Fusion prefs.
@@ -147,24 +153,36 @@ def start_line(mailbox: Optional[Path] = None) -> str:
 
 
 def lua_long_string(text: str) -> str:
-    """`text` as a Lua long-bracket literal that cannot be closed early."""
+    """`text` as a Lua long-bracket literal that reads back as exactly `text`.
+
+    The level is raised until its closing bracket appears nowhere in the text,
+    nor where the text's own end meets it (``x]`` would close ``[[x]]]`` early).
+    Lua drops a newline right after the opening bracket and turns CR, CR LF and
+    LF CR inside the literal into LF, so text with a CR, or starting with a
+    newline, cannot round-trip and is refused.
+    """
+    if "\r" in text or text.startswith("\n"):
+        raise ValueError("text with a carriage return, or starting with a newline, cannot be a Lua long string")
     level = 0
-    while f"]{'=' * level}]" in text:
+    while f"]{'=' * level}]" in text + "]":
         level += 1
     eq = "=" * level
-    # A newline right after the opening bracket is dropped by Lua; never start with one.
     return f"[{eq}[{text}]{eq}]"
+
+
+#: The literal in the runtime source that the installer replaces.
+_MAILBOX_LITERAL = f"[==[{MAILBOX_PLACEHOLDER}]==]"
 
 
 def render_runtime(mailbox: Path) -> str:
     """The runtime with the mailbox path written in, as the installer copies it."""
     source = RUNTIME_SOURCE.read_text(encoding="utf-8")
     path = str(mailbox)
-    if "]==]" in path or "\n" in path:
-        raise ValueError("the mailbox path cannot be written into a Lua long string")
-    if source.count(MAILBOX_PLACEHOLDER) != 1:
+    if "\n" in path or "\r" in path:
+        raise ValueError("the mailbox path cannot contain a line break")
+    if source.count(MAILBOX_PLACEHOLDER) != 1 or source.count(_MAILBOX_LITERAL) != 1:
         raise ValueError("the runtime must name its mailbox exactly once")
-    return source.replace(MAILBOX_PLACEHOLDER, path)
+    return source.replace(_MAILBOX_LITERAL, lua_long_string(path))
 
 
 def render_config_lua(token: str, skew: int) -> str:
@@ -226,6 +244,27 @@ def judge_dacl(user_sid: Optional[str], protected: bool,
     if not user_allowed:
         return False, "the mailbox ACL does not grant this account"
     return True, "ACL: this account, plus SYSTEM/Administrators at most"
+
+
+def judge_file_dacl(user_sid: Optional[str], aces: Optional[List[Tuple[int, int, str]]],
+                    owner_sid: Optional[str] = None) -> Tuple[bool, str]:
+    """Is a file inside the mailbox private? Inherited entries are fine here
+    (they come from the folder, judged by `judge_dacl`); any allow entry for
+    another account is not, inherited or explicit."""
+    if not user_sid:
+        return False, "cannot tell which account this is"
+    if owner_sid is not None and owner_sid != user_sid and owner_sid not in ("S-1-5-18", "S-1-5-32-544"):
+        return False, f"owned by another account ({owner_sid})"
+    if aces is None:
+        return False, "null DACL: everyone has full access"
+    for ace_type, _flags, sid in aces:
+        if ace_type == _ACCESS_DENIED_ACE:
+            continue
+        if ace_type != _ACCESS_ALLOWED_ACE:
+            return False, f"an ACL entry of a kind this check does not know (type {ace_type})"
+        if sid != user_sid and sid not in _WINDOWS_ALLOWED_SIDS:
+            return False, f"also grants {sid}"
+    return True, "this account only"
 
 
 def _windows_security():  # pragma: no cover - Windows only
@@ -351,23 +390,48 @@ def restrict_folder(path: Path) -> Tuple[bool, str]:
         return False, f"cannot read this account's SID: {exc}"
     if not user_sid:
         return False, "cannot read this account's SID"
-    commands = [[str(path), "/inheritance:r", "/grant:r", f"*{user_sid}:(OI)(CI)F"]]
+    # 1. The folder: inheritance off, this account's entry inherited by what is inside.
+    failed = _icacls([str(path), "/inheritance:r", "/grant:r", f"*{user_sid}:(OI)(CI)F"])
+    if failed:
+        return False, failed
+    # 2. Explicit grants that remain (read *after* step 1, which already removed
+    # the inherited ones; asking icacls to remove a SID that is gone fails).
     try:
         _protected, aces, _owner = _windows_dacl(path)
-    except OSError:
-        aces = []
-    for _type, _flags, sid in aces or []:
-        if sid and sid != user_sid and sid not in _WINDOWS_ALLOWED_SIDS:
-            commands.append([str(path), "/remove:g", f"*{sid}"])
-    for arguments in commands:
-        try:
-            done = subprocess.run(["icacls", *arguments], stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=10, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return False, f"icacls: {type(exc).__name__}"
-        if done.returncode != 0:
-            return False, f"icacls exited with {done.returncode}"
+    except OSError as exc:
+        return False, f"cannot read the mailbox ACL back ({exc})"
+    for _type, flags, sid in aces or []:
+        if sid and not flags & _INHERITED_ACE and sid != user_sid and sid not in _WINDOWS_ALLOWED_SIDS:
+            failed = _icacls([str(path), "/remove:g", f"*{sid}"])
+            if failed:
+                return False, failed
+    # 3. Files already inside keep any explicit or protected ACL of their own,
+    # and Windows lets anyone open a file by its full path without listing the
+    # folder ("bypass traverse checking"). Reset each to inherit the folder's.
+    for child in _children(path):
+        failed = _icacls([str(child), "/reset"])
+        if failed:
+            return False, failed
     return True, "ACL: this account only"
+
+
+def _icacls(arguments: List[str]) -> Optional[str]:  # pragma: no cover - Windows only
+    """Run icacls; the failure as text, or None."""
+    try:
+        done = subprocess.run(["icacls", *arguments], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"icacls: {type(exc).__name__}"
+    if done.returncode != 0:
+        return f"icacls exited with {done.returncode}"
+    return None
+
+
+def _children(path: Path) -> List[Path]:
+    try:
+        return sorted(child for child in path.iterdir() if not child.is_symlink())
+    except OSError:
+        return []
 
 
 def check_privacy(path: Path) -> Tuple[bool, str]:
@@ -393,7 +457,24 @@ def check_privacy(path: Path) -> Tuple[bool, str]:
         protected, aces, owner_sid = _windows_dacl(path)
     except OSError as exc:
         return False, f"cannot read the mailbox ACL ({exc})"
-    return judge_dacl(user_sid, protected, aces, owner_sid or "")
+    private, why = judge_dacl(user_sid, protected, aces, owner_sid or "")
+    if not private:
+        return private, why
+    # The folder alone is not enough on Windows: a file with an ACL of its own
+    # can be opened by full path by an account that cannot list the folder.
+    for child in _children(path):
+        try:
+            _protected, child_aces, child_owner = _windows_dacl(child)
+        except OSError as exc:
+            # Windows error codes: 2/3 gone (a request or reply removed while we
+            # looked), 32 sharing violation (Fusion mid-rewrite). Both pass.
+            if exc.errno in (2, 3, 32):
+                continue
+            return False, f"cannot read the ACL of {child.name} ({exc})"
+        ok, detail = judge_file_dacl(user_sid, child_aces, child_owner or "")
+        if not ok:
+            return False, f"{child.name} in the mailbox: {detail}; re-run the installer with --lua-bridge"
+    return True, why
 
 
 # ── files ────────────────────────────────────────────────────────────────────
@@ -504,13 +585,15 @@ _STATUS_GAP_CODES = ("mailbox_missing", "mailbox_incomplete", "mailbox_unreadabl
 STATUS_REREAD_S = 0.01
 
 
-def read_status(mailbox: Path, token: str) -> Dict[str, Any]:
-    for attempt in range(STATUS_REREAD_TRIES):
+def read_status(mailbox: Path, token: str, *, tries: int = STATUS_REREAD_TRIES) -> Dict[str, Any]:
+    """The loop's signed heartbeat. `tries=1` reads once and never sleeps."""
+    tries = max(1, int(tries))
+    for attempt in range(tries):
         try:
             status = read_signed_prefs(mailbox / STATUS_FILE, token)
             break
         except MailboxError as exc:
-            if exc.code not in _STATUS_GAP_CODES or attempt == STATUS_REREAD_TRIES - 1:
+            if exc.code not in _STATUS_GAP_CODES or attempt == tries - 1:
                 raise
             time.sleep(STATUS_REREAD_S)
     session = status.get("session")
@@ -542,11 +625,14 @@ def explain_primitives(primitives: Any) -> List[str]:
     return notes
 
 
-def status(mailbox: Optional[Path] = None) -> Dict[str, Any]:
+def status(mailbox: Optional[Path] = None, *, read_only: bool = False) -> Dict[str, Any]:
     """Everything a caller should know before relying on this tier. Never raises.
 
     Fields are observations: `alive` comes from a signed heartbeat and its age,
-    `privacy` from reading the folder back.
+    `privacy` from reading the folder back. By default it also removes replies
+    nobody will read and waits out a heartbeat rewrite (up to ~0.2 s).
+    `read_only=True` (doctor, observe) does neither: it reads the heartbeat
+    once, as it finds it, and changes nothing.
     """
     folder = mailbox or mailbox_dir()
     report: Dict[str, Any] = {
@@ -561,15 +647,22 @@ def status(mailbox: Optional[Path] = None) -> Dict[str, Any]:
     report["start_line"] = start_line(folder)
     private, why = check_privacy(folder)
     report["privacy"] = {"private": private, "detail": why}
-    if private:
+    if private and not read_only:
         sweep_abandoned(folder)  # also when no loop runs: nothing else would
     if not report["enabled"]:
         report["remediation"] = "Installed but disabled: re-run the installer with --lua-bridge to enable it."
         return report
     try:
         config = load_config(folder)
-        heartbeat = read_status(folder, config["token"])
+        heartbeat = read_status(folder, config["token"], tries=1 if read_only else STATUS_REREAD_TRIES)
     except (BridgeUnavailable, BridgeCallError) as exc:
+        # Half-written or held open: Fusion is rewriting it right now. (Missing
+        # is far more likely "never started" than the 0.4 ms gap, so it is not.)
+        if read_only and getattr(exc, "code", None) in ("mailbox_incomplete", "mailbox_unreadable"):
+            report["state"] = "unknown"
+            report["remediation"] = (f"The heartbeat could not be read just now ({exc}); Fusion rewrites it every "
+                                     "2 s. Run `python scripts/resolve_lua_bridge.py status` for a settled answer.")
+            return report
         report["remediation"] = (f"No signed heartbeat ({exc}). In Resolve open Workspace > Console and run "
                                  f"{report['start_line']}")
         return report
@@ -622,7 +715,8 @@ class _MailboxLock:
     """One request in the mailbox at a time, across processes.
 
     O_EXCL on a lock file; a lock older than LOCK_STALE_S belonged to a client
-    that died holding it.
+    that died holding it. Failing to get it raises `MailboxError("mailbox_busy")`,
+    never a timeout: no request was written.
     """
 
     def __init__(self, path: Path) -> None:
@@ -646,7 +740,11 @@ class _MailboxLock:
                 if exc.errno not in (errno.EACCES, errno.EPERM):
                     raise
             if time.monotonic() >= deadline:
-                raise _ReplyTimeout
+                # Nothing was sent: this must not read as "Resolve did not answer".
+                raise MailboxError(
+                    "mailbox_busy",
+                    f"another client held {self.path.name} for the whole call; nothing was sent. A lock left "
+                    f"by a client that died is taken over after {LOCK_STALE_S:g} s.")
             time.sleep(0.01)
 
     def release(self) -> None:
@@ -706,15 +804,17 @@ class LuaMailboxTransport(BridgeTransport):
         The heartbeat can lag a request or two behind, so the last number used
         is kept beside it. But never more than the loop's look-ahead past the
         heartbeat: requests abandoned on timeout are deleted unseen, and a
-        number the loop will never reach would wedge every later call.
+        number the loop will never reach would wedge every later call. Half the
+        look-ahead leaves room for the files the scan below steps over.
         """
         seq = max(1, int(expected))
         try:
             noted = (self.mailbox / SEQUENCE_FILE).read_text(encoding="ascii").split()
             if len(noted) == 2 and noted[0] == session:
+                # Capped, not reset: going back to `expected` could reuse the
+                # number of a request the loop is still working on.
                 candidate = int(noted[1]) + 1
-                if candidate < seq + LUA_LOOKAHEAD // 2:
-                    seq = max(seq, candidate)
+                seq = max(seq, min(candidate, seq + LUA_LOOKAHEAD // 2))
         except (OSError, ValueError):
             pass
         while (self._request_path(session, seq).exists() or self._reply_path(session, seq).exists()):
@@ -740,7 +840,7 @@ class LuaMailboxTransport(BridgeTransport):
         for path in self.mailbox.iterdir():
             name = path.name
             if name.startswith(".tmp-") and name.endswith(".part"):
-                if _older_than(path, now, LOCK_STALE_S):
+                if _older_than(path, now, LEFTOVER_S):
                     _remove(path)
                 continue
             match = re.match(r"^re[qp]-([0-9a-z]+)-(\d+)\.(lua|prefs)$", name)
@@ -748,7 +848,7 @@ class LuaMailboxTransport(BridgeTransport):
                 continue
             seq = int(match.group(2))
             if (match.group(1) != session or seq < next_seq - LUA_LOOKAHEAD
-                    or (seq < next_seq and _older_than(path, now, LOCK_STALE_S))):
+                    or (seq < next_seq and _older_than(path, now, LEFTOVER_S))):
                 _remove(path)
 
     def _exchange(self, line: bytes, seconds: float) -> Tuple[bool, bytes]:

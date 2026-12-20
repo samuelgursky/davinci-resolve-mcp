@@ -52,9 +52,11 @@ M.HEARTBEAT_SECONDS = 2
 M.LOOKAHEAD = 8                     -- request numbers checked past the expected one
 M.PREF_KEY = "Global.ResolveMCPLuaBridge.Reply"
 
--- The operations, by name. Names match resolve_bridge_ops.ResolveOperations, so
--- a client cannot tell from a reply which bridge it came from; a test asserts
--- every name here exists there with the same read/write/lifecycle class.
+-- The operations, by name. Names match resolve_bridge_ops.ResolveOperations, and
+-- get_project/list_timelines return the same shapes (a test runs both on the same
+-- fake). `health` differs on purpose: it reports tier, transport, primitives and
+-- limits instead of the Python bridge's path policy. A test asserts every name
+-- here exists there with the same read/write/lifecycle class.
 M.READ_OPERATIONS = { "health", "get_project", "list_timelines" }
 M.WRITE_OPERATIONS = {}
 M.LIFECYCLE_OPERATIONS = { "shutdown" }
@@ -394,7 +396,9 @@ function M.decode_canonical(text)
     if token == "-0" then bad("number not in canonical form") end -- Python ints never write -0
     if find(token, "[%.eE]") then
       -- Python writes floats with repr; anything else is not canonical.
-      if encode_number(v) ~= token and not (v == floor(v) and token == format("%d", v) .. ".0")
+      -- repr writes integral floats as "123.0" below 1e16 and as "1e+16" from there.
+      if encode_number(v) ~= token
+          and not (v == floor(v) and math.abs(v) < 1e16 and token == format("%d", v) .. ".0")
           and token ~= "-0.0" then
         bad("number not in canonical form")
       end
@@ -771,22 +775,32 @@ end
 -- Write `value` (signed) to `path` through Fusion's prefs. SavePrefs sometimes
 -- skips a write when called in quick succession, so a new file is confirmed and
 -- retried. The pref is then blanked: SetPrefs(key, nil) does not remove a value,
--- and a value left set ends up in the user's own Fusion.prefs.
+-- and a value left set ends up in the user's own Fusion.prefs when Resolve next
+-- saves them. So it is blanked whatever happens in between (an error is raised
+-- again only after), and once more when the loop starts, in case a crash ever
+-- got between the two.
+function M.clear_reply_pref(fu)
+  pcall(fu.SetPrefs, fu, M.PREF_KEY, "")
+end
+
 function M.emit(ctx, path, value, must_be_new)
   local fu = ctx.fu
-  fu:SetPrefs(M.PREF_KEY, M.signed_payload(ctx.token, value))
   local written = false
-  for attempt = 1, 8 do
-    fu:SavePrefs(path)
-    if not must_be_new then written = true break end
-    for _ = 1, 10 do
-      if bmd.fileexists(path) then written = true break end
-      bmd.wait(0.02)
+  local ok, err = pcall(function()
+    fu:SetPrefs(M.PREF_KEY, M.signed_payload(ctx.token, value))
+    for attempt = 1, 8 do
+      fu:SavePrefs(path)
+      if not must_be_new then written = true break end
+      for _ = 1, 10 do
+        if bmd.fileexists(path) then written = true break end
+        bmd.wait(0.02)
+      end
+      if written then break end
+      bmd.wait(0.05 * attempt)
     end
-    if written then break end
-    bmd.wait(0.05 * attempt)
-  end
-  fu:SetPrefs(M.PREF_KEY, "")
+  end)
+  M.clear_reply_pref(fu)
+  if not ok then error(err, 0) end
   return written
 end
 
@@ -895,6 +909,7 @@ function M.run(ctx)
   local status_path = join(ctx.mailbox, "status.prefs")
   local enabled_path = join(ctx.mailbox, "enabled")
   local last_beat, quiet_polls = nil, 0
+  M.clear_reply_pref(ctx.fu)
   print("[resolve-mcp lua bridge] UNSUPPORTED tier, opt-in. session " .. ctx.session .. ", mailbox " .. ctx.mailbox)
   print("[resolve-mcp lua bridge] stop: the client's shutdown, or delete " .. enabled_path)
   while ctx.stop == nil do

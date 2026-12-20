@@ -246,7 +246,7 @@ def observe(target: Optional[str] = None, now: Optional[float] = None) -> Dict[s
     connection = {"connection": resolve_isolated.status()} if resolve_isolated.enabled() else {}
     # Only there once the user opted in to the unsupported free-21.1 Lua tier (#203).
     if resolve_lua_mailbox.installed():
-        connection["lua_bridge"] = resolve_lua_mailbox.status()
+        connection["lua_bridge"] = resolve_lua_mailbox.status(read_only=True)
     remote = configured_remote_host()
     if remote:
         reason = "Resolve runs on another computer (RESOLVE_SCRIPT_HOST); this reads only the local one."

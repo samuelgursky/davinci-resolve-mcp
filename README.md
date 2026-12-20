@@ -72,10 +72,7 @@ Resolve and re-exports it over an authenticated loopback listener. **Resolve 21.
 moved Python scripting to Studio.** On free 21.1 the Scripts menu no longer lists
 `.py` files at all (reported on Fedora 44 in #203; a Lua script in the same folder
 lists normally). Whether the Console still runs Python there is unconfirmed, so
-treat the bridge as a 21.0.x path until that is measured. On Windows the
-installer now reads the installed version from the registry and says so up
-front instead of promising a menu entry that will not appear; on macOS and
-Linux it cannot tell free from Studio, and the Lua canary reports the build.
+treat the bridge as a 21.0.x path until that is measured.
 
 **Free 21.1: opt-in Lua mailbox (unsupported).** The Console on free 21.1 still
 runs Lua. `python scripts/install_resolve_bridge.py --lua-bridge` sets up a

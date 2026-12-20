@@ -18,9 +18,9 @@ This bridge works around that with two things the Console does still have:
 
 `SavePrefs` writing to a path of our choosing is **undocumented**. Blackmagic
 made the scripting split on purpose, and a point release can take any of this
-away: 21.1.2 already removed `dofile` from the macOS Console. So the bridge is
-opt-in, reports `tier: "unsupported"` with a warning everywhere it shows up,
-and nothing uses it unless you install it.
+away: free 21.1.2 on macOS is reported (not measured here) to have no `dofile`
+in its Console. So the bridge is opt-in, reports `tier: "unsupported"` with a
+warning everywhere it shows up, and nothing uses it unless you install it.
 
 ## Set up
 
@@ -29,8 +29,9 @@ python scripts/install_resolve_bridge.py --lua-bridge
 ```
 
 That creates a private mailbox at `~/.davinci-resolve-mcp/lua-bridge/` (only
-your account can read it: an explicit Windows ACL with inheritance removed, or
-mode 0700 on macOS/Linux), writes a fresh signing key, and prints one line.
+your account can read it: an explicit Windows ACL with inheritance removed, and
+any file already inside reset to it; or mode 0700 on macOS/Linux), writes a
+fresh signing key, and prints one line.
 Open Resolve, then **Workspace ▸ Console**, and paste that line:
 
 ```lua
@@ -54,14 +55,21 @@ python scripts/resolve_lua_bridge.py stop       # signed shutdown; the Console r
 
 `python scripts/install_resolve_bridge.py --disable-lua-bridge` turns it off:
 it deletes the `enabled` marker, which also stops a running loop within a
-second. `--lua-bridge --rotate-token` issues a new key; it first takes away
-the marker so a loop still holding the old key stops, then you start it again.
-A loop keeps the code it started with, so after updating, stop it and paste
-the start line again.
+second, and keeps the files. `--remove-lua-bridge` also deletes the folder:
+key, runtime, and the heartbeat, which holds a copy of your Fusion prefs.
+`--lua-bridge --rotate-token` issues a new key. It first takes the marker away
+and waits (up to 5 s) for the old loop's own signed heartbeat to say it
+stopped; if it has not (Resolve busy, a dialog open), the bridge is left off
+and says so, because a loop still holding the old key must not be re-enabled.
+Then start the loop again. A loop keeps the code it started with, so after
+updating, stop it and paste the start line again.
 
-`python scripts/doctor.py` and `resolve_control action=observe` report the
-tier once it is installed: alive or not, heartbeat age, mailbox privacy, the
-Console primitives it found, and what to do next.
+Once it is installed, `resolve_control action=observe` and
+`python scripts/resolve_lua_bridge.py status` show the full report: alive or
+not, heartbeat age, mailbox privacy, the Console primitives found, notes on
+them, and what to do next. `python scripts/doctor.py` prints a summary: tier
+and warning, privacy, heartbeat age, the notes. Both doctor and observe only
+read: they read the heartbeat once and remove nothing.
 
 ## What it can do
 
@@ -74,8 +82,11 @@ Three read-only operations plus a stop:
 | `list_timelines` | name, index, start and end frame of each timeline (capped at 8192) |
 | `shutdown` | ends the loop (signed like everything else) |
 
-Result shapes match the Python bridge's operations of the same name, and a
-test runs both against the same fake Resolve to keep it that way.
+`get_project` and `list_timelines` return the same shapes as the Python
+bridge's operations of the same name, and a test runs both against the same
+fake Resolve to keep it that way. `health` differs on purpose: it reports the
+tier, transport, Console primitives and limits, and has no `policy` (no
+operation here takes a path).
 
 The MCP tools do not run over this transport yet: they go through the generic
 `call` operation, which this first cut deliberately leaves out. Use it from
@@ -107,7 +118,9 @@ The guarantees, and where each one is enforced and tested:
    The loop refuses to start in a Console that cannot do this check (no
    `string.dump`, or not LuaJIT 2.1). Request parameters live inside
    `canonical`, a JSON string, parsed by a strict decoder that accepts only the
-   exact bytes Python's `canonical_request` produces. Tests feed it hostile
+   bytes Python's `canonical_request` would write for the value: key order,
+   spacing, escapes and number spellings Python does not produce are refused
+   (tests compare against `json.dumps` on random values). Tests feed it hostile
    files (pattern backtracking, string doubling, loops, string methods, nested
    functions, bytecode) and check each is refused unrun and fast, and a source
    scan (comments and strings stripped) fails on any `load`, `loadstring`,
@@ -116,8 +129,9 @@ The guarantees, and where each one is enforced and tested:
    `string.dump` anywhere but the bytecode check.
 
    What a hostile file can still do is be big: it is compiled before its size
-   can be known (there is no `io` to ask). Writing one takes write access to
-   the private mailbox, which also holds the runtime you `dofile`.
+   can be known (there is no `io` to ask), so a huge one would stall Resolve
+   while it compiles. Writing one takes write access to the private mailbox,
+   which also holds the runtime you `dofile`.
 2. **Signed.** HMAC-SHA256 over `canonical_request` (sorted keys, compact
    separators, ASCII-only, no `signature` field), the same bytes and the same
    checks as `src/utils/resolve_bridge.py`: protocol version, integer
@@ -132,21 +146,27 @@ The guarantees, and where each one is enforced and tested:
 3. **Private mailbox.** Created by the installer, readable by your account
    only (on Windows: you, plus SYSTEM and Administrators, who can read every
    file anyway, the same set Python's own private `mkdir` writes; checked by
-   SID, owner checked, protected from inheritance), and checked again before
-   every connect: a widened ACL or mode refuses to connect. The client deletes
-   each request and reply file once the call ends, whether it succeeded,
-   failed or timed out, and sweeps a reply that arrives after it gave up. That
-   matters: `SavePrefs` writes *all* your Fusion preferences into each reply
-   file, paths included. The heartbeat (`status.prefs`) is one such file and
-   stays in the mailbox while the bridge is installed.
+   SID, owner checked, protected from inheritance; on Windows every file inside
+   is checked too, since a file with an ACL of its own can be opened by full
+   path without listing the folder), and checked again before every connect: a
+   widened ACL or mode refuses to connect. The client deletes its request and
+   reply files when the call ends, whether it succeeded, failed or timed out.
+   A reply written after its caller gave up, or files left by a client that was
+   killed, are removed by the next call or `status`. That matters:
+   `SavePrefs` writes *all* your Fusion preferences into each reply file,
+   paths included. The heartbeat (`status.prefs`) is one such file; it stays
+   until `--remove-lua-bridge` deletes the folder.
 4. **Opt-in and honest.** Off unless installed; `enabled` marker required at
-   every poll; `tier: "unsupported"` and the warning in `health`, `status`,
-   `doctor` and `observe`.
+   every poll. `health` replies carry `tier: "unsupported"`; `status`,
+   `observe` and `doctor` show the tier and the warning; the client logs the
+   warning when it connects.
 5. **Tested offline.** `tests/test_resolve_lua_bridge.py` runs the real Lua
    loop in LuaJIT (via `lupa`) against a fake Resolve, end to end through the
    Python client, plus hostile request files, replay, skew, tampering,
    wrong-key replies, stale sessions, and Lua/Python operation-name parity.
-   CI installs `lupa`; without it those tests skip.
+   CI installs `lupa==2.9` on Linux and Windows. Its macOS wheels have no
+   LuaJIT, so there (and anywhere without `lupa`) those tests skip with that
+   reason and the rest run.
 
 What it does not protect against: anything already running as your user can
 read the key, as with every bridge in this project.
@@ -156,25 +176,31 @@ read the key, as with every bridge in this project.
 - Requests are written atomically (temp file, then rename); the loop retries a
   file it caught mid-rename. Replies are signed, so a half-written one fails
   verification and is re-read rather than trusted.
-- One client at a time (a lock file; a stale lock is taken over after 120 s).
-  Request numbers continue across clients; the loop looks a few numbers ahead
-  so a crashed client does not wedge it.
+- One client at a time (a lock file, held for milliseconds; one left by a
+  client that died is taken over after 10 s). A call that cannot get it fails
+  as `mailbox_busy`: nothing was sent, so it is not reported as a timeout.
+  Request numbers continue across clients; the loop looks a few numbers ahead,
+  and the client never picks one beyond that or one the loop may still be
+  working on, so calls abandoned on timeout do not wedge it.
 - Every call has a deadline. A loop that is not running fails fast with a
   clear message and the line to paste, read from a signed heartbeat
   (`status.prefs`, every 2 s), not by waiting out a timeout.
 - `SavePrefs` deletes and rewrites its file. Live, `status.prefs` was absent
   for about 0.4 ms of each rewrite and now and then briefly locked, so the
-  client re-reads it for up to 0.2 s before calling the loop stopped.
-- The reply preference is blanked (set to `""`) after each `SavePrefs`.
-  `SavePrefs(path)` writes only the file named; your real `Fusion.prefs` was
-  not modified during the measured session. Resolve may save its in-memory
-  prefs on exit, which would leave an empty `Reply = ""` there, never a reply.
+  client re-reads it for up to 0.2 s before calling the loop stopped (doctor
+  and observe read once and say so if they caught it mid-rewrite).
+- The reply preference is blanked (set to `""`) after each `SavePrefs`, also
+  when `SavePrefs` raised, and once more when the loop starts in case Resolve
+  ever died between the two. `SavePrefs(path)` writes only the file named;
+  your real `Fusion.prefs` was not modified during the measured session.
+  Resolve may save its in-memory prefs on exit, which would leave an empty
+  `Reply = ""` there, never a reply.
 
 ## Measured
 
 Contributor-validated on free 21.1.1.10, Windows 11 Pro (build 26300).
-Not measured on macOS or Linux; 21.1.2 macOS is known to lack `dofile`, so the
-start line will not work there as written.
+Not measured on macOS or Linux. Free 21.1.2 on macOS is reported (not measured
+here) to lack `dofile`; if so, the start line will not work there as written.
 
 What the Console had (`python scripts/resolve_lua_bridge.py status`):
 

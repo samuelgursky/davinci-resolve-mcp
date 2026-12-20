@@ -75,17 +75,19 @@ Resolve: the **free-21.1 Lua mailbox bridge**
 (`install_resolve_bridge.py --lua-bridge`, unsupported tier, off by default).
 A Lua loop started by the user in Resolve's Console reads request files from
 `~/.davinci-resolve-mcp/lua-bridge/`, which the installer restricts to the
-current user (an explicit `icacls` ACL with inheritance removed, or mode 0700)
-and the client re-checks before every connect. A request file is compiled as
+current user (an explicit `icacls` ACL with inheritance removed and files
+already inside reset to it, or mode 0700) and the client re-checks, folder and
+files, before every connect. A request file is compiled as
 text only and runs only after its bytecode is shown to be a single table of
 literals (no call, method, global, loop or function can pass), then with an
 empty environment; its contents are canonical JSON
 signed with HMAC-SHA256 (skew window, one-use nonces), verified before they are
 parsed, and can only name one of a fixed set of read-only operations. No
-request can carry code. Replies are signed, and the client deletes every
-request and reply file when the call ends, however it ends, since each reply
-file also holds a copy of the user's Fusion preferences (as does the heartbeat
-file, which stays in the private mailbox). Details:
+request can carry code. Replies are signed. Each reply file also holds a copy
+of the user's Fusion preferences, so the client deletes its request and reply
+files when the call ends, and the next call or `status` removes any a timed-out
+or killed client left behind; the heartbeat file, another such copy, stays in
+the private mailbox until `--remove-lua-bridge` deletes it. Details:
 [docs/reference/free-211-lua-bridge.md](docs/reference/free-211-lua-bridge.md).
 A way to make that loop run anything other than its named operations is a
 security bug.
