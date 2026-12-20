@@ -85,9 +85,13 @@ signed with HMAC-SHA256 (skew window, one-use nonces), verified before they are
 parsed, and can only name one of a fixed set of read-only operations. No
 request can carry code. Replies are signed. Each reply file also holds a copy
 of the user's Fusion preferences, so the client deletes its request and reply
-files when the call ends, and the next call or `status` removes any a timed-out
-or killed client left behind; the heartbeat file, another such copy, stays in
-the private mailbox until `--remove-lua-bridge` deletes it. Details:
+files when the call ends; a reply that arrives after its caller timed out is
+removed by the next call or `status`, and files a killed client left go on a
+later call (at once from an earlier loop session, otherwise after two minutes).
+The heartbeat file, another such copy, stays in the private mailbox until
+`--remove-lua-bridge` deletes it. A key rotation retires the old key's
+`key-<id>` file, so a loop still holding the old key stops when it next looks.
+Details:
 [docs/reference/free-211-lua-bridge.md](docs/reference/free-211-lua-bridge.md).
 A way to make that loop run anything other than its named operations is a
 security bug.

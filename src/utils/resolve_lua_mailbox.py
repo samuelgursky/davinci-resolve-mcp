@@ -90,6 +90,8 @@ STATUS_FILE = "status.prefs"
 RUNTIME_FILE = "resolve_lua_bridge.lua"
 SEQUENCE_FILE = "client-seq"
 LOCK_FILE = "client.lock"
+#: `key-<id>`: the loop serves only while the file for its own key exists.
+KEY_MARKER_PREFIX = "key-"
 RUNTIME_SOURCE = Path(__file__).with_name("resolve_lua_bridge.lua")
 #: What the installer writes into the runtime copy in place of this.
 MAILBOX_PLACEHOLDER = "@@MAILBOX_DIR@@"
@@ -112,9 +114,6 @@ ALIVE_SECONDS = 10.0
 #: Reply polling: fast at first, then backing off.
 POLL_FIRST_S = 0.005
 POLL_MAX_S = 0.05
-#: A lock older than this was left by a client that died. It is held only while
-#: a number is chosen and two small files are written (milliseconds).
-LOCK_STALE_S = 10.0
 #: A temp file, or a reply below the loop's next number, older than this was
 #: left by a client that died.
 LEFTOVER_S = 120.0
@@ -149,7 +148,14 @@ def enabled(mailbox: Optional[Path] = None) -> bool:
 
 def start_line(mailbox: Optional[Path] = None) -> str:
     """What to paste into Workspace > Console to start the loop."""
-    return f"dofile([[{(mailbox or mailbox_dir()) / RUNTIME_FILE}]])"
+    return f"dofile({lua_long_string(str((mailbox or mailbox_dir()) / RUNTIME_FILE))})"
+
+
+def key_marker_name(token: str) -> str:
+    """`key-<16 hex>`: the file that says this key is current. Same rule as the
+    Lua `M.key_marker_name`; names the key without revealing it."""
+    digest = hashlib.sha256(("resolve-mcp-lua-key:" + token).encode("utf-8")).hexdigest()
+    return KEY_MARKER_PREFIX + digest[:16]
 
 
 def lua_long_string(text: str) -> str:
@@ -407,11 +413,13 @@ def restrict_folder(path: Path) -> Tuple[bool, str]:
                 return False, failed
     # 3. Files already inside keep any explicit or protected ACL of their own,
     # and Windows lets anyone open a file by its full path without listing the
-    # folder ("bypass traverse checking"). Reset each to inherit the folder's.
+    # folder ("bypass traverse checking"). Reset each to inherit the folder's,
+    # subfolders with everything in them.
     for child in _children(path):
-        failed = _icacls([str(child), "/reset"])
-        if failed:
-            return False, failed
+        arguments = [str(child), "/reset"] + (["/T", "/C"] if child.is_dir() else [])
+        failed = _icacls(arguments)
+        if failed and os.path.lexists(child):  # a request or reply removed meanwhile is fine
+            return False, f"{child.name}: {failed}"
     return True, "ACL: this account only"
 
 
@@ -432,6 +440,24 @@ def _children(path: Path) -> List[Path]:
         return sorted(child for child in path.iterdir() if not child.is_symlink())
     except OSError:
         return []
+
+
+def _everything_inside(path: Path) -> List[Path]:
+    """Every file and folder under `path`, not following links."""
+    found = []
+    for root, folders, files in os.walk(path, followlinks=False):
+        found.extend(Path(root) / name for name in sorted(folders) + sorted(files))
+    return found
+
+
+def _gone_or_pending_delete(path: Path) -> bool:
+    """Windows answers access-denied for a file whose delete is pending (still
+    listed until the last handle closes); stat fails on it the same way."""
+    try:
+        os.stat(path)
+        return False
+    except OSError:
+        return True
 
 
 def check_privacy(path: Path) -> Tuple[bool, str]:
@@ -462,18 +488,19 @@ def check_privacy(path: Path) -> Tuple[bool, str]:
         return private, why
     # The folder alone is not enough on Windows: a file with an ACL of its own
     # can be opened by full path by an account that cannot list the folder.
-    for child in _children(path):
+    for child in _everything_inside(path):
+        name = child.relative_to(path).as_posix()
         try:
             _protected, child_aces, child_owner = _windows_dacl(child)
         except OSError as exc:
-            # Windows error codes: 2/3 gone (a request or reply removed while we
-            # looked), 32 sharing violation (Fusion mid-rewrite). Both pass.
-            if exc.errno in (2, 3, 32):
+            # Windows error codes: 2/3, removed while we looked (requests and
+            # replies come and go); 5, a file whose delete is pending.
+            if exc.errno in (2, 3) or (exc.errno == 5 and _gone_or_pending_delete(child)):
                 continue
-            return False, f"cannot read the ACL of {child.name} ({exc})"
+            return False, f"cannot read the ACL of {name} ({exc})"
         ok, detail = judge_file_dacl(user_sid, child_aces, child_owner or "")
         if not ok:
-            return False, f"{child.name} in the mailbox: {detail}; re-run the installer with --lua-bridge"
+            return False, f"{name} in the mailbox: {detail}; re-run the installer with --lua-bridge"
     return True, why
 
 
@@ -654,6 +681,14 @@ def status(mailbox: Optional[Path] = None, *, read_only: bool = False) -> Dict[s
         return report
     try:
         config = load_config(folder)
+    except BridgeUnavailable as exc:
+        report["remediation"] = str(exc)
+        return report
+    if not (folder / key_marker_name(config["token"])).is_file():
+        report["remediation"] = ("The key in bridge.json is not marked current (no key-* file for it), so no loop "
+                                 "will serve it: re-run the installer with --lua-bridge.")
+        return report
+    try:
         heartbeat = read_status(folder, config["token"], tries=1 if read_only else STATUS_REREAD_TRIES)
     except (BridgeUnavailable, BridgeCallError) as exc:
         # Half-written or held open: Fusion is rewriting it right now. (Missing
@@ -714,44 +749,70 @@ def _older_than(path: Path, now: float, seconds: float) -> bool:
 class _MailboxLock:
     """One request in the mailbox at a time, across processes.
 
-    O_EXCL on a lock file; a lock older than LOCK_STALE_S belonged to a client
-    that died holding it. Failing to get it raises `MailboxError("mailbox_busy")`,
-    never a timeout: no request was written.
+    An OS lock on `client.lock` (flock on POSIX, a byte-range lock on Windows),
+    held only while a number is chosen and two small files are written. The OS
+    drops it when the holder exits or dies, so there is no stale lock to judge
+    and take over. The file itself stays. Failing to get the lock raises
+    `MailboxError("mailbox_busy")`, never a timeout: no request was written.
     """
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.fd: Optional[int] = None
 
-    def acquire(self, deadline: float) -> None:
-        while True:
+    @staticmethod
+    def _try(fd: int) -> bool:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
             try:
-                self.fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.write(self.fd, f"{os.getpid()} {time.time():.0f}\n".encode("ascii"))
-                return
-            except FileExistsError:
-                try:
-                    if time.time() - self.path.stat().st_mtime > LOCK_STALE_S:
-                        _remove(self.path)
-                        continue
-                except OSError:
-                    continue
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EPERM):
-                    raise
-            if time.monotonic() >= deadline:
-                # Nothing was sent: this must not read as "Resolve did not answer".
-                raise MailboxError(
-                    "mailbox_busy",
-                    f"another client held {self.path.name} for the whole call; nothing was sent. A lock left "
-                    f"by a client that died is taken over after {LOCK_STALE_S:g} s.")
-            time.sleep(0.01)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                return False
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return False
+            raise
+
+    def acquire(self, deadline: float) -> None:
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            while not self._try(fd):
+                if time.monotonic() >= deadline:
+                    raise MailboxError(
+                        "mailbox_busy",
+                        f"another client held {self.path.name} for the whole call; nothing was sent.")
+                time.sleep(0.01)
+        except BaseException:
+            os.close(fd)
+            raise
+        self.fd = fd
 
     def release(self) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
-            _remove(self.path)
+        if self.fd is None:
+            return
+        fd, self.fd = self.fd, None
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass  # closing the descriptor releases it anyway
+        finally:
+            os.close(fd)
 
 
 class LuaMailboxTransport(BridgeTransport):

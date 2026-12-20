@@ -71,15 +71,18 @@ def setUpModule() -> None:
 def tearDownModule() -> None:
     import faulthandler
 
-    if _FAULTHANDLER_WAS_ON:
-        faulthandler.enable(file=sys.__stderr__)
     # A Lua loop thread left running keeps calling time.sleep for the rest of
     # the pytest process, which breaks any later test that patches time.sleep
     # process-wide (test_resolve_quit_and_remote's fake clock did, in CI).
     alive = [harness.dir.name for harness in list(_HARNESSES) if harness.thread.is_alive()]
     _HARNESSES.clear()
     if alive:
+        # faulthandler stays off: with a LuaJIT thread still running it would
+        # turn LuaJIT's own SEH exceptions into a crash of the whole run, and
+        # this message would never be seen.
         raise AssertionError(f"Lua loop threads still running after the module: {alive}")
+    if _FAULTHANDLER_WAS_ON:
+        faulthandler.enable(file=sys.__stderr__)
 
 
 def _lua_list(name: str) -> list:
@@ -955,6 +958,7 @@ class LoopHarness:
         (self.dir / lua.CONFIG_LUA).write_text(lua.render_config_lua(self.token, 60), encoding="utf-8")
         (self.dir / lua.RUNTIME_FILE).write_text(lua.render_runtime(self.dir), encoding="utf-8")
         (self.dir / lua.ENABLED_MARKER).write_text("on", encoding="utf-8")
+        (self.dir / lua.key_marker_name(self.token)).write_text("current", encoding="utf-8")
         self.L = _lupa_luajit.LuaRuntime(unpack_returned_tuples=True)
         g = self.L.globals()
         g.py_exists = lambda p: os.path.exists(p)
@@ -1315,9 +1319,11 @@ class InstallerOptInTests(unittest.TestCase):
         result = self.installer.install_lua_bridge(rotate=True)["lua_bridge"]
         self.assertNotEqual(self.tokens()[0], first)
         self.assertEqual(len(set(self.tokens())), 1)
-        self.assertTrue(result["stopped_running_loop"], "no loop was alive, so it counts as stopped")
+        self.assertEqual(result["old_loop"], "stopped", "no loop was alive, so it counts as stopped")
         self.assertTrue(result["enabled"])
         self.assertTrue(lua.enabled(self.folder))
+        markers = sorted(p.name for p in self.folder.glob(lua.KEY_MARKER_PREFIX + "*"))
+        self.assertEqual(markers, [lua.key_marker_name(self.tokens()[0])], "only the current key is marked")
 
     def test_disable_removes_only_the_marker(self) -> None:
         self.installer.install_lua_bridge(rotate=False)
@@ -1401,6 +1407,7 @@ class ReadOnlyStatusTests(unittest.TestCase):
         (self.folder / lua.CONFIG_JSON).write_text(json.dumps({"token": self.token}), encoding="utf-8")
         (self.folder / lua.RUNTIME_FILE).write_text("-- runtime", encoding="utf-8")
         (self.folder / lua.ENABLED_MARKER).write_text("on", encoding="utf-8")
+        (self.folder / lua.key_marker_name(self.token)).write_text("current", encoding="utf-8")
         self.abandoned = self.folder / "rep-abcd1234-7.prefs"
         self.abandoned.write_text("{ Paths = {} }", encoding="utf-8")
         patcher = mock.patch.object(lua, "check_privacy", return_value=(True, "test"))
@@ -1449,7 +1456,9 @@ class ClientSequenceAndLockTests(unittest.TestCase):
                     self.assertNotEqual(seq, 5, "5 may be the request the loop is still working on")
 
     def test_a_held_lock_is_reported_as_busy_and_nothing_is_sent(self) -> None:
-        (self.folder / lua.LOCK_FILE).write_text("4242 0\n", encoding="ascii")
+        holder = lua._MailboxLock(self.folder / lua.LOCK_FILE)
+        holder.acquire(time.monotonic() + 1)
+        self.addCleanup(holder.release)
         heartbeat = {"session": "abcd1234", "next": 3, "state": "running", "time": time.time()}
         with mock.patch.object(lua, "read_status", return_value=heartbeat):
             for operation in ("health", "shutdown"):
@@ -1460,15 +1469,33 @@ class ClientSequenceAndLockTests(unittest.TestCase):
                     self.assertIn("nothing was sent", str(caught.exception))
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()), [lua.LOCK_FILE])
 
-    def test_a_lock_left_by_a_dead_client_is_taken_over(self) -> None:
-        lock = self.folder / lua.LOCK_FILE
-        lock.write_text("4242 0\n", encoding="ascii")
-        old = time.time() - lua.LOCK_STALE_S - 1
-        os.utime(lock, (old, old))
-        taker = lua._MailboxLock(lock)
-        taker.acquire(time.monotonic() + 1)
-        taker.release()
-        self.assertFalse(lock.exists())
+    def test_the_lock_is_free_again_once_its_holder_is_gone(self) -> None:
+        # A client that dies closes its descriptor; the OS drops its lock. A
+        # lock *file* left behind holds nothing, however fresh.
+        (self.folder / lua.LOCK_FILE).write_text("4242 0\n", encoding="ascii")
+        first = lua._MailboxLock(self.folder / lua.LOCK_FILE)
+        first.acquire(time.monotonic() + 1)
+        second = lua._MailboxLock(self.folder / lua.LOCK_FILE)
+        with self.assertRaises(lua.MailboxError):
+            second.acquire(time.monotonic() + 0.1)
+        os.close(first.fd)  # what the OS does for a client that died
+        first.fd = None
+        second.acquire(time.monotonic() + 1)
+        second.release()
+
+    def test_the_lock_holds_across_processes(self) -> None:
+        import subprocess
+
+        holder = lua._MailboxLock(self.folder / lua.LOCK_FILE)
+        holder.acquire(time.monotonic() + 1)
+        self.addCleanup(holder.release)
+        probe = ("import sys, time; sys.path.insert(0, sys.argv[1]); from pathlib import Path; "
+                 "from src.utils import resolve_lua_mailbox as lua\n"
+                 "try:\n    lua._MailboxLock(Path(sys.argv[2])).acquire(time.monotonic() + 0.2); print('got')\n"
+                 "except lua.MailboxError as exc:\n    print(exc.code)")
+        done = subprocess.run([sys.executable, "-c", probe, str(REPO), str(self.folder / lua.LOCK_FILE)],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(done.stdout.strip(), "mailbox_busy", done.stderr)
 
 
 @needs_luajit
@@ -1488,18 +1515,16 @@ class ReplyPrefTests(unittest.TestCase):
             self.loop.M.emit(ctx, str(self.loop.dir / "x.prefs"), self.loop.L.table_from({"a": 1}), False)
         self.assertEqual(g.fake_prefs["Global.ResolveMCPLuaBridge.Reply"], "")
 
-    def test_a_pref_left_set_is_blanked_when_the_loop_starts(self) -> None:
+    def test_a_pref_left_set_is_blanked_even_by_a_loop_that_refuses_to_start(self) -> None:
+        # No current-key file, so main() returns before the loop's first emit
+        # (which would blank the pref anyway): only the start-up clear can.
         g = self.loop.L.globals()
         g.fake_prefs["Global.ResolveMCPLuaBridge.Reply"] = "v1:left:over"
-        self.loop.start()
-        # Lua state can be read only once the loop thread has let go of it.
-        (self.loop.dir / lua.ENABLED_MARKER).unlink()
-        self.loop.thread.join(10)
-        self.assertFalse(self.loop.thread.is_alive())
+        (self.loop.dir / lua.key_marker_name(self.loop.token)).unlink()
+        self.assertIsNone(self.loop.M.main(str(self.loop.dir)))
         self.assertEqual(g.fake_prefs["Global.ResolveMCPLuaBridge.Reply"], "")
 
 
-@needs_luajit
 class InstallerLoopTests(unittest.TestCase):
     """Rotation and removal wait for the loop itself, not for the marker."""
 
@@ -1511,6 +1536,7 @@ class InstallerLoopTests(unittest.TestCase):
         self.installer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.installer)
 
+    @needs_luajit
     def test_the_wait_ends_only_once_the_loop_says_it_stopped(self) -> None:
         loop = LoopHarness()
         self.addCleanup(loop.stop)
@@ -1521,18 +1547,30 @@ class InstallerLoopTests(unittest.TestCase):
         self.assertTrue(self.installer._wait_for_loop_to_stop(lua, loop.dir, seconds=10))
         self.assertEqual(lua.read_status(loop.dir, loop.token)["state"], "stopped")
 
-    def test_rotation_with_a_loop_that_will_not_stop_leaves_the_bridge_off(self) -> None:
+    def test_a_stale_running_heartbeat_is_not_taken_as_stopped(self) -> None:
+        # A loop blocked by a busy Resolve stops beating; it has not stopped.
+        beat = {"session": "abcd1234", "state": "running", "time": time.time() - 3600}
+        with mock.patch.object(lua, "load_config", return_value={"token": "t" * 43}), \
+                mock.patch.object(lua, "read_status", return_value=beat):
+            self.assertFalse(self.installer._wait_for_loop_to_stop(lua, Path("."), seconds=0.2))
+
+    def test_rotation_retires_the_old_key_even_if_its_loop_has_not_answered(self) -> None:
         state = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, state, True)
         with mock.patch.dict(os.environ, {"DAVINCI_RESOLVE_MCP_STATE_DIR": str(state)}):
             self.installer.install_lua_bridge(rotate=False)
             folder = lua.mailbox_dir()
+            old = lua.load_config(folder)["token"]
             with mock.patch.object(self.installer, "_wait_for_loop_to_stop", return_value=False):
                 result = self.installer.install_lua_bridge(rotate=True)["lua_bridge"]
-            self.assertFalse(result["enabled"])
-            self.assertFalse(result["stopped_running_loop"])
-            self.assertFalse(lua.enabled(folder), "no marker while a loop may still hold the old key")
-            self.assertIn("--lua-bridge again", result["next"])
+            new = lua.load_config(folder)["token"]
+            self.assertNotEqual(old, new)
+            self.assertEqual(result["old_loop"], "stops_on_next_poll")
+            self.assertTrue(result["enabled"])
+            self.assertFalse((folder / lua.key_marker_name(old)).exists(), "the old loop's key file is gone")
+            self.assertTrue((folder / lua.key_marker_name(new)).exists())
+            text = "\n".join(self.installer.lua_next_steps({"lua_bridge": result}))
+            self.assertIn("stops the moment it looks", text)
 
     def test_remove_deletes_the_folder_and_everything_in_it(self) -> None:
         state = Path(tempfile.mkdtemp())
@@ -1545,6 +1583,146 @@ class InstallerLoopTests(unittest.TestCase):
             self.assertTrue(result["removed"], result)
             self.assertFalse(folder.exists())
             self.assertFalse(self.installer.remove_lua_bridge()["lua_bridge"]["removed"])
+
+
+@needs_luajit
+class KeyMarkerTests(unittest.TestCase):
+    """A loop serves only while its own key's file exists."""
+
+    def test_python_and_lua_name_the_key_file_alike(self) -> None:
+        _runtime_l, module = _runtime()
+        for token in (secrets.token_urlsafe(32), "a" * 43, secrets.token_urlsafe(64)):
+            with self.subTest(token=token[:6]):
+                self.assertEqual(module.key_marker_name(token), lua.key_marker_name(token))
+                self.assertNotIn(token, lua.key_marker_name(token))
+
+    def test_removing_its_key_file_stops_the_loop(self) -> None:
+        loop = LoopHarness()
+        self.addCleanup(loop.stop)
+        loop.start()
+        (loop.dir / lua.key_marker_name(loop.token)).unlink()
+        loop.thread.join(10)
+        self.assertEqual(loop.stopped, "key_rotated")
+
+    def test_a_loop_blocked_through_a_rotation_stops_when_it_wakes(self) -> None:
+        # The case a heartbeat wait cannot settle: the loop is stuck inside
+        # Resolve while the key is rotated and the bridge re-enabled.
+        loop = LoopHarness()
+        stall, stalled = threading.Event(), threading.Event()
+        loop.L.globals().py_wait = lambda s: _stalled_wait(stall, stalled, s)
+        self.addCleanup(loop.stop)
+        self.addCleanup(stall.clear)
+        loop.start()
+        stall.set()
+        self.assertTrue(stalled.wait(10))
+        new_token = secrets.token_urlsafe(32)
+        (loop.dir / lua.key_marker_name(loop.token)).unlink()
+        (loop.dir / lua.key_marker_name(new_token)).write_text("current", encoding="utf-8")
+        self.assertTrue((loop.dir / lua.ENABLED_MARKER).exists(), "re-enabled, as after a rotation")
+        stall.clear()
+        loop.thread.join(10)
+        self.assertEqual(loop.stopped, "key_rotated")
+
+    def test_status_says_when_the_key_is_not_marked_current(self) -> None:
+        loop = LoopHarness()
+        self.addCleanup(loop.stop)
+        (loop.dir / lua.key_marker_name(loop.token)).unlink()
+        with mock.patch.object(lua, "check_privacy", return_value=(True, "test")):
+            report = lua.status(loop.dir)
+        self.assertIn("not marked current", report["remediation"])
+
+    def test_the_start_line_parses_for_any_mailbox_path(self) -> None:
+        runtime = _lupa_luajit.LuaRuntime(unpack_returned_tuples=True)
+        seen = []
+        runtime.globals().dofile = lambda path: seen.append(path)
+        for folder in ("C:/a]]b", "C:/x/mb]==", "/tmp/plain", "C:/Users/é 😀"):
+            with self.subTest(folder=folder):
+                runtime.execute(lua.start_line(Path(folder)))
+                self.assertEqual(seen[-1], str(Path(folder) / lua.RUNTIME_FILE))
+
+
+class RestrictFolderLogicTests(unittest.TestCase):
+    """restrict_folder's Windows decisions, with icacls and the ACL reader faked
+    (so every platform's CI runs them)."""
+
+    def setUp(self) -> None:
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.user = "S-1-5-21-1-2-3-1001"
+        self.calls = []
+        for patcher in (
+            mock.patch.object(lua.sys, "platform", "win32"),
+            mock.patch.object(lua, "_windows_user_sid", return_value=self.user),
+            mock.patch.object(lua, "_icacls", side_effect=self.icacls),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def icacls(self, arguments):
+        self.calls.append(arguments)
+        return None
+
+    def test_inherited_entries_are_not_removed_a_second_time(self) -> None:
+        # Read after /inheritance:r: an inherited entry still listed is already
+        # gone, and asking icacls to remove an unresolvable SID fails (1332).
+        aces = [(0, 0x10, "S-1-15-3-1024-1"), (0, 0, "S-1-5-32-545"), (0, 0, self.user)]
+        with mock.patch.object(lua, "_windows_dacl", return_value=(True, aces, self.user)):
+            self.assertEqual(lua.restrict_folder(self.folder), (True, "ACL: this account only"))
+        removed = [call[-1] for call in self.calls if "/remove:g" in call]
+        self.assertEqual(removed, ["*S-1-5-32-545"])
+
+    def test_a_file_removed_while_resetting_does_not_stop_the_rest(self) -> None:
+        for name in ("f0", "f1", "f2"):
+            (self.folder / name).write_text("x", encoding="utf-8")
+        (self.folder / "sub").mkdir()
+
+        def icacls(arguments):
+            self.calls.append(arguments)
+            if arguments[0].endswith("f0"):
+                os.remove(arguments[0])  # a reply removed by its client meanwhile
+                return "icacls exited with 2"
+            return None
+
+        with mock.patch.object(lua, "_icacls", side_effect=icacls), \
+                mock.patch.object(lua, "_windows_dacl", return_value=(True, [(0, 0, self.user)], self.user)):
+            self.assertEqual(lua.restrict_folder(self.folder), (True, "ACL: this account only"))
+        resets = {Path(call[0]).name: call[1:] for call in self.calls if "/reset" in call}
+        self.assertEqual(sorted(resets), ["f0", "f1", "f2", "sub"])
+        self.assertEqual(resets["sub"], ["/reset", "/T", "/C"])
+
+    def test_a_reset_that_fails_on_a_file_still_there_names_it(self) -> None:
+        (self.folder / "stuck.prefs").write_text("x", encoding="utf-8")
+        with mock.patch.object(lua, "_icacls", side_effect=lambda a: "icacls exited with 5" if "/reset" in a else None), \
+                mock.patch.object(lua, "_windows_dacl", return_value=(True, [(0, 0, self.user)], self.user)):
+            self.assertEqual(lua.restrict_folder(self.folder), (False, "stuck.prefs: icacls exited with 5"))
+
+    def test_check_privacy_passes_a_file_whose_delete_is_pending_and_checks_subfolders(self) -> None:
+        (self.folder / "rep-x-1.prefs").write_text("x", encoding="utf-8")
+        (self.folder / "sub").mkdir()
+        (self.folder / "sub" / "inner.txt").write_text("x", encoding="utf-8")
+        mine = (True, [(0, 0, self.user)], self.user)
+
+        def dacl(path):
+            if path.name == "rep-x-1.prefs":
+                raise OSError(5, "GetNamedSecurityInfoW")
+            if path.name == "inner.txt":
+                return (True, [(0, 0, "S-1-1-0")], self.user)
+            return mine
+
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            if str(path).endswith("rep-x-1.prefs"):
+                raise PermissionError(5, "delete pending")
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(lua.os, "stat", side_effect=stat), mock.patch.object(lua, "_windows_dacl", side_effect=dacl):
+            private, why = lua.check_privacy(self.folder)
+        self.assertFalse(private)
+        self.assertIn("sub/inner.txt", why, "a file in a subfolder is checked too")
+        with mock.patch.object(lua.os, "stat", side_effect=stat), \
+                mock.patch.object(lua, "_windows_dacl", side_effect=lambda p: mine if p.name != "rep-x-1.prefs" else dacl(p)):
+            self.assertTrue(lua.check_privacy(self.folder)[0], "a pending delete is not a privacy failure")
 
 
 if __name__ == "__main__":

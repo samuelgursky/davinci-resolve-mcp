@@ -57,19 +57,22 @@ python scripts/resolve_lua_bridge.py stop       # signed shutdown; the Console r
 it deletes the `enabled` marker, which also stops a running loop within a
 second, and keeps the files. `--remove-lua-bridge` also deletes the folder:
 key, runtime, and the heartbeat, which holds a copy of your Fusion prefs.
-`--lua-bridge --rotate-token` issues a new key. It first takes the marker away
-and waits (up to 5 s) for the old loop's own signed heartbeat to say it
-stopped; if it has not (Resolve busy, a dialog open), the bridge is left off
-and says so, because a loop still holding the old key must not be re-enabled.
-Then start the loop again. A loop keeps the code it started with, so after
-updating, stop it and paste the start line again.
+`--lua-bridge --rotate-token` issues a new key. A loop serves only while a
+file named after its own key (`key-<id>`, a hash that does not reveal the key)
+exists, so rotating deletes the old key's file and the old loop stops the next
+time it looks, however long a busy Resolve or a dialog kept it from looking;
+it cannot carry on under the new `enabled` marker. The installer waits up to
+5 s for the old loop's signed heartbeat to say "stopped" and tells you whether
+it did. Then start the loop again. A loop keeps the code it started with, so
+after updating, stop it and paste the start line again.
 
 Once it is installed, `resolve_control action=observe` and
 `python scripts/resolve_lua_bridge.py status` show the full report: alive or
 not, heartbeat age, mailbox privacy, the Console primitives found, notes on
-them, and what to do next. `python scripts/doctor.py` prints a summary: tier
-and warning, privacy, heartbeat age, the notes. Both doctor and observe only
-read: they read the heartbeat once and remove nothing.
+them, and what to do next. `python scripts/doctor.py` prints whether the loop
+runs (with heartbeat age and the notes when it does), the tier and warning,
+and a FAIL if the mailbox is not private. Both doctor and observe only read:
+they read the heartbeat once and remove nothing.
 
 ## What it can do
 
@@ -148,11 +151,14 @@ The guarantees, and where each one is enforced and tested:
    file anyway, the same set Python's own private `mkdir` writes; checked by
    SID, owner checked, protected from inheritance; on Windows every file inside
    is checked too, since a file with an ACL of its own can be opened by full
-   path without listing the folder), and checked again before every connect: a
+   path without listing the folder, including in subfolders), and checked
+   again before every connect: a
    widened ACL or mode refuses to connect. The client deletes its request and
    reply files when the call ends, whether it succeeded, failed or timed out.
-   A reply written after its caller gave up, or files left by a client that was
-   killed, are removed by the next call or `status`. That matters:
+   A reply written after its caller gave up is removed by the next call or
+   `status`. Files a killed client left go on a later call: at once if they
+   belong to an earlier loop session, otherwise once the loop is eight numbers
+   past them or they are two minutes old. That matters:
    `SavePrefs` writes *all* your Fusion preferences into each reply file,
    paths included. The heartbeat (`status.prefs`) is one such file; it stays
    until `--remove-lua-bridge` deletes the folder.
@@ -176,9 +182,11 @@ read the key, as with every bridge in this project.
 - Requests are written atomically (temp file, then rename); the loop retries a
   file it caught mid-rename. Replies are signed, so a half-written one fails
   verification and is re-read rather than trusted.
-- One client at a time (a lock file, held for milliseconds; one left by a
-  client that died is taken over after 10 s). A call that cannot get it fails
-  as `mailbox_busy`: nothing was sent, so it is not reported as a timeout.
+- One client at a time: an OS file lock on `client.lock` (flock, or a Windows
+  byte-range lock), held for milliseconds and released by the OS if a client
+  dies, so there is no stale lock to take over. A call that cannot get it
+  fails as `mailbox_busy`: nothing was sent, so it is not reported as a
+  timeout.
   Request numbers continue across clients; the loop looks a few numbers ahead,
   and the client never picks one beyond that or one the loop may still be
   working on, so calls abandoned on timeout do not wedge it.
@@ -187,8 +195,10 @@ read the key, as with every bridge in this project.
   (`status.prefs`, every 2 s), not by waiting out a timeout.
 - `SavePrefs` deletes and rewrites its file. Live, `status.prefs` was absent
   for about 0.4 ms of each rewrite and now and then briefly locked, so the
-  client re-reads it for up to 0.2 s before calling the loop stopped (doctor
-  and observe read once and say so if they caught it mid-rewrite).
+  client re-reads it for up to 0.2 s before calling the loop stopped. Doctor
+  and observe read once: a half-written or locked heartbeat is reported as
+  "unknown"; one caught in the brief absent gap reads as not running, which
+  `resolve_lua_bridge.py status` settles.
 - The reply preference is blanked (set to `""`) after each `SavePrefs`, also
   when `SavePrefs` raised, and once more when the loop starts in case Resolve
   ever died between the two. `SavePrefs(path)` writes only the file named;

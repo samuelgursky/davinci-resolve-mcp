@@ -733,13 +733,6 @@ def install_lua_bridge(*, rotate: bool) -> dict:
         raise SystemExit(
             f"Could not make {folder} private to this user ({how}; {why}). The Lua bridge "
             "acts on signed requests that land in that folder, so it is disabled.")
-    stopped = None
-    if rotate and marker.exists():
-        # A loop still holding the old key could no longer be stopped by a
-        # signed request; take its marker away and wait for its own heartbeat
-        # to say it stopped before a new marker can bring it back.
-        _unlink_quietly(marker)
-        stopped = _wait_for_loop_to_stop(lua, folder)
     config_file = folder / lua.CONFIG_JSON
     token = None
     if config_file.exists() and not rotate:
@@ -749,22 +742,26 @@ def install_lua_bridge(*, rotate: bool) -> dict:
             token = None
     if not isinstance(token, str) or len(token) < 43:
         token = secrets.token_urlsafe(32)
+    current = lua.key_marker_name(token)
+    old_loop = "none"
+    if rotate:
+        # A loop runs only while the file named after its own key exists, so
+        # removing the old key's file stops it on its next poll, however long
+        # Resolve keeps it from looking: re-enabling below cannot revive it.
+        # Waiting here only lets us say whether it has already stopped.
+        retired = [path for path in folder.glob(lua.KEY_MARKER_PREFIX + "*") if path.name != current]
+        for path in retired:
+            _unlink_quietly(path)
+        if retired:
+            old_loop = "stopped" if _wait_for_loop_to_stop(lua, folder) else "stops_on_next_poll"
     skew = 60
     _write_private(config_file, json.dumps({"auth_clock_skew_seconds": skew, "token": token}, indent=2, sort_keys=True))
     _write_private(folder / lua.CONFIG_LUA, lua.render_config_lua(token, skew))
     _write_private(folder / lua.RUNTIME_FILE, lua.render_runtime(folder))
-    if stopped is False:
-        # The old loop is still serving with the old key (Resolve busy, or a
-        # modal dialog). Without the marker it stops as soon as it gets a turn;
-        # enabling now could let it carry on with a key no client holds.
-        return {
-            "lua_bridge": {
-                "mailbox": str(folder), "privacy": why, "tier": lua.TIER, "warning": lua.WARNING,
-                "enabled": False, "stopped_running_loop": False,
-                "next": "A loop with the old key had not stopped after 5 s (is Resolve busy or showing a "
-                        "dialog?). It stops on its own once Resolve is free; then run --lua-bridge again.",
-            }
-        }
+    _write_private(folder / current, "The Lua loop serves only while the file named after its key exists.\n")
+    for path in folder.glob(lua.KEY_MARKER_PREFIX + "*"):
+        if path.name != current:  # a key that is not in config any more
+            _unlink_quietly(path)
     _write_private(folder / lua.ENABLED_MARKER,
                    "The Lua mailbox bridge is enabled. Delete this file to disable it;\n"
                    "a running loop stops within a second.\n")
@@ -777,7 +774,7 @@ def install_lua_bridge(*, rotate: bool) -> dict:
             "warning": lua.WARNING,
             "start_line": lua.start_line(folder),
             "operations": list(lua.OPERATIONS),
-            "stopped_running_loop": bool(stopped),
+            "old_loop": old_loop,
         }
     }
 
@@ -790,12 +787,13 @@ def _unlink_quietly(path) -> None:
 
 
 def _wait_for_loop_to_stop(lua, folder, seconds: float = 5.0) -> bool:
-    """True once the loop's own signed heartbeat says it stopped, or is stale.
+    """True once the loop's own signed heartbeat says "stopped", or there is no
+    heartbeat signed with the key in config to read.
 
-    Reads the heartbeat directly with the key in use now: `status()` would
-    report "not alive" the moment the marker is gone, before the loop has
-    noticed anything. No readable heartbeat signed with that key means no loop
-    holds it.
+    A "running" heartbeat that has gone stale is *not* taken as stopped: a loop
+    blocked by a busy Resolve or a modal dialog stops beating but has not
+    stopped. (`status()` cannot be used either: it says "not alive" as soon as
+    a marker is gone, before the loop has noticed.)
     """
     import time
 
@@ -809,8 +807,7 @@ def _wait_for_loop_to_stop(lua, folder, seconds: float = 5.0) -> bool:
             beat = lua.read_status(folder, token)
         except Exception:
             return True
-        age = time.time() - float(beat.get("time") or 0)
-        if beat.get("state") != "running" or not -lua.ALIVE_SECONDS < age < lua.ALIVE_SECONDS:
+        if beat.get("state") != "running":
             return True
         if time.monotonic() >= deadline:
             return False
@@ -835,6 +832,8 @@ def remove_lua_bridge() -> dict:
     if not folder.exists():
         return {"lua_bridge": {"removed": False, "mailbox": str(folder), "detail": "nothing installed"}}
     _unlink_quietly(folder / lua.ENABLED_MARKER)
+    for path in folder.glob(lua.KEY_MARKER_PREFIX + "*"):
+        _unlink_quietly(path)
     stopped = _wait_for_loop_to_stop(lua, folder)
     failures: list = []
     if sys.version_info >= (3, 12):
@@ -851,10 +850,16 @@ def remove_lua_bridge() -> dict:
 
 def lua_next_steps(result: dict) -> list:
     info = result["lua_bridge"]
-    restart = (["A loop that was running stopped for the new key; start it again (step 2).", ""]
-               if info.get("stopped_running_loop") else
-               ["A loop already running keeps the code it started with: stop it and start it",
-                "again to pick up a new version.", ""])
+    old_loop = info.get("old_loop")
+    if old_loop == "stopped":
+        restart = ["The loop that held the old key stopped; start it again (step 2).", ""]
+    elif old_loop == "stops_on_next_poll":
+        restart = ["The loop that held the old key had not answered yet (Resolve busy, or a dialog",
+                   "open?). It can no longer serve and stops the moment it looks; once the Console",
+                   "is free, start it again (step 2).", ""]
+    else:
+        restart = ["A loop already running keeps the code it started with: stop it and start it",
+                   "again to pick up a new version.", ""]
     return [
         "Lua mailbox bridge enabled (opt-in, UNSUPPORTED tier):",
         "  " + info["warning"],
@@ -959,9 +964,6 @@ def main() -> int:
         result = install_lua_bridge(rotate=args.rotate_token)
         print(json.dumps(result, indent=2, sort_keys=True))
         print()
-        if not result["lua_bridge"].get("enabled"):
-            print(result["lua_bridge"]["next"])
-            return 1
         for line in lua_next_steps(result):
             print(line)
         return 0

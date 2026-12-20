@@ -33,7 +33,8 @@
 --
 -- Start (the installer prints this line with your path):
 --   dofile([[<mailbox>/resolve_lua_bridge.lua]])
--- Stop: the client's signed `shutdown`, or delete <mailbox>/enabled.
+-- Stop: the client's signed `shutdown`, or delete <mailbox>/enabled. It also
+-- stops when its key's key-<id> file goes (the installer rotated the key).
 --
 -- LuaJIT 2.1 only. Uses: loadfile, string.dump, setfenv, bit, os.time,
 -- bmd.fileexists, bmd.wait, bmd.createuuid, fu:SetPrefs, fu:SavePrefs.
@@ -777,8 +778,8 @@ end
 -- retried. The pref is then blanked: SetPrefs(key, nil) does not remove a value,
 -- and a value left set ends up in the user's own Fusion.prefs when Resolve next
 -- saves them. So it is blanked whatever happens in between (an error is raised
--- again only after), and once more when the loop starts, in case a crash ever
--- got between the two.
+-- again only after), and once more when the loop is started, before anything
+-- else, in case an earlier loop ever got between the two.
 function M.clear_reply_pref(fu)
   pcall(fu.SetPrefs, fu, M.PREF_KEY, "")
 end
@@ -845,6 +846,15 @@ end
 
 -- ── the loop ─────────────────────────────────────────────────────────────────
 
+-- The file that says "this key is current": key-<first 16 hex of
+-- sha256("resolve-mcp-lua-key:" .. token)>. The installer writes it with the key
+-- and deletes it when the key is rotated; a loop stops as soon as its own key's
+-- file is gone, however long Resolve kept it from looking. Names the key
+-- without revealing it.
+function M.key_marker_name(token)
+  return "key-" .. sub(M.hex(M.sha256("resolve-mcp-lua-key:" .. token)), 1, 16)
+end
+
 function M.new_context(mailbox, resolve_obj, fu)
   local config, err = M.load_config(mailbox)
   if not config then return nil, err end
@@ -854,6 +864,7 @@ function M.new_context(mailbox, resolve_obj, fu)
     mailbox = mailbox, resolve = resolve_obj, fu = fu, token = config.token, skew = config.skew,
     nonces = M.new_nonce_cache(config.skew), session = session, seq = 1, served = 0,
     started = os.time(), primitives = M.probe_primitives(), stop = nil,
+    key_marker = join(mailbox, M.key_marker_name(config.token)),
   }
 end
 
@@ -909,11 +920,11 @@ function M.run(ctx)
   local status_path = join(ctx.mailbox, "status.prefs")
   local enabled_path = join(ctx.mailbox, "enabled")
   local last_beat, quiet_polls = nil, 0
-  M.clear_reply_pref(ctx.fu)
   print("[resolve-mcp lua bridge] UNSUPPORTED tier, opt-in. session " .. ctx.session .. ", mailbox " .. ctx.mailbox)
   print("[resolve-mcp lua bridge] stop: the client's shutdown, or delete " .. enabled_path)
   while ctx.stop == nil do
     if not bmd.fileexists(enabled_path) then ctx.stop = "disabled" break end
+    if not bmd.fileexists(ctx.key_marker) then ctx.stop = "key_rotated" break end
     if M.serve_one(ctx) then
       quiet_polls = 0
       if ctx.stop == nil then
@@ -957,9 +968,17 @@ function M.main(mailbox)
     print("[resolve-mcp lua bridge] no `resolve` object here; start this from Workspace > Console")
     return nil
   end
+  -- Before anything can return early: a reply value left in Fusion's prefs by
+  -- an earlier loop must not wait there for Resolve to save them.
+  M.clear_reply_pref(app:Fusion())
   local ctx, err = M.new_context(mailbox, app, app:Fusion())
   if not ctx then
     print("[resolve-mcp lua bridge] " .. tostring(err))
+    return nil
+  end
+  if not bmd.fileexists(ctx.key_marker) then
+    print("[resolve-mcp lua bridge] the key in config.lua is not the current one (no "
+      .. M.key_marker_name(ctx.token) .. "): run `python scripts/install_resolve_bridge.py --lua-bridge`")
     return nil
   end
   return M.run(ctx)
