@@ -96,6 +96,18 @@ test('QC flags gaps, invalid words, overlap and length without claiming pixel ve
   for (const code of ['overflow_length', 'word_gap', 'zero_or_negative_word_duration']) assert.ok(qc.issues.some((r) => r.code === code));
   assert.match(qc.note, /heuristic/);
 });
+test('QC catches a caption that still overlaps after a shorter one ends', () => {
+  const card = (id, start, end) => ({ id, ...cue(id, start, end) });
+  const { issues } = checkCaptions([
+    card('late', 120, 150), card('long', 0, 180), card('early', 30, 60),
+    card('nested', 45, 55), card('next', 180, 210),
+  ]);
+  assert.deepEqual(issues, [
+    { id: 'early', code: 'caption_overlap', previousId: 'long' },
+    { id: 'nested', code: 'caption_overlap', previousId: 'early' },
+    { id: 'late', code: 'caption_overlap', previousId: 'long' },
+  ]);
+});
 test('QC flags cards too short to read only when minFramesPerWord is asked for', () => {
   const card = { id: '100', text: 'two words', start: 100, end: 104,
     words: [{ text: 'two', start: 100, end: 102 }, { text: 'words', start: 102, end: 104 }] };
