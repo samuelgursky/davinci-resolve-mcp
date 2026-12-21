@@ -265,6 +265,7 @@ def archive_current_timeline(
             timeline=tl,
             timeline_name=working_name,
             timeline_version=next_version,
+            row_id=row_id,
         )
         if thumbnail_path:
             with timeline_brain_db.transaction(project_root) as txn:
@@ -908,6 +909,7 @@ def _capture_version_thumbnail(
     timeline: Any,
     timeline_name: str,
     timeline_version: int,
+    row_id: int,
 ) -> Optional[str]:
     """Snapshot the current Color-page thumbnail to disk.
 
@@ -936,8 +938,11 @@ def _capture_version_thumbnail(
     )
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, f"v{timeline_version:02d}.png")
+    # Names that differ only outside [A-Za-z0-9._-] share a folder.
+    if os.path.lexists(out_path):
+        out_path = os.path.join(out_dir, f"v{timeline_version:02d}-{row_id}.png")
     try:
-        with write_atomically(out_path) as staging, open(staging, "wb") as fh:
+        with write_atomically(out_path, overwrite=False) as staging, open(staging, "wb") as fh:
             fh.write(png_bytes)
     except OSError as exc:
         logger.debug("thumbnail write failed: %s", exc)
