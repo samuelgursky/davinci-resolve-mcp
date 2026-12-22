@@ -2,6 +2,13 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.6.1 — version thumbnails kept apart, and missed caption overlaps
+
+### Fixed
+
+- **A version thumbnail no longer overwrites another timeline's.** Archived versions are filed under a name that keeps only letters A-Z, digits, `.`, `_` and `-`, so two timelines whose names differ only in other characters (`第一集` and `第二集`, or `Cut 1` and `Cut_1`) shared a folder, and the later thumbnail replaced the earlier one in the control panel's History view. The second one now gets its own file name. A thumbnail that was already overwritten is not restored. Thanks to @Dev-next-gen ([#468](https://github.com/samuelgursky/davinci-resolve-mcp/pull/468)).
+- **Caption checks catch an overlap with a longer caption that is still on screen.** `check_captions` and `check_captions_live` compared each caption only with the one just before it, so with captions at frames 0-180, 30-60 and 120-150 the third was not flagged. Each overlapping caption still gets one warning. Thanks to @ByteGath ([#466](https://github.com/samuelgursky/davinci-resolve-mcp/pull/466)).
+
 ## What's New in v11.6.0 — take back the server's own last edit
 
 ### New
