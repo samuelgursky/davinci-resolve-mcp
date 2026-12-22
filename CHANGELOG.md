@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.7.0 — an opt-in Lua bridge for free Resolve 21.1
+
+### New
+
+- **Free Resolve 21.1 can answer a few read-only questions again, through an opt-in, unsupported Lua bridge.** Resolve 21.1 moved Python scripting to Studio, so the in-app Python bridge cannot start on the free edition. The Console there still runs Lua. `python scripts/install_resolve_bridge.py --lua-bridge` sets up a private folder and prints one line to paste into Workspace > Console; `python scripts/resolve_lua_bridge.py` then reads the version, the open project and its timelines. **The MCP tools do not run over it yet.** Thanks to @adam-sari ([#465](https://github.com/samuelgursky/davinci-resolve-mcp/pull/465), [#203](https://github.com/samuelgursky/davinci-resolve-mcp/issues/203)).
+- It is off unless you install it, and nothing changes for anyone else. Requests are signed data that is checked before anything in it runs, never code. `--disable-lua-bridge` turns it off, and `--remove-lua-bridge` also deletes its folder and key. `doctor` and `resolve_control observe` report it once it is installed.
+- It relies on an undocumented Fusion preference call that Blackmagic can remove in any release. Measured by the contributor on free 21.1.1.10, Windows 11; not measured on macOS or Linux, and free 21.1.2 on macOS is reported to lack the call that starts it. Setup, security model and limits: [free-211-lua-bridge.md](docs/reference/free-211-lua-bridge.md).
+
+### For maintainers
+
+- The MCP SDK for Node is 1.32.3 and prettier 3.10.3 ([#467](https://github.com/samuelgursky/davinci-resolve-mcp/pull/467)).
+- CI installs `lupa==2.9` on Linux and Windows to run the bridge's own Lua offline. Those tests skip on macOS, where `lupa` ships no LuaJIT.
+
 ## What's New in v11.6.1 — version thumbnails kept apart, and missed caption overlaps
 
 ### Fixed

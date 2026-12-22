@@ -76,6 +76,10 @@ python scripts/install_resolve_bridge.py
 `DAVINCI_RESOLVE_BRIDGE=1` 则是*强制*走桥接：它会成为唯一尝试的传输方式，因此桥接一旦停止响应会
 直接报错，而不会悄悄回退到其他传输。当你明确要依赖桥接时使用它。
 
+**Resolve 21.1 起，Python 脚本仅限 Studio 版**：免费版 21.1 的 Scripts 菜单不再列出 `.py` 文件（#203），因此上面的桥接适用于 21.0.x。
+
+**免费版 21.1：可选的 Lua 信箱（不受支持）。** 免费版 21.1 的 Console 仍能运行 Lua。`python scripts/install_resolve_bridge.py --lua-bridge` 会建立一个私有的、带 HMAC 签名的文件信箱，由 Console 中的循环提供一组固定的只读操作（版本、项目、时间线）。它默认关闭，依赖 Blackmagic 随时可能移除的未公开 Fusion 偏好设置通道，而且目前还不能承载 MCP 工具。详见 [docs/reference/free-211-lua-bridge.md](docs/reference/free-211-lua-bridge.md)。
+
 在 **macOS** 上，Resolve 只在两个位置查找 Python 3：环境变量 `PYTHON3HOME`，然后是 `/usr/local/bin/python3`。Homebrew、pyenv、uv、conda 都不装在这两处，因此脚本会静默地不出现在菜单里。python.org 安装包之所以有效，是因为它的安装程序会创建 `/usr/local/bin/python3`——但你并不需要它：直接把 Resolve 指向你已有的解释器即可，无需 `sudo`。
 
 ```bash

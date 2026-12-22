@@ -37,6 +37,7 @@ ALLOWED = {
     ("scripts/roundtrip_matrix.py", "rmtree"): "an export bundle it writes inside its own fixture folder",
     ("scripts/roundtrip_rich.py", "rmtree"): "an export bundle it writes inside its own fixture folder",
     ("scripts/mode_matrix_worker.py", "rmtree"): "the temp folder made in Context",
+    ("scripts/install_resolve_bridge.py", "rmtree"): "--remove-lua-bridge: the fixed lua-bridge folder in the server's private state",
     ("scripts/relink_moved_media.py", "rmtree"): "an export bundle inside its marked folder",
 }
 

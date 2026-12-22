@@ -1483,6 +1483,14 @@ class ClientSequenceAndLockTests(unittest.TestCase):
         second.acquire(time.monotonic() + 1)
         second.release()
 
+    @unittest.skipUnless(getattr(os, "O_NOFOLLOW", 0), "needs O_NOFOLLOW")
+    def test_the_lock_does_not_follow_a_link(self) -> None:
+        target = self.folder / "elsewhere"
+        (self.folder / lua.LOCK_FILE).symlink_to(target)
+        with self.assertRaises(OSError):
+            lua._MailboxLock(self.folder / lua.LOCK_FILE).acquire(time.monotonic() + 0.1)
+        self.assertFalse(target.exists())
+
     def test_the_lock_holds_across_processes(self) -> None:
         import subprocess
 

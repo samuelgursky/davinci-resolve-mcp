@@ -74,14 +74,6 @@ moved Python scripting to Studio.** On free 21.1 the Scripts menu no longer list
 lists normally). Whether the Console still runs Python there is unconfirmed, so
 treat the bridge as a 21.0.x path until that is measured.
 
-**Free 21.1: opt-in Lua mailbox (unsupported).** The Console on free 21.1 still
-runs Lua. `python scripts/install_resolve_bridge.py --lua-bridge` sets up a
-private, HMAC-signed file mailbox that a Console loop serves with a fixed set
-of read-only operations (version, project, timelines). It is off by default,
-leans on an undocumented Fusion preference channel that Blackmagic can remove,
-and does not yet carry the MCP tools themselves. Setup, security model, limits
-and measurements: [docs/reference/free-211-lua-bridge.md](docs/reference/free-211-lua-bridge.md).
-
 ```bash
 python scripts/install_resolve_bridge.py
 # restart Resolve, open a project, then: Workspace > Scripts > resolve_bridge
@@ -98,6 +90,14 @@ scripting is unavailable — no environment variable required. Setting
 transport tried, so a bridge that stops answering reports its own fault rather
 than quietly falling back to another transport. Use it when the bridge is the
 path you intend to depend on.
+
+**Free 21.1: opt-in Lua mailbox (unsupported).** The Console on free 21.1 still
+runs Lua. `python scripts/install_resolve_bridge.py --lua-bridge` sets up a
+private, HMAC-signed file mailbox that a Console loop serves with a fixed set
+of read-only operations (version, project, timelines). It is off by default,
+leans on an undocumented Fusion preference channel that Blackmagic can remove,
+and does not yet carry the MCP tools themselves. Setup, security model, limits
+and measurements: [docs/reference/free-211-lua-bridge.md](docs/reference/free-211-lua-bridge.md).
 
 On **macOS**, Resolve looks for Python 3 in exactly two places: the
 `PYTHON3HOME` environment variable, then `/usr/local/bin/python3`. Homebrew,

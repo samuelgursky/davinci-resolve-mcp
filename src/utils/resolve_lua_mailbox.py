@@ -782,7 +782,8 @@ class _MailboxLock:
             raise
 
     def acquire(self, deadline: float) -> None:
-        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR | no_follow, 0o600)
         try:
             while not self._try(fd):
                 if time.monotonic() >= deadline:
