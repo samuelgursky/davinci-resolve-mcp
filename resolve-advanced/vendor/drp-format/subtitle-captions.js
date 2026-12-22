@@ -99,11 +99,17 @@ function encodeCaption(blob, caption, fps, { fresh = false } = {}) {
 function checkCaptions(captions, { maxCharacters = 24, fps = 30, minFramesPerWord = 0 } = {}) {
   const issues = [], epsilon = 1e-6;
   const sorted = [...captions].sort((a, b) => a.start - b.start);
+  let lastToEnd = null;
   for (let i = 0; i < sorted.length; i++) {
     const c = sorted[i], add = (code, extra = {}) => issues.push({ id: c.id, code, ...extra });
     const boundaryTolerance = fps / 120 + epsilon; // nearest 60 Hz tick
     if (!(c.end > c.start)) add('invalid_caption_duration');
-    if (i && c.start < sorted[i - 1].end) add('caption_overlap', { previousId: sorted[i - 1].id });
+    // Prefer the neighbour, but a longer caption can outlast it.
+    if (lastToEnd && c.start < lastToEnd.end) {
+      const prev = sorted[i - 1];
+      add('caption_overlap', { previousId: c.start < prev.end ? prev.id : lastToEnd.id });
+    }
+    if (c.end > c.start && (!lastToEnd || c.end > lastToEnd.end)) lastToEnd = c;
     const length = Math.max(...c.text.split(/\r?\n/).map((line) => [...line].length));
     if (length > maxCharacters) add('overflow_length', { characters: length, maxCharacters, severity: 'warning' });
     // Opt-in readability floor: a card on screen under N frames per word cannot be read.
