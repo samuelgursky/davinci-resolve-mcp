@@ -29,6 +29,7 @@ in — a caption file that has been silently conformed is very hard to debug.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -99,12 +100,22 @@ def _no_orphan(lines: List[str], max_chars: int) -> List[str]:
     return lines
 
 
-def _break_score(word: Dict[str, Any], gap_after: float, pause_break: float) -> int:
+def _has_pause(previous_end: float, next_start: float, threshold: float) -> bool:
+    # 4.6 - 4.0 falls just below 0.6. Allow one floating-point step at
+    # the scale of the timestamps or their difference, even across zero.
+    gap = max(0.0, next_start - previous_end)
+    if gap >= threshold:
+        return True
+    tolerance = max(math.ulp(previous_end), math.ulp(next_start), math.ulp(gap))
+    return gap > 0 and threshold - gap <= tolerance
+
+
+def _break_score(word: Dict[str, Any], has_pause: bool) -> int:
     """Higher is a better place to end a caption block."""
     text = _clean(word)
     if _SENTENCE_END_RE.search(text):
         return 3
-    if gap_after >= pause_break:
+    if has_pause:
         return 2
     if _CLAUSE_END_RE.search(text):
         return 1
@@ -174,7 +185,7 @@ def build_blocks(
 
         this_end = _word_time(word, "end_seconds", "end") or _word_time(word, "start_seconds", "start")
         next_start = _word_time(following, "start_seconds", "start")
-        gap = max(0.0, (next_start or 0.0) - (this_end or 0.0))
+        has_pause = _has_pause(this_end or 0.0, next_start or 0.0, pause_break_seconds)
 
         text_now = " ".join(_clean(w) for w in current)
         text_next = f"{text_now} {_clean(following)}"
@@ -185,7 +196,7 @@ def build_blocks(
         would_be_long = ((next_end or 0.0) - block_start) > max_block_seconds
         would_not_fit = len(text_next) > capacity or _wrap(text_next, max_chars_per_line, max_lines) is None
 
-        score = _break_score(word, gap, pause_break_seconds)
+        score = _break_score(word, has_pause)
         # Sentence ends and real pauses always break. A block that spans a
         # silence leaves text on screen through it, which is the thing captioners
         # break on — and short blocks are already made readable by the
@@ -284,8 +295,7 @@ def chapters_from_blocks(
         "title": " ".join(blocks[0]["lines"])[:max_title_chars].strip(),
     }]
     for previous, block in zip(blocks, blocks[1:]):
-        gap = block["start_seconds"] - previous["end_seconds"]
-        if gap < DEFAULT_PAUSE_BREAK_SECONDS:
+        if not _has_pause(previous["end_seconds"], block["start_seconds"], DEFAULT_PAUSE_BREAK_SECONDS):
             continue
         if block["start_seconds"] - chapters[-1]["start_seconds"] < min_spacing_seconds:
             continue
