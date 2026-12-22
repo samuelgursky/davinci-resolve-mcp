@@ -238,6 +238,28 @@ class TimelineVersioning(unittest.TestCase):
         self.assertEqual(r2["version"], 2)
         self.assertEqual(r2["archived_timeline_name"], "Edit_archived_v02")
 
+    def test_thumbnails_of_timelines_whose_names_slugify_alike_are_kept_apart(self) -> None:
+        from src.server import _thumbnail_data_to_png_bytes
+
+        stills = {}
+        for name, pixel in (("第一集", b"\xff\x00\x00"), ("第二集", b"\x00\x00\xff")):
+            tl = _MockTimeline(name, unique_id=name)
+            frame = {"width": 1, "height": 1, "noOfComponents": 3, "depth": 8, "data": pixel}
+            tl.GetCurrentClipThumbnailImage = lambda frame=frame: frame  # type: ignore[attr-defined]
+            self.project._timelines.append(tl)
+            result = timeline_versioning.archive_current_timeline(
+                resolve=None, project=self.project, project_root=self.project_root, timeline=tl,
+            )
+            self.assertTrue(result["success"], msg=result)
+            stills[result["row_id"]] = _thumbnail_data_to_png_bytes(frame)
+
+        conn = timeline_brain_db.connect(self.project_root)
+        for row_id, png in stills.items():
+            (path,) = conn.execute(
+                "SELECT thumbnail_path FROM timeline_versions WHERE id = ?", (row_id,)).fetchone()
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), png, msg=path)
+
     def test_ensure_versioned_is_idempotent_within_run(self) -> None:
         first = timeline_versioning.ensure_versioned_before_mutation(
             resolve=None, project=self.project, project_root=self.project_root,
