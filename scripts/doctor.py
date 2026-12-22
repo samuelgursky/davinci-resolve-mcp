@@ -485,6 +485,43 @@ def bridge_checks(probe: dict[str, Any]) -> list[dict[str, str]]:
             "the bridge the only transport tried, so its faults surface directly "
             "instead of falling back.",
         )
+    results.extend(lua_bridge_checks())
+    return results
+
+
+def lua_bridge_checks() -> list[dict[str, str]]:
+    """Report the opt-in Lua mailbox tier for free Resolve 21.1+ (#203).
+
+    Silent unless the user opted in: it is an unsupported tier, and doctor must
+    not advertise it as a fix to anyone who has not chosen it. Read-only: it
+    reads the heartbeat once and removes nothing (the client cleans up).
+    """
+    results: list[dict[str, str]] = []
+    try:
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from src.utils import resolve_lua_mailbox as _lua  # type: ignore
+
+        report = _lua.status(read_only=True)
+    except Exception as exc:
+        # Never let a diagnostic tool be the thing that crashes.
+        check(results, "WARN", "Lua bridge (free 21.1)", f"status unreadable: {exc}")
+        return results
+    if not report.get("installed"):
+        return results
+    privacy = report.get("privacy") or {}
+    if not privacy.get("private"):
+        check(results, "FAIL", "Lua bridge mailbox", f"not private: {privacy.get('detail')}")
+    tier = f"tier {report.get('tier')}. {report.get('warning', '')}"
+    if report.get("alive"):
+        check(results, "OK", "Lua bridge (free 21.1)",
+              f"running on {report.get('product')} {report.get('version')}, heartbeat "
+              f"{report.get('heartbeat_age_s')} s old. {tier}")
+        for note in report.get("notes") or []:
+            check(results, "INFO", "Lua bridge (free 21.1)", str(note))
+    else:
+        check(results, "WARN" if report.get("enabled") else "INFO", "Lua bridge (free 21.1)",
+              f"{report.get('remediation') or 'not running'} ({tier})")
     return results
 
 

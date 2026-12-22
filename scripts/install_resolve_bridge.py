@@ -2,6 +2,7 @@
 
     python scripts/install_resolve_bridge.py --probe-only    # settle the host model first
     python scripts/install_resolve_bridge.py                 # probe + bridge launcher
+    python scripts/install_resolve_bridge.py --lua-bridge    # free 21.1+: opt-in Lua mailbox (unsupported)
 
 Deploys to every applicable macOS/Windows/Linux location, including the sandboxed
 App Store container used by the free edition — which is why the free edition can
@@ -703,6 +704,179 @@ def _install_to(target: Path, *, probe_only: bool, installed: list[str]) -> None
     installed.append(str(launcher_path))
 
 
+def _lua_mailbox_module():
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from src.utils import resolve_lua_mailbox
+    return resolve_lua_mailbox
+
+
+def install_lua_bridge(*, rotate: bool) -> dict:
+    """Opt in to the UNSUPPORTED Lua mailbox bridge for free Resolve 21.1+.
+
+    Creates the private mailbox (POSIX 0700; on Windows inheritance removed and
+    one full-control entry for this user, inherited by what is created inside),
+    writes the token twice — `bridge.json` for this client, `config.lua` for the
+    Lua loop, both private — copies the runtime with the mailbox path written in,
+    and finally the `enabled` marker the loop requires. Nothing is started.
+    """
+    lua = _lua_mailbox_module()
+    folder = lua.mailbox_dir()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    restricted, how = lua.restrict_folder(folder)
+    private, why = lua.check_privacy(folder)
+    marker = folder / lua.ENABLED_MARKER
+    if not private:
+        # An earlier enable must not outlive the check that just failed: a
+        # running loop stops within a second of its marker going.
+        _unlink_quietly(marker)
+        raise SystemExit(
+            f"Could not make {folder} private to this user ({how}; {why}). The Lua bridge "
+            "acts on signed requests that land in that folder, so it is disabled.")
+    config_file = folder / lua.CONFIG_JSON
+    token = None
+    if config_file.exists() and not rotate:
+        try:
+            token = json.loads(config_file.read_text(encoding="utf-8")).get("token")
+        except (OSError, ValueError):
+            token = None
+    if not isinstance(token, str) or len(token) < 43:
+        token = secrets.token_urlsafe(32)
+    current = lua.key_marker_name(token)
+    old_loop = "none"
+    if rotate:
+        # A loop runs only while the file named after its own key exists, so
+        # removing the old key's file stops it on its next poll, however long
+        # Resolve keeps it from looking: re-enabling below cannot revive it.
+        # Waiting here only lets us say whether it has already stopped.
+        retired = [path for path in folder.glob(lua.KEY_MARKER_PREFIX + "*") if path.name != current]
+        for path in retired:
+            _unlink_quietly(path)
+        if retired:
+            old_loop = "stopped" if _wait_for_loop_to_stop(lua, folder) else "stops_on_next_poll"
+    skew = 60
+    _write_private(config_file, json.dumps({"auth_clock_skew_seconds": skew, "token": token}, indent=2, sort_keys=True))
+    _write_private(folder / lua.CONFIG_LUA, lua.render_config_lua(token, skew))
+    _write_private(folder / lua.RUNTIME_FILE, lua.render_runtime(folder))
+    _write_private(folder / current, "The Lua loop serves only while the file named after its key exists.\n")
+    for path in folder.glob(lua.KEY_MARKER_PREFIX + "*"):
+        if path.name != current:  # a key that is not in config any more
+            _unlink_quietly(path)
+    _write_private(folder / lua.ENABLED_MARKER,
+                   "The Lua mailbox bridge is enabled. Delete this file to disable it;\n"
+                   "a running loop stops within a second.\n")
+    return {
+        "lua_bridge": {
+            "mailbox": str(folder),
+            "enabled": True,
+            "privacy": why,
+            "tier": lua.TIER,
+            "warning": lua.WARNING,
+            "start_line": lua.start_line(folder),
+            "operations": list(lua.OPERATIONS),
+            "old_loop": old_loop,
+        }
+    }
+
+
+def _unlink_quietly(path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _wait_for_loop_to_stop(lua, folder, seconds: float = 5.0) -> bool:
+    """True once the loop's own signed heartbeat says "stopped", or there is no
+    heartbeat signed with the key in config to read.
+
+    A "running" heartbeat that has gone stale is *not* taken as stopped: a loop
+    blocked by a busy Resolve or a modal dialog stops beating but has not
+    stopped. (`status()` cannot be used either: it says "not alive" as soon as
+    a marker is gone, before the loop has noticed.)
+    """
+    import time
+
+    try:
+        token = lua.load_config(folder)["token"]
+    except Exception:
+        return True
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            beat = lua.read_status(folder, token)
+        except Exception:
+            return True
+        if beat.get("state") != "running":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def disable_lua_bridge() -> dict:
+    lua = _lua_mailbox_module()
+    marker = lua.mailbox_dir() / lua.ENABLED_MARKER
+    existed = marker.exists()
+    _unlink_quietly(marker)
+    return {"lua_bridge": {"enabled": False, "was_enabled": existed, "mailbox": str(marker.parent)}}
+
+
+def remove_lua_bridge() -> dict:
+    """Take the Lua mailbox off this machine: marker, key, runtime and every file
+    in it, including the heartbeat (which holds a copy of the user's Fusion prefs)."""
+    import shutil
+
+    lua = _lua_mailbox_module()
+    folder = lua.mailbox_dir()
+    if not folder.exists():
+        return {"lua_bridge": {"removed": False, "mailbox": str(folder), "detail": "nothing installed"}}
+    _unlink_quietly(folder / lua.ENABLED_MARKER)
+    for path in folder.glob(lua.KEY_MARKER_PREFIX + "*"):
+        _unlink_quietly(path)
+    stopped = _wait_for_loop_to_stop(lua, folder)
+    failures: list = []
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(folder, onexc=lambda _f, path, exc: failures.append(f"{path}: {exc}"))
+    else:  # pragma: no cover - onexc is 3.12+
+        shutil.rmtree(folder, onerror=lambda _f, path, info: failures.append(f"{path}: {info[1]}"))
+    return {"lua_bridge": {
+        "removed": not folder.exists(), "mailbox": str(folder), "loop_stopped": stopped,
+        "failures": failures,
+        "detail": ("removed" if not folder.exists() else "some files could not be removed; a running loop or "
+                   "Resolve may hold them: close Resolve and run --remove-lua-bridge again"),
+    }}
+
+
+def lua_next_steps(result: dict) -> list:
+    info = result["lua_bridge"]
+    old_loop = info.get("old_loop")
+    if old_loop == "stopped":
+        restart = ["The loop that held the old key stopped; start it again (step 2).", ""]
+    elif old_loop == "stops_on_next_poll":
+        restart = ["The loop that held the old key had not answered yet (Resolve busy, or a dialog",
+                   "open?). It can no longer serve and stops the moment it looks; once the Console",
+                   "is free, start it again (step 2).", ""]
+    else:
+        restart = ["A loop already running keeps the code it started with: stop it and start it",
+                   "again to pick up a new version.", ""]
+    return [
+        "Lua mailbox bridge enabled (opt-in, UNSUPPORTED tier):",
+        "  " + info["warning"],
+        "",
+        *restart,
+        "Next:",
+        "  1. In DaVinci Resolve open Workspace > Console (Lua).",
+        "  2. Paste this line and press Enter; the Console stays busy while it runs:",
+        "       " + info["start_line"],
+        "  3. Check it from here:  python scripts/resolve_lua_bridge.py status",
+        "",
+        "Stop it with  python scripts/resolve_lua_bridge.py stop  (or disable it with",
+        "--disable-lua-bridge, which a running loop notices within a second). Remove it,",
+        "key and files included, with --remove-lua-bridge.",
+    ]
+
+
 def canary_count(result: dict) -> int:
     """How many identical `resolve_bridge_canary` entries Resolve will list.
 
@@ -768,9 +942,31 @@ def main() -> int:
                         help="install only the host-model probe (run this first)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--rotate-token", action="store_true")
+    parser.add_argument("--lua-bridge", action="store_true",
+                        help="opt in to the UNSUPPORTED Lua mailbox bridge for free Resolve 21.1+ "
+                             "(started from Workspace > Console); installs nothing into Scripts")
+    parser.add_argument("--disable-lua-bridge", action="store_true",
+                        help="turn the Lua mailbox bridge off again (keeps its files)")
+    parser.add_argument("--remove-lua-bridge", action="store_true",
+                        help="turn the Lua mailbox bridge off and delete its folder, key and files")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         raise SystemExit("--port must be 1024..65535")
+    if sum((args.lua_bridge, args.disable_lua_bridge, args.remove_lua_bridge)) > 1:
+        raise SystemExit("--lua-bridge, --disable-lua-bridge and --remove-lua-bridge exclude each other")
+    if args.remove_lua_bridge:
+        print(json.dumps(remove_lua_bridge(), indent=2, sort_keys=True))
+        return 0
+    if args.disable_lua_bridge:
+        print(json.dumps(disable_lua_bridge(), indent=2, sort_keys=True))
+        return 0
+    if args.lua_bridge:
+        result = install_lua_bridge(rotate=args.rotate_token)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        print()
+        for line in lua_next_steps(result):
+            print(line)
+        return 0
 
     result = install(probe_only=args.probe_only, port=args.port, rotate=args.rotate_token)
     print(json.dumps(result, indent=2, sort_keys=True))

@@ -70,6 +70,32 @@ If you find a route that can be reached without the token, or a way to satisfy
 the Host/Origin checks from a non-loopback page, that is a security bug — please
 report it (see below).
 
+One opt-in surface opens no listener but does accept requests from outside
+Resolve: the **free-21.1 Lua mailbox bridge**
+(`install_resolve_bridge.py --lua-bridge`, unsupported tier, off by default).
+A Lua loop started by the user in Resolve's Console reads request files from
+`~/.davinci-resolve-mcp/lua-bridge/`, which the installer restricts to the
+current user (an explicit `icacls` ACL with inheritance removed and files
+already inside reset to it, or mode 0700) and the client re-checks, folder and
+files, before every connect. A request file is compiled as
+text only and runs only after its bytecode is shown to be a single table of
+literals (no call, method, global, loop or function can pass), then with an
+empty environment; its contents are canonical JSON
+signed with HMAC-SHA256 (skew window, one-use nonces), verified before they are
+parsed, and can only name one of a fixed set of read-only operations. No
+request can carry code. Replies are signed. Each reply file also holds a copy
+of the user's Fusion preferences, so the client deletes its request and reply
+files when the call ends; a reply that arrives after its caller timed out is
+removed by the next call or `status`, and files a killed client left go on a
+later call (at once from an earlier loop session, otherwise after two minutes).
+The heartbeat file, another such copy, stays in the private mailbox until
+`--remove-lua-bridge` deletes it. A key rotation retires the old key's
+`key-<id>` file, so a loop still holding the old key stops when it next looks.
+Details:
+[docs/reference/free-211-lua-bridge.md](docs/reference/free-211-lua-bridge.md).
+A way to make that loop run anything other than its named operations is a
+security bug.
+
 ## Operational Boundaries
 
 - Keep Resolve external scripting set to **Local** unless you have a separate,

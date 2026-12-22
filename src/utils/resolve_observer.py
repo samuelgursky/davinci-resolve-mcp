@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from src.utils import render_start, resolve_isolated, resolve_log, resolve_prefs, resolve_runtime, scripting_ports
+from src.utils import render_start, resolve_isolated, resolve_log, resolve_lua_mailbox, resolve_prefs, resolve_runtime, scripting_ports
 from src.utils.render_progress import DEFAULT_STALL_SECONDS
 from src.utils.resolve_connection import configured_remote_host
 
@@ -244,6 +244,9 @@ def observe(target: Optional[str] = None, now: Optional[float] = None) -> Dict[s
     """Every section, each fact with its age and source. ``target`` must have passed `target_problem`."""
     # Only there when the connection has a process of its own.
     connection = {"connection": resolve_isolated.status()} if resolve_isolated.enabled() else {}
+    # Only there once the user opted in to the unsupported free-21.1 Lua tier (#203).
+    if resolve_lua_mailbox.installed():
+        connection["lua_bridge"] = resolve_lua_mailbox.status(read_only=True)
     remote = configured_remote_host()
     if remote:
         reason = "Resolve runs on another computer (RESOLVE_SCRIPT_HOST); this reads only the local one."
