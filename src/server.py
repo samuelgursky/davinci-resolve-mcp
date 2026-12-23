@@ -21722,12 +21722,11 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           waited for (working_on) and the last one that was given up (last_stuck).
       ui_state() -> {status, frontmost, windows, focus_role, dialog_open, dialogs: [{title, texts, buttons,
         truncated}], summary}; status "unknown" with a reason when it cannot be read
-        — Is a dialog open in Resolve's window? Call it when scripting calls return None or
-          null for no clear reason: while a Resolve dialog is open they return None at once
-          (19.1.3.7). Reads the macOS accessibility tree by Resolve's process id: no
-          connection needed, and it never clicks, types or closes anything, so the user has
-          to close the dialog. macOS only; needs the Accessibility permission. Texts are what
-          the dialog shows, capped, and can include project or file names.
+        — Check for dialogs when scripting calls unexpectedly return None. Reads only the
+          running Resolve's windows using Windows UI Automation or macOS Accessibility
+          (permission required on macOS). No connection needed. Never clicks, types or
+          closes anything. Dialog labels are capped and can include project or file names.
+          A dialog can outlast its job. Use job_status to check completion.
       get_version() -> {product, version, version_string, mcp: {version, update, update_decision}}
         — mcp.update_decision piggybacks the cached update check: if its action is
           "notify" or "prompt", mention the available MCP update to the user ONCE
