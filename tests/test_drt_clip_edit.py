@@ -388,6 +388,20 @@ class SpeedTests(unittest.TestCase):
         row = want(kind, 1, 86400, 60, source_in, "one", **{"speed": 200.0, "fps": 24.0, "media_frames": 200, **change})
         return d.edit_clips(source or self.source(source_in), self.out, [row])
 
+    def test_a_sound_gets_the_same_map_as_a_picture(self):
+        def written(tag, kind):
+            self.edit(self.source(tag=tag), kind=kind)
+            with zipfile.ZipFile(self.out) as archive:
+                xml = archive.read("SeqContainer/c.xml").decode()
+                rows = d._clips(xml, d._main_sequence(archive))
+            row = next(row for row in rows if row["name"] == "one")
+            self.assertEqual(row["kind"], kind)
+            Path(self.out).unlink()
+            at = _speed_map.plays(row["maps"][0], row["in"])  # the map's own id is new each time
+            return row["in"], row["duration"], [at(n) for n in range(int(row["duration"]) + 1)]
+
+        self.assertEqual(written(A, "audio"), written(V, "video"))
+
     def test_the_map_is_byte_for_byte_the_one_the_advanced_server_writes(self):
         # sha256 of the output of its build...TimemapKeyed functions for the same input (resolve-advanced/vendor).
         import hashlib
@@ -470,8 +484,7 @@ class SpeedTests(unittest.TestCase):
                 ("in all", None, {"speed": None, "ramp": [(30, 50.0), (29, 100.0)]}),
                 ("above 0", None, {"speed": None, "ramp": [(30, 50.0), (30, 0.0)]}),
                 ("leaves nothing", None, {"length": -1}),
-                ("a speed is given alone", None, {"slip": 2}), ("a speed is given alone", None, {"split": 9}),
-                ("on a video clip only", self.source(tag=A), {"kind": "audio"})):
+                ("a speed is given alone", None, {"slip": 2}), ("a speed is given alone", None, {"split": 9})):
             with self.subTest(text=text), self.assertRaises(d.DrtEditError) as caught:
                 self.edit(source, **change)
             self.assertIn(text, str(caught.exception))

@@ -659,8 +659,6 @@ def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[st
             if any(row is chosen for chosen, *_ in targets):
                 raise DrtEditError(f"{row['kind']} {row['track']} '{row['name']}' is named twice")
             if retimed:
-                if row["kind"] != "video":
-                    raise DrtEditError(f"{_label(row)}: a speed is written on a video clip only")
                 speeds[id(row)] = want
             targets.append((row, slip, trim, head, split))
         plans = _split_plans(xml, rows, targets)

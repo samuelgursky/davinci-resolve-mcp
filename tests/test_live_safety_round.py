@@ -29,7 +29,8 @@ from tests.fake_resolve import FakeItem, FakePool, FakeProject, FakeResolve, Fak
 def _import_media(pool, paths):
     made = []
     for path in paths:
-        clip = next(each for each in live.CLIPS if each.name == Path(path).stem)
+        clip = next((each for each in live.CLIPS if each.name == Path(path).stem),
+                    live.Media(Path(path).stem, "24", 24.0, None))
         item = pool.current.add_clip(Path(path).name, path, frames=round(clip.fps * live.SECONDS), audio=clip.audio)
         item.properties["FPS"] = str(clip.fps)
         made.append(item)
@@ -191,6 +192,21 @@ def _small_frames(path):
     return [bytes([int(Path(path).read_bytes()[6:].split(b";")[1])])]
 
 
+def _make_chirp(folder):
+    (folder / "chirp.mov").write_bytes(b"clip")
+    return folder / "chirp.mov"
+
+
+def _heard_frames(r, _folder, offsets):
+    """The source frame in the middle of the 50 ms; a freeze is silent."""
+    timeline, found = r.project.GetCurrentTimeline(), []
+    for frame in (timeline.start + offset for offset in offsets):
+        item = next(i for i in timeline.tracks["audio"][0].items if i.start <= frame < i.start + i.duration)
+        at, step = item.__dict__.get("shows", lambda n, item=item: item.left + n), frame - item.start
+        found.append(None if at(0) == at(item.duration - 1) else at(step) + 0.5)
+    return found
+
+
 def _still(project, path):
     timeline = project.current
     fps = frame_math.parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
@@ -334,6 +350,8 @@ class LiveRoundTest(unittest.TestCase):
             mock.patch.object(live, "make_media", side_effect=self.make_media),
             mock.patch.object(live, "mean_luma", lambda path: float(Path(path).read_bytes()[6:].split(b";")[0])),
             mock.patch.object(live, "small_frames", _small_frames),
+            mock.patch.object(live, "make_chirp", _make_chirp),
+            mock.patch.object(live, "heard_frames", _heard_frames),
             mock.patch.object(offline_fallback, "capabilities", return_value={"available": True}),
             mock.patch.object(offline_fallback, "author", side_effect=_author),
             mock.patch.object(resolve_isolated, "connect", side_effect=self.isolated),

@@ -537,9 +537,73 @@ class SpeedTests(RouteCase):
         out = self.refused(ask, "NO_ROOM", include_linked=False)
         self.assertEqual(out["room_frames"], 100)
 
-    def test_linked_sound_is_not_left_behind_unasked(self):
+    def sound(self, timeline=None):
+        return [(i.GetStart(), i.GetDuration(), i.GetSourceStartFrame(), i.GetSourceEndFrame())
+                for i in (timeline or self.project.current).GetItemListInTrack("audio", 1)]
+
+    def test_linked_sound_changes_with_its_picture(self):
+        for name, row, wanted in (
+                ("half", {"speed_percent": 50}, (86400, 60, 12, 42)),
+                ("fast", {"speed_percent": 200, "speed_keeps": "frames"}, (86400, 30, 12, 72)),
+                ("back", {"speed_percent": -100}, (86400, 60, 71, 11)),
+                ("ramp", {"speed_ramp": [{"frames": 20, "percent": 50}, {"frames": 30, "percent": 200}]},
+                 (86400, 50, 12, 82))):
+            for named in (self.a, self.a_audio):  # either one takes the other with it
+                with self.subTest(name=name, named=named.kind):
+                    out = self.run_edit([{"timeline_item_id": named.uid, **row}], revision_name=f"{name} {named.kind}")
+                    self.assertTrue(out["success"], out)
+                    self.assertEqual((self.rows()[0], self.sound()), (wanted, [wanted]))
+                    self.assertEqual([e["linked_to"] for e in out["edits"]], [None, named.uid])
+                    picture, sound = (self.project.current.GetItemListInTrack(kind, 1)[0] for kind in ("video", "audio"))
+                    self.assertEqual((picture.linked, sound.linked), ([sound], [picture]))
+
+    def test_the_picture_and_its_sound_may_both_be_named(self):
+        both = [{"timeline_item_id": uid, "speed_percent": 50} for uid in (self.a.uid, self.a_audio.uid)]
+        out = self.run_edit(both)
+        self.assertTrue(out["success"], out)
+        self.assertEqual(len(out["edits"]), 2)
+        both[1]["speed_percent"] = 60
+        self.refused_again(both, "CONFLICTING_EDITS")
+
+    def refused_again(self, edits, code, **params):
+        """Refused, after a call that did make a copy."""
+        count = len(self.project.timelines)
+        out = self.run_edit(edits, **params)
+        self.assertEqual((out["success"], out["error"]["code"]), (False, code), out)
+        self.assertEqual(len(self.project.timelines), count)
+        return out
+
+    def test_a_slip_of_the_picture_and_a_speed_of_its_sound_conflict(self):
+        self.refused([{"timeline_item_id": self.a.uid, "slip_frames": 2},
+                      {"timeline_item_id": self.a_audio.uid, "speed_percent": 50}], "CONFLICTING_EDITS")
+
+    def test_sound_that_does_not_start_and_end_with_the_picture_is_refused(self):
+        for start, duration in ((86390, 70), (86400, 50), (86410, 60)):
+            with self.subTest(start=start, duration=duration):
+                self.a_audio.start, self.a_audio.duration = start, duration
+                self.refused([{"timeline_item_id": self.a.uid, "speed_percent": 50}], "LINKED_SOUND")
+
+    def test_sound_from_its_own_file_plays_from_its_own_in_point(self):
+        self.a_audio.media, self.a_audio.left = Media("wav"), 40
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "speed_percent": 200}])
+        self.assertTrue(out["success"], out)
+        self.assertEqual((self.rows()[0], self.sound()), ((86400, 60, 12, 132), [(86400, 60, 40, 160)]))
+
+    def test_the_sound_needs_media_and_room_too(self):
+        ask = [{"timeline_item_id": self.a.uid, "speed_percent": 200}]
+        self.a_audio.media = Media("wav", frames=100)
+        self.assertEqual(self.refused(ask, "NOT_ENOUGH_HANDLE")["fastest_percent"], 146.66)
+        self.a_audio.media = Media("wav", fps="25")
+        self.refused(ask, "MIXED_FRAME_RATE")
+        self.a_audio.media = Media("wav", frames=None)
+        self.refused(ask, "HANDLE_UNKNOWN")
+        self.a_audio.media = self.media
+        self.tl.tracks["audio"][0].append(Item("next", 86470, 20, 0, Media("m4"), kind="audio"))
+        slow = [{"timeline_item_id": self.a.uid, "speed_percent": 75, "speed_keeps": "frames"}]
+        self.assertEqual(self.refused(slow, "NO_ROOM")["room_frames"], 70)
+
+    def test_only_the_named_item_without_the_linked_one(self):
         ask = [{"timeline_item_id": self.a.uid, "speed_percent": 50}]
-        self.refused(ask, "LINKED_SOUND")
         out = self.run_edit(ask, include_linked=False)
         self.assertTrue(out["success"], out)
         self.assertEqual(self.rows()[0], (86400, 60, 12, 42))
@@ -567,9 +631,8 @@ class SpeedTests(RouteCase):
             with self.subTest(row=row):
                 self.refused([{"timeline_item_id": b, **row}], "INVALID_EDITS")
         self.refused([{"timeline_item_id": "none", "speed_percent": 50}], "ITEM_NOT_FOUND")
-        self.refused([{"timeline_item_id": self.a_audio.uid, "speed_percent": 50}], "UNSUPPORTED_TRACK_TYPE")
         twice = {"timeline_item_id": b, "speed_percent": 50}
-        self.refused([twice, dict(twice)], "CONFLICTING_EDITS")
+        self.refused([twice, {**twice, "speed_percent": 60}], "CONFLICTING_EDITS")
         self.refused([twice, {"timeline_item_id": b, "slip_frames": 2}], "CONFLICTING_EDITS")
         self.b.speed = 2
         self.refused([twice], "RETIMED")

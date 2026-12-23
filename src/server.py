@@ -31693,15 +31693,16 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         transition_at='start') with the clip that touches it: video only, sound is left as it is.
         Both clips need media past the cut (NOT_ENOUGH_HANDLE, with longest_frames); NO_CUT_THERE
         when no clip touches, TRANSITION_IN_THE_WAY over another one. On Resolve 21.1+
-        timeline_item add_transition does this in place. speed_percent, given alone, plays a video
-        clip at one speed (50 = half) from the same first frame; -100 plays the same frames
-        backwards, 0 freezes the clip's first frame. speed_ramp, given alone, is a list of speeds,
+        timeline_item add_transition does this in place. speed_percent, given alone, plays a clip
+        and its linked sound at one speed (50 = half) from the same first frame, the pitch moving with it; -100 plays the same frames
+        backwards, 0 freezes the clip's first frame (its sound is silent). speed_ramp, given alone, is a list of speeds,
         each for so many timeline frames; the clip becomes as long as they are together.
         speed_keeps='length' (default) keeps its start and end (NOT_ENOUGH_HANDLE with
         fastest_percent when the media is too short); 'frames' keeps the frames it plays and moves
-        its end (NO_ROOM when it would run into the next item). Nothing else moves. Linked sound is
-        not retimed: LINKED_SOUND unless include_linked=false. On Resolve 21.1+ timeline_item
-        set_speed does this in place. Export .drt,
+        its end (NO_ROOM when it would run into the next item). Nothing else moves.
+        LINKED_SOUND when a linked item does not start and end with the clip; include_linked=false
+        changes only the item named. On Resolve 21.1+ timeline_item set_speed does this in place.
+        Export .drt,
         change only those clips' start, in-point, length and speed in the file, import it as a new timeline,
         compare every item (record bounds, in-points, media ids) with the plan through Resolve,
         then make the copy current. The original is never changed and stays current on any

@@ -1710,7 +1710,7 @@ def copy_speed(r: Round) -> None:
 
     for place, (source_in, *_) in enumerate(rows):
         r.put("film24", place * 30, source_in, source_in + 24, media_type=1)
-    r.put("film24", 280, 12, 60)  # with its linked sound
+    r.put("film24", 280, 12, 60)  # left alone
     placed = items_of(timeline)
     if len(placed) != len(rows) + 1:
         raise AssertionError(f"{len(placed)} video items on the new timeline")
@@ -1731,10 +1731,10 @@ def copy_speed(r: Round) -> None:
     r.check("copy_speed: control, the source frames shown at 100%",
             lambda: [shown_frame(r, timeline, at, folder, frames) for at in (0, 23, 30, 53)], [12, 35, 13, 36])
     count = len(timelines_of(r.project))
-    r.check("copy_speed: refused with too little media, no room, or linked sound; nothing is added",
+    r.check("copy_speed: refused with too little media or no room; nothing is added",
             lambda: [refused(placed[0], speed_percent=500), refused(placed[0], speed_percent=50, speed_keeps="frames"),
-                     refused(placed[-1], speed_percent=50), len(timelines_of(r.project)) - count],
-            ["NOT_ENOUGH_HANDLE", "NO_ROOM", "LINKED_SOUND", 0])
+                     len(timelines_of(r.project)) - count],
+            ["NOT_ENOUGH_HANDLE", "NO_ROOM", 0])
 
     def retime() -> Dict[str, Any]:
         try:
@@ -1760,6 +1760,132 @@ def copy_speed(r: Round) -> None:
             placed[0].GetNodeGraph().GetNumNodes())
     r.tool("timeline", "set_current", {"id": uid(timeline)})
     r.check("copy_speed: the original is untouched", lambda: state(timeline), before)
+
+
+def make_chirp(folder: Path) -> Path:
+    """A clip whose sound rises 400 Hz a second from 400 Hz: its pitch says which source frame is playing."""
+    path = folder / "chirp.mov"
+    run_tree(["ffmpeg", "-hide_banner", "-loglevel", "error",
+              "-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=24:duration={SECONDS}",
+              "-f", "lavfi", "-i", f"aevalsrc='0.5*sin(2*PI*(400*t+200*t*t))':s=48000:d={SECONDS}",
+              "-c:a", "pcm_s16le", "-c:v", "prores_ks", "-profile:v", "0", "-pix_fmt", "yuv422p10le", "-n", str(path)],
+             timeout=120, check=True, capture_output=True)
+    return path
+
+
+def pitch(samples: Sequence[int], rate: int) -> Optional[float]:
+    """Hz from the upward zero crossings, each placed between its two samples; None for silence."""
+    if not samples or max(map(abs, samples)) < 200:
+        return None
+    ups = [n + samples[n] / (samples[n] - samples[n + 1]) for n in range(len(samples) - 1)
+           if samples[n] < 0 <= samples[n + 1]]
+    return (len(ups) - 1) * rate / (ups[-1] - ups[0]) if len(ups) > 2 else None
+
+
+def heard_frames(r: Round, folder: Path, offsets: Sequence[int]) -> List[Optional[float]]:
+    """The source frame of the chirp heard in the 50 ms from each offset into the current timeline (None for
+    silence), from a render of its sound."""
+    import array
+
+    r.must_be_ours()
+    project, rate = r.project, 48000
+    if not project.SetRenderSettings({"SelectAllFrames": True, "TargetDir": str(folder), "CustomName": "heard",
+                                      "ExportVideo": False, "ExportAudio": True, "AudioCodec": "lpcm",
+                                      "AudioBitDepth": 16, "AudioSampleRate": rate}):
+        raise Skip("this build did not take the settings for a render of the sound alone")
+    job = project.AddRenderJob()
+    try:
+        r.must_be_ours()
+        if not job or not project.StartRendering([job]):
+            raise Skip("the render of the sound did not start")
+        end = time.monotonic() + 60
+        while project.IsRenderingInProgress():
+            if time.monotonic() > end:
+                project.StopRendering()
+                raise AssertionError("the render of the sound did not end")
+            time.sleep(0.2)
+    finally:
+        if job:
+            project.DeleteRenderJob(job)
+    made = [path for path in folder.iterdir() if path.name.startswith("heard")]
+    if len(made) != 1:
+        raise AssertionError(f"the render left {len(made)} files")
+    done = run_tree(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(made[0]), "-ac", "1", "-ar", str(rate),
+                     "-f", "s16le", "-"], timeout=60, check=True, capture_output=True)
+    sound = array.array("h", done.stdout)
+    found = [pitch(sound[offset * rate // 24:offset * rate // 24 + rate // 20], rate) for offset in offsets]
+    return [None if hz is None else (hz - 400) / 400 * 24 for hz in found]
+
+
+@section
+def copy_speed_sound(r: Round) -> None:
+    """A clip and its linked sound at another speed through timeline edit_as_copy: both keep their place and
+    link, and the sound rendered comes from the source frames the picture shows."""
+    folder = r.folder / "copy_speed_sound"
+    folder.mkdir()
+    chirp = make_chirp(folder)
+    r.tool("media_pool", "safe_import_media", {"paths": [str(chirp)]})
+    clip = next(each for each in r.project.GetMediaPool().GetRootFolder().GetClipList()
+                if Path(str(each.GetClipProperty("File Path"))).stem == "chirp")
+    r.clips["chirp"] = clip
+    timeline = r.timeline("Round copy speed sound")
+    # source in-point, the edit, [length, in-point] after it, the source frame t frames in
+    rows = [(12, {}, [24, 12], lambda t: 12 + t),
+            (12, {"speed_percent": 200}, [24, 6], lambda t: 12 + 2 * t),
+            (10, {"speed_percent": 75}, [24, 13], lambda t: 10 + 0.75 * t),
+            (12, {"speed_percent": 50, "speed_keeps": "frames"}, [48, 24], lambda t: 12 + 0.5 * t),
+            (12, {"speed_percent": -100}, [24, 60], lambda t: 36 - t),
+            (12, {"speed_ramp": [{"frames": 12, "percent": 50}, {"frames": 14, "percent": 200}]}, [26, 0],
+             lambda t: 12 + (t / 2 if t < 12 else 6 + 2 * (t - 12))),
+            (40, {"speed_percent": 0}, [24, 0], lambda t: None)]
+    for place, (source_in, *_) in enumerate(rows):
+        r.put("chirp", place * 60, source_in, source_in + 24)
+
+    def state(tl: Any, kind: str) -> List[List[int]]:
+        return [[item.GetStart() - tl.GetStartFrame(), item.GetDuration(), item.GetLeftOffset()]
+                for item in items_of(tl, kind)]
+
+    def linked(tl: Any) -> List[List[int]]:
+        return [[other.GetStart() - tl.GetStartFrame() for other in item.GetLinkedItems() or []]
+                for item in items_of(tl, "audio")]
+
+    before = {kind: state(timeline, kind) for kind in ("video", "audio")}
+    placed = items_of(timeline)
+    if [len(rows) for rows in before.values()] != [len(rows)] * 2:
+        raise AssertionError(f"the clips came with {len(before['audio'])} of {len(rows)} sounds")
+    # One is named by its sound; the picture linked to it follows.
+    named = [items_of(timeline, "audio")[1] if place == 1 else item for place, item in enumerate(placed)]
+    wanted = [[place * 60, *after] for place, (_, _, after, _) in enumerate(rows)]
+
+    def retime() -> Dict[str, Any]:
+        answer = r.tool("timeline", "edit_as_copy", {
+            "edits": [{"timeline_item_id": uid(item), **edit} for item, (_, edit, *_) in zip(named, rows) if edit],
+            "revision_name": "Round copy speed sound v2"})
+        copy = r.project.GetCurrentTimeline()
+        return {"status": answer["operation"]["status"], "current": copy.GetName(),
+                "video": state(copy, "video"), "audio": state(copy, "audio"), "linked": linked(copy)}
+
+    done = {"status": "done", "current": "Round copy speed sound v2", "video": wanted, "audio": wanted,
+            "linked": [[place * 60] for place in range(len(rows))]}
+    if r.check("copy_speed_sound: picture and sound change together and stay linked", retime, done) == done:
+        steps = (2, 8, 14, 20)
+        offsets = [place * 60 + step for place in range(len(rows)) for step in steps]
+
+        def compare() -> List[str]:
+            heard, wrong = heard_frames(r, folder, offsets), []
+            for n, got in enumerate(heard):
+                (source_in, edit, _, at), step = rows[n // len(steps)], steps[n % len(steps)]
+                plan = at(step + 0.6)  # the middle of the 50 ms
+                if (got is None) != (plan is None) or (plan is not None and abs(got - plan) > 1):
+                    wrong.append(f"{edit or 'untouched'} from {source_in}, {step} frames in: "
+                                 f"planned {plan}, heard {got}")
+            return wrong
+
+        r.check("copy_speed_sound: the sound rendered is the planned source, to one frame; a freeze is silent",
+                compare, [], limit=SLOW)
+    r.tool("timeline", "set_current", {"id": uid(timeline)})
+    r.check("copy_speed_sound: the original is untouched",
+            lambda: {kind: state(timeline, kind) for kind in ("video", "audio")}, before)
 
 
 @section

@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.11.0 — linked sound changes speed with its picture
+
+### New
+
+- **`timeline edit_as_copy` changes the speed of a clip and its linked sound together.** In 11.10.0 a clip with linked sound was refused. Now a constant speed, a backwards one or a ramp applies to both, and they stay linked. Naming the picture or the sound gives the same result. An audio clip on its own can change speed too.
+- The pitch goes up and down with the speed, as on tape. The sound of a freeze is silent.
+- With `include_linked=false`, only the clip you name changes.
+
+### Changed
+
+- `LINKED_SOUND` now means only that a linked clip does not start and end with the one you named, where one speed would put them out of step.
+
+### For maintainers
+
+- Checked in a running Resolve Studio 19.1.3.7 on macOS: the live round has a `copy_speed_sound` section, which renders a rising tone and reads from its pitch which source frame is playing.
+
 ## What's New in v11.10.0 — clip speed through the checked copy
 
 ### New

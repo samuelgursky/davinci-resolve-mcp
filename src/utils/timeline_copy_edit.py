@@ -292,6 +292,45 @@ def _speed_asked(row: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _speed_group(item: Any, fps: Optional[float],
+                 include_linked: bool) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """(the item and the items linked to it, described, or a refusal). All must cover the same record frames."""
+    group: List[Dict[str, Any]] = []
+    for member in [item, *((_ask(item, "GetLinkedItems") or []) if include_linked else [])]:
+        clip, refusal = _describe(member, fps)
+        if refusal:
+            return [], refusal
+        name = clip["name"]
+        media_fps = parse_frame_rate(clip["item"].GetMediaPoolItem().GetClipProperty("FPS"))
+        if media_fps is None or fps is None or abs(media_fps - fps) > 1e-3:
+            return [], _fail(f"'{name}' is at {media_fps} fps on a {fps} fps timeline; a clip at another rate than "
+                             "its timeline is not covered yet", "MIXED_FRAME_RATE")
+        if clip["media_frames"] is None:
+            return [], _fail(f"Resolve did not report how long the media of '{name}' is", "HANDLE_UNKNOWN")
+        if group and (clip["start"], clip["duration"]) != (group[0]["start"], group[0]["duration"]):
+            return [], _fail(f"'{name}' on {clip['kind']} {clip['track']} is linked to '{group[0]['name']}' but does not "
+                             "start and end with it, so one speed would put them out of step. With "
+                             "include_linked=false only the item you name changes", "LINKED_SOUND")
+        group.append(clip)
+    return group, None
+
+
+def _in_the_way(timeline: Any, clip: Dict[str, Any], length: int) -> Optional[Dict[str, Any]]:
+    """The refusal when `clip` has a transition on it or, `length` frames long, would run into the next item."""
+    start, name = clip["start"], clip["name"]
+    for other in timeline.GetItemListInTrack(clip["kind"], clip["track"]) or []:
+        if str(other.GetUniqueId()) == str(clip["item"].GetUniqueId()):
+            continue
+        first, last = other.GetStart(), other.GetEnd()
+        if other.GetMediaPoolItem() is None and first < start + clip["duration"] and start < last:
+            return _fail(f"A transition ({other.GetName()}) is on '{name}'; its speed is not changed under it",
+                         "TRANSITION_IN_THE_WAY")
+        if first < start + length and start < last:
+            return _fail(f"'{name}' would last {length} frames and run into '{other.GetName()}' at {first} on "
+                         f"{clip['kind']} {clip['track']}", "NO_ROOM", room_frames=first - start)
+    return None
+
+
 def plan_speeds(timeline: Any, rows: List[Dict[str, Any]], edits: List[Dict[str, Any]],
                 include_linked: bool) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Dict[str, Any]]]:
     """(speed changes for drt_clip_edit, or a refusal).
@@ -302,7 +341,8 @@ def plan_speeds(timeline: Any, rows: List[Dict[str, Any]], edits: List[Dict[str,
     its end moves. A negative percent plays the frames the same speed would play forwards, last one
     first; 0 holds the clip's first frame. ``speed_ramp`` is [{frames, percent}, ...]: each
     speed for so many timeline frames from the clip's first frame; the clip becomes as long as
-    they are together. Nothing else on the timeline moves.
+    they are together. Linked items get the same speed unless ``include_linked`` is false, each from
+    its own in-point; pitch goes up and down with the speed. Nothing else on the timeline moves.
     """
     fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
     planned: List[Dict[str, Any]] = []
@@ -315,28 +355,24 @@ def plan_speeds(timeline: Any, rows: List[Dict[str, Any]], edits: List[Dict[str,
         item = _find_item(timeline, row["timeline_item_id"])
         if item is None:
             return None, _fail(f"No video or audio item with id {row['timeline_item_id']!r}", "ITEM_NOT_FOUND")
-        clip, refusal = _describe(item, fps)
+        group, refusal = _speed_group(item, fps, include_linked)
         if refusal:
             return None, refusal
-        name = clip["name"]
-        if clip["kind"] != "video":
-            return None, _fail(f"'{name}' is on an audio track; the speed of a video clip can be changed, not of a "
-                               "sound", "UNSUPPORTED_TRACK_TYPE")
-        if any((e["kind"], e["track"], e["start"]) == (clip["kind"], clip["track"], clip["start"])
-               for e in [*edits, *planned]):
+        ask = {"speed": None if ramp is not None else float(percent), "ramp": ramp,
+               "speed_keeps": keeps if ramp is None else None}
+        places = {(clip["kind"], clip["track"], clip["start"]) for clip in group}
+        same = [e for e in planned if (e["kind"], e["track"], e["start"]) in places]
+        if len(same) == len(group) and all(e[key] == ask[key] for e in same for key in ask):
+            continue  # the picture and its sound are both named, with the same speed
+        name = group[0]["name"]
+        if same or any((e["kind"], e["track"], e["start"]) in places for e in edits):
             return None, _fail(f"'{name}' is asked for a speed and another edit; make them in two calls",
                                "CONFLICTING_EDITS")
-        if include_linked and _ask(item, "GetLinkedItems"):
-            return None, _fail(f"'{name}' has linked sound, which this cannot retime. With include_linked=false only "
-                               "the picture changes speed, and the sound stays as it is, out of step with it",
-                               "LINKED_SOUND")
-        if clip["media_frames"] is None:
-            return None, _fail(f"Resolve did not report how long the media of '{name}' is", "HANDLE_UNKNOWN")
-        spare, rate = clip["media_frames"] - clip["in"], abs(percent or 0) / 100
+        spare, rate = min(clip["media_frames"] - clip["in"] for clip in group), abs(percent or 0) / 100
         if ramp is not None:
             length, needs = sum(n for n, _ in ramp), sum(n * p for n, p in ramp) / 100
         else:
-            length = clip["duration"] if keeps == "length" else max(1, round(clip["duration"] / rate))
+            length = group[0]["duration"] if keeps == "length" else max(1, round(group[0]["duration"] / rate))
             if keeps == "frames" and length * rate > spare:  # the rounded length would reach past the last frame
                 length = max(1, math.floor(spare / rate))
             needs = length * rate
@@ -344,22 +380,14 @@ def plan_speeds(timeline: Any, rows: List[Dict[str, Any]], edits: List[Dict[str,
             more = {} if ramp is not None else {"fastest_percent": math.floor(spare * 10000 / length) / 100}
             return None, _fail(f"{length} frames at that speed need {math.ceil(needs)} frames of '{name}' from its "
                                f"in-point; it has {spare}", "NOT_ENOUGH_HANDLE", **more)
-        start, end = clip["start"], clip["start"] + length
-        for other in timeline.GetItemListInTrack("video", clip["track"]) or []:
-            if str(other.GetUniqueId()) == str(item.GetUniqueId()):
-                continue
-            first, last = other.GetStart(), other.GetEnd()
-            if other.GetMediaPoolItem() is None and first < start + clip["duration"] and start < last:
-                return None, _fail(f"A transition ({other.GetName()}) is on '{name}'; its speed is not changed under it",
-                                   "TRANSITION_IN_THE_WAY")
-            if first < end and start < last:
-                return None, _fail(f"'{name}' would last {length} frames and run into "
-                                   f"'{other.GetName()}' at {first}", "NO_ROOM",
-                                   room_frames=first - start)
-        planned.append({**clip, "slip": 0, "trim_tail": 0, "trim_head": 0, "split": 0, "split_at": None,
-                        "speed": None if ramp is not None else float(percent), "ramp": ramp, "fps": fps,
-                        "length": length, "speed_keeps": keeps if ramp is None else None,
-                        "timeline_item_id": str(row["timeline_item_id"]), "linked_to": None})
+        for clip in group:
+            refusal = _in_the_way(timeline, clip, length)
+            if refusal:
+                return None, refusal
+            uid = str(clip["item"].GetUniqueId())
+            planned.append({**clip, **ask, "slip": 0, "trim_tail": 0, "trim_head": 0, "split": 0, "split_at": None,
+                            "fps": fps, "length": length, "timeline_item_id": uid,
+                            "linked_to": None if clip is group[0] else str(row["timeline_item_id"])})
     return planned, None
 
 
