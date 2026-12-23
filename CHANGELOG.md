@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.7.1 — caption breaks no longer depend on where in the file a pause falls
+
+### Fixed
+
+- **A pause exactly at the caption threshold always starts a new caption.** The same 600 ms pause split two captions at 1.0 s but not three seconds later, because `4.6 - 4.0` comes out as `0.5999999999999996`. The caption and chapter pause checks now allow for that rounding and nothing more: a 599.9 ms pause still does not split. The minimum spacing between chapters is unchanged. Thanks to @ByteGath ([#469](https://github.com/samuelgursky/davinci-resolve-mcp/pull/469)).
+
 ## What's New in v11.7.0 — an opt-in Lua bridge for free Resolve 21.1
 
 ### New
