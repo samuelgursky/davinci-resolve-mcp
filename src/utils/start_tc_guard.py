@@ -21,7 +21,8 @@ SCAN_SECONDS = 10.0
 WARNING = (
     "This clip is already in use. Timeline items keep the source timecode they were cut "
     "with, so changing Start TC can take them offline, and relinking does not repair that. "
-    "Setting the old Start TC again brings them back."
+    "Setting the old Start TC again brings them back. To keep the new one, timeline rebuild_offline "
+    "builds a copy of a timeline with those clips online."
 )
 
 

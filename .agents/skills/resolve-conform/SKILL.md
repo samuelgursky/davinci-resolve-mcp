@@ -75,6 +75,8 @@ not a dead end.
 - Missing media: `detect_missing_media` → `build_relink_plan` (read-only, bounded;
   skips broad scans when the source volume is unmounted) → execute only via
   `media_pool.safe_relink` with approved paths.
+- Clips offline because their Start TC changed after the cut: set the old Start TC again, or
+  `timeline.rebuild_offline` (dry run first) to build a copy of the timeline with them online.
 
 ## Offline conform engine (`conform` actions)
 

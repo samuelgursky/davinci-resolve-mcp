@@ -1476,7 +1476,7 @@ record of the old path.
 Start TC: `set_clip_property` with `key="Start TC"` on a clip that is in use
 returns a `confirm_token` and the timelines that use it, because items already
 cut keep their old source timecode and go offline (issue #447). Setting the old
-Start TC again links them back.
+Start TC again links them back. To keep the new one, use `timeline(action="rebuild_offline")`.
 The listing stops after 10 seconds and says so in `used_in.complete`; uses inside
 compound or multicam clips are not listed. Unused clips are written straight
 away. The reply gives Start TC before and after.
@@ -2437,6 +2437,7 @@ structure, interchange, comparison, missing-media, and relink-planning helpers:
   that was already there; the timeline import actions report that as `created_new: false`,
   or `null` when it cannot be told. Relinking also runs only on a new timeline
 - `detect_missing_media(sanitized?|sanitize_paths?, omit_raw_paths?)`
+- `rebuild_offline(timelines?, clip_map?, folder_path?, old_start_tc?, allow_partial?, dry_run?)`
 - `build_relink_plan(search_roots, max_depth?, max_seconds?, max_files_scanned?, skip_search_when_volume_missing?, sanitized?)`
 - `conform_boundary_report`
 
@@ -2452,6 +2453,27 @@ bounded scan of approved roots is intentional. Paths written on another OS
 machines) are flagged `foreign_os_path`: their volume can never be mounted
 here, so they report `primary_cause="foreign_os_path"`, do not hold back the
 search, and are matched by their own basename under the approved roots.
+
+Clips that went offline because their Start TC was changed after they were cut in have no
+Media Pool clip at all (`unlinked`, `primary_cause="no_media_pool_items"`), so a relink
+cannot help. If the old Start TC can be set again, do that. Otherwise
+`timeline(action="rebuild_offline")` builds a new timeline, "<name> (rebuilt)", with the
+same frames of the same-named pool clips. The original is never changed or deleted.
+
+- Start with `dry_run=true`. `timelines="all"` or a list of names or ids does several; the
+  default is the current one. A timeline that already has its rebuilt copy is skipped, so the
+  call can be sent again.
+- A timeline is skipped, with a reason per clip, when a name matches no clip or several, when
+  the source range does not fit the clip, or when a clip has a speed change.
+  `clip_map={"A001.mov": "<clip id>"}` or `folder_path` settles a name; `allow_partial=true`
+  rebuilds the rest and leaves those clips offline in the copy.
+- Carried and checked: position, frames, the active grade, sizing, Fusion comps, markers, flags,
+  colour, enabled state, links and track locks. `not_carried` lists the rest, transitions and
+  Inspector keyframes above all: compare with the original before deleting it.
+- For a clip at another frame rate than the timeline, pass its old Start TC
+  (`old_start_tc={"C.mov": "01:00:00:00"}`); without it the first frame can be one source
+  frame out, and the row says so.
+- Clips inside multicams and compound clips are not reached: scripting cannot list them.
 
 Audio / Fairlight kernel actions (v2.14.0+) add live-tested audio state,
 mapping, voice-isolation, sync, transcription, subtitle, and Fairlight boundary

@@ -12,7 +12,7 @@ that none exists).
 
 **Verified on:** DaVinci Resolve Studio 21.0.2
 
-**Totals:** 43 missing capabilities, 61 bugs / unreliable behaviors.
+**Totals:** 43 missing capabilities, 62 bugs / unreliable behaviors.
 
 The authoritative source is the runtime-queryable `api_truth` ledger
 (`resolve_control api_truth "<query>"`); this document is generated from
@@ -758,6 +758,14 @@ values, or automation-hostile modal prompts.
 - **Behavior:** Deleting or closing a project while its render job is still running orphans the render and wedges the whole render pipeline: the output file stops growing and Resolve idles at 0% CPU, IsRenderingInProgress on the NEXT current project reports True indefinitely, StopRendering does not clear it, NEW render jobs sit at 0% forever (then StartRendering starts returning False), and Resolve.Quit() is refused because the app believes a render is running — even project creation can start returning None behind the quit-confirm dialog (reproduced live on Studio 19.1.3.7, 2026-08-29).
 - **Workaround / current handling:** Never close or delete a project while IsRenderingInProgress is True — StopRendering first, wait for False, then close (project_manager close with stop_render=true, or render stop). Once wedged, only a manual quit (confirming the dialog) or force-quit clears it; treat a True that persists at 0% CPU with a static output file as stuck rather than rendering. Poll GetRenderJobStatus for completion instead of IsRenderingInProgress, which this failure poisons.
 - **Tags:** render, silent-failure, unreliable-return
+
+### Timeline.GetIsTrackLocked (timeline that is not current)
+
+- **Object:** `Timeline`
+- **Signature:** `(trackType, trackIndex) -> bool`
+- **Behavior:** Answers False for a locked track when the timeline is not the current one, with nothing to say the answer is not real. Measured 2026-12-22 on Studio 19.1.3.7: a locked audio track read False after DuplicateTimeline made the copy current, True on the copy, and True again on the original once it was current. The lock itself holds.
+- **Workaround / current handling:** Make the timeline current before reading its locks.
+- **Tags:** timeline, track, lock, readback, silent-failure, measured
 
 ### MediaPool.ImportTimelineFromFile (FCP7 XMEML video transitions render inert)
 

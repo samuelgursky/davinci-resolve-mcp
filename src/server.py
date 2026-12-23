@@ -59,6 +59,7 @@ from src.utils.project_cleanup import UNSAVED_DEFAULT_PROJECT, save_project_if_s
 from src.utils import project_switch
 from src.utils import clip_data as _clip_data
 from src.utils import multicam_batch as _multicam_batch
+from src.utils import offline_rebuild as _offline_rebuild
 from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
 from src.utils.resolve211_blanking import validate_blanking
@@ -7112,7 +7113,8 @@ _SLIP_COPY_GROUPS = ["transform", "crop", "composite", "scaling", "dynamic_zoom"
 _SLIP_APPEND_ATTEMPTS = 3
 
 
-def _slip_append(mp, tl, info: Dict[str, Any], *, duration: int, ratio: float, resolve=None):
+def _slip_append(mp, tl, info: Dict[str, Any], *, duration: int, ratio: float, resolve=None,
+                 track_type: str = "video"):
     """Append one clipInfo and PROVE it landed at the right start and length.
 
     Returns (item, final_info, attempts). A wrong-length append is deleted and
@@ -7130,7 +7132,7 @@ def _slip_append(mp, tl, info: Dict[str, Any], *, duration: int, ratio: float, r
         # (null-id timeline items)'), so the new item is found on the track, by
         # what the append changed there. Matching on position alone could pick up
         # the clip being replaced.
-        before = tl.GetItemListInTrack("video", track_index) or []
+        before = tl.GetItemListInTrack(track_type, track_index) or []
         try:
             returned = _guarded_append(mp, tl, [dict(info)])
         except _TimelineChanged:
@@ -7139,7 +7141,7 @@ def _slip_append(mp, tl, info: Dict[str, Any], *, duration: int, ratio: float, r
             attempts.append({"endFrame": info["endFrame"], "error": f"AppendToTimeline raised: {exc}"})
             return None, info, attempts
         landed, not_found = _replace_item.new_item(
-            before, tl.GetItemListInTrack("video", track_index) or [],
+            before, tl.GetItemListInTrack(track_type, track_index) or [],
             _safe_timeline_item_id(returned[0]) if returned else None)
         if landed is None:
             attempts.append({"endFrame": info["endFrame"], "returned": bool(returned), "error": not_found})
@@ -7487,6 +7489,174 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
         note="Prove the new range with timeline_frame capture at the item's frames.",
         **report,
     )
+
+
+class _OfflineRebuildOps:
+    """The placement and copy helpers offline_rebuild works with."""
+
+    def __init__(self, proj, mp, resolve):
+        self.proj, self.mp, self.resolve = proj, mp, resolve
+
+    took = staticmethod(_took)
+    other_versions = staticmethod(_other_grade_versions)
+
+    def unique_name(self, name: str) -> str:
+        return _unique_timeline_name(self.proj, name)
+
+    def make_current(self, tl) -> bool:
+        return _resolve_writes.set_current_timeline(self.proj, tl)[0]
+
+    def append(self, tl, info, **how):
+        return _slip_append(self.mp, tl, info, resolve=self.resolve, **how)
+
+    def delete(self, tl, items) -> bool:
+        return _timeline_delete_clips_verified(tl, items, False, resolve=self.resolve)
+
+    def copy_state(self, source, target, groups):
+        return _copy_duplicate_item_state(source, target, groups, resolve=self.resolve)
+
+    def carry(self, source, target, kind: str) -> List[Dict[str, Any]]:
+        """Copy what the item carried and return the checks that say whether it arrived."""
+        if kind == "video":
+            groups = ["grades", "fusion", *_SLIP_COPY_GROUPS]
+        else:
+            groups = ["audio", "voice_isolation", "clip_color", "enabled", "flags", "markers"]
+        copied = self.copy_state(source, target, groups)
+        keys = [key for group in groups for key in _DUPLICATE_COPY_PROPERTY_KEYS.get(group, ())]
+        return _replace_item.state_checks(source, target, copied, keys)
+
+
+def _offline_rebuild_timelines(proj, tl, wanted):
+    """(timelines, names left out with the reason, error) for the `timelines` parameter."""
+    if wanted is None:
+        return [tl], [], None
+    count = int(proj.GetTimelineCount() or 0)
+    every = [t for t in (proj.GetTimelineByIndex(i) for i in range(1, count + 1)) if t]
+    if wanted == "all":
+        names = [str(t.GetName()) for t in every]
+        chosen, left_out = [], []
+        for timeline, name in zip(every, names):
+            reason = _offline_rebuild.skip_reason(name, names)
+            if reason:
+                left_out.append({"timeline": name, "reason": reason})
+            else:
+                chosen.append(timeline)
+        return chosen, left_out, None
+    if not isinstance(wanted, list) or not wanted:
+        return None, None, _err("timelines must be 'all' or a list of timeline names or ids",
+                                category="invalid_input")
+    chosen = []
+    for key in dict.fromkeys(str(entry) for entry in wanted):
+        by_id = next((t for t in every if str(t.GetUniqueId()) == key), None)
+        timeline, err = (by_id, None) if by_id else _named_timeline(proj, key)
+        if err:
+            return None, None, err
+        if timeline is None:
+            return None, None, _err(f"No timeline is named {key!r} or has that id", category="invalid_input")
+        chosen.append(timeline)
+    return chosen, [], None
+
+
+def _timeline_rebuild_offline_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -> Dict[str, Any]:
+    """Rebuild timelines whose clips lost their Media Pool clip, as new timelines (issue #447).
+
+    See src/utils/offline_rebuild.py. The originals are never changed or deleted.
+    """
+    clip_map = p.get("clip_map", p.get("clipMap")) or {}
+    if not isinstance(clip_map, dict):
+        return _err("clip_map must be an object such as {\"offline clip name\": \"<media pool clip id>\"}",
+                    category="invalid_input")
+    old_start_tc = p.get("old_start_tc", p.get("oldStartTc")) or {}
+    if not isinstance(old_start_tc, dict):
+        return _err('old_start_tc must be an object such as {"clip name": "01:00:00:00"}', category="invalid_input")
+    timelines, left_out, err = _offline_rebuild_timelines(proj, tl, p.get("timelines"))
+    if err:
+        return err
+    mp = proj.GetMediaPool()
+    root = mp.GetRootFolder() if mp else None
+    if not root:
+        return _err("Failed to get the Media Pool")
+    folder, folder_err = _folder_from_params(mp, p, "folder_path", "folderPath", no_address="root")
+    if folder_err:
+        return folder_err
+    dry_run = _coerce_bool(p.get("dry_run", p.get("dryRun")))
+    allow_partial = _coerce_bool(p.get("allow_partial", p.get("allowPartial")))
+    if not dry_run:
+        refused = _playback_refusal(p, "rebuild_offline", tl=tl)
+        if refused:
+            return refused
+    by_id, _names = _clip_data.index_pool(root)
+    _ids, by_name = _clip_data.index_pool(folder)
+    ops = _OfflineRebuildOps(proj, mp, resolve)
+    results: List[Dict[str, Any]] = []
+    page_guard = (_edit_page_for_timeline_edits(resolve) if resolve is not None and not dry_run
+                  else contextlib.nullcontext())
+    restored = True
+    try:
+        with page_guard:
+            for timeline in timelines:
+                results.append(_offline_rebuild_one(
+                    proj, ops, timeline, by_id, by_name, clip_map, old_start_tc,
+                    dry_run=dry_run, allow_partial=allow_partial))
+    finally:
+        if not dry_run:
+            restored = ops.make_current(tl)
+    counts = dict(collections.Counter(row["status"] for row in results))
+    bad = [row["timeline"] for row in results if row["status"] in ("blocked", "failed", "incomplete")]
+    out: Dict[str, Any] = {"success": not bad, "dry_run": dry_run, "counts": counts, "timelines": results}
+    if left_out:
+        out["left_out"] = left_out
+    if not restored:
+        out["warning"] = "The timeline that was current could not be made current again."
+    if any(row["status"] in ("rebuilt", "partly_rebuilt", "would_rebuild", "would_partly_rebuild") for row in results):
+        out["not_carried"] = _offline_rebuild.NOT_CARRIED
+        out["note"] = ("The original timelines were not changed. Compare each rebuilt one with its original before "
+                       "deleting anything. Putting the old Start TC back takes the rebuilt timelines offline.")
+    if bad:
+        out["error"] = _err(f"{len(bad)} timeline(s) were not rebuilt: {', '.join(bad)}. See each one's reasons.",
+                            code="OFFLINE_REBUILD_INCOMPLETE", category="precondition")["error"]
+    return out
+
+
+def _offline_rebuild_one(proj, ops, timeline, by_id, by_name, clip_map, old_start_tc, *,
+                         dry_run: bool, allow_partial: bool) -> Dict[str, Any]:
+    name = str(timeline.GetName())
+    row: Dict[str, Any] = {"timeline": name, "id": _timeline_identity_mod.timeline_id(timeline)}
+    fps, fps_err = _timeline_fps(timeline)
+    if fps_err:
+        return {**row, "status": "failed", "error": "The timeline's frame rate could not be read"}
+    try:
+        planned = _offline_rebuild.plan(timeline, fps, by_id, by_name, clip_map, old_start_tc)
+    except _offline_rebuild.NotListed as exc:
+        return {**row, "status": "failed", "error": str(exc)}
+    row.update(online=planned["online"], titles_and_generators=planned["titles_and_generators"])
+    if planned["blocked"]:
+        row["blocked"] = _offline_rebuild.public(planned["blocked"])
+    if not planned["replace"] and not planned["blocked"]:
+        return {**row, "status": "nothing_offline"}
+    new_name = name + _offline_rebuild.SUFFIX
+    if len(_timelines_named(proj, name)) > 1:
+        # The copy is recognised by its name, so one timeline's copy would pass for the other's.
+        return {**row, "status": "blocked",
+                "error": f"Several timelines are named {name!r}. Rename them apart, then send the call again"}
+    existing = _timelines_named(proj, new_name)
+    if existing:
+        return {**row, "status": "exists", "timeline_name": new_name,
+                "timeline_ids": [_timeline_identity_mod.timeline_id(copy) for copy in existing]}
+    if not planned["replace"] or (planned["blocked"] and not allow_partial):
+        return {**row, "status": "blocked", "could_replace": len(planned["replace"]),
+                "error": "Some offline clips cannot be replaced; allow_partial=true replaces the rest and leaves "
+                         "those offline in the copy" if planned["replace"] else
+                         "None of the offline clips can be replaced"}
+    if dry_run:
+        return {**row, "status": "would_partly_rebuild" if planned["blocked"] else "would_rebuild",
+                "timeline_name": new_name, "replace": _offline_rebuild.public(planned["replace"])}
+    try:
+        return {**row, **_offline_rebuild.rebuild(ops, timeline, planned, new_name)}
+    except _offline_rebuild.NotListed as exc:
+        return {**row, "status": "failed", "error": str(exc)}
+    except _TimelineChanged as exc:
+        return {**row, "status": "failed", "error": exc.error["error"]["message"]}
 
 
 def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -> Dict[str, Any]:
@@ -11699,9 +11869,11 @@ def _detect_missing_media_from_snapshot(snapshot: Dict[str, Any]):
         diagnosis = dict(diagnosis)
         diagnosis["primary_cause"] = "no_media_pool_items"
         diagnosis["recommended_next_step"] = (
-            f"{len(unlinked)} timeline items have no media pool item at all — the timeline was "
-            "imported without its source clips. Add the media to the media pool, then relink; "
-            "there is nothing here for a path-based relink to act on."
+            f"{len(unlinked)} timeline items have no media pool item at all, so a path-based relink has "
+            "nothing to act on. Titles and generators are always like this. If the timeline was imported "
+            "without its source clips, add the media to the media pool, then relink. If a clip's Start TC "
+            "was changed after it was cut in, set the old Start TC again, or use timeline "
+            "rebuild_offline (dry_run=true first) to build a copy with the clips online."
         )
     return {
         "missing": missing,
@@ -31386,7 +31558,7 @@ _TIMELINE_ACTIONS = [
     "add_track", "delete_track", "get_track_sub_type", "set_track_enable",
     "get_track_enabled", "set_track_lock", "get_track_locked", "get_track_name",
     "set_track_name", "get_items", "delete_clips", "set_clips_linked", "duplicate",
-    "duplicate_clips", "copy_clips", "move_clips", "ripple_insert", "replace_source_range", "edit_as_copy", "copy_range", "duplicate_range",
+    "duplicate_clips", "copy_clips", "move_clips", "ripple_insert", "replace_source_range", "edit_as_copy", "rebuild_offline", "copy_range", "duplicate_range",
     "overwrite_range", "lift_range", "story_spine_report", "create_variant_from_ranges",
     "bulk_set_item_properties", "apply_look_to_items", "thumbnail_contact_sheet",
     "marker_thumbnail_review", "edit_kernel_capabilities", "probe_edit_kernel_item",
@@ -31703,6 +31875,15 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         its copy current); current_timeline.restored says whether that took. Cleanup deletes
         only a timeline this import created, never one Resolve handed back.
       detect_missing_media(sanitized?|sanitize_paths?, omit_raw_paths?) -> {missing, missing_count, diagnosis}
+      rebuild_offline(timelines?='all'|[name|id], clip_map?, folder_path?, old_start_tc?, allow_partial?, dry_run?) -> {success, counts, timelines}
+        For clips that went offline because their Start TC changed after they were cut in (no Media
+        Pool clip, and relinking does not help). Builds "<name> (rebuilt)" beside each timeline and
+        replaces only the offline clips with the same frames of the same-named pool clip, carrying
+        grade, sizing, Fusion comps, markers and links. The original is never changed. Current
+        timeline unless timelines is given. A timeline with a clip that cannot be matched, or has a
+        speed change, is skipped with the reason unless allow_partial=true. old_start_tc ({clip name: TC})
+        makes the in point exact for a clip at another frame rate than the timeline. Already rebuilt: exists,
+        so the call can be repeated. Restoring the old Start TC is the simpler repair when possible.
       build_relink_plan(search_roots, max_depth?, max_seconds?, max_files_scanned?, skip_search_when_volume_missing?, sanitized?) -> {candidates, diagnosis}
       conform_boundary_report(...) -> {capabilities, timeline, gaps_overlaps, source_ranges, missing_media}
       audio_capabilities() -> {supported, partially_supported, unsupported}
@@ -32073,6 +32254,8 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         return _timeline_ripple_insert_impl(proj, tl, p, resolve=get_resolve())
     elif action == "replace_source_range":
         return _timeline_replace_source_range_impl(proj, tl, p, resolve=get_resolve())
+    elif action == "rebuild_offline":
+        return _timeline_rebuild_offline_impl(proj, tl, p, resolve=get_resolve())
     elif action == "edit_as_copy":
         return _timeline_edit_as_copy(get_resolve(), proj, tl,
                                       {**p, "dry_run": _coerce_bool(p.get("dry_run", p.get("dryRun")))}, _resolve_safe_dir)

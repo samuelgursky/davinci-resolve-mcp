@@ -296,6 +296,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "ripple_insert",
         "replace_source_range",
         "edit_as_copy",
+        "rebuild_offline",
         "copy_range",
         "duplicate_range",
         "overwrite_range",
@@ -516,6 +517,8 @@ NON_TIMELINE_WRITE_TOOLS: frozenset = frozenset({
 #: and keeps archiving.
 NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("timeline", "duplicate"),
+    # Builds new timelines; the ones it reads are left as they are.
+    ("timeline", "rebuild_offline"),
     ("edit_engine", "execute_selects"),
     ("edit_engine", "execute_tighten"),
     ("edit_engine", "execute_silence_ripple"),
@@ -674,6 +677,7 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("timeline", "ripple_insert"),
     ("timeline", "replace_source_range"),
     ("timeline", "edit_as_copy"),
+    ("timeline", "rebuild_offline"),
     ("timeline_ai", "create_subtitles"),
     ("timeline_ai", "set_subtitle_preset"),
     ("timeline_ai", "write_captions_live"),

@@ -141,6 +141,10 @@
       "touches": "open-project-read",
       "why": "Tripwired Media Pool: only reads. Needs folders in the open project to say anything."
     },
+    "offline_rebuild_validation": {
+      "touches": "own-project",
+      "why": "Creates a disposable project and synthetic media in a marked folder; removes both. Saves the open project first and reopens it. Switches Resolve away from whatever project is open."
+    },
     "path_probe": {
       "touches": "unreviewed",
       "why": "Not yet read with this question in mind. Read it, then classify it here."

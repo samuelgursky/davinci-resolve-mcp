@@ -692,6 +692,8 @@ class RiskClassificationHook(LifecycleHook):
         # A slip or tail trim through an edited copy: the original timeline is kept, a new one
         # is imported and made current.
         ("timeline", "edit_as_copy"),
+        # New timelines with the offline clips cut in again; the originals are kept.
+        ("timeline", "rebuild_offline"),
         # Analysis passes that write their results back onto the timeline.
         ("timeline_ai", "create_subtitles"),
         ("timeline_ai", "set_subtitle_preset"),

@@ -36,6 +36,7 @@ All actions are exposed through `timeline`.
 | `compare_timelines` | Compare current timeline to another timeline or two supplied snapshots. |
 | `probe_interchange_roundtrip` | Export, import, compare, and optionally delete the imported timeline (only one this import created), then make the starting timeline current again. |
 | `detect_missing_media` | Detect missing/offline media using Resolve status fields and file-path existence, with a sanitized diagnosis block for mounted-volume/folder/file failure modes. |
+| `rebuild_offline` | Rebuild timelines whose clips went offline after a Start TC change, as new "(rebuilt)" timelines with the same frames, grade, sizing, Fusion comps, markers and links. The originals are kept. Supports dry-run. Transitions, Inspector keyframes and speed changes are not carried. |
 | `build_relink_plan` | Read-only, bounded search-root scan for relink candidates by missing file basename. Skips broad scans by default when the source volume is not mounted. |
 | `conform_boundary_report` | Return capabilities, timeline structure, gaps/overlaps, source ranges, and missing-media summary. |
 
