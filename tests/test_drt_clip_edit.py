@@ -324,7 +324,7 @@ class TransitionTests(unittest.TestCase):
                          [{"kind": "video", "track": 1, "type": "Cross Dissolve", "start": "148", "duration": "24"}])
 
     def test_the_element_is_the_one_resolve_wrote(self):
-        template = (FIXTURE.parents[2] / "vendor" / "drp-format" / "templates" / "transition-cross-dissolve.xml").read_text()
+        template = (FIXTURE.parents[2] / "vendor" / "drp-format" / "templates" / "transition-cross-dissolve.xml").read_text(encoding="utf-8")
 
         def fields(text):
             return [(tag, value) for tag, value in re.findall(r"<(\w+)>([^<]*)</\1>", text)
