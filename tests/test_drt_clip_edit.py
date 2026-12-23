@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from src.utils import drt_clip_edit as d
+from tests import _speed_map
 
 FIXTURE = Path(__file__).resolve().parents[1] / "resolve-advanced" / "test" / "fixtures" / "E127_resolve_nested_export.drt"
 
@@ -130,7 +131,7 @@ class EditTests(unittest.TestCase):
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", slip=-13)], "before the first frame")
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", trim_tail=60)], "leaves nothing")
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", trim_tail=-1)], "shorten only")
-        self.refused(source, [want("video", 1, 86400, 60, 12, "one")], "slip, trim_tail, trim_head or split")
+        self.refused(source, [want("video", 1, 86400, 60, 12, "one")], "slip, trim_tail, trim_head, split or speed")
         self.refused(source, [want("video", 1, 86400, 60, 11, "one", slip=1)], "0 clips")
         self.refused(source, [want("video", 2, 86400, 60, 12, "one", slip=1)], "0 clips")
         self.refused(source, [want("video", 1, 86400, 60, 12, "one", slip=1),
@@ -139,7 +140,7 @@ class EditTests(unittest.TestCase):
 
     def test_composite_in_is_refused_with_why(self):
         source = drt([track("t1", "video", [clip(V, "a", "one", 86400, 60, "12|0000eaffffffef3f")])])
-        self.refused(source, [want("video", 1, 86400, 60, 12, "one", slip=1)], "after '|' has not been measured")
+        self.refused(source, [want("video", 1, 86400, 60, 12, "one", slip=1)], "a fraction of a frame")
 
     def test_two_in_tags_are_refused(self):
         source = drt([track("t1", "video", [clip(V, "a", "one", 86400, 60, 12, extra="<Fx><In>3</In></Fx>")])])
@@ -167,7 +168,7 @@ class EditTests(unittest.TestCase):
     def test_resolve_export_fixture(self):
         rows = d.read_clips(FIXTURE)
         self.assertEqual(rows[0]["in"], "24|fa7e6abc7493983f")
-        self.refused(FIXTURE, [want("video", 1, 86400, 48, 24, "cut_src.mp4", slip=1)], "has not been measured")
+        self.refused(FIXTURE, [want("video", 1, 86400, 48, 24, "cut_src.mp4", slip=1)], "a fraction of a frame")
         d.edit_clips(FIXTURE, self.out, [want("video", 1, 86448, 48, 0, "E57_OUT", slip=4, trim_tail=3)])
         self.assertEqual((d.read_clips(self.out)[1]["in"], d.read_clips(self.out)[1]["duration"]), ("4", "45"))
 
@@ -357,6 +358,136 @@ class TransitionTests(unittest.TestCase):
                 d.edit_clips(source, self.out, [], wants)
             self.assertIn(text, str(caught.exception))
             self.assertFalse(self.out.exists())
+
+
+#: (speed, media frames, fps, digest)
+SPEED_MAPS = (
+    ({"percent": 200}, 240, 24, "311bd13105b59d60537e5394ab3142cd29e9ab0859f7466af7575122dcf27e0a"),
+    ({"percent": 50}, 240, 24, "df7a933b95787a1d87a33885a08f589403c46fc8effd6bb2e05c86349a7cd74f"),
+    ({"percent": 75}, 101, 24, "1214bbbf39f107585db18f752d3a58588cc12cf148ac6ae01f40df0e5287fab8"),
+    ({"percent": 110}, 240, 30000 / 1001, "4842694c529eb9d7822cabb7f01d7d250655ee8c25d4e853e388f87a5b783de1"),
+    ({"percent": 333}, 97, 25, "5e04c23daae3bca7570f8cd63b7db7cb213a7659173570b9a579280f39921b3f"),
+    ({"percent": -100}, 192, 24, "099c5cd61ab3fe7c831a13dfc0b6af2ff4d9666f094223f8fad282e5c696e28c"),
+    ({"percent": 0}, 240, 24, "e425758cb6f4d542b87cd0a5263cd9a591d34f8c7f10788191dcab069267887f"),
+    ({"ramp": [(24, 50.0), (24, 100.0)]}, 192, 24, "3f03d03848bc99eddba40d7f64df48f4ce048b98d2730d218bc8e23d9ce64002"),
+)
+
+
+class SpeedTests(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp()) / "out.drt"
+
+    def source(self, source_in=12, normal=None, tag=V, **more):
+        normal = _speed_map.normal(200) if normal is None else normal
+        kind = "video" if tag == V else "audio"
+        return drt([track("t1", kind, [
+            clip(tag, "a", "one", 86400, 60, source_in, extra=f"<MediaTimemapBA>{normal}</MediaTimemapBA>"),
+            clip(tag, "b", "two", 86500, 48, None, "m2", extra=f"<MediaTimemapBA>{normal}</MediaTimemapBA>")])])
+
+    def edit(self, source=None, source_in=12, kind="video", **change):
+        row = want(kind, 1, 86400, 60, source_in, "one", **{"speed": 200.0, "fps": 24.0, "media_frames": 200, **change})
+        return d.edit_clips(source or self.source(source_in), self.out, [row])
+
+    def test_the_map_is_byte_for_byte_the_one_the_advanced_server_writes(self):
+        # sha256 of the output of its build...TimemapKeyed functions for the same input (resolve-advanced/vendor).
+        import hashlib
+        for speed, frames, fps, digest in SPEED_MAPS:
+            with self.subTest(speed=speed):
+                made = d.Retime(0, 9, frames, fps, **speed).map_hex("11111111-2222-4333-8444-555555555555")
+                self.assertEqual(hashlib.sha256(made.encode()).hexdigest(), digest)
+
+    def test_a_speed_changes_that_clip_only(self):
+        report = self.edit()
+        change = report["changes"][0]
+        self.assertEqual((change["in_after"], change["duration_after"], change["speed_after"]), ("6", 60, 200.0))
+        self.assertNotIn("map", change)
+        first, second = d.read_clips(self.out)
+        self.assertEqual((first["start"], first["duration"], first["in"]), ("86400", "60", "6"))
+        self.assertEqual((second["start"], second["duration"], second["in"]), ("86500", "48", ""))
+        with zipfile.ZipFile(self.out) as z:
+            maps = re.findall(r"<MediaTimemapBA>([^<]*)<", z.read("SeqContainer/c.xml").decode())
+        at = _speed_map.plays(maps[0], first["in"])
+        self.assertAlmostEqual(at(0), 12)
+        self.assertAlmostEqual(at(59), 130)
+        self.assertEqual(maps[1], _speed_map.normal(200))
+
+    def test_the_in_point_keeps_its_fraction_and_loses_float_noise(self):
+        # Studio 19.1.3.7 wrote these values back as they are, and drew the frames they mean.
+        for source_in, speed, text in ((13, 200.0, "6|000000000000e03f"), (10, 75.0, "13|605555555555d53f"),
+                                       (10, 110.0, "9|80175d74d145b73f"), (40, 50.0, "80"), (33, 110.0, "30"),
+                                       (51, 5.1, "1000")):
+            with self.subTest(speed=speed, source_in=source_in):
+                self.assertEqual(d.Retime(source_in, 24, 300, 24.0, percent=speed).in_text(), text)
+
+    def test_the_frames_shown_are_the_ones_resolve_drew(self):
+        # Read from stills exported by Studio 19.1.3.7, media of 96 frames, clips of 24.
+        at = (0, 1, 2, 3, 11, 12, 13, 22, 23)
+        for source_in, how, text, frames in (
+                (12, {"percent": 200}, "6", None), (10, {"percent": 75}, "13|605555555555d53f", None),
+                (12, {"percent": -100}, "60", (35, 34, 33, 32, 24, 23, 22, 13, 12)),
+                (12, {"percent": -200}, "18|000000000000e03f", (58, 56, 54, 52, 36, 34, 32, 14, 12)),
+                (13, {"percent": -50}, "141", (24, 24, 23, 23, 19, 18, 18, 13, 13)),
+                (72, {"percent": -50}, "23", (83, 83, 82, 82, 78, 77, 77, 72, 72)),
+                (13, {"percent": -75}, None, (30, 29, 28, 28, 22, 21, 20, 13, 13)),
+                (40, {"percent": 0}, "", (40,) * 9),
+                (12, {"ramp": [(12, 50.0), (12, 200.0)]}, "0", (12, 12, 13, 13, 17, 18, 20, 38, 40)),
+                (17, {"ramp": [(8, 100.0), (8, 30.0), (8, 150.0)]}, "0", (17, 18, 19, 20, 25, 26, 26, 36, 37))):
+            with self.subTest(source_in=source_in, how=how):
+                plays = d.Retime(source_in, 24, 96, 24.0, **how)
+                if text is not None:
+                    self.assertEqual(plays.in_text(), text)
+                if frames is None:  # forwards
+                    frames = [int(source_in + n * how["percent"] / 100) for n in at]
+                self.assertEqual([plays.shown(n) for n in at], list(frames))
+                self.assertTrue(plays.fits())
+
+    def test_a_slow_backwards_clip_that_ends_with_the_media_starts_with_the_map(self):
+        plays = d.Retime(84, 24, 96, 24.0, percent=-50)  # the first frame would lie before the map
+        self.assertEqual((plays.left, plays.shown(0), plays.shown(23)), (0.0, 95, 83))
+        self.assertTrue(plays.fits())
+
+    def test_a_freeze_writes_a_blank_in_point_and_a_ramp_starts_at_zero(self):
+        self.edit(speed=0.0)
+        self.assertEqual(d.read_clips(self.out)[0]["in"], "")
+        self.out = self.out.with_name("ramp.drt")
+        report = self.edit(speed=None, ramp=[(20, 50.0), (40, 150.0)])
+        self.assertEqual(report["changes"][0]["speed_after"], [[20, 50.0], [40, 150.0]])
+        self.assertEqual(d.read_clips(self.out)[0]["in"], "0")
+
+    def test_the_length_can_change(self):
+        self.edit(length=30)
+        self.assertEqual(d.read_clips(self.out)[0]["duration"], "30")
+
+    def test_refusals_write_nothing(self):
+        retimed = d.Retime(0, 9, 200, 24.0, percent=50).map_hex("x")
+        for text, source, change in (
+                ("already retimed", self.source(normal=retimed), {}),
+                ("no single readable", self.source(normal=""), {}),
+                ("covers 200 frames", None, {"media_frames": 201}),
+                ("runs past", None, {"speed": 320.0}), ("runs past", None, {"speed": -320.0}),
+                ("runs past", None, {"speed": None, "ramp": [(30, 100.0), (30, 600.0)]}),
+                ("the speed it has", None, {"speed": 100}), ("not both", None, {"ramp": [(60, 50.0)]}),
+                ("in all", None, {"speed": None, "ramp": [(30, 50.0), (29, 100.0)]}),
+                ("above 0", None, {"speed": None, "ramp": [(30, 50.0), (30, 0.0)]}),
+                ("leaves nothing", None, {"length": -1}),
+                ("a speed is given alone", None, {"slip": 2}), ("a speed is given alone", None, {"split": 9}),
+                ("on a video clip only", self.source(tag=A), {"kind": "audio"})):
+            with self.subTest(text=text), self.assertRaises(d.DrtEditError) as caught:
+                self.edit(source, **change)
+            self.assertIn(text, str(caught.exception))
+            self.assertFalse(self.out.exists())
+
+    def test_a_file_with_another_speed_than_planned_is_not_written(self):
+        real = d._speed_body
+
+        def other(text, want, label):
+            body, values = real(text, want, label)
+            return body, {**values, "map": values["map"][:-2] + "00"}
+
+        with mock.patch.object(d, "_speed_body", other), self.assertRaises(d.DrtEditError) as caught:
+            self.edit()
+        self.assertIn("other speeds than planned", str(caught.exception))
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

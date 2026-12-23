@@ -31682,7 +31682,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         off (mixed-fps) is corrected and retried. Locked track: TRACK_LOCKED unless
         unlock_track=true (re-locked after). Confirm-token gated, timeline archived first.
         Not carried: retime, Inspector keyframes, Fusion comps (refused), linked audio.
-      edit_as_copy(edits:[{timeline_item_id, slip_frames?, trim_head_frames?, trim_tail_frames?, trim_to_playhead?, split_frames?, split_at_playhead?} | {timeline_item_id, transition_frames, transition_at?}], include_linked?, revision_name?, dry_run?) -> {success, timeline, timeline_id, edits, transitions, file_changes, operation}
+      edit_as_copy(edits:[{timeline_item_id, slip_frames?, trim_head_frames?, trim_tail_frames?, trim_to_playhead?, split_frames?, split_at_playhead?} | {timeline_item_id, transition_frames, transition_at?} | {timeline_item_id, speed_percent, speed_keeps?} | {timeline_item_id, speed_ramp:[{frames, percent}]}], include_linked?, revision_name?, dry_run?) -> {success, timeline, timeline_id, edits, transitions, file_changes, operation}
         Slip, shorten from the head or the tail, or split items through a NEW copy of the timeline:
         trim_to_playhead='head'|'tail' takes the frames from where the playhead sits on the item
         (PLAYHEAD_OUTSIDE_ITEM when it is not strictly inside). split_frames (from the item's start)
@@ -31693,8 +31693,16 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         transition_at='start') with the clip that touches it: video only, sound is left as it is.
         Both clips need media past the cut (NOT_ENOUGH_HANDLE, with longest_frames); NO_CUT_THERE
         when no clip touches, TRANSITION_IN_THE_WAY over another one. On Resolve 21.1+
-        timeline_item add_transition does this in place. Export .drt,
-        change only those clips' start, in-point and length in the file, import it as a new timeline,
+        timeline_item add_transition does this in place. speed_percent, given alone, plays a video
+        clip at one speed (50 = half) from the same first frame; -100 plays the same frames
+        backwards, 0 freezes the clip's first frame. speed_ramp, given alone, is a list of speeds,
+        each for so many timeline frames; the clip becomes as long as they are together.
+        speed_keeps='length' (default) keeps its start and end (NOT_ENOUGH_HANDLE with
+        fastest_percent when the media is too short); 'frames' keeps the frames it plays and moves
+        its end (NO_ROOM when it would run into the next item). Nothing else moves. Linked sound is
+        not retimed: LINKED_SOUND unless include_linked=false. On Resolve 21.1+ timeline_item
+        set_speed does this in place. Export .drt,
+        change only those clips' start, in-point, length and speed in the file, import it as a new timeline,
         compare every item (record bounds, in-points, media ids) with the plan through Resolve,
         then make the copy current. The original is never changed and stays current on any
         refusal or failure; a copy that does not compare is deleted. DRT keeps grades, versions,

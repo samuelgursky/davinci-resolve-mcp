@@ -21,7 +21,7 @@ from unittest import mock
 
 from src import server
 from src.utils import frame_math, offline_fallback, resolve_edit_history, resolve_focus, resolve_isolated, resolve_runtime, timeline_brain_db
-from tests import fake_resolve, live_safety_round as live
+from tests import _speed_map, fake_resolve, live_safety_round as live
 from tests._analysis_folder import analysis_folder
 from tests.fake_resolve import FakeItem, FakePool, FakeProject, FakeResolve, FakeTimeline
 
@@ -75,6 +75,7 @@ def _export_drt(timeline, path):
                 f"<Name>{item.name}</Name><Start>{item.start}</Start>"
                 f"<Duration>{item.duration}</Duration>{'<In/>' if not item.left else f'<In>{item.left}</In>'}"
                 f"<MediaRef>{item.clip.uid if item.clip else ''}</MediaRef>"
+                f"<MediaTimemapBA>{_speed_map.normal(item.clip.frames if item.clip else 1)}</MediaTimemapBA>"
                 f"<Grade>{json.dumps([item.version, item.versions], default=str).encode().hex()}</Grade></{tag}>"
                 "</Element>"
                 for item in track.items)
@@ -103,6 +104,11 @@ def _import_drt(pool, path):
         made[row["id"]] = timeline.add_item(row["name"], int(row["start"]), int(row["duration"].split("|")[0]),
                                             kind=row["kind"], track=row["track"], clip=clips.get(row["media_ref"]),
                                             left=int((row["in"] or "0").split("|")[0]))
+        if not row["maps"][0].startswith("02"):
+            item, long = made[row["id"]], int(row["duration"])
+            item.shows = lambda n, at=_speed_map.plays(row["maps"][0], row["in"]): int(at(n) + 1e-6)
+            item.GetSourceStartFrame = lambda item=item: item.shows(0)
+            item.GetSourceEndFrame = lambda item=item, long=long: item.shows(long)
     # DRT is the exchange that keeps the grade and its versions (measured on 19.1.3.7).
     with zipfile.ZipFile(path) as archive:
         grades = re.findall(r"<Grade>([0-9a-f]*)</Grade>", archive.read("SeqContainer/c.xml").decode())
@@ -169,11 +175,27 @@ def _luma_at(timeline, frame):
     return next((of(c) for c in clips if c.start <= frame < c.start + c.duration), 0.0)
 
 
+def _source_frame_at(timeline, frame):
+    """The source frame the stand-in draws: a retimed clip has `shows`, any other plays one for one."""
+    for item in timeline.tracks["video"][0].items:
+        if item.clip and item.start <= frame < item.start + item.duration:
+            offset = frame - item.start
+            return item.shows(offset) if "shows" in item.__dict__ else item.left + offset
+    return 0
+
+
+def _small_frames(path):
+    """Pictures that say which frame they are: the generated clip's, or the one still's."""
+    if str(path).endswith(".mov"):
+        return [bytes([n]) for n in range(96)]
+    return [bytes([int(Path(path).read_bytes()[6:].split(b";")[1])])]
+
+
 def _still(project, path):
     timeline = project.current
     fps = frame_math.parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
     frame = frame_math.timecode_to_frames(timeline.GetCurrentTimecode(), fps)
-    Path(path).write_bytes(b"\x89PNG\r\n" + str(_luma_at(timeline, frame)).encode())
+    Path(path).write_bytes(b"\x89PNG\r\n" + f"{_luma_at(timeline, frame)};{_source_frame_at(timeline, frame)}".encode())
     return True
 
 
@@ -310,7 +332,8 @@ class LiveRoundTest(unittest.TestCase):
             mock.patch.object(server, "sanitize_timeline_xml", side_effect=_sanitize),
             mock.patch.object(live, "connect", side_effect=lambda: (server, resolve, None)),
             mock.patch.object(live, "make_media", side_effect=self.make_media),
-            mock.patch.object(live, "mean_luma", lambda path: float(Path(path).read_bytes()[6:])),
+            mock.patch.object(live, "mean_luma", lambda path: float(Path(path).read_bytes()[6:].split(b";")[0])),
+            mock.patch.object(live, "small_frames", _small_frames),
             mock.patch.object(offline_fallback, "capabilities", return_value={"available": True}),
             mock.patch.object(offline_fallback, "author", side_effect=_author),
             mock.patch.object(resolve_isolated, "connect", side_effect=self.isolated),

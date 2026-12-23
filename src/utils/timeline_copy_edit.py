@@ -1,6 +1,6 @@
-"""Slip, trim, split and dissolve timeline items through an edited copy of the timeline.
+"""Slip, trim, split, dissolve and retime timeline items through an edited copy of the timeline.
 
-Resolve 19.x cannot slip, trim or split an item, or add a transition, through the scripting API. This route exports the
+Resolve 19.x cannot slip, trim, split or retime an item, or add a transition, through the scripting API. This route exports the
 timeline as a native .drt, changes only the named clips' in-points and lengths in the file
 (``drt_clip_edit``), imports it as a NEW timeline, and compares every item of the new
 timeline with what was planned, through Resolve's own answers (GetStart, GetEnd,
@@ -17,6 +17,7 @@ and the state is read again to report whether the project is as it was.
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import uuid
 from pathlib import Path
@@ -32,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger("davinci-resolve-mcp.timeline_copy_edit")
 
 COVERED = ["track_counts", "item_names", "item_record_bounds", "item_source_in_points", "media_ids",
-           "split_links", "added_transition_spans", "original_timeline_unchanged"]
+           "split_links", "added_transition_spans", "changed_speeds", "original_timeline_unchanged"]
 NOT_COMPARED = ["grade_values", "inspector_keyframes", "fusion_compositions", "markers",
                 "transition_parameters", "subtitle_tracks"]
 
@@ -46,7 +47,8 @@ _CATEGORY = {"UNSUPPORTED_TRACK_TYPE": "unsupported", "NO_MEDIA": "unsupported",
              "PLAYHEAD_UNREADABLE": "resolve_api_failed", "PLAYHEAD_OUTSIDE_ITEM": "precondition",
              "SPLIT_OUTSIDE_ITEM": "precondition", "NO_CUT_THERE": "precondition",
              "NOT_ENOUGH_HANDLE": "precondition", "HANDLE_UNKNOWN": "resolve_api_failed",
-             "TRANSITION_IN_THE_WAY": "precondition"}
+             "TRANSITION_IN_THE_WAY": "precondition", "NO_ROOM": "precondition",
+             "LINKED_SOUND": "precondition"}
 
 
 def _fail(message: str, code: str, **extra: Any) -> Dict[str, Any]:
@@ -165,7 +167,8 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
     if not isinstance(rows, list) or not rows:
         return None, _fail("edits must be a list of {timeline_item_id, slip_frames?, trim_head_frames?, "
                            "trim_tail_frames?, trim_to_playhead?, split_frames?, split_at_playhead?} or "
-                           "{timeline_item_id, transition_frames, transition_at?}",
+                           "{timeline_item_id, transition_frames, transition_at?} or "
+                           "{timeline_item_id, speed_percent, speed_keeps?} or {timeline_item_id, speed_ramp}",
                            "INVALID_EDITS")
     timeline_fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
     include_linked = params.get("include_linked", True) not in (False, "false", "False", 0, "0")
@@ -247,6 +250,142 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
 
 def _is_transition(row: Any) -> bool:
     return isinstance(row, dict) and "transition_frames" in row
+
+
+#: Percent. Stills were compared at 50, 75, 110 and 200 on Studio 19.1.3.7.
+SPEED_LIMITS = (5.0, 2000.0)
+
+
+def _is_speed(row: Any) -> bool:
+    return isinstance(row, dict) and bool({"speed_percent", "speed_keeps", "speed_ramp"} & set(row))
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _speed_asked(row: Dict[str, Any]) -> Optional[str]:
+    """What is wrong with a speed row, or None."""
+    low, high = SPEED_LIMITS
+    others = sorted(set(row) - {"timeline_item_id", "speed_percent", "speed_keeps", "speed_ramp"})
+    if others:
+        return f"a speed is given alone, without {', '.join(others)}; make the other edit in another call"
+    if not row.get("timeline_item_id"):
+        return "a speed needs timeline_item_id"
+    if "speed_ramp" in row:
+        ramp = row["speed_ramp"]
+        if "speed_percent" in row or "speed_keeps" in row:
+            return "speed_ramp is given without speed_percent and speed_keeps"
+        if (not isinstance(ramp, list) or len(ramp) < 2 or not all(
+                isinstance(each, dict) and set(each) == {"frames", "percent"} and _number(each["percent"])
+                and low <= each["percent"] <= high and isinstance(each["frames"], int)
+                and not isinstance(each["frames"], bool) and each["frames"] >= 1 for each in ramp)):
+            return (f"speed_ramp is a list of at least two {{frames, percent}}: whole timeline frames, and a speed from "
+                    f"{low:g} to {high:g}")
+        return None
+    percent, keeps = row.get("speed_percent"), row.get("speed_keeps", "length")
+    if not _number(percent) or percent == 100 or (percent != 0 and not low <= abs(percent) <= high):
+        return (f"speed_percent is a number from {low:g} to {high:g} other than 100, the same below zero to play "
+                "backwards, or 0 to freeze the first frame")
+    if keeps not in ("length", "frames") or (percent == 0 and keeps == "frames"):
+        return "speed_keeps is 'length' or 'frames' (a freeze keeps the length)"
+    return None
+
+
+def plan_speeds(timeline: Any, rows: List[Dict[str, Any]], edits: List[Dict[str, Any]],
+                include_linked: bool) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Dict[str, Any]]]:
+    """(speed changes for drt_clip_edit, or a refusal).
+
+    Each row: ``timeline_item_id`` and either ``speed_percent`` with optional ``speed_keeps``, or
+    ``speed_ramp``, alone. ``speed_keeps`` 'length' (the default) keeps where the clip starts and
+    ends, so it plays more or fewer source frames; 'frames' keeps the source frames it plays, so
+    its end moves. A negative percent plays the frames the same speed would play forwards, last one
+    first; 0 holds the clip's first frame. ``speed_ramp`` is [{frames, percent}, ...]: each
+    speed for so many timeline frames from the clip's first frame; the clip becomes as long as
+    they are together. Nothing else on the timeline moves.
+    """
+    fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
+    planned: List[Dict[str, Any]] = []
+    for row in rows:
+        wrong = _speed_asked(row)
+        if wrong:
+            return None, _fail(wrong, "INVALID_EDITS")
+        percent, keeps = row.get("speed_percent"), row.get("speed_keeps", "length")
+        ramp = [(each["frames"], float(each["percent"])) for each in row["speed_ramp"]] if "speed_ramp" in row else None
+        item = _find_item(timeline, row["timeline_item_id"])
+        if item is None:
+            return None, _fail(f"No video or audio item with id {row['timeline_item_id']!r}", "ITEM_NOT_FOUND")
+        clip, refusal = _describe(item, fps)
+        if refusal:
+            return None, refusal
+        name = clip["name"]
+        if clip["kind"] != "video":
+            return None, _fail(f"'{name}' is on an audio track; the speed of a video clip can be changed, not of a "
+                               "sound", "UNSUPPORTED_TRACK_TYPE")
+        if any((e["kind"], e["track"], e["start"]) == (clip["kind"], clip["track"], clip["start"])
+               for e in [*edits, *planned]):
+            return None, _fail(f"'{name}' is asked for a speed and another edit; make them in two calls",
+                               "CONFLICTING_EDITS")
+        if include_linked and _ask(item, "GetLinkedItems"):
+            return None, _fail(f"'{name}' has linked sound, which this cannot retime. With include_linked=false only "
+                               "the picture changes speed, and the sound stays as it is, out of step with it",
+                               "LINKED_SOUND")
+        if clip["media_frames"] is None:
+            return None, _fail(f"Resolve did not report how long the media of '{name}' is", "HANDLE_UNKNOWN")
+        spare, rate = clip["media_frames"] - clip["in"], abs(percent or 0) / 100
+        if ramp is not None:
+            length, needs = sum(n for n, _ in ramp), sum(n * p for n, p in ramp) / 100
+        else:
+            length = clip["duration"] if keeps == "length" else max(1, round(clip["duration"] / rate))
+            if keeps == "frames" and length * rate > spare:  # the rounded length would reach past the last frame
+                length = max(1, math.floor(spare / rate))
+            needs = length * rate
+        if needs > spare:
+            more = {} if ramp is not None else {"fastest_percent": math.floor(spare * 10000 / length) / 100}
+            return None, _fail(f"{length} frames at that speed need {math.ceil(needs)} frames of '{name}' from its "
+                               f"in-point; it has {spare}", "NOT_ENOUGH_HANDLE", **more)
+        start, end = clip["start"], clip["start"] + length
+        for other in timeline.GetItemListInTrack("video", clip["track"]) or []:
+            if str(other.GetUniqueId()) == str(item.GetUniqueId()):
+                continue
+            first, last = other.GetStart(), other.GetEnd()
+            if other.GetMediaPoolItem() is None and first < start + clip["duration"] and start < last:
+                return None, _fail(f"A transition ({other.GetName()}) is on '{name}'; its speed is not changed under it",
+                                   "TRANSITION_IN_THE_WAY")
+            if first < end and start < last:
+                return None, _fail(f"'{name}' would last {length} frames and run into "
+                                   f"'{other.GetName()}' at {first}", "NO_ROOM",
+                                   room_frames=first - start)
+        planned.append({**clip, "slip": 0, "trim_tail": 0, "trim_head": 0, "split": 0, "split_at": None,
+                        "speed": None if ramp is not None else float(percent), "ramp": ramp, "fps": fps,
+                        "length": length, "speed_keeps": keeps if ramp is None else None,
+                        "timeline_item_id": str(row["timeline_item_id"]), "linked_to": None})
+    return planned, None
+
+
+def _plays(edit: Dict[str, Any]) -> drt_clip_edit.Retime:
+    return drt_clip_edit.Retime(edit["in"], edit["length"], edit["media_frames"], edit["fps"],
+                                percent=edit["speed"], ramp=edit["ramp"])
+
+
+def speeds_read_back(imported: Any, edits: List[Dict[str, Any]]) -> List[str]:
+    """What is wrong with each changed speed, from the source frames Resolve says the clip plays.
+
+    Resolve rounds both ends to whole frames (Studio 19.1.3.7: a clip that starts on frame 40 at
+    50% reads 39 and its stills start on 40), so each may be one frame off (and a hair, for float noise in the plan).
+    """
+    found = []
+    for edit in edits:
+        if "length" not in edit:
+            continue
+        item, plays = _item_at(imported, edit["kind"], edit["track"], edit["start"]), _plays(edit)
+        got = [_int(_ask(item, method)) if item is not None else None
+               for method in ("GetSourceStartFrame", "GetSourceEndFrame")]
+        want = [plays.source_at(0), plays.source_at(edit["length"])]
+        if None in got or any(abs(a - b) > 1.01 for a, b in zip(got, want)):
+            found.append(f"'{edit['name']}' at {edit['start']}: planned source frames {want[0]:g} to {want[1]:g}, "
+                         f"came back {got[0]} to {got[1]}")
+    return found
 
 
 def _touching(timeline: Any, item: Any, side: str) -> Optional[Any]:
@@ -371,7 +510,10 @@ def expected_inventory(before: Dict[str, Any], edits: List[Dict[str, Any]]) -> D
                     cut = start + edit["split"]
                     new_rows += [(name, start, cut, media, left), (name, cut, end, media, left + edit["split"])]
                     continue
-                if edit and edit["name"] == name:
+                if edit and edit["name"] == name and "length" in edit:
+                    # A retimed clip's left offset counts timeline frames into its speed map.
+                    end, left = start + edit["length"], int(_plays(edit).left)
+                elif edit and edit["name"] == name:
                     start, end = start + edit.get("trim_head", 0), end - edit["trim_tail"]
                     left = left + edit["slip"] + edit.get("trim_head", 0)
                 new_rows.append((name, start, end, media, left))
@@ -428,15 +570,21 @@ def _differences(want: Dict[str, Any], got: Dict[str, Any], limit: int = 8) -> L
 
 def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, Any],
                  safe_dir: Callable[[str], str]) -> Dict[str, Any]:
-    """Slip, trim, split or dissolve items through an edited DRT copy; the original is kept."""
+    """Slip, trim, split, dissolve or retime items through an edited DRT copy; the original is kept."""
     asked = params.get("edits")
     dissolves = [row for row in asked if _is_transition(row)] if isinstance(asked, list) else []
+    retimes = [row for row in asked if _is_speed(row) and row not in dissolves] if isinstance(asked, list) else []
     edits: Optional[List[Dict[str, Any]]] = []
-    if not dissolves or len(dissolves) < len(asked):
-        rest = [row for row in asked if not _is_transition(row)] if dissolves else asked
+    if not (dissolves or retimes) or len(dissolves) + len(retimes) < len(asked):
+        rest = [row for row in asked if row not in dissolves and row not in retimes] if dissolves or retimes else asked
         edits, refusal = plan(timeline, {**params, "edits": rest})
         if refusal:
             return refusal
+    include_linked = params.get("include_linked", True) not in (False, "false", "False", 0, "0")
+    speeds, refusal = plan_speeds(timeline, retimes, edits, include_linked)
+    if refusal:
+        return refusal
+    edits = [*edits, *speeds]
     transitions, refusal = plan_transitions(timeline, dissolves, edits)
     if refusal:
         return refusal
@@ -450,9 +598,11 @@ def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, An
     # Resolve names an imported DRT after its file; this name is replaced right after.
     edited = staging / f"edit-{uuid.uuid4().hex[:12]}.drt"
     file_edits = [{key: e[key] for key in ("kind", "track", "start", "duration", "in", "name", "slip", "trim_tail",
-                                          "trim_head", "split")} for e in edits]
+                                          "trim_head", "split", "speed", "ramp", "fps", "media_frames", "length") if key in e}
+                  for e in edits]
     public = [{key: e[key] for key in ("timeline_item_id", "kind", "track", "start", "name", "slip",
-                                         "trim_head", "trim_tail", "split", "linked_to")} for e in edits]
+                                         "trim_head", "trim_tail", "split", "speed", "ramp", "speed_keeps", "length",
+                                         "linked_to") if key in e} for e in edits]
     ctx: Dict[str, Any] = {"imported": None, "mismatch": None}
     original_active = project.GetCurrentTimeline()
     original_timecode = timeline.GetCurrentTimecode()
@@ -500,7 +650,7 @@ def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, An
                 return False
             got, mismatch = without_added(inventory(imported), transitions)
             mismatch = (mismatch or _differences(expected_inventory(before["original"], edits), got)
-                        or split_links(imported, edits))
+                        or split_links(imported, edits) or speeds_read_back(imported, edits))
             if mismatch:
                 ctx["mismatch"] = mismatch
                 return False

@@ -40,6 +40,8 @@ The `timeline` tool's `edit_as_copy` action uses this to slip clips, shorten the
 
 An edit row with `transition_frames` (and optionally `transition_at: "start"`; the default is the item's end) adds a cross dissolve between that clip and the one touching it. The file gets one new `<Sm2TiTransition>`, in its own `<Element>` after the outgoing clip's, centred on the cut; an odd length has its extra frame after the cut. The element is one Resolve wrote itself, with a new id, start and length. Neither clip changes. After the import, the transition must be listed once at exactly that span, and every other item must be as it was. Only the picture gets a dissolve; the sound keeps its hard cut. On Resolve 21.1 and later, `timeline_item add_transition` adds one in place.
 
+An edit row with `speed_percent` plays a video clip at one constant speed, from the same first source frame. A negative speed plays the frames the same forward speed would, last one first; `0` freezes the clip's first frame. With `speed_ramp` instead, a list of `{frames, percent}`, each speed holds for that many timeline frames, and the clip becomes as long as they are together. By default the clip keeps its start and end (`speed_keeps: "length"`), so it plays more or fewer source frames. With `speed_keeps: "frames"` it keeps the source frames, and its end moves. The file gets a new speed map (`<MediaTimemapBA>`) in the form Resolve 19 writes, and an in-point counted in timeline frames into that map: for a forward speed, the source in-point divided by the speed. When that is not a whole number, the file writes `whole|fraction`, the fraction as a little-endian double. After the import, Resolve's own source start and end for the clip must match the planned speed, to one frame. Linked sound is not retimed. On Resolve 21.1 and later, `timeline_item set_speed` changes the speed in place.
+
 Measured on Studio 19.1.3.7 by the live round's `copy_edit` section:
 - A slip of 8 frames with a 10-frame tail trim on a graded clip with linked audio came back exactly as planned on both the picture and the sound.
 - A clip whose in-point is the first frame, which the file writes as `<In/>`, came back slipped 6 frames.
@@ -48,12 +50,14 @@ Measured on Studio 19.1.3.7 by the live round's `copy_edit` section:
 - A head trim of 6 frames written into the file, on a clip and its linked audio, came back 6 frames later and 6 frames shorter, with the in-point 6 frames later and the two still linked (the `drt_split` measurement).
 - A split written as a second copy of the clip inside the same track `<Element>` was dropped on import. Written as its own `<Element>`, with every DbId in the copy given a new value and each reference to it (the grade's `pActive` included) changed to match, a split at frame 20 came back as two clips, 0–20 and 20–48 with the in-point carried on, each piece still linked to its audio and with the original's grade (the `drt_split` measurement, Studio 19.1.3.7). That measurement left the link record in the copy's `FieldsBlob` alone, and the second picture piece came back linked to the first sound piece. `edit_as_copy` rewrites it and checks the links.
 - A 24-frame dissolve on a cut at frame 48 came back as one `Cross Dissolve` item at 36–60, with every clip as it was. Exported stills show it drawn: a quarter, half and three quarters through, the picture's brightness had moved 0.27, 0.52 and 0.77 of the way from the first clip to the second, and outside the dissolve it was the original's (the `copy_transition` section).
+- Forward speeds (200% from source frames 12 and 13, 50% from 40, 75% and 110% from 10), backward ones (100%, 50%), a freeze and a ramp (50%, then 200%), all in one call, came back in place. Every still compared, seven per clip, showed the planned source frame (the `copy_speed` section). Resolve's own `GetSourceStartFrame` can read one frame low.
 
 Refused rather than guessed:
 - a retimed clip,
 - a clip at another frame rate than its timeline,
 - a clip without media,
-- a value the file writes as `frames|hex`, whose second field has not been measured,
+- a slip, trim or split of a clip whose own value the file writes as `frames|hex` (a fraction of a frame),
+- a speed outside 5% to 2000%, either way; a speed that needs more media than there is (`NOT_ENOUGH_HANDLE`, with the fastest that fits), that would run into the next item (`NO_ROOM`), on a clip under a transition, or on a clip with linked sound unless `include_linked=false` (`LINKED_SOUND`),
 - a split outside the item, a split given with another edit, and a split of a linked item whose partner would not be split at the same frame (`include_linked=false` on a linked item),
 - a transition where no clip touches, where either clip lacks the media frames it shows past the cut (`NOT_ENOUGH_HANDLE`, with the longest length that fits), over another transition, or on a clip that has another edit in the same call.
 

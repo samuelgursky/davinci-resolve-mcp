@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.10.0 — clip speed through the checked copy
+
+### New
+
+- **`timeline edit_as_copy` changes a clip's speed.** Before 21.1, Resolve's scripting API cannot set or even read a clip's speed. An edit row `{timeline_item_id, speed_percent: 50}` plays the clip at half speed in a new copy of the timeline, from the same first frame. By default the clip keeps its start and end. `speed_keeps: "frames"` keeps the source frames it plays and moves its end instead. Nothing else on the timeline moves, and the original timeline is never changed. On 21.1 and later, `timeline_item set_speed` still sets a constant speed in place.
+- **Backwards, freeze and ramps.** `speed_percent: -100` plays the same frames backwards, and `speed_percent: 0` freezes the clip's first frame. `speed_ramp: [{frames: 24, percent: 100}, {frames: 48, percent: 25}]` gives each speed for that many timeline frames.
+- The copy becomes current only when Resolve's own source start and end for the clip match the new speed. Refused, with nothing added: too little media (`NOT_ENOUGH_HANDLE`, with `fastest_percent`), a clip that would run into the next one (`NO_ROOM`), a clip under a transition, and a clip that is already retimed.
+- Picture only. A clip with linked sound is refused (`LINKED_SOUND`) unless you pass `include_linked=false`, because the sound would then be out of step.
+
+### For maintainers
+
+- Checked in a running Resolve Studio 19.1.3.7 on macOS: for forward and backward speeds, a freeze and a ramp, exported stills showed the planned source frame at every point compared. The live round has a `copy_speed` section for this.
+- The `frames|hex` form of an in-point is now known: the second part is a fraction of a frame.
+
 ## What's New in v11.9.0 — cross dissolves through the checked copy
 
 ### New
