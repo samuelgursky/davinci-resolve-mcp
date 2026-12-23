@@ -108,6 +108,27 @@ class BlockRuleTests(unittest.TestCase):
         self.assertGreater(len(blocks), 1)
         self.assertEqual(blocks[0]["lines"][-1].split()[-1], "three")
 
+    def test_pause_break_is_inclusive_at_different_offsets(self) -> None:
+        cases = (
+            (1.0, 1.6, None, 2),
+            (4.0, 4.5999, None, 1),
+            (4.0, 4.6, None, 2),
+            (4.0, 4.6001, None, 2),
+            (4.0, 4.2999, 0.3, 1),
+            (4.0, 4.3, 0.3, 2),
+            (4.0, 4.3001, 0.3, 2),
+            (-0.246, 0.204, 0.45, 2),
+        )
+        for end, start, threshold, expected in cases:
+            with self.subTest(end=end, start=start, threshold=threshold):
+                words = [
+                    {"word": "one", "start": end - 1.0, "end": end},
+                    {"word": "two", "start": start, "end": start + 1.0},
+                ]
+                options = {} if threshold is None else {"pause_break_seconds": threshold}
+                blocks = captions.build_blocks(words, **options)
+                self.assertEqual(len(blocks), expected)
+
     def test_sentence_end_breaks_even_when_short(self) -> None:
         blocks = captions.build_blocks(speak("Stop. Now we go on to the next thing"))
         self.assertEqual(blocks[0]["lines"][0], "Stop.")
@@ -201,6 +222,16 @@ class ChapterTests(unittest.TestCase):
         chapters = captions.chapters_from_blocks(captions.build_blocks(words), min_spacing_seconds=30.0)
         for previous, following in zip(chapters, chapters[1:]):
             self.assertGreaterEqual(following["start_seconds"] - previous["start_seconds"], 30.0)
+
+    def test_late_pause_at_threshold_starts_a_new_chapter(self) -> None:
+        for second_start, expected in ((64.5999, [0.0]), (64.6, [0.0, 64.6])):
+            with self.subTest(second_start=second_start):
+                blocks = [
+                    {"start_seconds": 63.0, "end_seconds": 64.0, "lines": ["Opening"]},
+                    {"start_seconds": second_start, "end_seconds": 66.0, "lines": ["Next section"]},
+                ]
+                chapters = captions.chapters_from_blocks(blocks, min_spacing_seconds=30.0)
+                self.assertEqual([chapter["start_seconds"] for chapter in chapters], expected)
 
     def test_youtube_text_starts_at_zero_zero(self) -> None:
         words = speak(LONG, gap_after={12: 40.0})
