@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.8.0 — rebuild timelines that went offline after a Start TC change
+
+### New
+
+- **`timeline rebuild_offline` brings back clips that went offline because their Start TC was changed.** A timeline clip keeps the source timecode it was cut with, so changing Start TC afterwards takes it offline and leaves it with no Media Pool clip, and a relink cannot help. The action builds a new timeline, "<name> (rebuilt)", with the same frames online again. The original is never changed or deleted. It works on the current timeline, a list of names or ids, or `"all"`; `dry_run=true` shows the plan first, and a timeline that already has its rebuilt copy is skipped ([#447](https://github.com/samuelgursky/davinci-resolve-mcp/issues/447)).
+- It carries, and checks on every clip, the position, frames, active grade, sizing, Fusion comps, markers, flags, colour, enabled state, links and track locks. Transitions, Inspector keyframes, other grade versions and takes are not carried, and the result lists them: compare with the original before deleting it.
+- A timeline is skipped, with a reason per clip, when a name matches no clip or several, when the source range does not fit the clip, or when a clip has a speed change. `clip_map` or `folder_path` settles a name, and `allow_partial=true` rebuilds the rest. For a clip at another frame rate than the timeline, pass `old_start_tc`; without it the first frame can be one source frame out, and the result says so.
+- Clips inside multicams and compound clips are not reached, because scripting cannot list them. If the old Start TC can simply be set again, that is still the easier repair.
+
+### For maintainers
+
+- Checked in a running Resolve Studio 19.1.3.7 on macOS: a timeline rendered before its clips went offline and again after the rebuild gave 528 identical frames. Not checked on Resolve 21.
+- Measured on the same build and added to the API notes: `Timeline.GetIsTrackLocked` answers False for a locked track when the timeline is not the current one, and `DuplicateTimeline` drops the Fusion comps of offline items. The check is `tests/live_offline_rebuild_validation.py`.
+
 ## What's New in v11.7.1 — caption breaks no longer depend on where in the file a pause falls
 
 ### Fixed
