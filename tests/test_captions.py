@@ -133,6 +133,34 @@ class BlockRuleTests(unittest.TestCase):
         blocks = captions.build_blocks(speak("Stop. Now we go on to the next thing"))
         self.assertEqual(blocks[0]["lines"][0], "Stop.")
 
+    def test_scripts_without_word_spaces_get_none(self) -> None:
+        # Whisper times these a few characters at a time; every piece is a "word".
+        for text, pieces in (
+            ("今天天气很好", ["今天", "天", "气", "很", "好"]),
+            ("今日はいい天気です", ["今日", "は", "いい", "天", "気", "です"]),
+            ("สวัสดีครับ", ["ส", "วัส", "ดี", "ครับ"]),
+            ("我用 Resolve 剪辑", ["我", "用", "Resolve", "剪", "辑"]),
+            ("오늘 날씨가 좋다", ["오늘", "날씨가", "좋다"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(captions.build_blocks(speak(" ".join(pieces)))[0]["lines"], [text])
+
+    def test_text_without_spaces_wraps_between_its_pieces(self) -> None:
+        text = "春眠不觉晓处处闻啼鸟夜来风雨声花落知多少"
+        blocks = captions.build_blocks(speak(" ".join(text)), max_chars_per_line=8, max_block_seconds=30.0)
+        self.assertEqual(
+            [block["lines"] for block in blocks],
+            [["春眠不觉晓处处闻", "啼鸟夜来风雨声花"], ["落知多少"]],
+        )
+
+    def test_rebalancing_an_orphan_adds_no_space(self) -> None:
+        blocks = captions.build_blocks(speak("我 用 Resolve 剪辑 视频"), max_chars_per_line=13)
+        self.assertEqual(blocks[0]["lines"], ["我用 Resolve", "剪辑视频"])
+
+    def test_a_full_width_sentence_end_breaks(self) -> None:
+        blocks = captions.build_blocks(speak("你 好。 再 见！ 谁？"))
+        self.assertEqual([block["lines"] for block in blocks], [["你好。"], ["再见！"], ["谁？"]])
+
     def test_no_single_word_orphan_line(self) -> None:
         for block in captions.build_blocks(speak(LONG), max_chars_per_line=20):
             if len(block["lines"]) > 1 and len(" ".join(block["lines"]).split()) > 3:
