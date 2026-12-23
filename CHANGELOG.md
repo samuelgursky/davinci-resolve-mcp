@@ -13,6 +13,7 @@ Release history for the DaVinci Resolve MCP Server. The latest release is summar
 ### For maintainers
 
 - The live round has a `copy_transition` section. It checks the item list and also the picture, from exported stills: a transition that reads back but is not drawn fails.
+- Checked in a running Resolve Studio 19.1.3.7 on macOS: a 24-frame dissolve read back at the planned span with both clips unchanged, and exported stills showed the first clip fading evenly into the second.
 
 ## What's New in v11.8.0 — rebuild timelines that went offline after a Start TC change
 

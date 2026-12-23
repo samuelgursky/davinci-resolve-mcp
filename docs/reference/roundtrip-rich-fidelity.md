@@ -47,6 +47,7 @@ Measured on Studio 19.1.3.7 by the live round's `copy_edit` section:
 - A slip past the end of the media was refused, and no timeline was added.
 - A head trim of 6 frames written into the file, on a clip and its linked audio, came back 6 frames later and 6 frames shorter, with the in-point 6 frames later and the two still linked (the `drt_split` measurement).
 - A split written as a second copy of the clip inside the same track `<Element>` was dropped on import. Written as its own `<Element>`, with every DbId in the copy given a new value and each reference to it (the grade's `pActive` included) changed to match, a split at frame 20 came back as two clips, 0–20 and 20–48 with the in-point carried on, each piece still linked to its audio and with the original's grade (the `drt_split` measurement, Studio 19.1.3.7). That measurement left the link record in the copy's `FieldsBlob` alone, and the second picture piece came back linked to the first sound piece. `edit_as_copy` rewrites it and checks the links.
+- A 24-frame dissolve on a cut at frame 48 came back as one `Cross Dissolve` item at 36–60, with every clip as it was. Exported stills show it drawn: a quarter, half and three quarters through, the picture's brightness had moved 0.27, 0.52 and 0.77 of the way from the first clip to the second, and outside the dissolve it was the original's (the `copy_transition` section).
 
 Refused rather than guessed:
 - a retimed clip,
