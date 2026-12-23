@@ -1,6 +1,6 @@
-"""Slip, trim and split timeline items through an edited copy of the timeline.
+"""Slip, trim, split and dissolve timeline items through an edited copy of the timeline.
 
-Resolve 19.x cannot slip, trim or split an item through the scripting API. This route exports the
+Resolve 19.x cannot slip, trim or split an item, or add a transition, through the scripting API. This route exports the
 timeline as a native .drt, changes only the named clips' in-points and lengths in the file
 (``drt_clip_edit``), imports it as a NEW timeline, and compares every item of the new
 timeline with what was planned, through Resolve's own answers (GetStart, GetEnd,
@@ -32,9 +32,9 @@ ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger("davinci-resolve-mcp.timeline_copy_edit")
 
 COVERED = ["track_counts", "item_names", "item_record_bounds", "item_source_in_points", "media_ids",
-           "split_links", "original_timeline_unchanged"]
-NOT_COMPARED = ["grade_values", "inspector_keyframes", "fusion_compositions", "markers", "transitions",
-                "subtitle_tracks"]
+           "split_links", "added_transition_spans", "original_timeline_unchanged"]
+NOT_COMPARED = ["grade_values", "inspector_keyframes", "fusion_compositions", "markers",
+                "transition_parameters", "subtitle_tracks"]
 
 
 #: The server's error categories for this route's codes; anything else is invalid_input.
@@ -44,7 +44,9 @@ _CATEGORY = {"UNSUPPORTED_TRACK_TYPE": "unsupported", "NO_MEDIA": "unsupported",
              "EDIT_CONTRADICTED": "resolve_api_failed", "EDIT_UNVERIFIED": "resolve_api_failed",
              "EDIT_REFUSED": "precondition", "NAME_TAKEN": "precondition",
              "PLAYHEAD_UNREADABLE": "resolve_api_failed", "PLAYHEAD_OUTSIDE_ITEM": "precondition",
-             "SPLIT_OUTSIDE_ITEM": "precondition"}
+             "SPLIT_OUTSIDE_ITEM": "precondition", "NO_CUT_THERE": "precondition",
+             "NOT_ENOUGH_HANDLE": "precondition", "HANDLE_UNKNOWN": "resolve_api_failed",
+             "TRANSITION_IN_THE_WAY": "precondition"}
 
 
 def _fail(message: str, code: str, **extra: Any) -> Dict[str, Any]:
@@ -162,7 +164,8 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
     rows = params.get("edits")
     if not isinstance(rows, list) or not rows:
         return None, _fail("edits must be a list of {timeline_item_id, slip_frames?, trim_head_frames?, "
-                           "trim_tail_frames?, trim_to_playhead?, split_frames?, split_at_playhead?}",
+                           "trim_tail_frames?, trim_to_playhead?, split_frames?, split_at_playhead?} or "
+                           "{timeline_item_id, transition_frames, transition_at?}",
                            "INVALID_EDITS")
     timeline_fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
     include_linked = params.get("include_linked", True) not in (False, "false", "False", 0, "0")
@@ -242,6 +245,118 @@ def plan(timeline: Any, params: Dict[str, Any]) -> Tuple[Optional[List[Dict[str,
     return list(chosen.values()), None
 
 
+def _is_transition(row: Any) -> bool:
+    return isinstance(row, dict) and "transition_frames" in row
+
+
+def _touching(timeline: Any, item: Any, side: str) -> Optional[Any]:
+    """The clip that ends where ``item`` starts, or starts where it ends, on its own track."""
+    kind, track = _ask(item, "GetTrackTypeAndIndex") or (None, None)
+    for other in timeline.GetItemListInTrack(str(kind).lower(), int(track)) or []:
+        if str(other.GetUniqueId()) == str(item.GetUniqueId()) or other.GetMediaPoolItem() is None:
+            continue
+        if (other.GetStart() == item.GetEnd()) if side == "end" else (other.GetEnd() == item.GetStart()):
+            return other
+    return None
+
+
+def plan_transitions(timeline: Any, rows: List[Dict[str, Any]],
+                     edits: List[Dict[str, Any]]) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Dict[str, Any]]]:
+    """(cross dissolves for drt_clip_edit, or a refusal).
+
+    Each row: ``timeline_item_id``, ``transition_frames`` and optional ``transition_at`` ('end',
+    the default, or 'start'), alone. The dissolve is centred on the cut with the clip that touches
+    the item there. Both clips must have the frames it shows past the cut: Resolve's own API
+    refuses a transition without them, and a file with one would show frozen or missing frames.
+    """
+    fps = parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
+    planned: List[Dict[str, Any]] = []
+    for row in rows:
+        frames, side = _int(row.get("transition_frames")), row.get("transition_at", "end")
+        others = sorted(set(row) - {"timeline_item_id", "transition_frames", "transition_at"})
+        if not row.get("timeline_item_id") or frames is None or frames < 2 or side not in ("start", "end"):
+            return None, _fail("a transition needs timeline_item_id, a whole transition_frames of at least 2, and "
+                               "transition_at 'start' or 'end'", "INVALID_EDITS")
+        if others:
+            return None, _fail(f"a transition is given alone, without {', '.join(others)}; make the other edit in "
+                               "another call", "INVALID_EDITS")
+        item = _find_item(timeline, row["timeline_item_id"])
+        if item is None:
+            return None, _fail(f"No video or audio item with id {row['timeline_item_id']!r}", "ITEM_NOT_FOUND")
+        described, refusal = _describe(item, fps)
+        if refusal:
+            return None, refusal
+        if described["kind"] != "video":
+            return None, _fail(f"'{item.GetName()}' is on an audio track; a cross dissolve is added between video "
+                               "clips only", "UNSUPPORTED_TRACK_TYPE")
+        neighbour = _touching(timeline, item, side)
+        if neighbour is None:
+            return None, _fail(f"No clip touches the {side} of '{item.GetName()}'; a dissolve needs two clips that "
+                               "meet at a cut", "NO_CUT_THERE")
+        other, refusal = _describe(neighbour, fps)
+        if refusal:
+            return None, refusal
+        out, into = (described, other) if side == "end" else (other, described)
+        for clip in (out, into):
+            if any((e["kind"], e["track"], e["start"]) == (clip["kind"], clip["track"], clip["start"]) for e in edits):
+                return None, _fail(f"'{clip['name']}' is asked for a transition and another edit; make them in two "
+                                   "calls", "CONFLICTING_EDITS")
+        at = into["start"]
+        start, end = drt_clip_edit.transition_span(at, frames)
+        before, after = at - start, end - at
+        if before > out["duration"] or after > into["duration"]:
+            return None, _fail(f"{frames} frames centred on the cut at {at} reach past '{out['name']}' or "
+                               f"'{into['name']}'", "NOT_ENOUGH_HANDLE")
+        if out["media_frames"] is None:
+            return None, _fail(f"Resolve did not report how long the media of '{out['name']}' is, so the frames "
+                               "past its cut cannot be checked", "HANDLE_UNKNOWN")
+        spare_out, spare_in = out["media_frames"] - out["in"] - out["duration"], into["in"]
+        if spare_out < after or spare_in < before:
+            return None, _fail(f"A {frames}-frame dissolve needs {after} frames of '{out['name']}' after the cut "
+                               f"(it has {max(spare_out, 0)}) and {before} of '{into['name']}' before it (it has "
+                               f"{spare_in})", "NOT_ENOUGH_HANDLE", longest_frames=_longest(spare_out, spare_in))
+        clips = {(out["start"], out["name"]), (into["start"], into["name"])}
+        spans = [(each.GetStart(), each.GetEnd()) for each in timeline.GetItemListInTrack("video", out["track"]) or []
+                 if (each.GetStart(), each.GetName()) not in clips]
+        spans += [(p["start"], p["start"] + p["frames"]) for p in planned if p["track"] == out["track"]]
+        if any(first < end and start < last for first, last in spans):
+            return None, _fail(f"Another transition is in the way of {frames} frames at the cut at {at}",
+                               "TRANSITION_IN_THE_WAY")
+        planned.append({"kind": "video", "track": out["track"], "at": at, "frames": frames, "start": start,
+                        "type": drt_clip_edit.CROSS_DISSOLVE, "from": out["name"], "to": into["name"],
+                        "timeline_item_id": str(row["timeline_item_id"])})
+    return planned, None
+
+
+def _longest(after_cut: int, before_cut: int) -> int:
+    """The longest centred dissolve these spare frames allow (0 when under 2 frames)."""
+    # frames // 2 lie before the cut, the rest after it.
+    longest = min(2 * max(before_cut, 0) + 1, 2 * max(after_cut, 0))
+    return longest if longest >= 2 else 0
+
+
+def without_added(got: Dict[str, Any], planned: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[str]]:
+    """(``got`` without the planned transitions, what is wrong with them).
+
+    Resolve lists a transition among the track's items, with no media: each planned one must be
+    there once, by name and exact span.
+    """
+    left = {kind: [list(rows) for rows in tracks] for kind, tracks in got.items()}
+    found = []
+    for want in planned:
+        tracks = left.get(want["kind"]) or []
+        rows = tracks[want["track"] - 1] if want["track"] <= len(tracks) else []
+        hits = [row for row in rows if row[3] is None
+                and (row[0], row[1], row[2]) == (want["type"], want["start"], want["start"] + want["frames"])]
+        if len(hits) != 1:
+            near = [row[:3] for row in rows if row[3] is None]
+            found.append(f"{want['type']} {want['start']} to {want['start'] + want['frames']} on video "
+                         f"{want['track']}: {len(hits)} came back; items without media there: {near}")
+            continue
+        rows.remove(hits[0])
+    return left, found
+
+
 def expected_inventory(before: Dict[str, Any], edits: List[Dict[str, Any]]) -> Dict[str, Any]:
     """The original's inventory with each edited item's start, end and in-point moved."""
     moved = {(e["kind"], e["track"], e["start"]): e for e in edits}
@@ -313,8 +428,16 @@ def _differences(want: Dict[str, Any], got: Dict[str, Any], limit: int = 8) -> L
 
 def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, Any],
                  safe_dir: Callable[[str], str]) -> Dict[str, Any]:
-    """Slip, trim or split items through an edited DRT copy; the original is kept."""
-    edits, refusal = plan(timeline, params)
+    """Slip, trim, split or dissolve items through an edited DRT copy; the original is kept."""
+    asked = params.get("edits")
+    dissolves = [row for row in asked if _is_transition(row)] if isinstance(asked, list) else []
+    edits: Optional[List[Dict[str, Any]]] = []
+    if not dissolves or len(dissolves) < len(asked):
+        rest = [row for row in asked if not _is_transition(row)] if dissolves else asked
+        edits, refusal = plan(timeline, {**params, "edits": rest})
+        if refusal:
+            return refusal
+    transitions, refusal = plan_transitions(timeline, dissolves, edits)
     if refusal:
         return refusal
     name = params.get("revision_name") or f"{timeline.GetName()} - edit {uuid.uuid4().hex[:8]}"
@@ -340,13 +463,13 @@ def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, An
             result = _fail("Resolve did not export the timeline as .drt", "EXPORT_FAILED")
             return result
         try:
-            written = drt_clip_edit.edit_clips(source, edited, file_edits)
+            written = drt_clip_edit.edit_clips(source, edited, file_edits, transitions)
         except drt_clip_edit.DrtEditError as exc:
             result = _fail(f"The exported timeline cannot be edited this way: {exc}", "DRT_EDIT_REFUSED")
             return result
         if params.get("dry_run"):
             result = {"success": True, "dry_run": True, "executed": False, "edits": public,
-                      "file_changes": written["changes"], "revision_name": name}
+                      "transitions": transitions, "file_changes": written["changes"], "revision_name": name}
             return result
 
         def state(_ctx: Any) -> Dict[str, Any]:
@@ -375,7 +498,8 @@ def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, An
             if new_ids != {str(imported.GetUniqueId())}:
                 ctx["mismatch"] = [f"timelines added by this call: {sorted(new_ids)}"]
                 return False
-            mismatch = (_differences(expected_inventory(before["original"], edits), inventory(imported))
+            got, mismatch = without_added(inventory(imported), transitions)
+            mismatch = (mismatch or _differences(expected_inventory(before["original"], edits), got)
                         or split_links(imported, edits))
             if mismatch:
                 ctx["mismatch"] = mismatch
@@ -395,7 +519,7 @@ def edit_as_copy(resolve: Any, project: Any, timeline: Any, params: Dict[str, An
         spec = OperationSpec(name="timeline.edit_as_copy", state=state, check=check, undo=undo,
                              routes=[Route("edited_copy", run)])
         outcome = run_operation(spec)
-        result = {"operation": outcome, "edits": public, "file_changes": written["changes"],
+        result = {"operation": outcome, "edits": public, "transitions": transitions, "file_changes": written["changes"],
                   "original_timeline": timeline.GetName(), "verified_components": COVERED,
                   "unverified_components": NOT_COMPARED, "render_verified": False}
         if outcome["status"] != "done":

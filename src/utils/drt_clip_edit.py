@@ -1,4 +1,4 @@
-"""Slip and trim clips inside an exported native timeline (.drt), frame counts only.
+"""Slip, trim, split and dissolve clips inside an exported native timeline (.drt), frame counts only.
 
 Resolve 19.x has no scripting call that slips or trims an item. It does import a .drt as a
 new timeline, and an export can be changed on the way. Measured on Studio 19.1.3.7: an <In>
@@ -24,6 +24,10 @@ What this file changes, and nothing else:
   split written this way came back as two clips with the original's grade; with the blob left
   alone the second piece stayed linked to the first piece's partner.
 
+- a cross dissolve on the cut between two clips that touch: one new ``<Sm2TiTransition>`` in
+  its own ``<Element>`` after the outgoing clip's, centred on the cut. Neither clip changes.
+  The element is one Resolve wrote itself, with a new DbId, start and length.
+
 Every other byte of the timeline stays as Resolve wrote it. Refused, never guessed:
 
 - a value written as ``frames|hex``: the second field's meaning has not been measured,
@@ -33,7 +37,9 @@ Every other byte of the timeline stays as Resolve wrote it. Refused, never guess
 - a split outside the clip, a split with another edit on the same clip, and a split of a
   linked clip whose partner is not split at the same frame,
 - a compressed ``FieldsBlob`` that this Python cannot read (zstd is in the standard library
-  from Python 3.14), when the clip is split.
+  from Python 3.14), when the clip is split,
+- a transition where no two clips touch, that reaches past either clip, or that overlaps
+  another transition.
 
 The live route (``timeline_copy_edit``) imports the result and compares every item with
 Resolve's own answers before it is used. Nothing here talks to Resolve.
@@ -228,6 +234,100 @@ def _clips(xml: str, sequence: str) -> List[Dict[str, Any]]:
     return rows
 
 
+#: A cross dissolve as Resolve writes it (the advanced server's place_transition uses the same one).
+#: The parameters stay in the form Resolve gave them; only the id, start and length are filled in.
+CROSS_DISSOLVE = "Cross Dissolve"
+_DISSOLVE = """<Element>
+<Sm2TiTransition DbId="{uid}">
+ <FieldsBlob>000000020000001c8012190000002c789c6366606400028ee3f30fbf642000006baa031f</FieldsBlob>
+ <PrettyType>Cross Dissolve</PrettyType>
+ <Name>Cross Dissolve</Name>
+ <Start>{start}</Start>
+ <Duration>{duration}</Duration>
+ <LinkedItemSync/>
+ <WasDisbanded>false</WasDisbanded>
+ <MarkersBA/>
+ <UiMemento>0</UiMemento>
+ <Flags>0</Flags>
+ <PriorityIndex>0</PriorityIndex>
+ <EffectFiltersBA>000000020000003a800a37081238024a004a004a004a004a29088b015224ffffffe00000000000000c0000000000000000001800000000000c00000000000000f03f</EffectFiltersBA>
+ <ImportExportMetadataBA/>
+ <RenderTextEnabled>true</RenderTextEnabled>
+ <RenderTextGanged>true</RenderTextGanged>
+ <RenderTextPrefixed>true</RenderTextPrefixed>
+ <AlignmentType>2</AlignmentType>
+ <Position>2</Position>
+</Sm2TiTransition>
+</Element>"""
+
+
+def transition_span(at: int, frames: int) -> Tuple[int, int]:
+    """(first frame, end) of a transition of ``frames`` centred on the cut at ``at``."""
+    start = at - frames // 2
+    return start, start + frames
+
+
+def _transitions(xml: str, sequence: str) -> List[Dict[str, Any]]:
+    """The main sequence's transitions: kind, track, type, start, duration (strings, as written)."""
+    rows: List[Dict[str, Any]] = []
+    counts = {"video": 0, "audio": 0}
+    for track in _TRACK.finditer(xml):
+        body = track.group(2)
+        kind = _KIND_OF_TYPE.get(_scalar(body, "Type") or "")
+        if _scalar(body, "Sequence") != sequence or kind is None:
+            continue
+        counts[kind] += 1
+        for found in re.finditer(r'<Sm2TiTransition DbId="[^"]+">([\s\S]*?)</Sm2TiTransition>', body):
+            text = found.group(1)
+            rows.append({"kind": kind, "track": counts[kind], "type": _scalar(text, "PrettyType"),
+                         "start": _scalar(text, "Start"), "duration": _scalar(text, "Duration")})
+    return rows
+
+
+def read_transitions(source: Source) -> List[Dict[str, Any]]:
+    """The main timeline's transitions as the file writes them."""
+    with _open(source) as archive:
+        sequence = _main_sequence(archive)
+        _, xml = _container(archive, sequence)
+    return _transitions(xml, sequence)
+
+
+def _with_transition(xml: str, sequence: str, want: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """``xml`` with one cross dissolve centred on the cut ``want`` names, and what was added."""
+    kind, track, at, frames = want["kind"], int(want["track"]), int(want["at"]), int(want["frames"])
+    where = f"the cut at {at} on {kind} {track}"
+    if kind != "video":
+        raise DrtEditError("a cross dissolve is written on a video track only")
+    if frames < 2:
+        raise DrtEditError("a transition needs at least 2 frames")
+    start, end = transition_span(at, frames)
+    here = [row for row in _clips(xml, sequence) if row["kind"] == kind and row["track"] == track]
+    bounds = []
+    for row in here:
+        first, length = _whole(row["start"], f"{_label(row)} start"), _whole(row["duration"], f"{_label(row)} length")
+        if first is None or length is None:
+            raise DrtEditError(f"{_label(row)} has no start or length")
+        bounds.append((row, first, first + length))
+    outgoing = [each for each in bounds if each[2] == at]
+    incoming = [each for each in bounds if each[1] == at]
+    if len(outgoing) != 1 or len(incoming) != 1:
+        raise DrtEditError(f"no two clips touch at {where}")
+    if start < outgoing[0][1] or end > incoming[0][2]:
+        raise DrtEditError(f"{frames} frames at {where} reach past one of its two clips")
+    for other in _transitions(xml, sequence):
+        if other["kind"] != kind or other["track"] != track:
+            continue
+        first, length = _whole(other["start"], "a transition's start"), _whole(other["duration"], "a transition's length")
+        if first is None or length is None or (first < end and start < first + length):
+            raise DrtEditError(f"another transition ({other['type']}) is in the way at {where}")
+    place = outgoing[0][0]["element_end"]
+    if place is None:
+        raise DrtEditError(f"{_label(outgoing[0][0])} is not alone in an <Element>; a transition is not written there")
+    element = _DISSOLVE.format(uid=uuid.uuid4(), start=start, duration=frames)
+    added = {"kind": kind, "track": track, "type": CROSS_DISSOLVE, "at": at, "start": start, "duration": frames}
+    return xml[:place] + "\n" + element + xml[place:], added
+
+
 def _public(row: Dict[str, Any]) -> Dict[str, Any]:
     return {key: row[key] for key in ("kind", "track", "name", "start", "duration", "in", "media_ref")}
 
@@ -334,8 +434,10 @@ def _split_plans(xml: str, rows: List[Dict[str, Any]],
     return plans
 
 
-def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Write ``output``: ``source`` with each named clip slipped, trimmed or split.
+def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[str, Any]],
+               transitions: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
+    """Write ``output``: ``source`` with each named clip slipped, trimmed or split, and each
+    named cut dissolved.
 
     ``edits`` rows: ``kind`` ('video'|'audio'), ``track``, ``start``, ``duration``, ``in``
     (the clip as it is: ``start`` is the absolute record frame,
@@ -344,14 +446,20 @@ def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[st
     ``trim_head`` (frames off the start, >= 0: the clip starts that much later), or
     ``split`` alone (frames from the clip's start, inside it: the clip becomes two).
 
+    ``transitions`` rows: ``kind`` ('video'), ``track``, ``at`` (the absolute record frame where
+    one clip ends and the next begins, after ``edits``) and ``frames`` (the length, centred on
+    the cut). Whether both clips have media past the cut is for the caller to check: the file
+    does not say how long the media is.
+
     The result is read back before it is written: the named clips must have their new
-    values, a split clip's copy must name its partners' copies, and every other clip must be
-    as it was. ``output`` must not exist.
+    values, a split clip's copy must name its partners' copies, every other clip must be
+    as it was, and the transitions must be the ones there were and the ones asked for.
+    ``output`` must not exist.
     """
     output = Path(output)
     if output.exists():
         raise DrtEditError(f"{output} already exists; the edit writes a new file only")
-    if not edits:
+    if not edits and not transitions:
         raise DrtEditError("no clips to change")
     with _open(source) as archive:
         sequence = _main_sequence(archive)
@@ -413,6 +521,11 @@ def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[st
                             **values})
         pieces.append(xml[cursor:])
         edited = "".join(pieces)
+        dissolved = _transitions(xml, sequence)
+        added = []
+        for want in transitions:
+            edited, one = _with_transition(edited, sequence, want)
+            added.append(one)
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as out:
             for info in archive.infolist():
@@ -422,12 +535,12 @@ def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[st
                     raise DrtEditError(str(exc)) from exc
                 out.writestr(info, data)
     payload = buffer.getvalue()
-    _check(rows, payload, changes)
+    _check(rows, payload, changes, dissolved, added)
     with open(output, "xb") as handle:
         handle.write(payload)
     public = [{key: value for key, value in change.items() if key not in ("copy_id", "links_to")}
               for change in changes]
-    return {"output": str(output), "changes": public}
+    return {"output": str(output), "changes": public, "transitions": added}
 
 
 def _expected(old: Dict[str, Any], change: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -448,7 +561,8 @@ def _expected(old: Dict[str, Any], change: Optional[Dict[str, Any]]) -> List[Dic
     return [expected]
 
 
-def _check(before: List[Dict[str, Any]], payload: bytes, changes: List[Dict[str, Any]]) -> None:
+def _check(before: List[Dict[str, Any]], payload: bytes, changes: List[Dict[str, Any]],
+           dissolved: Sequence[Dict[str, Any]] = (), added: Sequence[Dict[str, Any]] = ()) -> None:
     """The written file reads back with exactly the requested change; else nothing is written."""
     with _open(payload) as archive:
         sequence = _main_sequence(archive)
@@ -463,6 +577,11 @@ def _check(before: List[Dict[str, Any]], payload: bytes, changes: List[Dict[str,
     for want, new in zip(expected, after):
         if new != want:
             raise DrtEditError(f"the edited file reads back {new} where {want} was planned; nothing was written")
+    def key(row: Dict[str, Any]) -> Tuple[str, ...]:
+        return tuple(str(row[name]) for name in ("kind", "track", "type", "start", "duration"))
+
+    if sorted(map(key, _transitions(xml, sequence))) != sorted(map(key, [*dissolved, *added])):
+        raise DrtEditError("the edited file reads back with other transitions than planned; nothing was written")
     by_id = {row["id"]: row for row in rows}
     all_ids = list(by_id)
     for change in changes:

@@ -50,6 +50,16 @@ class Item:
     def GetSourceEndFrame(self): return self.left + self.duration * self.speed
 
 
+def dissolve(start, duration, track=1):
+    """A transition as Resolve lists it: an item of the track with no media."""
+    return Item("Cross Dissolve", start, duration, 0, None, track=track)
+
+
+def transition_xml(item):
+    return (f'<Element><Sm2TiTransition DbId="{item.uid}"><PrettyType>{item.name}</PrettyType><Name>{item.name}</Name>'
+            f"<Start>{item.start}</Start><Duration>{item.duration}</Duration></Sm2TiTransition></Element>")
+
+
 class Timeline:
     def __init__(self, name, video, audio=()):
         self.name, self.tracks, self.uid = name, {"video": [list(video)], "audio": [list(audio)] if audio else []}, f"tl{next(_ids)}"
@@ -69,6 +79,7 @@ class Timeline:
         for kind_name, tag, code in (("video", "Sm2TiVideoClip", 0), ("audio", "Sm2TiAudioClip", 1)):
             for n, items in enumerate(self.tracks.get(kind_name, []), 1):
                 clips = "".join(
+                    transition_xml(i) if i.media is None else
                     f'<Element><{tag} DbId="{i.uid}"><FieldsBlob>{blob([o.uid for o in i.linked])}</FieldsBlob>'
                     f"<Name>{i.name}</Name><Start>{i.start}</Start><Duration>{i.duration}</Duration>"
                     f"{'<In/>' if i.left == 0 else f'<In>{i.left}</In>'}<MediaRef>{i.media.uid}</MediaRef></{tag}>"
@@ -90,7 +101,7 @@ class Pool:
 
     def ImportTimelineFromFile(self, path, options):
         assert options == {"importSourceClips": False}
-        media = {m.uid: m for tl in self.project.timelines for k in tl.tracks.values() for t in k for m in [i.media for i in t]}
+        media = {m.uid: m for tl in self.project.timelines for k in tl.tracks.values() for t in k for m in [i.media for i in t] if m}
         video, audio = {}, {}
         with zipfile.ZipFile(path) as archive:
             xml = archive.read("SeqContainer/c.xml").decode()
@@ -106,6 +117,11 @@ class Pool:
             begin, end = row["clip_span"]
             made_items[row["id"]].linked = [made_items[one] for one in drt_clip_edit._blob_refs(xml[begin:end], ids, "")
                                             if one != row["id"]]
+        for row in drt_clip_edit._transitions(xml, "S"):  # listed among the track's items, in record order
+            tracks = video if row["kind"] == "video" else audio
+            tracks.setdefault(row["track"], []).append(Item(row["type"], int(row["start"]), int(row["duration"]), 0, None,
+                                                            row["kind"], row["track"]))
+            tracks[row["track"]].sort(key=lambda item: item.start)
         made = Timeline(Path(path).stem, video.get(1, []), audio.get(1, []))
         if self.import_hook:
             self.import_hook(made)
@@ -134,7 +150,7 @@ class Resolve:
     EXPORT_DRT = EXPORT_DRT
 
 
-class RouteTests(unittest.TestCase):
+class RouteCase(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.media = Media("m1")
@@ -149,6 +165,8 @@ class RouteTests(unittest.TestCase):
     def run_edit(self, edits, **params):
         return tce.edit_as_copy(Resolve(), self.project, self.tl, {"edits": edits, **params}, lambda p: self.dir)
 
+
+class RouteTests(RouteCase):
     def test_head_trim_moves_start_and_in_point_with_linked_audio(self):
         out = self.run_edit([{"timeline_item_id": self.a.uid, "trim_head_frames": 6}], revision_name="Cut head")
         self.assertTrue(out["success"], out)
@@ -338,6 +356,120 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(out["error"]["code"], "DRT_EDIT_REFUSED")
         self.assertIn("has not been measured", out["error"]["message"])
         self.assertEqual(self.project.timelines, [self.tl])
+
+
+class TransitionTests(RouteCase):
+    """A cut at 86460: 'one' ends there with 128 spare frames, 'two' starts there 30 frames in."""
+
+    def setUp(self):
+        super().setUp()
+        self.b.start = 86460
+        self.c = Item("three", 86508, 40, 0, Media("m3"))
+        self.tl.tracks["video"][0].append(self.c)
+        self.original = tce.inventory(self.tl)
+
+    def dissolved(self, timeline):
+        return [(i.GetName(), i.GetStart(), i.GetEnd()) for i in timeline.GetItemListInTrack("video", 1)
+                if i.GetMediaPoolItem() is None]
+
+    def refused(self, edits, code):
+        out = self.run_edit(edits)
+        self.assertFalse(out["success"], out)
+        self.assertEqual(out["error"]["code"], code, out)
+        self.assertEqual(self.project.timelines, [self.tl])
+        self.assertIs(self.project.current, self.tl)
+        return out
+
+    def test_a_dissolve_is_centred_on_the_cut_and_nothing_else_changes(self):
+        for name, edit in (("end", {"timeline_item_id": self.a.uid}),
+                           ("start", {"timeline_item_id": self.b.uid, "transition_at": "start"})):
+            with self.subTest(at=name):
+                out = self.run_edit([{**edit, "transition_frames": 24}], revision_name=f"Cut {name}")
+                self.assertTrue(out["success"], out)
+                self.assertIn("added_transition_spans", out["verified_components"])
+                copy = self.project.current
+                self.assertEqual(self.dissolved(copy), [("Cross Dissolve", 86448, 86472)])
+                rest, wrong = tce.without_added(tce.inventory(copy), out["transitions"])
+                self.assertEqual((rest, wrong), (self.original, []))
+                self.assertEqual(tce.inventory(self.tl), self.original)
+                self.assertEqual((out["transitions"][0]["from"], out["transitions"][0]["to"]), ("one", "two"))
+
+    def test_an_odd_length_has_its_extra_frame_after_the_cut(self):
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "transition_frames": 5}])
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.dissolved(self.project.current), [("Cross Dissolve", 86458, 86463)])
+
+    def test_with_another_edit_elsewhere(self):
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "transition_frames": 10},
+                             {"timeline_item_id": self.c.uid, "slip_frames": 4}])
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.dissolved(self.project.current), [("Cross Dissolve", 86455, 86465)])
+        self.assertEqual(self.project.current.GetItemListInTrack("video", 1)[-1].GetLeftOffset(), 4)
+
+    def test_dry_run_plans_it_and_imports_nothing(self):
+        out = self.run_edit([{"timeline_item_id": self.a.uid, "transition_frames": 24}], dry_run=True)
+        self.assertEqual([(t["at"], t["start"], t["frames"]) for t in out["transitions"]], [(86460, 86448, 24)])
+        self.assertEqual(self.project.timelines, [self.tl])
+
+    def test_handles(self):
+        self.a.media.frames = 12 + 60 + 10  # 10 frames after the cut
+        out = self.refused([{"timeline_item_id": self.a.uid, "transition_frames": 21}], "NOT_ENOUGH_HANDLE")
+        self.assertEqual(out["longest_frames"], 20)
+        self.assertTrue(self.run_edit([{"timeline_item_id": self.a.uid, "transition_frames": 20}])["success"])
+
+    def test_the_incoming_clip_needs_frames_before_the_cut(self):
+        self.b.left = 7
+        out = self.refused([{"timeline_item_id": self.a.uid, "transition_frames": 16}], "NOT_ENOUGH_HANDLE")
+        self.assertEqual(out["longest_frames"], 15)
+        self.assertTrue(self.run_edit([{"timeline_item_id": self.a.uid, "transition_frames": 15}])["success"])
+
+    def test_a_clip_that_starts_at_its_first_frame_cannot_be_dissolved_into(self):
+        out = self.refused([{"timeline_item_id": self.b.uid, "transition_frames": 2}], "NOT_ENOUGH_HANDLE")
+        self.assertEqual(out["longest_frames"], 0)
+
+    def test_refusals_change_nothing(self):
+        one = {"timeline_item_id": self.a.uid}
+        self.refused([{**one, "transition_frames": 1}], "INVALID_EDITS")
+        self.refused([{**one, "transition_frames": "x"}], "INVALID_EDITS")
+        self.refused([{**one, "transition_frames": 10, "transition_at": "middle"}], "INVALID_EDITS")
+        self.refused([{**one, "transition_frames": 10, "slip_frames": 1}], "INVALID_EDITS")
+        self.refused([{**one, "transition_frames": 10, "transition_at": "start"}], "NO_CUT_THERE")
+        self.refused([{"timeline_item_id": "nope", "transition_frames": 10}], "ITEM_NOT_FOUND")
+        self.refused([{"timeline_item_id": self.a_audio.uid, "transition_frames": 10}], "UNSUPPORTED_TRACK_TYPE")
+        self.refused([{**one, "transition_frames": 10}, {**one, "slip_frames": 1}], "CONFLICTING_EDITS")
+        self.refused([{**one, "transition_frames": 10}, {"timeline_item_id": self.b.uid, "trim_head_frames": 1}],
+                     "CONFLICTING_EDITS")
+        self.refused([{**one, "transition_frames": 10}, {**one, "transition_frames": 6}], "TRANSITION_IN_THE_WAY")
+        self.a.media.frames = "?"
+        self.refused([{**one, "transition_frames": 10}], "HANDLE_UNKNOWN")
+
+    def test_an_existing_transition_is_in_the_way_only_where_it_overlaps(self):
+        self.tl.tracks["video"][0].insert(1, dissolve(86455, 10))
+        self.c.left = 10
+        self.refused([{"timeline_item_id": self.a.uid, "transition_frames": 4}], "TRANSITION_IN_THE_WAY")
+        out = self.run_edit([{"timeline_item_id": self.b.uid, "transition_frames": 8}])
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.dissolved(self.project.current),
+                         [("Cross Dissolve", 86455, 86465), ("Cross Dissolve", 86504, 86512)])
+
+    def test_a_transition_the_import_drops_or_moves_is_caught(self):
+        def drop(made):
+            made.tracks["video"][0] = [i for i in made.tracks["video"][0] if i.media]
+
+        def move(made):
+            next(i for i in made.tracks["video"][0] if i.media is None).start += 1
+
+        for change in (drop, move):
+            with self.subTest(change=change.__name__):
+                self.project.pool.import_hook = change
+                out = self.refused([{"timeline_item_id": self.a.uid, "transition_frames": 10}], "EDIT_CONTRADICTED")
+                self.assertIn("0 came back", out["differences"][0])
+
+    def test_an_import_that_shortens_a_clip_under_the_dissolve_is_caught(self):
+        def shorten(made):
+            made.tracks["video"][0][0].duration -= 5
+        self.project.pool.import_hook = shorten
+        self.refused([{"timeline_item_id": self.a.uid, "transition_frames": 10}], "EDIT_CONTRADICTED")
 
 
 if __name__ == "__main__":

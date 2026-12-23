@@ -31682,13 +31682,18 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         off (mixed-fps) is corrected and retried. Locked track: TRACK_LOCKED unless
         unlock_track=true (re-locked after). Confirm-token gated, timeline archived first.
         Not carried: retime, Inspector keyframes, Fusion comps (refused), linked audio.
-      edit_as_copy(edits:[{timeline_item_id, slip_frames?, trim_head_frames?, trim_tail_frames?, trim_to_playhead?, split_frames?, split_at_playhead?}], include_linked?, revision_name?, dry_run?) -> {success, timeline, timeline_id, edits, file_changes, operation}
+      edit_as_copy(edits:[{timeline_item_id, slip_frames?, trim_head_frames?, trim_tail_frames?, trim_to_playhead?, split_frames?, split_at_playhead?} | {timeline_item_id, transition_frames, transition_at?}], include_linked?, revision_name?, dry_run?) -> {success, timeline, timeline_id, edits, transitions, file_changes, operation}
         Slip, shorten from the head or the tail, or split items through a NEW copy of the timeline:
         trim_to_playhead='head'|'tail' takes the frames from where the playhead sits on the item
         (PLAYHEAD_OUTSIDE_ITEM when it is not strictly inside). split_frames (from the item's start)
         or split_at_playhead=true cuts the item in two, given alone; linked items are split at the
         same frame and each piece is checked to be linked to its own partner's piece
-        (SPLIT_OUTSIDE_ITEM when a linked item does not span it). Export .drt,
+        (SPLIT_OUTSIDE_ITEM when a linked item does not span it). transition_frames, given alone,
+        adds a Cross Dissolve of that length centred on the cut at the item's end (or
+        transition_at='start') with the clip that touches it: video only, sound is left as it is.
+        Both clips need media past the cut (NOT_ENOUGH_HANDLE, with longest_frames); NO_CUT_THERE
+        when no clip touches, TRANSITION_IN_THE_WAY over another one. On Resolve 21.1+
+        timeline_item add_transition does this in place. Export .drt,
         change only those clips' start, in-point and length in the file, import it as a new timeline,
         compare every item (record bounds, in-points, media ids) with the plan through Resolve,
         then make the copy current. The original is never changed and stays current on any

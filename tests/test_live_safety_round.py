@@ -91,13 +91,13 @@ def _import_drt(pool, path):
     """Resolve names an imported DRT after its file; items are linked as the file's link records say."""
     import re
 
-    from src.utils.drt_clip_edit import _blob_refs, _clips, _main_sequence
+    from src.utils.drt_clip_edit import _blob_refs, _clips, _main_sequence, _transitions
 
     timeline = pool.CreateEmptyTimeline(Path(path).stem)
     clips = {clip.uid: clip for clip in pool.root.clips}
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("SeqContainer/c.xml").decode()
-        rows = _clips(xml, _main_sequence(archive))
+        rows, dissolves = _clips(xml, _main_sequence(archive)), _transitions(xml, _main_sequence(archive))
     made = {}
     for row in rows:
         made[row["id"]] = timeline.add_item(row["name"], int(row["start"]), int(row["duration"].split("|")[0]),
@@ -113,6 +113,8 @@ def _import_drt(pool, path):
         begin, end = row["clip_span"]
         made[row["id"]].linked = [made[one] for one in _blob_refs(xml[begin:end], list(made), row["name"])
                                   if one != row["id"]]
+    for row in dissolves:  # Resolve lists a transition among the track's items, with no media
+        timeline.add_item(row["type"], int(row["start"]), int(row["duration"]), kind=row["kind"], track=row["track"])
     return timeline
 
 
@@ -152,8 +154,26 @@ def _export_project(manager, name, path, with_stills):
     return True
 
 
+def _luma_at(timeline, frame):
+    """What the stand-in draws at a frame: 40 for a graded clip, 120 for a plain one, mixed in a dissolve."""
+    def of(item):
+        return 40.0 if any(node.get("cdl") for node in item.nodes) else 120.0
+
+    items = timeline.tracks["video"][0].items
+    clips = [item for item in items if item.clip]
+    for mix in (item for item in items if not item.clip and item.start <= frame < item.start + item.duration):
+        out = max((c for c in clips if c.start < mix.start), key=lambda c: c.start)
+        into = min((c for c in clips if c.start > mix.start), key=lambda c: c.start)
+        share = (frame - mix.start) / mix.duration
+        return of(out) * (1 - share) + of(into) * share
+    return next((of(c) for c in clips if c.start <= frame < c.start + c.duration), 0.0)
+
+
 def _still(project, path):
-    Path(path).write_bytes(b"\x89PNG\r\n")
+    timeline = project.current
+    fps = frame_math.parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
+    frame = frame_math.timecode_to_frames(timeline.GetCurrentTimecode(), fps)
+    Path(path).write_bytes(b"\x89PNG\r\n" + str(_luma_at(timeline, frame)).encode())
     return True
 
 
@@ -290,6 +310,7 @@ class LiveRoundTest(unittest.TestCase):
             mock.patch.object(server, "sanitize_timeline_xml", side_effect=_sanitize),
             mock.patch.object(live, "connect", side_effect=lambda: (server, resolve, None)),
             mock.patch.object(live, "make_media", side_effect=self.make_media),
+            mock.patch.object(live, "mean_luma", lambda path: float(Path(path).read_bytes()[6:])),
             mock.patch.object(offline_fallback, "capabilities", return_value={"available": True}),
             mock.patch.object(offline_fallback, "author", side_effect=_author),
             mock.patch.object(resolve_isolated, "connect", side_effect=self.isolated),

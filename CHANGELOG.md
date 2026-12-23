@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.9.0 — cross dissolves through the checked copy
+
+### New
+
+- **`timeline edit_as_copy` adds cross dissolves.** Before 21.1, Resolve's scripting API cannot add a transition. An edit row `{timeline_item_id, transition_frames}` puts a Cross Dissolve of that length on the cut at the item's end (`transition_at: "start"` for its start), centred, in a new copy of the timeline. The copy becomes current only when the transition reads back once at exactly that span and every other item is as it was. The original timeline is never changed. On 21.1 and later, `timeline_item add_transition` still does this in place.
+- Both clips must have media past the cut. When one does not, the call is refused with `NOT_ENOUGH_HANDLE`, the frames each clip has, and `longest_frames`, the longest dissolve that fits. Also refused: a cut no clip touches, a transition over another one, and a clip that has another edit in the same call.
+- Picture only: linked sound keeps its hard cut.
+
+### For maintainers
+
+- The live round has a `copy_transition` section. It checks the item list and also the picture, from exported stills: a transition that reads back but is not drawn fails.
+
 ## What's New in v11.8.0 — rebuild timelines that went offline after a Start TC change
 
 ### New

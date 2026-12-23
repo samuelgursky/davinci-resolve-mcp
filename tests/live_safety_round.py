@@ -1574,6 +1574,89 @@ def copy_edit(r: Round) -> None:
         r.tool("timeline", "set_current", {"id": uid(timeline)})
 
 
+def mean_luma(path: Path) -> float:
+    """The average brightness (0 to 255) of a still, read with ffmpeg."""
+    done = run_tree(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path), "-vf", "scale=160:-1",
+                     "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"], timeout=60, check=True, capture_output=True)
+    return sum(done.stdout) / len(done.stdout)
+
+
+@section
+def copy_transition(r: Round) -> None:
+    """A cross dissolve added through timeline edit_as_copy: it reads back at the planned span, it is
+    drawn (stills, not only the item list), the grade stays, and the original is untouched."""
+    timeline = r.timeline("Round copy transition")
+    r.put("film24", 0, 12, 60, media_type=1)
+    r.put("film24", 48, 40, 88, media_type=1)  # touches the first; both have frames past the cut
+    r.put("film24", 96, 0, 30, media_type=1)  # starts at its first frame: nothing before the cut
+    if len(items_of(timeline)) != 3:
+        raise AssertionError(f"{len(items_of(timeline))} video items on the new timeline")
+    first, second, _ = items_of(timeline)
+    folder = r.folder / "copy_transition"
+    folder.mkdir()
+
+    def state(tl: Any) -> List[List[Any]]:
+        """[name when it has no media, start, length, in-point when it has media] per video item."""
+        origin = tl.GetStartFrame()
+        return [[None if item.GetMediaPoolItem() else item.GetName(), item.GetStart() - origin, item.GetDuration(),
+                 item.GetLeftOffset() if item.GetMediaPoolItem() else None] for item in items_of(tl)]
+
+    def picture(tl: Any, offset: int) -> float:
+        r.must_be_ours()
+        fps = frame_math.parse_frame_rate(tl.GetSetting("timelineFrameRate"))
+        drop = bool(frame_math.timeline_drop_frame(tl, fps))
+        mark = frame_math.frames_to_timecode(tl.GetStartFrame() + offset, fps, drop_frame=drop)
+        tl.SetCurrentTimecode(mark)
+        time.sleep(0.5)
+        if tl.GetCurrentTimecode() != mark:
+            raise Skip(f"the playhead could not be put at {mark}")
+        path = folder / f"{uid(tl)}-{offset}.png"
+        r.tool("project_settings", "export_frame_as_still", {"path": str(path)})
+        return round(mean_luma(path), 2)
+
+    r.page("color")
+    first.SetCDL({"NodeIndex": "1", "Slope": "0.35 0.35 0.35", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": "1"})
+    r.page("edit")
+    before = r.measure("copy_transition: the original, [start, length, in] per item", lambda: state(timeline))
+    frames = (30, 42, 48, 54, 66)
+    plain = r.measure("copy_transition: the original's brightness around the cut",
+                      lambda: {str(at): picture(timeline, at) for at in frames})
+
+    def refused(item: Any, length: int) -> str:
+        return r.says("timeline", "edit_as_copy",
+                      {"edits": [{"timeline_item_id": uid(item), "transition_frames": length}]})[0]
+
+    count = len(timelines_of(r.project))
+    r.check("copy_transition: refused where the next clip has no frames before the cut, and nothing is added",
+            lambda: [refused(second, 12), len(timelines_of(r.project)) - count], ["NOT_ENOUGH_HANDLE", 0])
+
+    def dissolve() -> Dict[str, Any]:
+        try:
+            answer = r.tool("timeline", "edit_as_copy", {
+                "edits": [{"timeline_item_id": uid(first), "transition_frames": 24}],
+                "revision_name": "Round copy transition v2"})
+        except ToolError as exc:
+            return {"error": exc.code, "message": exc.args[-1] if exc.args else None}
+        copy = r.project.GetCurrentTimeline()
+        return {"status": answer["operation"]["status"], "current": copy.GetName(),
+                "items": sorted(state(copy), key=lambda row: (row[1], row[2]))}
+
+    wanted = {"status": "done", "current": "Round copy transition v2",
+              "items": sorted([*before, ["Cross Dissolve", 36, 24, None]], key=lambda row: (row[1], row[2]))}
+    if r.check("copy_transition: a 24-frame dissolve centred on the cut, every clip as it was", dissolve, wanted) != wanted:
+        return
+    copy = r.project.GetCurrentTimeline()
+    drawn = r.measure("copy_transition: the copy's brightness around the cut",
+                      lambda: {str(at): picture(copy, at) for at in frames})
+    r.check("copy_transition: outside the dissolve the picture is the original's",
+            lambda: [abs(drawn[at] - plain[at]) < 1.0 for at in ("30", "66")], [True, True])
+    r.check("copy_transition: inside it the first clip fades evenly into the second (0.25, 0.5, 0.75)",
+            lambda: [round((drawn[at] - plain["30"]) / (plain["66"] - plain["30"]), 2) for at in ("42", "48", "54")],
+            [0.25, 0.5, 0.75], same=lambda expected, got: all(abs(a - b) <= 0.12 for a, b in zip(expected, got)))
+    r.tool("timeline", "set_current", {"id": uid(timeline)})
+    r.check("copy_transition: the original is untouched", lambda: state(timeline), before)
+
+
 @section
 def isolated(r: Round) -> None:
     """The connection in a process of its own: same answers, its cost, and what is left of it after its end."""

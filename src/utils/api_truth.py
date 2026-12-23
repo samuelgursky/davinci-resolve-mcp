@@ -1043,7 +1043,9 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "place_transition writes a cross dissolve at an abutting cut "
                        "({track, atFrame, durationFrames}) and it round-trips into "
                        "Resolve 21.0.4.5 reading back at the expected centered range. "
-                       "On 21.1+ prefer timeline_item add_transition "
+                       "From this server, timeline edit_as_copy with transition_frames "
+                       "adds a cross dissolve to a checked copy of the timeline and "
+                       "leaves the original alone. On 21.1+ prefer timeline_item add_transition "
                        "(TimelineItem.AddTransition), which takes the type, category, "
                        "edge, alignment and duration directly.",
         "tags": ["missing-method", "timeline", "transition"],

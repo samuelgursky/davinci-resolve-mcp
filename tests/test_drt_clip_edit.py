@@ -1,9 +1,11 @@
 """The DRT clip edit changes only the named clips' <In>, <Duration> and (head trim) <Start>, and refuses what it cannot read."""
 import io
+import re
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from src.utils import drt_clip_edit as d
 
@@ -290,6 +292,72 @@ class SplitTests(unittest.TestCase):
             self.split_both(linked())
         self.assertIn("no zstd", str(caught.exception))
         self.assertFalse(self.out.exists())
+
+def boxed(*clips):
+    return [f"<Element>{one}</Element>" for one in clips]
+
+
+class TransitionTests(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp()) / "out.drt"
+        self.source = drt([track("t1", "video", boxed(clip(V, "a", "one", 100, 60, 12), clip(V, "b", "two", 160, 48, 30),
+                                                      clip(V, "c", "three", 210, 20, 9)))])
+
+    def at(self, at, frames, **more):
+        return {"kind": "video", "track": 1, "at": at, "frames": frames, **more}
+
+    def xml(self, source):
+        with zipfile.ZipFile(io.BytesIO(source) if isinstance(source, bytes) else source) as archive:
+            return archive.read("SeqContainer/c.xml").decode()
+
+    def test_one_element_is_added_between_the_clips_and_every_other_byte_stays(self):
+        report = d.edit_clips(self.source, self.out, [], [self.at(160, 24)])
+        self.assertEqual(report["transitions"], [{"kind": "video", "track": 1, "type": "Cross Dissolve", "at": 160,
+                                                  "start": 148, "duration": 24}])
+        before, after = self.xml(self.source), self.xml(self.out)
+        begin, end = after.index("\n<Element>\n<Sm2TiTransition"), after.index("</Sm2TiTransition>\n</Element>")
+        element = after[begin:end + len("</Sm2TiTransition>\n</Element>")]
+        self.assertEqual(after.replace(element, ""), before)
+        self.assertTrue(after[:begin].endswith("</Sm2TiVideoClip></Element>"))
+        self.assertIn('DbId="b"', after[end:end + 80])
+        self.assertEqual(d.read_transitions(self.out),
+                         [{"kind": "video", "track": 1, "type": "Cross Dissolve", "start": "148", "duration": "24"}])
+
+    def test_the_element_is_the_one_resolve_wrote(self):
+        template = (FIXTURE.parents[2] / "vendor" / "drp-format" / "templates" / "transition-cross-dissolve.xml").read_text()
+
+        def fields(text):
+            return [(tag, value) for tag, value in re.findall(r"<(\w+)>([^<]*)</\1>", text)
+                    if tag not in ("Start", "Duration")]
+        self.assertEqual(fields(d._DISSOLVE), fields(template))
+
+    def test_an_element_that_reads_back_differently_is_not_written(self):
+        broken = d._DISSOLVE.replace("<Start>{start}</Start>", "<Start>1{start}</Start>")
+        with mock.patch.object(d, "_DISSOLVE", broken), self.assertRaises(d.DrtEditError) as caught:
+            d.edit_clips(self.source, self.out, [], [self.at(160, 24)])
+        self.assertIn("other transitions than planned", str(caught.exception))
+        self.assertFalse(self.out.exists())
+
+    def test_it_lands_on_the_cut_an_edit_in_the_same_call_leaves(self):
+        d.edit_clips(self.source, self.out, [want("video", 1, 160, 48, 30, "two", split=20)], [self.at(180, 6)])
+        self.assertEqual([(r["start"], r["duration"]) for r in d.read_transitions(self.out)], [("177", "6")])
+
+    def test_refusals_write_nothing(self):
+        plain = drt([track("t1", "video", [clip(V, "a", "one", 100, 60, 12), clip(V, "b", "two", 160, 48, 30)])])
+        for source, wants, text in (
+                (self.source, [self.at(208, 4)], "no two clips touch"),  # a 2-frame gap
+                (self.source, [self.at(150, 4)], "no two clips touch"),
+                (self.source, [self.at(160, 1)], "at least 2"),
+                (self.source, [self.at(160, 97)], "reach past"),
+                (self.source, [self.at(160, 10), self.at(160, 4)], "in the way"),
+                (self.source, [{**self.at(160, 10), "kind": "audio"}], "video track only"),
+                (self.source, [{**self.at(160, 10), "track": 2}], "no two clips touch"),
+                (plain, [self.at(160, 10)], "not alone in an <Element>")):
+            with self.subTest(text=text), self.assertRaises(d.DrtEditError) as caught:
+                d.edit_clips(source, self.out, [], wants)
+            self.assertIn(text, str(caught.exception))
+            self.assertFalse(self.out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
