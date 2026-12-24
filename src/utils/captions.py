@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 import re
+from functools import reduce
 from typing import Any, Dict, List, Optional, Sequence
 
 #: Broadcast-conventional defaults. Every one is overridable per call.
@@ -42,8 +43,15 @@ DEFAULT_MIN_GAP_SECONDS = 0.084  # ~2 frames, so blocks do not visually merge
 #: A silence at least this long is a natural caption break.
 DEFAULT_PAUSE_BREAK_SECONDS = 0.6
 
-_SENTENCE_END_RE = re.compile(r"[.!?]['\"”’)]*$")
+_SENTENCE_END_RE = re.compile(r"[.!?。！？]['\"”’)」』）]*$")
 _CLAUSE_END_RE = re.compile(r"[,;:—-]['\"”’)]*$")
+
+#: Characters of the scripts Whisper times without regard to spaces: Thai, Lao, Burmese,
+#: and Chinese and Japanese with their punctuation and full-width forms.
+_UNSPACED_RE = re.compile(
+    "[\u0e00-\u0eff\u1000-\u109f"
+    "\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff01-\uff9f\U00020000-\U0003ffff]"
+)
 
 FORMATS = ("srt", "vtt")
 
@@ -61,7 +69,27 @@ def _clean(word: Dict[str, Any]) -> str:
     return str(word.get("word") or "").strip()
 
 
-def _wrap(text: str, max_chars: int, max_lines: int) -> Optional[List[str]]:
+def _tokens(words: Sequence[Dict[str, Any]]) -> List[str]:
+    return [token for word in words for token in _clean(word).split()]
+
+
+def _join(left: str, right: str) -> str:
+    """`left` then `right`, with a space unless the script writes none between them.
+
+    Speech recognition times Chinese, Japanese or Thai a few characters at a time,
+    so its "words" there are pieces of running text, not words to put spaces between.
+    """
+    if not left or not right:
+        return left or right
+    unspaced = _UNSPACED_RE.match(left[-1]) and _UNSPACED_RE.match(right[0])
+    return left + right if unspaced else f"{left} {right}"
+
+
+def _text(tokens: Sequence[str]) -> str:
+    return reduce(_join, tokens, "")
+
+
+def _wrap(tokens: Sequence[str], max_chars: int, max_lines: int) -> Optional[List[str]]:
     """Greedy wrap; None when it will not fit in `max_lines`.
 
     Returning None rather than truncating is deliberate — silently dropping
@@ -69,8 +97,8 @@ def _wrap(text: str, max_chars: int, max_lines: int) -> Optional[List[str]]:
     """
     lines: List[str] = []
     current = ""
-    for token in text.split():
-        candidate = f"{current} {token}".strip()
+    for token in tokens:
+        candidate = _join(current, token)
         if len(candidate) <= max_chars:
             current = candidate
             continue
@@ -94,7 +122,7 @@ def _no_orphan(lines: List[str], max_chars: int) -> List[str]:
         return lines
     if len(lines[-1].split()) == 1 and len(lines[-2].split()) > 2:
         head = lines[-2].split()
-        merged = f"{head[-1]} {lines[-1]}"
+        merged = _join(head[-1], lines[-1])
         if len(merged) <= max_chars:
             lines = lines[:-2] + [" ".join(head[:-1]), merged]
     return lines
@@ -154,18 +182,18 @@ def build_blocks(
     def flush() -> None:
         if not current:
             return
-        text = " ".join(_clean(w) for w in current)
-        lines = _wrap(text, max_chars_per_line, max_lines)
+        tokens = _tokens(current)
+        lines = _wrap(tokens, max_chars_per_line, max_lines)
         if lines is None:
             # One word that will not fit: longer than the line cap (a URL,
             # say) or more lines than max_lines. Split it into line-cap pieces
             # rather than cutting it off.
             pieces = [
                 token[i:i + max_chars_per_line]
-                for token in text.split()
+                for token in tokens
                 for i in range(0, len(token), max_chars_per_line)
             ]
-            lines = _wrap(" ".join(pieces), max_chars_per_line, len(pieces))
+            lines = _wrap(pieces, max_chars_per_line, len(pieces))
         blocks.append({
             "start_seconds": _word_time(current[0], "start_seconds", "start"),
             "end_seconds": (
@@ -187,14 +215,16 @@ def build_blocks(
         next_start = _word_time(following, "start_seconds", "start")
         has_pause = _has_pause(this_end or 0.0, next_start or 0.0, pause_break_seconds)
 
-        text_now = " ".join(_clean(w) for w in current)
-        text_next = f"{text_now} {_clean(following)}"
+        tokens_next = _tokens([*current, following])
         block_start = _word_time(current[0], "start_seconds", "start") or 0.0
         # Measured to where the following word *ends*: taking it in puts the
         # block on screen until then, not merely until it starts.
         next_end = _word_time(following, "end_seconds", "end") or next_start
         would_be_long = ((next_end or 0.0) - block_start) > max_block_seconds
-        would_not_fit = len(text_next) > capacity or _wrap(text_next, max_chars_per_line, max_lines) is None
+        would_not_fit = (
+            len(_text(tokens_next)) > capacity
+            or _wrap(tokens_next, max_chars_per_line, max_lines) is None
+        )
 
         score = _break_score(word, has_pause)
         # Sentence ends and real pauses always break. A block that spans a
@@ -292,7 +322,7 @@ def chapters_from_blocks(
         return []
     chapters: List[Dict[str, Any]] = [{
         "start_seconds": 0.0,
-        "title": " ".join(blocks[0]["lines"])[:max_title_chars].strip(),
+        "title": _text(blocks[0]["lines"])[:max_title_chars].strip(),
     }]
     for previous, block in zip(blocks, blocks[1:]):
         if not _has_pause(previous["end_seconds"], block["start_seconds"], DEFAULT_PAUSE_BREAK_SECONDS):
@@ -301,7 +331,7 @@ def chapters_from_blocks(
             continue
         chapters.append({
             "start_seconds": round(block["start_seconds"], 3),
-            "title": " ".join(block["lines"])[:max_title_chars].strip(),
+            "title": _text(block["lines"])[:max_title_chars].strip(),
         })
     return chapters
 
