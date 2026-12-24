@@ -145,6 +145,17 @@ class BlockRuleTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(captions.build_blocks(speak(" ".join(pieces)))[0]["lines"], [text])
 
+    def test_full_width_punctuation_takes_no_space_beside_latin(self) -> None:
+        for pieces, line in (
+            (["Resolve", "，", "好"], "Resolve，好"),
+            (["打开", "「", "Resolve", "」", "吧"], "打开「Resolve」吧"),
+            (["Resolve", "：", "Fusion"], "Resolve：Fusion"),
+            (["Resolve", "。"], "Resolve。"),
+            (["Hello", "there,", "friend"], "Hello there, friend"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(captions.build_blocks(speak(" ".join(pieces)))[0]["lines"], [line])
+
     def test_text_without_spaces_wraps_between_its_pieces(self) -> None:
         text = "春眠不觉晓处处闻啼鸟夜来风雨声花落知多少"
         blocks = captions.build_blocks(speak(" ".join(text)), max_chars_per_line=8, max_block_seconds=30.0)

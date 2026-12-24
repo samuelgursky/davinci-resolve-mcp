@@ -52,6 +52,9 @@ _UNSPACED_RE = re.compile(
     "[\u0e00-\u0eff\u1000-\u109f"
     "\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff01-\uff9f\U00020000-\U0003ffff]"
 )
+#: Full-width punctuation carries its own space, whatever script is beside it.
+_NO_SPACE_BEFORE = frozenset("、。，．！？：；」』）】》〉〕］｝")
+_NO_SPACE_AFTER = frozenset("、。，．！？：；「『（【《〈〔［｛")
 
 FORMATS = ("srt", "vtt")
 
@@ -81,7 +84,11 @@ def _join(left: str, right: str) -> str:
     """
     if not left or not right:
         return left or right
-    unspaced = _UNSPACED_RE.match(left[-1]) and _UNSPACED_RE.match(right[0])
+    unspaced = (
+        right[0] in _NO_SPACE_BEFORE
+        or left[-1] in _NO_SPACE_AFTER
+        or (_UNSPACED_RE.match(left[-1]) and _UNSPACED_RE.match(right[0]))
+    )
     return left + right if unspaced else f"{left} {right}"
 
 

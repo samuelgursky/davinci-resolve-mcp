@@ -2,6 +2,16 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.11.1 — captions without stray spaces in Chinese, Japanese and Thai
+
+### Fixed
+
+- **Captions and chapter titles in Chinese, Japanese and Thai no longer have a space between the characters.** `今天天气很好` came out as `今天 天 气 很 好`, because speech recognition times these languages a few characters at a time and every piece was treated as a word. Lao and Burmese are covered too. Korean, and the Latin words inside a Chinese sentence, keep their spaces. Thanks to @xfurqan0 ([#473](https://github.com/samuelgursky/davinci-resolve-mcp/pull/473)).
+- A full-width sentence end (`。！？`) now ends a caption, as `.!?` does.
+- Full-width punctuation takes no space beside a Latin word: `Resolve，好`, not `Resolve ，好`.
+
+Thai and Burmese put a space between phrases. The stored transcript does not keep those, so captions leave them out. The default of 42 characters per line is wide for full-width characters; set `max_chars_per_line` for these languages.
+
 ## What's New in v11.11.0 — linked sound changes speed with its picture
 
 ### New
