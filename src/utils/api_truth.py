@@ -3211,6 +3211,40 @@ API_TRUTH: List[Dict[str, Any]] = [
         "verified_on": "DaVinci Resolve Studio 19.1.3.7",
     },
     {
+        "symbol": "Fusion.ActionManager / DoAction (Fusion's own actions, not Resolve's menus)",
+        "object": "Fusion",
+        "reality": "Fusion's action list is not a way to press Resolve's menus. "
+                   "Measured 2026-12-23 on Studio 19.1.3.7: "
+                   "ActionManager.GetActions() returns 1,893 actions with 194 "
+                   "different ids. Every id belongs to Fusion itself (its "
+                   "compositions, viewers, flow, bins, player and layouts); none "
+                   "names a Resolve edit, color, media pool or deliver command. "
+                   "The list includes RunScript and Execute, which run code. The "
+                   "actions were listed, not run.",
+        "recommended": "Do not offer DoAction as a route to Resolve commands. Never "
+                       "pass a caller's action name to DoAction or QueueAction: "
+                       "RunScript and Execute would run code the caller supplied.",
+        "tags": ["fusion", "ui", "unsupported"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+    },
+    {
+        "symbol": "Render timecode does not identify a clip's source frame",
+        "object": "Project",
+        "reality": "A one-frame render cannot tell you which source frame it shows. "
+                   "Measured 2026-12-23 on Studio 19.1.3.7: in single-clip mode the "
+                   "file carries the TIMELINE timecode of the frame. In "
+                   "individual-clips mode it carries the source timecode of the "
+                   "clip's first frame, but MarkIn and MarkOut on one frame are "
+                   "ignored and the whole clip is rendered.",
+        "recommended": "To check for the right file at the wrong moment, compare the "
+                       "picture with a frame read from the source, or work out the "
+                       "source frame from the item's readbacks. Do not read the "
+                       "rendered file's timecode as source timecode in single-clip "
+                       "mode.",
+        "tags": ["render", "timecode", "conform"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+    },
+    {
         "symbol": "ProjectManager.SaveProject",
         "object": "ProjectManager",
         "signature": "() -> bool",
