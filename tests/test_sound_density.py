@@ -60,6 +60,17 @@ class DensityAuditTests(unittest.TestCase):
         out = sd.audit(samples(calm, calm, crowded, calm, calm))
         self.assertFalse(out["crowded_stretches"])
 
+    def test_a_pile_up_running_to_the_end_counts_its_last_window(self) -> None:
+        """Three half-second windows are 1.5 s wherever they fall."""
+        calm = {"dial": -12.0}
+        crowded = {"vo": -10.0, "dial": -11.0, "sfx": -12.0}
+        out = sd.audit(samples(calm, crowded, crowded, crowded))
+        self.assertEqual(
+            out["crowded_stretches"],
+            [{"start_seconds": 0.5, "end_seconds": 2.0,
+              "duration_seconds": 1.5, "peak_competitors": 3}],
+        )
+
     def test_dialogue_over_a_bed_never_flags_however_long(self) -> None:
         """Otherwise the tool fails on every finished sequence ever mixed."""
         mixed = {"dialogue": -12.0, "music": -36.0, "atmos": -44.0}
