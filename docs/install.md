@@ -306,6 +306,24 @@ Paths must be absolute — Codex does not expand `~`. Run
 you (it merges into an existing config and leaves your other servers and
 comments alone).
 
+#### Installing Agent Skills for Codex / Claude Code
+
+If you also want the domain workflow skills (editing, color, audio, conform,
+delivery, and media analysis), install them via the plugin marketplace rather
+than symlinking `docs/`:
+
+```bash
+# Codex CLI
+codex plugin marketplace add samuelgursky/davinci-resolve-mcp
+codex plugin add davinci-resolve-mcp@davinci-resolve-mcp
+```
+
+Canonical host-neutral skills live under `.agents/skills/*/SKILL.md` (and
+standalone marketplace copies under `plugins/davinci-resolve-mcp/skills/`).
+`docs/SKILL.md` is a plain-Markdown operating reference without YAML
+frontmatter, so linking `docs/` into `~/.codex/skills/` will trigger a missing
+frontmatter error in skill loaders.
+
 #### Which Resolve install the server will load
 
 The server loads Resolve's scripting library and module into its own process.
