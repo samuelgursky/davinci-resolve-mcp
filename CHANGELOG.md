@@ -2,6 +2,14 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.11.2 — how to install the agent skills, in the install guide
+
+### Documentation
+
+- **The install guide now covers the agent skills for Codex and Claude Code**, which only the README did. It says that the plugin also installs both MCP servers, so they are not set up twice, and that `docs/SKILL.md` is a reference document that skill loaders reject. Thanks to @Zack-AI-Creator ([#472](https://github.com/samuelgursky/davinci-resolve-mcp/pull/472)).
+
+No behavior changed.
+
 ## What's New in v11.11.1 — captions without stray spaces in Chinese, Japanese and Thai
 
 ### Fixed
