@@ -2,6 +2,17 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.12.1 — patched versions of the MCP SDK's dependencies
+
+### Security
+
+- **The lockfiles now use patched versions of six packages that the MCP SDK brings in.** `npm audit` reported one critical and one high advisory, and four moderate ones. We found no way to reach the critical or the high one through this project:
+  - `cross-spawn` 7.0.6 → 7.1.2 ([CVE-2026-137199](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), critical, Windows). Only the SDK's stdio client uses it, and this project uses only the SDK's server modules ([#471](https://github.com/samuelgursky/davinci-resolve-mcp/issues/471)).
+  - `body-parser` 2.3.0 → 2.4.0 ([CVE-2026-111181](https://github.com/advisories/GHSA-27r3-jxmh-p828), high). It is used by web servers, and the Node servers here talk over stdio only ([#476](https://github.com/samuelgursky/davinci-resolve-mcp/issues/476)).
+  - `@hono/node-server` 1.19.17 → 2.1.13, `hono` 4.13.13 → 4.13.28, `fast-uri` 3.1.8 → 3.1.9 and `qs` 6.16.0 → 6.17.2.
+
+`npm audit` now reports nothing for either lockfile. No behavior changed. Thanks to @anu-agent for the two reports.
+
 ## What's New in v11.12.0 — see an open Resolve dialog on Windows
 
 ### New
