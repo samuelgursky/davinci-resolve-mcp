@@ -1,33 +1,33 @@
-"""What Resolve's window shows, read through the macOS accessibility tree. Read-only.
+"""What Resolve's window shows, read through the platform accessibility APIs. Read-only.
 
-The scripting API cannot say that a dialog is open. While one is, calls do not hang:
-they return None at once (Resolve Studio 19.1.3.7, measured 2026-12-16: GetCurrentPage
-gave None instead of 'deliver', SetCurrentRenderFormatAndCodec None instead of True).
-Resolve's own dialogs (Project Settings, New Timeline Properties) do show in the
-accessibility tree, as a second window whose AXModal is true, with readable static
-texts and buttons. So when calls come back None, this tells whether a dialog is the
-reason, and which one.
+The scripting API cannot say whether a dialog is open. With Project Settings
+or New Timeline Properties open on macOS (Studio 19.1.3.7), GetCurrentPage and
+SetCurrentRenderFormatAndCodec returned None at once. On Windows (21.2.2.9),
+Project Manager itself reports IsModal. Opening Create New Project leaves it
+visible but disabled behind the new dialog.
 
-It reads, through System Events and the process id of the one running Resolve: whether
-Resolve is in front, how many windows it has, the role of the focused control, and for
-a modal window its title, static texts and button names. It never clicks, types,
-presses a button or closes anything. Texts and buttons are capped in number and length,
-and they can carry what the dialog shows (a project or file name).
+Read only the one running Resolve. Modal labels can include file and project
+names. Never type, click, close a dialog, or connect to the scripting API.
 
-macOS only; it needs the Accessibility permission for the app that runs the server, the
-same one Shift+I already needs (resolve_focus). The window's subrole is not used: the
-main window reported AXDialog on one launch and AXStandardWindow on another.
+Windows uses UI Automation in a time-limited worker. On macOS, the app that
+runs the server needs Accessibility permission for System Events. The window's
+subrole is unreliable: the main window reported AXDialog on one launch and
+AXStandardWindow on another.
 """
 from __future__ import annotations
 
+import json
 import platform
 import subprocess
+import sys
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from src.utils import resolve_focus
 
 SOURCE = "accessibility (System Events)"
+WINDOWS_SOURCE = "accessibility (Windows UI Automation)"
 RS, US = "\x1e", "\x1f"
 MAX_TEXTS = 40
 MAX_BUTTONS = 20
@@ -143,8 +143,73 @@ def _osascript(text: str) -> subprocess.CompletedProcess:
     )
 
 
-def _unknown(reason: str) -> Dict[str, Any]:
-    return {"status": "unknown", "reason": reason, "source": SOURCE, "age_seconds": None}
+def _windows(pid: str) -> subprocess.CompletedProcess:
+    from src.utils import proc
+
+    worker = Path(__file__).with_name("resolve_ui_state_windows.py")
+    return proc.safe_run(
+        [sys.executable, "-I", "-B", "-S", str(worker), pid],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+        timeout=TIMEOUT_SECONDS, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _windows_dialog(row: Dict[str, Any]) -> Dict[str, Any]:
+    # Only forward known fields. A dialog can contain path or project names.
+    if not isinstance(row["truncated"], bool):
+        raise ValueError("invalid truncation flag")
+    truncated = row["truncated"]
+
+    def label(value: str) -> str:
+        nonlocal truncated
+        text = " ".join(value.split())
+        if len(text) > MAX_CHARS:
+            truncated = True
+        return _clean(text)
+
+    dialog: Dict[str, Any] = {"title": label(row["title"])}
+    for field, cap in (("texts", MAX_TEXTS), ("buttons", MAX_BUTTONS)):
+        if not isinstance(row[field], list):
+            raise ValueError("invalid dialog labels")
+        labels = [label(s) for s in row[field] if s.strip()]
+        if len(labels) > cap:
+            truncated = True
+        dialog[field] = labels[:cap]
+    dialog["truncated"] = truncated
+    return dialog
+
+
+def _read_windows(pid: int, run: Callable[[str], Any], started: float) -> Dict[str, Any]:
+    from src.utils import resolve_ui_state_windows as win
+
+    try:
+        result = run(str(pid))
+        if result.returncode:
+            return _unknown("Windows could not inspect Resolve. Check that both apps run at "
+                            "the same privilege level.", WINDOWS_SOURCE)
+        facts = json.loads(result.stdout)
+        if "reason" in facts:
+            if len(facts) != 1 or not isinstance(facts["reason"], str) or not facts["reason"].strip():
+                raise ValueError("invalid failure reason")
+            return _unknown(_clean(facts["reason"]), WINDOWS_SOURCE)
+        if (type(facts["windows"]) is not int or not 1 <= facts["windows"] <= win.MAX_WINDOWS
+                or (facts["frontmost"] is not None and not isinstance(facts["frontmost"], bool))
+                or (facts["focus_role"] is not None and facts["focus_role"] not in win.ROLES.values())
+                or not isinstance(facts["dialogs"], list)
+                or len(facts["dialogs"]) > min(facts["windows"], win.MAX_DIALOGS)):
+            raise ValueError("invalid window information")
+        if not facts["frontmost"]:
+            facts["focus_role"] = None
+        facts["dialogs"] = [_windows_dialog(d) for d in facts["dialogs"]]
+        return _result(facts, pid, WINDOWS_SOURCE, started)
+    except subprocess.TimeoutExpired:
+        return _unknown(f"Windows UI Automation did not answer within {TIMEOUT_SECONDS:g} s.", WINDOWS_SOURCE)
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return _unknown("Windows UI Automation could not read Resolve's windows.", WINDOWS_SOURCE)
+
+
+def _unknown(reason: str, source: str = SOURCE) -> Dict[str, Any]:
+    return {"status": "unknown", "reason": reason, "source": source, "age_seconds": None}
 
 
 def _sentence(facts: Dict[str, Any]) -> str:
@@ -157,7 +222,7 @@ def _sentence(facts: Dict[str, Any]) -> str:
         named = f" ({first['title']!r})" if first["title"] else ""
         buttons = f" Its buttons: {', '.join(first['buttons'])}." if first["buttons"] else ""
         return (f"A dialog is open in DaVinci Resolve{named}. While it is open, scripting calls "
-                f"return None.{buttons} It has to be closed in Resolve; this server does not close it.")
+                f"can return None.{buttons} Check it in Resolve. This server does not close it.")
     return "No dialog is open in DaVinci Resolve's window."
 
 
@@ -166,12 +231,15 @@ def read(pids_reader: Optional[Callable[[], Optional[set]]] = None,
          system: Optional[str] = None) -> Dict[str, Any]:
     """{status, source, age_seconds, frontmost, windows, focus_role, dialog_open, dialogs, summary}
     or {status: "unknown", reason}."""
-    if (system or platform.system()).lower() != "darwin":
-        return _unknown("Resolve's window is read through the macOS accessibility tree, so only on macOS.")
+    name = (system or platform.system()).lower()
+    if name not in ("darwin", "windows"):
+        return _unknown("Resolve window inspection is available on macOS and Windows only.")
     pid, why = resolve_focus.target_pid(pids_reader)
     if pid is None:
-        return _unknown(why)
+        return _unknown(why, WINDOWS_SOURCE if name == "windows" else SOURCE)
     started = time.monotonic()
+    if name == "windows":
+        return _read_windows(pid, run or _windows, started)
     try:
         proc = (run or _osascript)(script(pid))
     except subprocess.TimeoutExpired:
@@ -188,7 +256,11 @@ def read(pids_reader: Optional[Callable[[], Optional[set]]] = None,
     facts = parse(proc.stdout or "")
     if facts["windows"] is None:
         return _unknown(f"Unexpected answer from osascript: {(proc.stdout or '')[:200]!r}")
-    return {"status": "ok", "source": SOURCE, "age_seconds": 0.0, "pid": pid,
+    return _result(facts, pid, SOURCE, started)
+
+
+def _result(facts: Dict[str, Any], pid: int, source: str, started: float) -> Dict[str, Any]:
+    return {"status": "ok", "source": source, "age_seconds": 0.0, "pid": pid,
             "read_seconds": round(time.monotonic() - started, 2),
             "frontmost": facts["frontmost"], "windows": facts["windows"],
             "focus_role": facts["focus_role"], "dialog_open": bool(facts["dialogs"]),

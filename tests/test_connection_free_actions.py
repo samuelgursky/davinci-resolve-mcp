@@ -91,6 +91,8 @@ class _Base(unittest.TestCase):
             mock.patch.object(server, "resolve", fake),
             mock.patch.object(server, "_try_connect", connect),
             mock.patch.object(server, "get_resolve", connect),
+            # The ui_state action would inspect the operator's open dialogs.
+            mock.patch("src.utils.resolve_ui_state.resolve_focus.target_pid", return_value=(None, "No test window.")),
             # The panel actions would start or stop a real process.
             mock.patch.object(server, "_open_control_panel", lambda p: {"success": True}),
             mock.patch.object(server, "_close_control_panel", lambda: {"success": True}),
