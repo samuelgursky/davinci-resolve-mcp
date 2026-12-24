@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.11.3 — crowded sound at the end of a file is reported in full
+
+### Fixed
+
+- **The sound density audit no longer misses a crowded stretch that runs to the end of the audio.** Such a stretch was measured half a second short. One of exactly 1.5 s was not reported at all, and a longer one had an end and duration 0.5 s too small. Stretches that end earlier in the file were already right. Thanks to @SanderYaz ([#475](https://github.com/samuelgursky/davinci-resolve-mcp/pull/475)).
+
 ## What's New in v11.11.2 — how to install the agent skills, in the install guide
 
 ### Documentation
