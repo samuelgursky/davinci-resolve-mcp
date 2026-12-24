@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.12.0 — see an open Resolve dialog on Windows
+
+### New
+
+- **`resolve_control ui_state` now works on Windows.** It says whether a dialog is open in Resolve, with its title, texts and button names, which explains scripting calls that suddenly return `None`. Until now it was macOS only and answered `unknown` on Windows. It needs no scripting connection, and it never clicks, types or closes anything. Thanks to @ByteGath ([#474](https://github.com/samuelgursky/davinci-resolve-mcp/pull/474)).
+- On Windows, Project Manager counts as a dialog of its own. When another prompt such as Create New Project opens over it, only the prompt you can answer is listed.
+- When Windows cannot confirm the state, the answer is `unknown` with the reason, never "no dialog". Resolve and the server have to run at the same privilege level.
+
+A dialog can stay up after its job has finished, so use `job_status` to tell when a job is done.
+
+### For maintainers
+
+- Tested by the contributor on Windows 11 with Resolve Studio 21.2.2.9: Create New Project, transcription and subtitle dialogs. Not tested on Windows by the maintainers.
+
 ## What's New in v11.11.3 — crowded sound at the end of a file is reported in full
 
 ### Fixed

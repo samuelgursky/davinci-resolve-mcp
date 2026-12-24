@@ -84,8 +84,8 @@ def _windows(pid):
     return windows, belongs(front) if front else None
 
 
-# The small, read-only subset of UIAutomationClient.h used here. These are
-# COM interface slots include the three inherited IUnknown methods.
+# The small, read-only subset of UIAutomationClient.h used here. The interface
+# slots below count the three inherited IUnknown methods.
 _CLSID = UUID("ff48dba4-60ef-4201-aa87-54103eef594e").bytes_le  # CUIAutomation
 _IID = UUID("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee").bytes_le  # IUIAutomation
 _PATTERN = UUID("0faef453-9208-43ef-bbb2-3b485177864f").bytes_le  # IUIAutomationWindowPattern
