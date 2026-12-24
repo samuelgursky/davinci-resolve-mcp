@@ -128,7 +128,10 @@ def audit(
             _close_run(crowded, run_start, point["time_seconds"], run_peak, min_crowded_seconds)
             run_start, run_peak = None, 0
     if run_start is not None:
-        _close_run(crowded, run_start, curve[-1]["time_seconds"], run_peak, min_crowded_seconds)
+        # A sample time is where its window starts, so a run still open here ends
+        # one sample spacing after the last one.
+        step = curve[-1]["time_seconds"] - curve[-2]["time_seconds"] if len(curve) > 1 else 0.0
+        _close_run(crowded, run_start, curve[-1]["time_seconds"] + step, run_peak, min_crowded_seconds)
 
     peak = max((p["competitors"] for p in curve), default=0)
     findings = [{
