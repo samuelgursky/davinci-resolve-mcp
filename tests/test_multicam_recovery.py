@@ -122,6 +122,22 @@ class Recovery(unittest.TestCase):
         self.mp.CreateMulticamClip.assert_not_called()
         self.assertFalse(self.a.markers or self.b.markers)
 
+    def test_inspection_and_rebuild_export_counts(self):
+        self.inspect()
+        self.assertEqual(self.snapshot.call_count, 1)
+        self.snapshot.reset_mock()
+        self.assertTrue(self.call(dry_run=True)["success"])
+        self.assertTrue(self.apply()["success"])
+        # Preview, confirmation request, recheck the original, then verify the copy.
+        self.assertEqual([call.args[2] for call in self.snapshot.call_args_list], ["mc", "mc", "mc", "copy"])
+
+    def test_blocked_inspection_identifies_the_verified_layout(self):
+        self.tracks[0]["timeline_fps"] = None
+        result = self.inspect()
+        self.assertTrue(result["blockers"])
+        self.assertIn("21.2.2.9", result["evidence"])
+        self.assertIn("Windows", result["evidence"])
+
     def test_dry_run_and_confirmation_spelling(self):
         for key in ("dry_run", "dryRun"):
             for value in (False, "false", "0", 0):
@@ -315,6 +331,27 @@ class Recovery(unittest.TestCase):
         self.assertNotIn("/private/", json.dumps(result))
         self.snapshot.side_effect = ValueError("/private/sensitive")
         self.assertNotIn("/private/", json.dumps(self.inspect()))
+
+    def test_unexpected_snapshot_errors_are_logged_only_on_the_server(self):
+        for action, run in (("multicam_inspect", self.inspect), ("rebuild_multicam", self.call)):
+            with self.subTest(action=action):
+                problem = TypeError("unexpected reply at /private/example.drp")
+                self.snapshot.side_effect = problem
+                with self.assertLogs(server.logger, level="ERROR") as logs:
+                    result = run()
+                self.assertTrue(any(action in r.getMessage() and r.exc_info and r.exc_info[1] is problem
+                                    for r in logs.records))
+                self.assertIn("Multicam snapshot unavailable", json.dumps(result))
+                self.assertNotIn("/private/", json.dumps(result))
+
+    def test_unavailable_temporary_folder_does_not_expose_paths(self):
+        with patch.object(server, "_resolve_safe_dir", side_effect=OSError("/private/folder")):
+            with self.assertLogs(server.logger, level="ERROR") as logs:
+                result = self.inspect()
+        self.snapshot.assert_not_called()
+        self.assertTrue(any(r.exc_info and r.exc_info[0] is OSError for r in logs.records))
+        self.assertIn("Multicam snapshot unavailable", json.dumps(result))
+        self.assertNotIn("/private/", json.dumps(result))
 
     def test_hundreds_of_offsets_and_lengths(self):
         for duration in (72, 96, 127, 313):

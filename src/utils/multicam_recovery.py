@@ -16,6 +16,7 @@ from src.utils.multicam_snapshot import snapshot
 from src.utils.resolve211_multicam import normalize_options
 
 REBUILD_LOCK = threading.Lock()
+LAYOUT_NOTE = "Multicam export layout verified on DaVinci Resolve Studio 21.2.2.9 for Windows."
 
 
 class Refusal(ValueError):
@@ -292,7 +293,7 @@ def inspect(pm, project, clip_id, base):
     report = {"clip_id": clip_id, "name": target.GetName(), "start_tc": tc, "frames": length,
               "fps": fps, "audio_mode": mode, "input_ids": [_key(s) for s in entries],
               "evidence": "Project export compared with the current Media Pool. Save first. "
-                          "A matching range alone does not verify playback.",
+                          f"A matching range alone does not verify playback. {LAYOUT_NOTE}",
               "angles": rows, "blockers": list(dict.fromkeys(blockers)), "sync_mode": None}
     # The same IDs can point at different files after a relink.
     binding = {"project": _identity(project), "report": report,

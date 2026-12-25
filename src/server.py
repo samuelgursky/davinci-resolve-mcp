@@ -17350,8 +17350,8 @@ def _multicam_action(pm, proj, mp, p, *, rebuild=False):
     clip_id = p.get("clip_id")
     if not isinstance(clip_id, str) or not clip_id:
         return _err("Provide the Media Pool clip_id of a multicam.", category="invalid_input")
-    base = _resolve_safe_dir(tempfile.gettempdir())
     try:
+        base = _resolve_safe_dir(tempfile.gettempdir())
         if not rebuild:
             plan = _multicam_recovery.inspect(pm, proj, clip_id, base)
             return {"success": True, **plan.preview}
@@ -17381,7 +17381,9 @@ def _multicam_action(pm, proj, mp, p, *, rebuild=False):
     except _multicam_recovery.Refusal as exc:
         return _err(str(exc), category="precondition")
     except Exception:
-        return _err("Multicam snapshot unavailable. Check the active project, save, and inspect again.")
+        logger.exception("Unexpected error in %s", "rebuild_multicam" if rebuild else "multicam_inspect")
+        return _err("Multicam snapshot unavailable. Check the active project, save, and inspect again. "
+                    + _multicam_recovery.LAYOUT_NOTE)
 
 
 def _create_multicam_clips(mp, p: Dict[str, Any]):
@@ -27040,6 +27042,8 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         source links and audio_mode with media_pool_item multicam_inspect. For detached sources
         confirm the ordered input_ids as source_ids, including a separate recorder once at the end.
         Defaults to dry_run=true. No existing cut is replaced.
+        With confirmation enabled, preview through verification takes four whole-project exports
+        per multicam (one for preview, one for the token, two for the confirmed rebuild).
       create_multicam_clip(clip_ids, options?) -> {success, clips} — native 21.1 multicam creation.
       create_multicam_clips(multicams, options?, dry_run?) -> {success, counts, results}
         Many at once (21.1+). multicams is [{"name": "199A-143-1", "clip_ids": ["<id>", "<id>"]}, ...];
@@ -28017,7 +28021,8 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
 
     Actions:
       multicam_inspect(clip_id) -> {angles, input_ids, fps, audio_mode, blockers}
-        Inspect the saved project's angle tracks through a temporary local project export.
+        Each inspection exports the entire project once, even for a single multicam. Budget
+        four additional whole-project exports for preview, confirmation and verified rebuild.
         No save or media changes. Range matches alone cannot prove that a picture is online.
       get_name(clip_id) -> {name}
       get_metadata(clip_id, key?) -> {metadata}

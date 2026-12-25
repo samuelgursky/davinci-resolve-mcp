@@ -40,7 +40,11 @@ Use this when a multicam still appears in the timeline but an angle shows **Medi
 
 ### Check the camera links
 
-Save the project first and pause playback. Call `media_pool_item(action="multicam_inspect", params={"clip_id": "<multicam id>"})`. Resolve has no direct angle getter on Studio 21.2.2.9. This action asks Resolve for a temporary local project export without stills or LUTs. It reads the angle tracks from the exported sequence, compares them with the current Media Pool and removes the export. It does not save the project. A snapshot may omit unsaved edits.
+Save the project first and pause playback. Call `media_pool_item(action="multicam_inspect", params={"clip_id": "<multicam id>"})`. Each inspection exports the **entire project** once, without stills or LUTs. It compares the exported angle tracks with the current Media Pool and removes the temporary local export. It does not save the project. A snapshot may omit unsaved edits.
+
+**Allow for four more full-project exports per multicam** if you proceed with the default confirmation workflow. The preview and token request each export once. The confirmed rebuild exports once to recheck the original and once to verify the copy. A separate inspection brings the total to five. On a large project, account for that cost before processing many multicams.
+
+The export layout was verified on DaVinci Resolve Studio 21.2.2.9 for Windows. If another version stores angles differently, the inspector may refuse a layout even when the project is healthy.
 
 - `source_id` is the Media Pool reference stored on that segment. `candidate_id` is a suggestion when the reference disappeared but exactly one live clip has the same full path. A replacement at the same path can still be the wrong recording. Verify each candidate before approving it.
 - `range_matches` means the retained source start agrees with the current source start. This does not prove playback. `detached` means the reference is gone. `outside_source_range` means the retained and current frame ranges are disjoint.
