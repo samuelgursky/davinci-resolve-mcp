@@ -126,9 +126,53 @@ patches audio **offline, no Resolve running**:
   DB patches; relaunch afterwards. Pass `timeline` when several timelines have
   a mixer; `expand_buses` from another timeline replaces the target's whole mixer
   and needs `replaceTargetMixer:true`.
+  The offline `read_buses_from_blob` reader follows the named sections in the
+  decompressed mixer. Their sizes vary with the saved views and Resolve version.
+  A successful read only identifies buses. It does not authorize a database
+  write or establish which effects are active on a bus.
+- **Native limiter on a project export.** The advanced `fairlight` tool can
+  inspect an existing Fairlight FX Limiter and change its ceiling in a new
+  project copy. Use a saved Studio 21.2.2.9 export with a single timeline,
+  one stereo audio track and one stereo main bus. Validation used Windows.
+  This first implementation supports the observed layout with at most one
+  native Limiter per target. Other effects, custom routing, automation and
+  other builds are outside the verified scope. Do not assume the reported
+  ceiling is a measured output peak or loudness.
 - **`audio`** — offline ffmpeg ops: `split` (silence/TC/intervals), `trim`,
   `convert` (needs ffmpeg on PATH — GPL, not bundled). Align/loudness-measure are
   not yet vendored.
+
+### Check a limiter and preview a new ceiling
+
+1. Call `fairlight` with action `inspect_limiters` and `args: {inputPath}` on a
+   local .drp export. The result lists the target (`bus` or `track`), the
+   individual plug-in bypass flag and the ceiling in dBTP. The mixer can
+   still bypass a whole group of effects.
+2. Use the returned ceiling for `expectedCeilingDbtp`. For example, to
+   preview lowering the bus limiter from -1 to -6 dBTP, send
+
+   ```json
+   {
+     "action": "set_limiter_ceiling",
+     "args": {
+       "inputPath": "/projects/mix.drp",
+       "target": "bus",
+       "expectedCeilingDbtp": -1,
+       "ceilingDbtp": -6
+     }
+   }
+   ```
+
+3. To create the copy, add `dryRun: false` and a new absolute `outputPath`
+   ending in `.drp` under an allowed output root. The tool refuses existing
+   files, bypassed inserts and stale ceilings. The range is -24 to 0 dBTP
+   in 0.1 dB steps. Import the copy as a separate project and measure a
+   render before relying on it. No live project or database is edited.
+
+For a mix without a limiter, add one in Fairlight or try a saved Fairlight
+Configuration Preset on a test timeline using `project_settings` with
+`apply_fairlight_preset`. A configuration may change other mixer settings.
+Check the result before using it elsewhere.
 
 Rule of thumb: plan/measure offline, apply mix/track changes live; use
 `fairlight` for bus work the scripting API can't reach. See the `resolve-audio`
