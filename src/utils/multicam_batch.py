@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from src.utils.clip_data import index_pool
-from src.utils.resolve211_multicam import normalize_options
+from src.utils.resolve211_multicam import creation_refusal, normalize_options
 
 FIELDS = {"name", "clip_ids", "options"}
 MATCHED_BY_NAME = (
@@ -92,7 +92,12 @@ def plan(resolve: Any, root: Any, multicams: List[Any], shared: Dict[str, Any]) 
         if missing:
             row["error"] = f"Clip(s) not found: {', '.join(missing)}"
             continue
-        row["_clips"] = [by_id[clip_id] for clip_id in row["clip_ids"]]
+        clips = [by_id[clip_id] for clip_id in row["clip_ids"]]
+        refusal = creation_refusal(resolve, clips, options)
+        if refusal:
+            row["error"] = refusal
+            continue
+        row["_clips"] = clips
         row["_options"] = options
     return rows
 

@@ -30,6 +30,31 @@ class MulticamTests(unittest.TestCase):
             self.assertTrue(result['success']);self.assertEqual(result['clips'],[{'id':'new','name':'Multicam'}])
             self.assertEqual(calls,[([c,c],{'angleSyncMode':2.0,'createBinForSourceClips':False})])
 
+    def test_all_channels_refuses_standalone_audio_before_the_native_call(self):
+        for layer in ("compound", "granular"):
+            for mode in ("MULTICAM_AUDIO_ALL", 3, 3.0):
+                with self.subTest(layer=layer, mode=mode):
+                    native, clip, calls = self.fixture()
+                    native.MULTICAM_AUDIO_ALL = 3.0
+                    clip.GetClipProperty = lambda key: "Audio"
+                    result = self.create(layer, native, clip, ["wav"], {"multicamAudioMode": mode})
+                    self.assertEqual(calls, [])
+                    self.assertIn("All Channels", result["error"])
+
+    def test_all_channels_requires_known_video_and_other_modes_are_unchanged(self):
+        native, clip, calls = self.fixture()
+        native.MULTICAM_AUDIO_ALL = 3.0
+
+        def create(mode):
+            return self.create("compound", native, clip, ["a", "b"], {"multicamAudioMode": mode})
+
+        self.assertIn("error", create(3))  # no GetClipProperty method
+        self.assertEqual(calls, [])
+        for kind, mode in (("Video", 3), ("Video + Audio", 3), ("Audio", 1), ("Audio", 2)):
+            clip.GetClipProperty = lambda key: kind
+            self.assertTrue(create(mode)["success"])
+            self.assertEqual(calls[-1][1]["multicamAudioMode"], mode)
+
     def test_missing_ids_never_create_partial_multicam(self):
         for layer in ['compound','granular']:
             n,c,calls=self.fixture()

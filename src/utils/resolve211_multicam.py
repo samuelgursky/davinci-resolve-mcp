@@ -58,6 +58,30 @@ def normalize_options(r, options):
     return normalized, None
 
 
+def creation_refusal(resolve, clips, options):
+    """Studio 21.2.2.9 on Windows exited during ALL with a standalone WAV.
+
+    Check native values after option normalization, including the numeric API
+    spelling. Never silently change the caller's audio routing.
+    """
+    mode = options.get("multicamAudioMode")
+    if mode is None:  # documented default is SOURCE
+        return None
+    # Numeric callers can supply 3 even if the binding lacks the named constant.
+    all_channels = getattr(resolve, "MULTICAM_AUDIO_ALL", None)
+    if mode != all_channels and mode != 3:
+        return None
+    for clip in clips:
+        try:
+            known_video = clip.GetClipProperty("Type") in ("Video", "Video + Audio")
+        except Exception:
+            known_video = False
+        if not known_video:
+            return ("All Channels with standalone audio or an unknown input can crash Resolve. "
+                    "Choose a supported audio mode explicitly.")
+    return None
+
+
 def create_multicam(r, mp, clip_ids, options, find_clip):
     if not isinstance(clip_ids,list) or not clip_ids or any(not isinstance(i,str) or not i for i in clip_ids):
         return {'error':'clip_ids must be a non-empty list of media-pool unique IDs'}
@@ -70,6 +94,9 @@ def create_multicam(r, mp, clip_ids, options, find_clip):
     clips=[find_clip(root,i) for i in clip_ids]
     if any(c is None for c in clips):
         return {'error':'One or more clip_ids were not found; no multicam was created'}
+    refusal = creation_refusal(r, clips, normalized)
+    if refusal:
+        return {"success": False, "error": refusal}
     created=mp.CreateMulticamClip(clips,normalized)
     if not created:
         return {'success':False,'clips':[]}

@@ -917,6 +917,20 @@ API_TRUTH: List[Dict[str, Any]] = [
         "issue": 73,
     },
     {
+        "symbol": "MediaPool.CreateMulticamClip (All Channels with standalone audio)",
+        "object": "MediaPool",
+        "reality": "On Studio 21.2.2.9 for Windows, creating a timecode-synced multicam "
+                   "from two silent video clips and a standalone mono WAV with "
+                   "MULTICAM_AUDIO_ALL opened Resolve's problem reporter and Resolve exited. "
+                   "Observed once in an isolated project. The precise cause is unconfirmed. "
+                   "SOURCE and REFERENCE created multicams with the same inputs.",
+        "recommended": "Refuse All Channels with standalone audio. Choose the desired source "
+                       "or reference routing explicitly and verify the exported tracks.",
+        "tags": ["multicam", "audio", "windows"],
+        "submit": "bug",
+        "mitigation": ["resolve211_multicam.creation_refusal"],
+    },
+    {
         "symbol": "Native multicam clip creation",
         "object": "MediaPool",
         "reality": "WITHDRAWN on the strength of a contributor's probe of Studio 21.1.0.14 "

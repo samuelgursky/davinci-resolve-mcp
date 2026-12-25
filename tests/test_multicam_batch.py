@@ -141,6 +141,24 @@ class CreateMulticamClipsTest(unittest.TestCase):
             self.assertTrue(result["dry_run"])
         self.assertEqual(self.pool.calls, [])
 
+    def test_all_channels_checks_effective_options_for_each_row(self):
+        self.pool.MULTICAM_AUDIO_ALL = 3.0
+        self.pool.clips.append(_clip("wav", "Recorder", "Audio"))
+        row = {"name": "With recorder", "clip_ids": ["id-a", "id-b", "wav"]}
+        shared = {"multicamAudioMode": "MULTICAM_AUDIO_ALL"}
+        result = self.call([row, ONE], options=shared)
+        self.assertEqual([r["status"] for r in result["results"]], ["failed", "created"])
+        self.assertIn("All Channels", result["results"][0]["error"])
+        self.assertEqual(len(self.pool.calls), 1)
+        self.assertEqual(self.pool.calls[0][0], ONE["clip_ids"])
+        for dry in (True, False):
+            result = self.call([{**row, "options": {"multicamAudioMode": 3}}], dry_run=dry)
+            self.assertIn("All Channels", result["results"][0]["error"])
+            self.assertEqual(len(self.pool.calls), 1)
+        allowed = self.call([{**row, "options": {"multicamAudioMode": 2}}], options=shared)
+        self.assertTrue(allowed["success"])
+        self.assertEqual(self.pool.calls[-1][1]["multicamAudioMode"], 2)
+
     def test_bad_arguments_and_an_older_resolve(self):
         for bad in (None, [], {}, "x"):
             self.assertEqual(self.call(bad)["error"]["category"], "invalid_input")
