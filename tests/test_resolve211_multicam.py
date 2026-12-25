@@ -41,6 +41,16 @@ class MulticamTests(unittest.TestCase):
                     self.assertEqual(calls, [])
                     self.assertIn("All Channels", result["error"])
 
+    def test_all_channels_numeric_fallback_and_runtime_value(self):
+        native, clip, calls = self.fixture()
+        clip.GetClipProperty = lambda key: "Audio"
+        for mode in (3, 17):
+            if mode == 17:
+                native.MULTICAM_AUDIO_ALL = mode
+            result = self.create("compound", native, clip, ["wav"], {"multicamAudioMode": mode})
+            self.assertIn("All Channels", result["error"])
+        self.assertEqual(calls, [])
+
     def test_all_channels_requires_known_video_and_other_modes_are_unchanged(self):
         native, clip, calls = self.fixture()
         native.MULTICAM_AUDIO_ALL = 3.0
