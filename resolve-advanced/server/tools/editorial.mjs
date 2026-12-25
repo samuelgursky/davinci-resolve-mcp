@@ -164,6 +164,7 @@ export const editorialTool = {
         // What the reader could not read, then what the target format cannot hold.
         ...droppedFields([...(read?.dropped ?? []), ...authored.dropped]),
         ...(authored.reels ? { reels: authored.reels } : {}),
+        ...(authored.shortenedTransitions ? { shortenedTransitions: authored.shortenedTransitions } : {}),
         ...(written || { content: authored.content }),
         ...(authored.spec ? { spec: authored.spec } : {}),
         // skip-not-fake: the DRT clip schema has no per-clip speed field, so retimes cannot

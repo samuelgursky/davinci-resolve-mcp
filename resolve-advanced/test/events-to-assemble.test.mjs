@@ -4,8 +4,8 @@
 // conversion, retimes flatten into the ledger, overlaps refuse.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { eventsToAssembleSpec, eventsToEDL } from '../server/author-interchange.mjs';
-import { parseEDL, parseOTIO, parseXMEMLEvents } from '../server/editorial.mjs';
+import { authorInterchange, eventsToAssembleSpec, eventsToEDL } from '../server/author-interchange.mjs';
+import { listTransitions, parseEDL, parseOTIO, parseXMEMLEvents } from '../server/editorial.mjs';
 
 const MAP = {
   TAPE1: { mediaFilePath: '/m/a.mp4', spec: { width: 640, height: 360, frameCount: 480, fps: 24 } },
@@ -871,6 +871,95 @@ test('eventsToEDL writes the CMX transition pairs — dissolves and fades surviv
   assert.equal(spec.transitions.length, 3);
   assert.equal(spec.elements.length, 2);
   assert.equal(report.droppedTransitions.length, 0);
+});
+
+// A CMX dissolve starts at its record-in. OTIO, FCP7 XML, Premiere and DRT say how much of it comes
+// before the cut, so the EDL writer has to start the incoming clip that much earlier.
+const otioClip = (name, start, duration, effects = []) => ({
+  OTIO_SCHEMA: 'Clip.2', name, effects,
+  source_range: { start_time: { value: start, rate: 24 }, duration: { value: duration, rate: 24 } },
+  media_references: { DEFAULT_MEDIA: { OTIO_SCHEMA: 'ExternalReference.1', target_url: `/m/${name}` } },
+});
+const otioGap = (duration) => ({ OTIO_SCHEMA: 'Gap.1', source_range: { start_time: { value: 0, rate: 24 }, duration: { value: duration, rate: 24 } } });
+const otioDissolve = (before, after) => ({
+  OTIO_SCHEMA: 'Transition.1', transition_type: 'SMPTE_Dissolve', in_offset: { value: before, rate: 24 }, out_offset: { value: after, rate: 24 },
+});
+const otioEvents = (...children) => parseOTIO({
+  OTIO_SCHEMA: 'Timeline.1', tracks: { OTIO_SCHEMA: 'Stack.1', children: [{ OTIO_SCHEMA: 'Track.1', kind: 'Video', children }] },
+}, { fps: 24 });
+/** What the EDL written from `events` says: its clips, its dissolve spans, and what was shortened. */
+const throughEDL = async (events) => {
+  const r = await authorInterchange(events, 'edl');
+  const back = parseEDL(r.content, { fps: 24 });
+  return {
+    clips: back.filter((e) => e.recOut > e.recIn).map((e) => [e.source, e.recIn, e.recOut, e.srcIn, e.srcOut]),
+    spans: listTransitions(back).map((t) => [t.outgoing, t.incoming, t.start, t.end]),
+    shortened: r.shortenedTransitions, dropped: r.dropped,
+  };
+};
+
+test('an EDL dissolve that covers the cut starts where the original starts', async () => {
+  const r = await throughEDL(otioEvents(otioClip('a.mov', 100, 100), otioDissolve(12, 12), otioClip('b.mov', 500, 100)));
+  assert.deepEqual(r.clips, [['A', 0, 88, 100, 188], ['B', 88, 200, 488, 600]]);
+  assert.deepEqual(r.spans, [['A', 'B', 88, 112]]);
+  assert.deepEqual([r.shortened, r.dropped], [[], []]);
+  // off centre, and one that ends at the cut
+  assert.deepEqual((await throughEDL(otioEvents(otioClip('a.mov', 100, 100), otioDissolve(4, 20), otioClip('b.mov', 500, 100)))).spans, [['A', 'B', 96, 120]]);
+  assert.deepEqual((await throughEDL(otioEvents(otioClip('a.mov', 100, 100), otioDissolve(24, 0), otioClip('b.mov', 500, 100)))).spans, [['A', 'B', 76, 100]]);
+});
+
+test('an EDL dissolve that starts at the cut is written as before', () => {
+  const edl = eventsToEDL(otioEvents(otioClip('a.mov', 100, 100), otioDissolve(0, 24), otioClip('b.mov', 500, 100)));
+  assert.deepEqual(edl.trim().split('\n').slice(2), [
+    '001  A V     C        00:00:04:04 00:00:08:08 00:00:00:00 00:00:04:04',
+    '002  A V     C        00:00:08:08 00:00:08:08 00:00:04:04 00:00:04:04',
+    '003  B V     D    024 00:00:20:20 00:00:25:00 00:00:04:04 00:00:08:08',
+  ]);
+  assert.equal(eventsToEDL(parseEDL(edl, { fps: 24 })), edl);
+});
+
+test('EDL fades keep their place, and leave the clips around them where they are', async () => {
+  const r = await throughEDL(otioEvents(otioGap(48), otioDissolve(6, 6), otioClip('a.mov', 100, 100), otioDissolve(12, 12), otioGap(50), otioClip('b.mov', 500, 100)));
+  assert.deepEqual(r.spans, [['BL', 'A', 42, 54], ['A', 'BL', 136, 160]]);
+  assert.deepEqual(r.clips.map((c) => c.slice(0, 3)), [['A', 42, 136], ['BL', 136, 160], ['B', 198, 298]]);
+  assert.deepEqual(r.clips[0].slice(3), [94, 188]);
+  assert.deepEqual(r.shortened, []);
+});
+
+test('a dissolve cannot start before record 0: it is shortened, ends where it ended, and is named', async () => {
+  const r = await throughEDL(otioEvents(otioDissolve(12, 12), otioClip('a.mov', 100, 100)));
+  assert.deepEqual(r.spans, [['BL', 'A', 0, 12]]);
+  assert.deepEqual(r.clips, [['A', 0, 100, 100, 200]]);
+  assert.deepEqual(r.shortened.map((t) => [t.source, t.recIn, t.duration, t.written]), [['a.mov', 0, 24, 12]]);
+  assert.match(r.shortened[0].reason, /record/);
+});
+
+test('a dissolve that needs source from before frame 0 starts with the first frame there is, and is named', async () => {
+  const r = await throughEDL(otioEvents(otioClip('a.mov', 100, 100), otioDissolve(12, 12), otioClip('b.mov', 5, 100)));
+  assert.deepEqual(r.clips, [['A', 0, 95, 100, 195], ['B', 95, 200, 0, 105]]);
+  assert.deepEqual(r.spans, [['A', 'B', 95, 112]]);
+  assert.deepEqual(r.shortened.map((t) => [t.source, t.recIn, t.duration, t.written]), [['b.mov', 100, 24, 17]]);
+  assert.match(r.shortened[0].reason, /source/);
+  // nothing before the cut to use, and nothing after it: a plain cut is left
+  const cut = await throughEDL(otioEvents(otioClip('a.mov', 100, 100), otioDissolve(12, 0), otioClip('b.mov', 0, 100)));
+  assert.deepEqual([cut.spans, cut.clips], [[], [['A', 0, 100, 100, 200], ['B', 100, 200, 0, 100]]]);
+  assert.deepEqual(cut.shortened.map((t) => t.written), [0]);
+});
+
+test('EDL dissolves on short, neighbouring and retimed clips stay on the record positions they had', async () => {
+  // the first clip lies wholly under the dissolve
+  assert.deepEqual((await throughEDL(otioEvents(otioClip('a.mov', 100, 12), otioDissolve(12, 12), otioClip('b.mov', 500, 100)))).spans, [['A', 'B', 0, 24]]);
+  // two dissolves that meet inside the middle clip
+  const meet = await throughEDL(otioEvents(otioClip('a.mov', 100, 100), otioDissolve(12, 12), otioClip('b.mov', 500, 24), otioDissolve(12, 12), otioClip('c.mov', 900, 100)));
+  assert.deepEqual(meet.spans, [['A', 'B', 88, 112], ['B', 'C', 112, 136]]);
+  assert.deepEqual(meet.shortened, []);
+  // 12 record frames at 200% are 24 source frames; backwards, the head is the high end
+  const at = { track: 'V', fps: 24, transition: { type: 'D', duration: 24, recStart: 88 } };
+  const a = { track: 'V', source: 'a.mov', recIn: 0, recOut: 100, srcIn: 0, srcOut: 50, speed: 50, fps: 24 };
+  const fast = await throughEDL([a, { ...at, source: 'b.mov', recIn: 100, recOut: 150, srcIn: 500, srcOut: 600, speed: 200 }]);
+  assert.deepEqual(fast.clips, [['A', 0, 88, 0, 44], ['B', 88, 150, 476, 600]]);
+  const back = await throughEDL([a, { ...at, source: 'b.mov', recIn: 100, recOut: 150, srcIn: 500, srcOut: 550, reverse: true }]);
+  assert.deepEqual(back.clips[1], ['B', 88, 150, 500, 562]);
 });
 
 test('eventsToOTIO carries transition alignment; the flat DRT target omits BL legs (E102)', async () => {
