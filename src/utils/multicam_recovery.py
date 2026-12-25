@@ -36,25 +36,26 @@ def _identity(obj):
 
 def _pool(mp):
     """A missing bin or an ambiguous source must not become a unique path match."""
-    clips, folders = {}, set()
-    pending = [mp.GetRootFolder()]
+    clips, parents, clip_bins = {}, {}, {}
+    pending = [(mp.GetRootFolder(), None)]
     while pending:
-        folder = pending.pop()
+        folder, parent = pending.pop()
         key = _identity(folder)
         stale = getattr(folder, "GetIsFolderStale", None)
         if callable(stale):
             _require(stale() is False, "Refresh the Media Pool bins and try again.")
-        _require(key not in folders, "Duplicate bin identity in the Media Pool.")
-        folders.add(key)
+        _require(key not in parents, "Duplicate bin identity in the Media Pool.")
+        parents[key] = parent
         children, members = folder.GetSubFolderList(), folder.GetClipList()
         _require(isinstance(children, (list, tuple)) and isinstance(members, (list, tuple)),
                  "Resolve did not list the whole Media Pool.")
-        pending.extend(children)
+        pending.extend((child, key) for child in children)
         for clip in members:
             cid = _identity(clip)
             _require(cid not in clips, "Duplicate Media Pool clip identity.")
             clips[cid] = clip
-    return clips
+            clip_bins[cid] = key
+    return clips, parents, clip_bins
 
 
 def _number(value):
@@ -232,7 +233,7 @@ class Plan:
 def inspect(pm, project, clip_id, base):
     """Return observations without claiming that a matching range proves playback."""
     mp = project.GetMediaPool()
-    clips = _pool(mp)
+    clips, parents, clip_bins = _pool(mp)
     target = clips.get(clip_id)
     _require(target and target.GetClipProperty("Type") == "Multicam", "Choose a native multicam clip.")
     angles = snapshot(pm, project, clip_id, base)
@@ -247,7 +248,7 @@ def inspect(pm, project, clip_id, base):
             if path in missing:
                 by_path.setdefault(path, []).append(key)
 
-    rows, blockers = [], []
+    rows, blockers, verified_paths = [], [], {}
     rate_label = target.GetClipProperty("FPS")
     fps = rate(rate_label)
     tc = target.GetClipProperty("Start TC")
@@ -261,6 +262,12 @@ def inspect(pm, project, clip_id, base):
                 part, source = _segment(entry, clips, by_path, fps)
                 if source is None or part.get("channels") is None:
                     blockers.append("Check source identities, time ranges, frame rates and channel mappings.")
+                else:
+                    # Bind the path just matched against the export. A later read can
+                    # already describe another file if the source was relinked.
+                    path = entry["media_path"]
+                    if verified_paths.setdefault(_key(part), path) != path:
+                        blockers.append("One source refers to different files in the export.")
                 if kind == "audio":
                     for field in ("track_type", "track_flags", "media_track", "flags", "channel_layout"):
                         part[field] = entry[field]
@@ -297,8 +304,8 @@ def inspect(pm, project, clip_id, base):
               "angles": rows, "blockers": list(dict.fromkeys(blockers)), "sync_mode": None}
     # The same IDs can point at different files after a relink.
     binding = {"project": _identity(project), "report": report,
-               "output": _mapping(target),
-               "paths": [c.GetClipProperty("File Path") for c in sources]}
+               "output": _mapping(target), "parents": parents, "clip_bins": clip_bins,
+               "paths": [verified_paths[_identity(c)] for c in sources]}
     return Plan(report, sources, binding)
 
 
@@ -336,14 +343,16 @@ def prepare(pm, project, clip_id, base, name, source_ids):
     _require(isinstance(name, str) and name.strip() and name.isprintable(), "Give the copy a valid name.")
     mp = project.GetMediaPool()
     folder = mp.GetCurrentFolder()
-    existing = _pool(mp)
+    existing, parents, clip_bins = _pool(mp)
+    _require(parents == plan.binding["parents"] and clip_bins == plan.binding["clip_bins"],
+             "The Media Pool changed during inspection. Inspect the current clips again.")
     _require(not _named(existing, name),
              "That name is already in the Media Pool. Inspect the existing copy before trying again.")
     preview.update(copy_name=name.strip(), folder=folder.GetName(),
                    warning="Creates a separate multicam from the original sources using temporary sync markers. "
                            "It does not replace existing cuts or copy grades, effects or angle switches.")
     plan.binding["folder"] = _identity(folder)
-    plan.binding["existing_ids"] = sorted(existing)
+    _require(plan.binding["folder"] in parents, "The destination bin is not in the current Media Pool.")
     return plan
 
 
@@ -468,8 +477,9 @@ def apply(resolve, pm, project, plan, base):
             _require(c.AddMarker(frame, "Blue", "Multicam sync", "", 1, tag) is True,
                      "Resolve refused a temporary sync marker.")
         mp = project.GetMediaPool()
-        existing = _pool(mp)
-        _require(not _named(existing, result["name"]) and sorted(existing) == plan.binding["existing_ids"],
+        existing, parents, clip_bins = _pool(mp)
+        _require(not _named(existing, result["name"]) and parents == plan.binding["parents"]
+                 and clip_bins == plan.binding["clip_bins"],
                  "The Media Pool changed. Inspect the current clips before trying again.")
         _check_original(existing, plan)
         _check_sources(plan, tag)
@@ -495,16 +505,15 @@ def apply(resolve, pm, project, plan, base):
         after = fresh.preview
         _check_context(pm, project, plan)
         _check_sources(plan, None)
-        members = project.GetMediaPool().GetCurrentFolder().GetClipList()
-        confirmed = _pool(mp)
+        confirmed, parents, clip_bins = _pool(mp)
         _check_original(confirmed, plan)
-        before = set(plan.binding["existing_ids"])
-        if result["clip_id"] in before or set(confirmed) != before | {result["clip_id"]}:
+        before = plan.binding["clip_bins"]
+        expected = {**before, result["clip_id"]: plan.binding["folder"]}
+        if result["clip_id"] in before or parents != plan.binding["parents"] or clip_bins != expected:
             return {**result, "error": "The Media Pool changed beyond the expected new copy. "
                     "Check the bin and the returned clip ID before trying again."}
         _require(fresh.binding["output"] == plan.binding["output"]
                  and _named(confirmed, result["name"]) == {result["clip_id"]}
-                 and any(_identity(c) == result["clip_id"] for c in members)
                  and fresh.binding["paths"] == plan.binding["paths"],
                  "Could not verify the new clip in the intended folder.")
         _require(after["clip_id"] != preview["clip_id"] and after["name"] == result["name"]

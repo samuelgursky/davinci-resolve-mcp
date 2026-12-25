@@ -317,6 +317,22 @@ class Recovery(unittest.TestCase):
         self.assertFalse(self.a.markers or self.b.markers)
         self.mp.CreateMulticamClip.assert_not_called()
 
+    def test_relink_during_inspection_is_not_adopted_as_the_verified_path(self):
+        read = self.b.GetClipProperty
+
+        def relink_first(key=None):
+            if key is None:
+                self.a.meta["File Path"] = "/private/replacement"
+            return read(key)
+
+        self.b.GetClipProperty = relink_first
+        self.a.AddMarker = Mock(wraps=self.a.AddMarker)
+        with patch.object(server, "_confirm_token_required", return_value=False):
+            result = self.call(dry_run=False)
+        self.a.AddMarker.assert_not_called()
+        self.mp.CreateMulticamClip.assert_not_called()
+        self.assertNotIn("/private/", json.dumps(result))
+
     def test_relink_of_the_next_source_stops_before_adding_its_marker(self):
         add = self.a.AddMarker
 
@@ -361,6 +377,23 @@ class Recovery(unittest.TestCase):
         result = self.apply()
         self.assertFalse(result["success"])
         self.mp.CreateMulticamClip.assert_not_called()
+        self.assertFalse(self.a.markers or self.b.markers)
+
+    def test_moving_a_source_to_another_bin_cannot_be_called_verified(self):
+        other = SimpleNamespace(GetUniqueId=lambda: "other", GetClipList=lambda: [],
+                                GetSubFolderList=lambda: [])
+        self.bin.GetSubFolderList = lambda: [other]
+
+        def move(*args):
+            result = self.create(*args)
+            self.pool.remove(self.a)
+            other.GetClipList = lambda: [self.a]
+            return result
+
+        self.mp.CreateMulticamClip.side_effect = move
+        result = self.apply()
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["clip_id"], "copy")
         self.assertFalse(self.a.markers or self.b.markers)
 
     def test_extra_clip_during_creation_cannot_be_called_verified(self):
