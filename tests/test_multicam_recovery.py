@@ -633,6 +633,79 @@ class Recovery(unittest.TestCase):
                 self.assertIn("Multicam snapshot unavailable", json.dumps(result))
                 self.assertNotIn("/private/", json.dumps(result))
 
+    def test_errors_inside_a_rebuild_are_logged_only_on_the_server(self):
+        def broken_create(*_):
+            raise problem
+
+        def broken_verify(pm, project, key, base):
+            if key == "copy":
+                raise problem
+            return copy.deepcopy(self.tracks)
+
+        for step, target, broken in (("create", self.mp.CreateMulticamClip, broken_create),
+                                     ("verify", self.snapshot, broken_verify)):
+            with self.subTest(step=step):
+                problem = TypeError("unexpected reply at /private/example.drp")
+                original, target.side_effect = target.side_effect, broken
+                try:
+                    with self.assertLogs(recovery.logger, level="ERROR") as logs:
+                        result = self.apply()
+                finally:
+                    target.side_effect = original
+                self.assertEqual(result["status"], "incomplete")
+                self.assertTrue(any(r.exc_info and r.exc_info[1] is problem for r in logs.records))
+                self.assertNotIn("/private/", json.dumps(result))
+
+    def test_an_authored_refusal_during_a_rebuild_is_not_logged_as_an_error(self):
+        self.b.AddMarker = lambda *_: False
+        with self.assertNoLogs(recovery.logger, level="ERROR"):
+            result = self.apply()
+        self.assertEqual(result["error"], "Resolve refused a temporary sync marker.")
+
+    def _empty_bin(self):
+        return SimpleNamespace(GetUniqueId=lambda: "new", GetClipList=lambda: [], GetSubFolderList=lambda: [])
+
+    def test_a_bin_added_during_creation_cannot_be_called_verified(self):
+        def unexpected(*args):
+            self.bin.GetSubFolderList = lambda: [self._empty_bin()]
+            return self.create(*args)
+
+        self.mp.CreateMulticamClip.side_effect = unexpected
+        result = self.apply()
+        self.assertEqual(result["status"], "incomplete")
+        self.assertIn("changed beyond the expected new copy", result["error"])
+
+    def test_a_clip_added_while_marking_stops_before_creation(self):
+        add = self.b.AddMarker
+
+        def unexpected(*args):
+            self.pool.append(Clip("extra", "Unrelated"))
+            return add(*args)
+
+        self.b.AddMarker = unexpected
+        result = self.apply()
+        self.assertIn("The Media Pool changed", result["error"])
+        self.mp.CreateMulticamClip.assert_not_called()
+        self.assertFalse(self.a.markers or self.b.markers)
+
+    def test_a_pool_change_during_the_export_stops_the_preview(self):
+        def unexpected(pm, project, key, base):
+            self.pool.append(Clip("extra", "Unrelated"))
+            return copy.deepcopy(self.tracks)
+
+        self.snapshot.side_effect = unexpected
+        self.assertIn("changed during inspection", json.dumps(self.call(dry_run=True)))
+
+    def test_one_source_with_two_exported_paths_is_a_blocker(self):
+        # The file is relinked between the reads of two segments of one source.
+        self.tracks[1]["segments"][0].update(source_id="a", media_path="/private/other")
+        self.tracks[0]["segments"][0]["source_id"] = "a"
+        paths = iter(["/private/a", "/private/other"])
+        read = self.a.GetClipProperty
+        self.a.GetClipProperty = lambda key=None: (
+            {**read(), "File Path": next(paths, "/private/other")} if key is None else read(key))
+        self.assertIn("One source refers to different files in the export.", self.inspect()["blockers"])
+
     def test_unavailable_temporary_folder_does_not_expose_paths(self):
         with patch.object(server, "_resolve_safe_dir", side_effect=OSError("/private/folder")):
             with self.assertLogs(server.logger, level="ERROR") as logs:

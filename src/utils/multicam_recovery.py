@@ -16,6 +16,8 @@ from src.utils.multicam_timing import clock, day_frames, marker_frames, rate
 from src.utils.multicam_snapshot import snapshot
 from src.utils.resolve211_multicam import normalize_options
 
+logger = logging.getLogger("resolve-mcp.multicam-recovery")
+
 REBUILD_LOCK = threading.Lock()
 SYNC_MARKER = {"color": "Blue", "name": "Multicam sync", "note": "", "duration": 1}
 LAYOUT_NOTE = "Multicam export layout verified on DaVinci Resolve Studio 21.2.2.9 for Windows."
@@ -476,7 +478,7 @@ def _cleanup(touched, tag):
                 if frame not in remaining or remaining[frame].get("customData"):
                     continue
         except Exception:
-            pass
+            logger.exception("Could not remove a temporary sync marker")
         failed.append({"source_id": key, "frame": frame})
     return failed
 
@@ -526,6 +528,7 @@ def apply(resolve, pm, project, plan, base):
     except Refusal as exc:
         result["error"] = str(exc)
     except Exception:
+        logger.exception("Unexpected error while rebuilding a multicam")
         result["error"] = "Resolve stopped responding. Inspect the destination bin before retrying."
     finally:
         failed = _cleanup(touched, tag)
@@ -566,6 +569,8 @@ def apply(resolve, pm, project, plan, base):
     except Refusal as exc:
         return {**result, "error": f"A copy was created. {exc} Inspect it before retrying."}
     except Exception:
+        # The reply stays path-free. The log says which check refused or what broke.
+        logger.exception("Could not verify a rebuilt multicam")
         return {**result, "error": "A copy was created but its layout could not be verified. "
                 "Save and inspect it before trying again."}
     return {**result, "status": "rebuilt", "success": True, "layout_verified": True,
