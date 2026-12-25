@@ -1505,6 +1505,12 @@ For many multicams at once (Resolve 21.1+) use
 so it can be sent again after a disconnect. That match is by name only. It has not
 been run in a live Resolve yet, so start with `dry_run=true` and then one entry.
 
+When a multicam angle shows Media Offline after a camera's Start TC was changed, save
+the project and call `media_pool_item(action="multicam_inspect", params={"clip_id": ...})`.
+It exports the whole project once and reports which source each angle points to.
+`media_pool(action="rebuild_multicam")` (21.1+) previews, then makes a corrected copy; the
+original and existing cuts stay as they are. See `docs/reference/resolve211-multicam.md`.
+
 Long AI jobs: since Resolve 21.1.1 `transcribe_audio`, `analyze_for_slate`,
 `create_subtitles` and `detect_scene_cuts` were reported to return as soon as the job
 has started (issue #446). Pass `background=true` and poll
