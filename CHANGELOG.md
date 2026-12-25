@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.14.0 — closing a dialog that blocks chat
+
+### New
+
+- **`resolve_control close_dialog` cancels an open Resolve dialog (macOS).** While a dialog is open, Resolve answers no scripting call. `ui_state` already says which dialog it is. Now `{title: "Project Settings"}` clicks its Cancel button and checks that the dialog is gone. It works for New Timeline Properties, Preferences, Project Settings and Smart Bin.
+
+### Limits
+
+- Anything typed in the dialog is lost, so the assistant is told to call it only when you ask.
+- It clicks Cancel and nothing else. It refuses any other dialog, a dialog while Resolve is the app in front, and a locked screen.
+- Resolve must be in English, and the app that runs the server needs the Accessibility permission.
+
+### For maintainers
+
+- Each dialog was measured in a running Resolve Studio 19.1.3.7 on macOS. The live round has a `close_dialog` section.
+
 ## What's New in v11.13.0 — Smart Bins from chat
 
 ### New

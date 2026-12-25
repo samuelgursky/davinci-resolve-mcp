@@ -170,7 +170,7 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
     'resolve_control': [
         "transport_status", "transport_press", "is_studio", "get_keyboard_presets",
         "get_current_keyboard_preset", "launch", "runtime_mode", "observe", "ui_state",
-        "get_version", "search_api", "describe_api", "api_surface", "api_truth",
+        "close_dialog", "get_version", "search_api", "describe_api", "api_surface", "api_truth",
         "check_version_support", "verification_stats", "report_issue", "job_status", "list_jobs",
         "get_execution_trace", "get_execution", "list_recent_executions", "begin_execution",
         "end_execution", "export_execution_report", "clear_executions", "inspect_operation",

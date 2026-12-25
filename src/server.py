@@ -21727,6 +21727,13 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           (permission required on macOS). No connection needed. Never clicks, types or
           closes anything. Dialog labels are capped and can include project or file names.
           A dialog can outlast its job. Use job_status to check completion.
+      close_dialog(title) -> {closed, title}
+        — Cancel an open dialog so scripting calls answer again (macOS). Only when the user
+          asked for it: anything typed in the dialog is lost. title is the exact title
+          ui_state gave, one of New Timeline Properties, Preferences, Project Settings,
+          Smart Bin. Clicks Cancel and nothing else, then checks that the dialog is gone.
+          Refused for any other dialog (DIALOG_NOT_KNOWN), while Resolve is the app in
+          front (RESOLVE_IN_FRONT), and with the screen locked (NO_WINDOW). No connection needed.
       get_version() -> {product, version, version_string, mcp: {version, update, update_decision}}
         — mcp.update_decision piggybacks the cached update check: if its action is
           "notify" or "prompt", mention the available MCP update to the user ONCE
@@ -22185,6 +22192,21 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         from src.utils import resolve_ui_state
         return _ok(**resolve_ui_state.read())
 
+    if action == "close_dialog":
+        if sys.platform != "darwin":
+            return _err("close_dialog works through System Events: macOS only.",
+                        code="UNSUPPORTED_PLATFORM", category="unsupported")
+        title = p.get("title")
+        if not isinstance(title, str) or not title:
+            return _err("title is required: the open dialog's title, as ui_state gives it.",
+                        code="INVALID_PARAMETER", category="invalid_input")
+        from src.utils import resolve_dialog_close
+        got = resolve_dialog_close.cancel(title)
+        if not got["closed"]:
+            return _err(got["error"], code=got["code"], category="precondition", retryable=False,
+                        state={k: got[k] for k in ("clicked", "dialogs") if k in got})
+        return _ok(closed=True, title=title)
+
     if action in ("get_edit_history", "undo_last_edit"):
         if sys.platform != "darwin":
             return _err(f"{action} reads Resolve's Edit menu through System Events: macOS only.",
@@ -22468,7 +22490,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             return _err(err)
         return {"success": _native_export(
             p, "path", lambda staged: r.ExportUserPreferencesPreset(clean["name"], staged))}
-    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","observe","ui_state","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state","get_edit_history","undo_last_edit"])
+    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","observe","ui_state","close_dialog","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state","get_edit_history","undo_last_edit"])
 
 
 # ─── V2 C4: Per-field corrections with provenance + changelog ────────────────
