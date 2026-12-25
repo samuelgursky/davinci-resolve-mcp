@@ -2,6 +2,26 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.15.0 — repair a multicam after its cameras' timecode changed
+
+### New
+
+- **`media_pool_item multicam_inspect` shows which source each multicam angle points to**, and whether that source still covers the angle. When a camera's Start TC was changed after the multicam was made, the angle can show Media Offline although the clip itself is fine, and Resolve's scripting API has no way to ask why. The action reads the angles from a temporary project export and changes nothing.
+- **`media_pool rebuild_multicam` makes a corrected copy of such a multicam (Resolve 21.1+).** It keeps the angle order, the offsets and the length, then inspects the copy before it reports success. It previews by default and asks for confirmation. The original multicam and every existing cut stay as they are.
+
+Thanks to @ByteGath for both ([#478](https://github.com/samuelgursky/davinci-resolve-mcp/pull/478)), and to @sfingali for the report ([#447](https://github.com/samuelgursky/davinci-resolve-mcp/issues/447)).
+
+### Limits
+
+- Every inspection exports the whole project once, and a rebuild with its preview and confirmation takes four more exports. Allow for that on a large project. Save first, because unsaved edits may be missing from the export.
+- Only untrimmed angles with plain mono or stereo audio can be rebuilt. Anything else is refused with the reason, including multicams made with Adaptive Tracks audio.
+- Grades, effects and angle switches are not copied, and existing timelines keep using the original multicam.
+
+### For maintainers
+
+- @ByteGath verified the export layout on Resolve Studio 21.2.2.9 for Windows. We ran the inspection on Studio 19.1.3.7 for macOS: it found the angles and a changed Start TC, but could not verify the audio layout there. We could not run the rebuild, which needs 21.1.
+- Unexpected errors in both actions are written to the server log. The replies never contain file paths.
+
 ## What's New in v11.14.0 — closing a dialog that blocks chat
 
 ### New
