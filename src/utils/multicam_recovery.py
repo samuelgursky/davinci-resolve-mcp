@@ -371,37 +371,64 @@ def _check_original(clips, plan):
              "The original multicam or its output routing changed.")
 
 
+def _check_source(c, part, path, tag):
+    meta = c.GetClipProperty()
+    _require(_identity(c) == _key(part)
+             and meta.get("File Path") == path and meta.get("Start TC") == part["source_start_tc"]
+             and _frames(meta, part["fps"]) == part["frames"] and meta.get("Online Status") == "Online"
+             and meta.get("Type") == part["kind"] and rate(meta.get("FPS")) == part["fps"]
+             and clock(meta.get("Start TC"), meta.get("FPS")) is not None
+             and _channels(c, meta) == part["channels"] and _clear_bounds(c),
+             "A camera source changed during the rebuild.")
+    # Check markers last, immediately before AddMarker on the write path.
+    markers = c.GetMarkers()
+    if tag is None:
+        _require(markers == {}, "The source markers changed.")
+    else:
+        _require(isinstance(markers, dict) and len(markers) == 1
+                 and markers.get(part["marker_frame"], {}).get("customData") == tag,
+                 "A temporary sync marker could not be verified.")
+
+
+def _source_rows(plan):
+    return zip(plan.sources, _inputs(plan.preview["angles"]), plan.binding["paths"])
+
+
 def _check_sources(plan, tag):
-    for c, part, path in zip(plan.sources, _inputs(plan.preview["angles"]), plan.binding["paths"]):
-        markers = c.GetMarkers()
-        meta = c.GetClipProperty()
-        _require(_identity(c) == (part["source_id"] or part["candidate_id"])
-                 and meta.get("File Path") == path and meta.get("Start TC") == part["source_start_tc"]
-                 and _frames(meta, part["fps"]) == part["frames"] and meta.get("Online Status") == "Online"
-                 and meta.get("Type") == part["kind"] and rate(meta.get("FPS")) == part["fps"]
-                 and clock(meta.get("Start TC"), meta.get("FPS")) is not None
-                 and _channels(c, meta) == part["channels"] and _clear_bounds(c),
-                 "A camera source changed during the rebuild.")
-        if tag is None:
-            _require(markers == {}, "The source markers changed.")
-        else:
-            _require(isinstance(markers, dict) and len(markers) == 1
-                     and markers.get(part["marker_frame"], {}).get("customData") == tag,
-                     "A temporary sync marker could not be verified.")
+    for clip, part, path in _source_rows(plan):
+        _check_source(clip, part, path, tag)
+
+
+def _check_writable(pm, project, plan):
+    _check_context(pm, project, plan)
+    _require(project.IsRenderingInProgress() is False, "Rendering must be stopped during a rebuild.")
+
+
+def _cleanup_markers(clip):
+    # A failed read need not leave a temporary sync marker behind. Only
+    # retry the read, never the write. An empty dictionary is a valid answer.
+    for _ in range(2):
+        try:
+            markers = clip.GetMarkers()
+            if isinstance(markers, dict):
+                return markers
+        except Exception:
+            continue
+    raise Refusal("Could not check the remaining sync markers.")
 
 
 def _cleanup(touched, tag):
     failed = []
     for clip, key, frame in touched:
         try:
-            markers = clip.GetMarkers()
+            markers = _cleanup_markers(clip)
             if any(m.get("customData") == tag for m in markers.values()):
                 if clip.DeleteMarkerByCustomData(tag) is not True:
                     failed.append({"source_id": key, "frame": frame})
                     continue
             # An AddMarker that lost its tag cannot be undone safely by frame.
             # Never remove anything we do not know is ours.
-            remaining = clip.GetMarkers()
+            remaining = _cleanup_markers(clip)
             if not any(m.get("customData") == tag for m in remaining.values()):
                 if frame not in remaining or remaining[frame].get("customData"):
                     continue
@@ -432,11 +459,12 @@ def apply(resolve, pm, project, plan, base):
     try:
         _check_context(pm, project, plan)
         _check_sources(plan, None)
-        for c, part in zip(plan.sources, _inputs(preview["angles"])):
-            _check_context(pm, project, plan)
-            _require(_unmarked(c), "A source's marks changed after the preview.")
+        for c, part, path in _source_rows(plan):
+            # A previous marker write can give the editor time to relink this source.
+            _check_writable(pm, project, plan)
+            _check_source(c, part, path, None)
             frame = part["marker_frame"]
-            touched.append((c, _identity(c), frame))
+            touched.append((c, _key(part), frame))
             _require(c.AddMarker(frame, "Blue", "Multicam sync", "", 1, tag) is True,
                      "Resolve refused a temporary sync marker.")
         mp = project.GetMediaPool()
@@ -445,7 +473,7 @@ def apply(resolve, pm, project, plan, base):
                  "The Media Pool changed. Inspect the current clips before trying again.")
         _check_original(existing, plan)
         _check_sources(plan, tag)
-        _check_context(pm, project, plan)
+        _check_writable(pm, project, plan)
         new = mp.CreateMulticamClip(plan.sources, options)
         _require(isinstance(new, (list, tuple)) and len(new) == 1,
                  "Resolve did not return exactly one multicam. Check the destination bin before trying again.")
@@ -470,8 +498,11 @@ def apply(resolve, pm, project, plan, base):
         members = project.GetMediaPool().GetCurrentFolder().GetClipList()
         confirmed = _pool(mp)
         _check_original(confirmed, plan)
-        _require(result["clip_id"] not in plan.binding["existing_ids"]
-                 and fresh.binding["output"] == plan.binding["output"]
+        before = set(plan.binding["existing_ids"])
+        if result["clip_id"] in before or set(confirmed) != before | {result["clip_id"]}:
+            return {**result, "error": "The Media Pool changed beyond the expected new copy. "
+                    "Check the bin and the returned clip ID before trying again."}
+        _require(fresh.binding["output"] == plan.binding["output"]
                  and _named(confirmed, result["name"]) == {result["clip_id"]}
                  and any(_identity(c) == result["clip_id"] for c in members)
                  and fresh.binding["paths"] == plan.binding["paths"],

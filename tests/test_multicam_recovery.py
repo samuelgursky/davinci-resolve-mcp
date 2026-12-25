@@ -263,6 +263,36 @@ class Recovery(unittest.TestCase):
         self.assertIn("error", self.call())
         self.mp.CreateMulticamClip.assert_not_called()
 
+    def test_temporary_marker_read_failure_can_recover_without_repeating_a_write(self):
+        read = self.a.GetMarkers
+        failed = []
+
+        def intermittent():
+            if self.mp.CreateMulticamClip.called and not failed:
+                failed.append(True)
+                raise RuntimeError("temporary read error")
+            return read()
+
+        self.a.GetMarkers = intermittent
+        self.a.DeleteMarkerByCustomData = Mock(wraps=self.a.DeleteMarkerByCustomData)
+        result = self.apply()
+        self.assertTrue(result["success"])
+        self.assertEqual(failed, [True])
+        self.assertFalse(self.a.markers or self.b.markers)
+        self.a.DeleteMarkerByCustomData.assert_called_once()
+        self.mp.CreateMulticamClip.assert_called_once()
+
+    def test_unreadable_markers_after_create_stop_without_an_unguarded_delete(self):
+        read = self.a.GetMarkers
+        self.a.GetMarkers = lambda: None if self.mp.CreateMulticamClip.called else read()
+        self.a.DeleteMarkerByCustomData = Mock(wraps=self.a.DeleteMarkerByCustomData)
+        result = self.apply()
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["marker_cleanup_failed"], [{"source_id": "a", "frame": 54}])
+        self.assertTrue(self.a.markers)
+        self.assertFalse(self.b.markers)
+        self.a.DeleteMarkerByCustomData.assert_not_called()
+
     def test_lost_marker_tag_is_reported_not_deleted(self):
         def lost(frame, *_):
             self.a.markers[frame] = {"customData": ""}
@@ -286,6 +316,78 @@ class Recovery(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertFalse(self.a.markers or self.b.markers)
         self.mp.CreateMulticamClip.assert_not_called()
+
+    def test_relink_of_the_next_source_stops_before_adding_its_marker(self):
+        add = self.a.AddMarker
+
+        def relink(*args):
+            self.b.meta["File Path"] = "/private/replacement"
+            return add(*args)
+
+        self.a.AddMarker = relink
+        self.b.AddMarker = Mock(wraps=self.b.AddMarker)
+        result = self.apply()
+        self.assertFalse(result["success"])
+        self.b.AddMarker.assert_not_called()
+        self.mp.CreateMulticamClip.assert_not_called()
+        self.assertFalse(self.a.markers or self.b.markers)
+
+    def test_marker_added_during_source_checks_survives(self):
+        bounds = self.b.GetMarkInOut
+        editor = {"customData": "editor"}
+
+        def add_during_read():
+            if self.a.markers and not self.b.markers:
+                self.b.markers[42] = editor
+            return bounds()
+
+        self.b.GetMarkInOut = add_during_read
+        self.b.AddMarker = Mock(wraps=self.b.AddMarker)
+        result = self.apply()
+        self.b.AddMarker.assert_not_called()
+        self.assertEqual(self.b.markers, {42: editor})
+        self.assertFalse(self.a.markers)
+        self.assertFalse(result["success"])
+        self.mp.CreateMulticamClip.assert_not_called()
+
+    def test_render_starting_during_marker_setup_blocks_creation(self):
+        add = self.b.AddMarker
+
+        def start_render(*args):
+            self.project.IsRenderingInProgress = lambda: True
+            return add(*args)
+
+        self.b.AddMarker = start_render
+        result = self.apply()
+        self.assertFalse(result["success"])
+        self.mp.CreateMulticamClip.assert_not_called()
+        self.assertFalse(self.a.markers or self.b.markers)
+
+    def test_extra_clip_during_creation_cannot_be_called_verified(self):
+        def unexpected(*args):
+            result = self.create(*args)
+            self.pool.append(Clip("extra", "Another copy", "Multicam", 108))
+            return result
+
+        self.mp.CreateMulticamClip.side_effect = unexpected
+        result = self.apply()
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["clip_id"], "copy")
+        self.assertIn("extra", [clip.key for clip in self.pool])
+
+    def test_unrelated_clip_disappearing_while_creating_the_copy_is_reported(self):
+        prior = Clip("prior", "Prior recording")
+        self.pool.append(prior)
+
+        def unexpected(*args):
+            result = self.create(*args)
+            self.pool.remove(prior)
+            return result
+
+        self.mp.CreateMulticamClip.side_effect = unexpected
+        result = self.apply()
+        self.assertFalse(result["success"])
+        self.assertEqual(result["clip_id"], "copy")
 
     def test_new_name_collision_during_markers_cancels_before_create(self):
         add = self.b.AddMarker

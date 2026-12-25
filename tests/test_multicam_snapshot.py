@@ -205,6 +205,7 @@ class TestMulticamSnapshot(unittest.TestCase):
         doc = _seq_container(_track(segments=[_segment()]))
         for changed in (doc.replace("<MediaRef>", "<MediaRef>x</MediaRef><MediaRef>"),
                         doc.replace("<Items>", "<Items><Unknown/>"),
+                        doc.replace("<Items>", "<Flags>1</Flags><Items>"),
                         doc.replace("<In/>", "<In/><MediaTrackIdx>1</MediaTrackIdx>"),
                         doc.replace("<In/>", "<In/><Flags>1</Flags>"),
                         doc.replace("<Type>0</Type>", "<Type>0</Type><Type>1</Type>"),

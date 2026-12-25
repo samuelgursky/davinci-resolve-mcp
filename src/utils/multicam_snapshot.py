@@ -106,6 +106,7 @@ def _read(archive, clip_id, project_id):
         tracks = _elements(container, "VideoTrackVec")
         if angles or not tracks or any(t.tag != "Sm2TiTrack" or len(t.findall("Sequence")) != 1
                                       or t.findtext("Sequence") != sequence_id or t.findtext("Type") != "0"
+                                      or t.findtext("Flags") not in (None, "0")
                                       for t in tracks):
             raise ValueError("The multicam track layout is ambiguous.")
         audio = _elements(container, "AudioTrackVec")
