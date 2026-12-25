@@ -26984,6 +26984,77 @@ def media_storage(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
 # TOOL 11: media_pool
 # ═══════════════════════════════════════════════════════════════════════════════
 
+_SMART_BIN_WAIT = 10.0
+
+
+def _smart_bins(proj) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """(the open project's Smart Bins, None), or (None, why they cannot be read)."""
+    from src.utils import resolve_smart_bin
+    with tempfile.TemporaryDirectory(prefix="mcp_smart_bins_") as folder:
+        path = os.path.join(folder, "project.drp")
+        try:
+            if not get_resolve().GetProjectManager().ExportProject(proj.GetName(), path, False):
+                return None, ("Resolve would not export the open project, so its Smart Bins cannot be read. "
+                              "Save the project under a name first.")
+            return resolve_smart_bin.in_project_file(path), None
+        except Exception as exc:
+            return None, f"The exported project could not be read: {type(exc).__name__}: {exc}"
+
+
+def _scripting_is_blocked(app, wait: float = 3.0) -> bool:
+    """Whether Resolve answers nothing, as while a dialog is open. This holds with the screen
+    locked too, when the windows themselves cannot be seen."""
+    until = time.monotonic() + wait
+    while app.GetCurrentPage() is None:
+        if time.monotonic() > until:
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def _create_smart_bin(proj, name: Any, contains: Any) -> Dict[str, Any]:
+    from src.utils import page_lock, resolve_smart_bin
+    if sys.platform != "darwin":
+        return _err("create_smart_bin works Resolve's own dialog through System Events: macOS only.",
+                    code="UNSUPPORTED_PLATFORM", category="unsupported")
+    problem = resolve_smart_bin.problem(name, contains)
+    if problem:
+        return _err(problem, code="INVALID_PARAMETER", category="invalid_input")
+    before, why = _smart_bins(proj)
+    if before is None:  # nothing could be proved afterwards either
+        return _err(why, code="SMART_BINS_UNREADABLE", category="precondition")
+    if any(each["name"] == name for each in before):
+        return _err(f"A Smart Bin named {name!r} exists already.", code="SMART_BIN_EXISTS", category="precondition")
+    app = get_resolve()
+    with page_lock.restoring_page(app, what="making a Smart Bin", moved_to=("media",)):
+        page_lock.open_page_serialized(app, "media")
+        if app.GetCurrentPage() != "media":
+            return _err("Resolve did not open the Media page, which this needs. Nothing was made.",
+                        code="PAGE_NOT_OPENED", category="precondition")
+        time.sleep(0.5)
+        done = resolve_smart_bin.create(name, contains)
+    if done["dialog_open"] or _scripting_is_blocked(app):
+        return _err(f"{done['error'] or ''} The dialog may still be open in Resolve, and nothing else works until "
+                    "someone clicks Cancel in it.", code="DIALOG_LEFT_OPEN", category="precondition", retryable=False)
+    if done["error"] and not done["may_exist"]:
+        return _err(f"No Smart Bin was made: {done['error']}", code="SMART_BIN_NOT_MADE", category="precondition")
+    known = {each["id"] for each in before}
+    until = time.monotonic() + _SMART_BIN_WAIT
+    while True:  # Resolve saves a new bin by itself about 2.5 s later, and an export holds what is saved
+        after, why = _smart_bins(proj)
+        new = [each for each in after or [] if each["id"] not in known]
+        if new or time.monotonic() > until:
+            break
+        time.sleep(0.5)
+    if len(new) == 1 and (new[0]["name"], new[0]["file_name_contains"]) == (name, contains):
+        return _ok(smart_bin=new[0])
+    if not new:
+        why = why or f"an export did not show it within {_SMART_BIN_WAIT:g} s (is Live Save off?)"
+    return _err(f"Whether the Smart Bin was made as asked is not known: {why or 'the new one reads differently'}. "
+                "Look under Smart Bins in the Media Pool.", code="SMART_BIN_UNCONFIRMED",
+                category="precondition", retryable=False, state={"new": new})
+
+
 @mcp.tool()
 @_guard_missing_params
 @_destructive_op("media_pool")
@@ -27003,6 +27074,13 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
       get_current_folder() -> {name, id}
       set_current_folder(path) -> {success}  — path like "Master/SubFolder"
       add_subfolder(name, parent_path?) -> {success, name, id}
+      list_smart_bins() -> {smart_bins: [{id, name, file_name_contains}]}
+        Read from a temporary export of the open project, which must have been saved once.
+        file_name_contains is null for any other kind of rule.
+      create_smart_bin(name, contains) -> {success, smart_bin}
+        macOS only. A bin that always shows the clips whose file name contains this text.
+        Fills in Resolve's own dialog on the Media page, puts the page back, and reads the
+        bin from an export before it answers success. No other rules yet.
       delete_folders(folder_ids) -> {success}
         DESTRUCTIVE. Deletes folders + every clip they contain.
         folder_ids resolve at ANY depth; an id matching nothing fails the whole
@@ -27148,6 +27226,13 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
             return folder_err
         f = mp.AddSubFolder(parent, p["name"])
         return _ok(name=f.GetName(), id=f.GetUniqueId()) if f else _err("Failed to create subfolder")
+    elif action == "list_smart_bins":
+        bins, why = _smart_bins(proj)
+        if bins is None:
+            return _err(why, code="SMART_BINS_UNREADABLE", category="precondition")
+        return {"smart_bins": bins}
+    elif action == "create_smart_bin":
+        return _create_smart_bin(proj, p.get("name"), p.get("contains"))
     elif action == "delete_folders":
         folders, folders_err = _folders_from_ids(root, p["folder_ids"], verb="deleted")
         if folders_err:
@@ -27642,7 +27727,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         return _copy_clip_annotations(root, p)
     elif action == "media_pool_boundary_report":
         return _media_pool_boundary_report(mp, p)
-    return _unknown(action, ["create_multicam_clip","create_multicam_clips","get_root_folder","get_current_folder","set_current_folder","add_subfolder","delete_folders","move_folders","refresh","create_timeline","create_timeline_from_clips","import_timeline","delete_timelines","append_to_timeline","import_media","import_bounded_media","delete_clips","move_clips","relink","unlink","export_metadata","get_unique_id","create_stereo_clip","auto_sync_audio","get_selected","set_selected","get_clip_mattes","get_timeline_mattes","delete_clip_mattes","import_folder",*_MEDIA_POOL_KERNEL_ACTIONS])
+    return _unknown(action, ["create_multicam_clip","create_multicam_clips","get_root_folder","get_current_folder","set_current_folder","add_subfolder","list_smart_bins","create_smart_bin","delete_folders","move_folders","refresh","create_timeline","create_timeline_from_clips","import_timeline","delete_timelines","append_to_timeline","import_media","import_bounded_media","delete_clips","move_clips","relink","unlink","export_metadata","get_unique_id","create_stereo_clip","auto_sync_audio","get_selected","set_selected","get_clip_mattes","get_timeline_mattes","delete_clip_mattes","import_folder",*_MEDIA_POOL_KERNEL_ACTIONS])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

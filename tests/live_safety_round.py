@@ -1889,6 +1889,48 @@ def copy_speed_sound(r: Round) -> None:
 
 
 @section
+def smart_bin(r: Round) -> None:
+    """media_pool create_smart_bin makes one through Resolve's dialog; a name it has or refuses makes none."""
+    if sys.platform != "darwin":
+        raise Skip("the dialog is worked through System Events: macOS only")
+    r.page("edit")
+    name, text = "Round Prøbe & 1", "film & <1> \"x\""
+
+    def bins() -> List[List[Optional[str]]]:
+        listed = r.tool("media_pool", "list_smart_bins")["smart_bins"]
+        return [[each["name"], each["file_name_contains"]] for each in listed]
+
+    r.check("smart_bin: a new project has none", bins, [])
+    r.check("smart_bin: made as asked, and the page is put back",
+            lambda: [r.tool("media_pool", "create_smart_bin", {"name": name, "contains": text})
+                     ["smart_bin"]["file_name_contains"], r.resolve.GetCurrentPage()], [text, "edit"], limit=SLOW)
+    r.check("smart_bin: a name that is taken is refused",
+            lambda: r.says("media_pool", "create_smart_bin", {"name": name, "contains": "b"})[0], "SMART_BIN_EXISTS")
+    r.check("smart_bin: a name Resolve refuses is refused first",
+            lambda: r.says("media_pool", "create_smart_bin", {"name": "a/b", "contains": "b"})[0], "INVALID_PARAMETER")
+
+    def past_the_check() -> List[Any]:
+        # The dialog's own refusal, with the check before it left out.
+        from src.utils import resolve_smart_bin
+        r.page("media")
+        got = resolve_smart_bin.create("a/b", "b")
+        return [got["created"], got["dialog_open"], got["may_exist"], "did not take" in (got["error"] or "")]
+
+    r.check("smart_bin: a name the dialog does not take is cancelled", past_the_check, [False, False, False, True],
+            limit=SLOW)
+
+    def elsewhere() -> List[Any]:
+        from src.utils import resolve_smart_bin
+        r.page("deliver")
+        got = resolve_smart_bin.create("Round elsewhere", "b")
+        return [got["created"], got["dialog_open"], got["may_exist"], bool(got["error"])]  # disabled, or nothing opens
+
+    r.check("smart_bin: no dialog on the Deliver page is reported", elsewhere, [False, False, False, True], limit=SLOW)
+    r.page("edit")
+    r.check("smart_bin: one bin at the end", bins, [[name, text]])
+
+
+@section
 def isolated(r: Round) -> None:
     """The connection in a process of its own: same answers, its cost, and what is left of it after its end."""
     from src.utils import resolve_isolated

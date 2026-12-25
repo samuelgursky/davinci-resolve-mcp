@@ -3318,6 +3318,17 @@ Resolve API returned `False`. This usually means a precondition was not met
 (wrong page, wrong state, context missing). Check the API reference in
 `docs/reference/resolve_scripting_api.txt` for the specific method.
 
+### Smart Bins
+
+The scripting API has none. `media_pool(action="list_smart_bins")` reads them from a
+temporary export of the open project. On macOS,
+`media_pool(action="create_smart_bin", params={"name": "Drone", "contains": "DJI_"})` makes
+one that shows every clip whose file name contains the text. It works Resolve's own dialog,
+so the Media page shows for a moment. Other rules are made by hand. `DIALOG_LEFT_OPEN`
+means someone has to click Cancel in Resolve before anything else works.
+Nothing is started while the screen is locked, because the
+dialog could not be seen or closed. `SMART_BIN_UNCONFIRMED` means look in the Media Pool, and do not retry.
+
 ### Taking back the server's own last edit
 
 There is no undo in the scripting API, but edits made through it are named steps in

@@ -7,6 +7,7 @@ when a call never comes back.
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import json
 import os
@@ -20,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from src import server
-from src.utils import frame_math, offline_fallback, resolve_edit_history, resolve_focus, resolve_isolated, resolve_runtime, timeline_brain_db
+from src.utils import frame_math, offline_fallback, resolve_edit_history, resolve_focus, resolve_isolated, resolve_runtime, resolve_smart_bin, timeline_brain_db
 from tests import _speed_map, fake_resolve, live_safety_round as live
 from tests._analysis_folder import analysis_folder
 from tests.fake_resolve import FakeItem, FakePool, FakeProject, FakeResolve, FakeTimeline
@@ -159,6 +160,17 @@ def _export_project(manager, name, path, with_stills):
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("project.xml", "<project/>")
     return True
+
+
+def _make_smart_bin(resolve, bins, name, contains):
+    """The dialog: on the Media page only, and it keeps no name with a slash."""
+    got = {"created": False, "error": None, "dialog_open": False, "may_exist": False}
+    if resolve.page != "media":
+        return {**got, "error": "the New Smart Bin dialog did not open."}
+    if "/" in name:
+        return {**got, "error": "the dialog did not take the name or the text as given, so it was cancelled."}
+    bins.append({"id": str(len(bins)), "name": name, "file_name_contains": contains})
+    return {**got, "created": True}
 
 
 def _luma_at(timeline, frame):
@@ -329,6 +341,7 @@ class LiveRoundTest(unittest.TestCase):
 
     def setUp(self):
         self.resolve = resolve = FakeResolve("Feature", "Reel 1", page="color")
+        smart_bins = []  # of the round's project: [{id, name, file_name_contains}]
         item = resolve.timeline.add_item("shot", 86400, 500)
         item.markers[3] = {"color": "Red", "duration": 1, "note": "", "name": "keep", "customData": ""}
         resolve.timeline.markers[10] = {"color": "Red", "duration": 1, "note": "", "name": "keep", "customData": ""}
@@ -361,6 +374,8 @@ class LiveRoundTest(unittest.TestCase):
             mock.patch.object(resolve_focus, "_osascript",
                               return_value=subprocess.CompletedProcess([], 0, "sent\n", "")),
             mock.patch.object(resolve_edit_history, "_osascript", HISTORY),
+            mock.patch.object(resolve_smart_bin, "create", functools.partial(_make_smart_bin, resolve, smart_bins)),
+            mock.patch.object(resolve_smart_bin, "in_project_file", lambda path: list(smart_bins)),
         ):
             patch.start()
             self.addCleanup(patch.stop)

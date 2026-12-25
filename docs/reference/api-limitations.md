@@ -160,8 +160,8 @@ equivalent, blocking full automation.
 ### Smart Bins / Power Bins creation
 
 - **Object:** `MediaPool`
-- **Behavior:** Only AddSubFolder (a regular bin) exists. Smart Bins (rule-based) and Power Bins (cross-project) cannot be created or configured. Verified via MediaPool dir() (21.0.0). On disk a Smart Bin is a row of Sm2MpSmartFolder whose rule is the binary field SearchFilter; its format is not known here.
-- **Workaround / current handling:** Create Smart/Power Bins in the Resolve UI; only regular bins are scriptable.
+- **Behavior:** Only AddSubFolder (a regular bin) exists. Smart Bins (rule-based) and Power Bins (cross-project) cannot be created or configured. Verified via MediaPool dir() (21.0.0). On disk a Smart Bin is a row of Sm2MpSmartFolder whose rule is the binary field SearchFilter, a Qt map (19.1.3.7). A Smart Bin written into a .drb or .drt is ignored on import; in a .drp it arrives and filters, as part of a new project.
+- **Workaround / current handling:** On macOS, media_pool create_smart_bin fills in Resolve's own dialog for a 'file name contains' rule and proves the bin from an export; list_smart_bins reads them on every system. Make other Smart Bins, and Power Bins, in the Resolve UI.
 - **Tags:** missing-method, media-pool, bins
 
 ### Per-subtitle text content and timing editing

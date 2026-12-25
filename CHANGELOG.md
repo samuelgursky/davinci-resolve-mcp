@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.13.0 — Smart Bins from chat
+
+### New
+
+- **`media_pool create_smart_bin` makes a Smart Bin in the open project (macOS).** Resolve's scripting API cannot. `{name: "Drone", contains: "DJI_"}` makes a bin that always shows the clips whose file name contains the text. The action fills in Resolve's own New Smart Bin dialog, puts the page back, and answers success only when an export of the project shows the bin with that name and rule. It refuses a name that is taken, a name Resolve does not accept, and a start while another dialog is open.
+- **`media_pool list_smart_bins` lists the open project's Smart Bins**, on every system. The rule is shown when it is "file name contains".
+
+### Limits
+
+- Only the rule "file name contains" can be made. Resolve's menus must be in English, and the app that runs the server needs the Accessibility permission.
+- The project must have been saved under a name once, and the screen must not be locked.
+
+### For maintainers
+
+- Checked in a running Resolve Studio 19.1.3.7 on macOS: the live round has a `smart_bin` section.
+
 ## What's New in v11.12.2 — an edited LUT shows its new look
 
 ### Fixed

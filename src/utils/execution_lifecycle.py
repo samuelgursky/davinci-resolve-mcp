@@ -514,6 +514,7 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline", "import_timeline_checked"),
         # Adds to the pool: media, folders, image sequences, timelines, bins.
         ("media_pool", "add_subfolder"),
+        ("media_pool", "create_smart_bin"),
         ("media_pool", "import_media"),
         ("media_pool", "import_folder"),
         ("media_pool", "import_timeline"),

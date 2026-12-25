@@ -264,6 +264,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "capture_media_template",
         # Imports and bins: added to the pool.
         "add_subfolder",
+        "create_smart_bin",
         "import_media",
         "import_folder",
         "import_timeline",
