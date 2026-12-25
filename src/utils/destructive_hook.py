@@ -249,6 +249,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "setup_multicam_timeline",
         "create_multicam_clip",
         "create_multicam_clips",
+        "rebuild_multicam",
         "create_stereo_clip",
         "import_bounded_media",
         "auto_sync_audio",
@@ -623,6 +624,7 @@ STRICT_DEFAULT_ACTIONS: frozenset = frozenset({
 # read-only path of the action littered the version chain.
 
 DRY_RUN_DEFAULT_TRUE_ACTIONS: frozenset = frozenset({
+    ("media_pool", "rebuild_multicam"),
     ("timeline", "ripple_insert"),
 })
 
@@ -727,6 +729,7 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("timeline", "safe_set_audio_properties"),
     ("media_pool", "apply_clip_data"),
     ("media_pool", "create_multicam_clips"),
+    ("media_pool", "rebuild_multicam"),
     ("media_pool", "copy_clip_annotations"),
     ("media_pool", "copy_metadata"),
     ("media_pool", "normalize_metadata"),

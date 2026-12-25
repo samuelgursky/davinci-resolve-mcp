@@ -59,6 +59,7 @@ from src.utils.project_cleanup import UNSAVED_DEFAULT_PROJECT, save_project_if_s
 from src.utils import project_switch
 from src.utils import clip_data as _clip_data
 from src.utils import multicam_batch as _multicam_batch
+from src.utils import multicam_recovery as _multicam_recovery
 from src.utils import offline_rebuild as _offline_rebuild
 from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
@@ -142,6 +143,7 @@ from src.utils.property_values import coerce_property_value
 from src.utils.bool_params import (
     coerce_bool as _coerce_bool,
     explicit_bool_param as _explicit_bool_param,
+    recognised_bool as _recognised_bool,
 )
 from src.utils import confirm_targets as _confirm_targets
 from src.utils import trace_plan as _trace_plan
@@ -1513,6 +1515,7 @@ _TOKEN_GATED_DESTRUCTIVE_ACTIONS = frozenset({
     ("media_pool", "delete_clips"),
     ("media_pool", "delete_folders"),
     ("media_pool", "delete_timelines"),
+    ("media_pool", "rebuild_multicam"),
     # Phase E edit-engine loops: plan → confirm → execute.
     ("edit_engine", "execute_selects"),
     ("edit_engine", "execute_tighten"),
@@ -17343,6 +17346,44 @@ def _apply_clip_data(proj, mp, p: Dict[str, Any]):
     return _clip_data.apply(rows, _verify_writeback)
 
 
+def _multicam_action(pm, proj, mp, p, *, rebuild=False):
+    clip_id = p.get("clip_id")
+    if not isinstance(clip_id, str) or not clip_id:
+        return _err("Provide the Media Pool clip_id of a multicam.", category="invalid_input")
+    base = _resolve_safe_dir(tempfile.gettempdir())
+    try:
+        if not rebuild:
+            plan = _multicam_recovery.inspect(pm, proj, clip_id, base)
+            return {"success": True, **plan.preview}
+        missing = _requires_method(mp, "CreateMulticamClip", "21.1")
+        if missing:
+            return missing
+        flags = [_recognised_bool(p[k]) for k in ("dry_run", "dryRun") if k in p]
+        if len(flags) > 1 or None in flags:
+            return _err("Use one boolean dry_run.", category="invalid_input")
+        dry = flags[0] if flags else True
+        with _multicam_recovery.REBUILD_LOCK:
+            plan = _multicam_recovery.prepare(pm, proj, clip_id, base, p.get("name"), p.get("source_ids"))
+            if dry:
+                return {"success": True, "dry_run": True, **plan.preview}
+            key = "media_pool.rebuild_multicam"
+            if not _token_supplied(p) and _confirm_token_required():
+                return _issue_confirm_token(action=key, params=p, preview=plan.preview, bound_state=plan.binding)
+            blocked = _consume_confirm_token(action=key, params=p, bound_state=plan.binding)
+            if blocked:
+                return blocked
+            refused = _playback_refusal({}, "rebuild_multicam", tl=proj.GetCurrentTimeline())
+            if refused:
+                return refused
+            if proj.IsRenderingInProgress() is not False:
+                return _err("Confirm that rendering has stopped before rebuilding a multicam.")
+            return _multicam_recovery.apply(get_resolve(), pm, proj, plan, base)
+    except _multicam_recovery.Refusal as exc:
+        return _err(str(exc), category="precondition")
+    except Exception:
+        return _err("Multicam snapshot unavailable. Check the active project, save, and inspect again.")
+
+
 def _create_multicam_clips(mp, p: Dict[str, Any]):
     multicams = p.get("multicams")
     if not isinstance(multicams, list) or not multicams:
@@ -26994,6 +27035,11 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
     exist. Raw mutators below do not validate paths, support dry_run, or normalize errors.
 
     Actions:
+      rebuild_multicam(clip_id, name?, source_ids?, dry_run?, confirm_token?) -> {success, angles}
+        Preview a separate marker-synced copy after a Start TC change. Save first. Inspect the
+        source links and audio_mode with media_pool_item multicam_inspect. For detached sources
+        confirm the ordered input_ids as source_ids, including a separate recorder once at the end.
+        Defaults to dry_run=true. No existing cut is replaced.
       create_multicam_clip(clip_ids, options?) -> {success, clips} — native 21.1 multicam creation.
       create_multicam_clips(multicams, options?, dry_run?) -> {success, counts, results}
         Many at once (21.1+). multicams is [{"name": "199A-143-1", "clip_ids": ["<id>", "<id>"]}, ...];
@@ -27127,7 +27173,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
       media_pool_boundary_report(depth?, clip_ids?, selected?) -> {capabilities, media_pool, items?}
     """
     p = _params(params)
-    _, proj, mp, err = _get_mp()
+    pm, proj, mp, err = _get_mp()
     if err:
         return err
     root = mp.GetRootFolder()
@@ -27311,6 +27357,8 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
                 "not yet measured live; inspect the timeline."
             ]} if not readback["verified"] else {}),
         )
+    elif action == "rebuild_multicam":
+        return _multicam_action(pm, proj, mp, p, rebuild=True)
     elif action == "create_multicam_clip":
         missing = _requires_method(mp, "CreateMulticamClip", "21.1")
         if missing:
@@ -27642,7 +27690,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         return _copy_clip_annotations(root, p)
     elif action == "media_pool_boundary_report":
         return _media_pool_boundary_report(mp, p)
-    return _unknown(action, ["create_multicam_clip","create_multicam_clips","get_root_folder","get_current_folder","set_current_folder","add_subfolder","delete_folders","move_folders","refresh","create_timeline","create_timeline_from_clips","import_timeline","delete_timelines","append_to_timeline","import_media","import_bounded_media","delete_clips","move_clips","relink","unlink","export_metadata","get_unique_id","create_stereo_clip","auto_sync_audio","get_selected","set_selected","get_clip_mattes","get_timeline_mattes","delete_clip_mattes","import_folder",*_MEDIA_POOL_KERNEL_ACTIONS])
+    return _unknown(action, ["rebuild_multicam","create_multicam_clip","create_multicam_clips","get_root_folder","get_current_folder","set_current_folder","add_subfolder","delete_folders","move_folders","refresh","create_timeline","create_timeline_from_clips","import_timeline","delete_timelines","append_to_timeline","import_media","import_bounded_media","delete_clips","move_clips","relink","unlink","export_metadata","get_unique_id","create_stereo_clip","auto_sync_audio","get_selected","set_selected","get_clip_mattes","get_timeline_mattes","delete_clip_mattes","import_folder",*_MEDIA_POOL_KERNEL_ACTIONS])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -27968,6 +28016,9 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     """Operations on a media pool clip. Identify clip by clip_id.
 
     Actions:
+      multicam_inspect(clip_id) -> {angles, input_ids, fps, audio_mode, blockers}
+        Inspect the saved project's angle tracks through a temporary local project export.
+        No save or media changes. Range matches alone cannot prove that a picture is online.
       get_name(clip_id) -> {name}
       get_metadata(clip_id, key?) -> {metadata}
         — key: one string, or a list of strings to get just that subset.
@@ -28043,9 +28094,12 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           behavior the clip will still be selected — editor double-clicks to load.
     """
     p = _params(params)
-    _, proj, mp, err = _get_mp()
+    pm, proj, mp, err = _get_mp()
     if err:
         return err
+
+    if action == "multicam_inspect":
+        return _multicam_action(pm, proj, mp, p)
 
     # open_in_viewer needs (clip, parent_folder) to set the bin to the right folder.
     # Other actions just need the clip.
@@ -28406,7 +28460,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
                     pass
         return {"is_timeline": True, "timeline": summary,
                 "note": "Address this timeline by name via the timeline tool."}
-    return _unknown(action, ["get_name","get_metadata","set_metadata","get_third_party_metadata","set_third_party_metadata","get_media_id","get_clip_property","set_clip_property","get_clip_color","set_clip_color","clear_clip_color","link_proxy","unlink_proxy","replace_clip","set_name","link_full_resolution_media","monitor_growing_file","replace_clip_preserve_sub_clip","get_unique_id","transcribe_audio","clear_transcription","get_transcription","extract_frames","perform_audio_classification","clear_audio_classification","analyze_for_intellisearch","analyze_for_slate","remove_motion_blur","get_audio_mapping","get_mark_in_out","set_mark_in_out","clear_mark_in_out","open_in_viewer","get_timeline"])
+    return _unknown(action, ["multicam_inspect","get_name","get_metadata","set_metadata","get_third_party_metadata","set_third_party_metadata","get_media_id","get_clip_property","set_clip_property","get_clip_color","set_clip_color","clear_clip_color","link_proxy","unlink_proxy","replace_clip","set_name","link_full_resolution_media","monitor_growing_file","replace_clip_preserve_sub_clip","get_unique_id","transcribe_audio","clear_transcription","get_transcription","extract_frames","perform_audio_classification","clear_audio_classification","analyze_for_intellisearch","analyze_for_slate","remove_motion_blur","get_audio_mapping","get_mark_in_out","set_mark_in_out","clear_mark_in_out","open_in_viewer","get_timeline"])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

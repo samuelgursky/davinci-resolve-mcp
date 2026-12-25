@@ -60,6 +60,7 @@ CONFIRM_GATED_ACTIONS: frozenset = frozenset({
     ("media_pool", "delete_clips"),
     ("media_pool", "delete_folders"),
     ("media_pool", "delete_timelines"),
+    ("media_pool", "rebuild_multicam"),
     ("edit_engine", "execute_selects"),
     ("edit_engine", "execute_tighten"),
     ("edit_engine", "execute_silence_ripple"),
@@ -673,6 +674,7 @@ class RiskClassificationHook(LifecycleHook):
         # how the clip's edges render. Existing content altered, not deleted.
         ("media_pool", "create_multicam_clip"),
         ("media_pool", "create_multicam_clips"),
+        ("media_pool", "rebuild_multicam"),
         ("timeline", "auto_align_clips"),
         ("timeline_item", "flatten_multicam"),
         ("timeline", "set_output_blanking"),
@@ -864,6 +866,7 @@ class RiskClassificationHook(LifecycleHook):
     #: "risk unestablished" — noise on the one call an agent makes before
     #: planning (project_manager.snapshot, #251).
     _READ_ONLY_PAIRS = frozenset({
+        ("media_pool_item", "multicam_inspect"),
         # media_analysis: capability probes, status, queries, reports and plans.
         ("media_analysis", "capabilities"),
         ("media_analysis", "grade_loop_capabilities"),
