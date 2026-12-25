@@ -12,7 +12,7 @@ that none exists).
 
 **Verified on:** DaVinci Resolve Studio 21.0.2
 
-**Totals:** 43 missing capabilities, 62 bugs / unreliable behaviors.
+**Totals:** 43 missing capabilities, 63 bugs / unreliable behaviors.
 
 The authoritative source is the runtime-queryable `api_truth` ledger
 (`resolve_control api_truth "<query>"`); this document is generated from
@@ -160,7 +160,7 @@ equivalent, blocking full automation.
 ### Smart Bins / Power Bins creation
 
 - **Object:** `MediaPool`
-- **Behavior:** Only AddSubFolder (a regular bin) exists. Smart Bins (rule-based) and Power Bins (cross-project) cannot be created or configured. Verified via MediaPool dir() (21.0.0).
+- **Behavior:** Only AddSubFolder (a regular bin) exists. Smart Bins (rule-based) and Power Bins (cross-project) cannot be created or configured. Verified via MediaPool dir() (21.0.0). On disk a Smart Bin is a row of Sm2MpSmartFolder whose rule is the binary field SearchFilter; its format is not known here.
 - **Workaround / current handling:** Create Smart/Power Bins in the Resolve UI; only regular bins are scriptable.
 - **Tags:** missing-method, media-pool, bins
 
@@ -680,6 +680,14 @@ values, or automation-hostile modal prompts.
 - **Behavior:** start/endFrame are in SOURCE frames. When the source fps differs from the timeline fps (e.g. 24.0 or 29.97 source in a 23.976 timeline), Resolve converts the source range to timeline frames by flooring — so a range planned to fill an exact record slot lands one frame short, leaving a 1-frame gap before the next clip.
 - **Workaround / current handling:** Plan durations in timeline frames (floor(src_frames * timeline_fps / source_fps)); if the floored duration misses the slot, extend endFrame by a source frame and re-check. Always finish with detect_gaps_overlaps.
 - **Tags:** timeline, edit, off-by-one, mixed-fps
+
+### Project.RefreshLUTList (an edited LUT file is drawn with its old content until it is called)
+
+- **Object:** `Project`
+- **Signature:** `() -> bool`
+- **Behavior:** Resolve keeps LUT and DCTL files in memory. Measured 2026-12-25 on Studio 19.1.3.7 with a .cube and a .dctl that output one known color: after the file was rewritten, both an exported still and a new render still showed the OLD color. RefreshLUTList() alone corrected both, with no new SetLUT. After the .cube was deleted and the list refreshed, GetLUT still returned its name and both pictures still showed its color. What a restart then draws was not measured.
+- **Workaround / current handling:** Call RefreshLUTList after writing any LUT or DCTL file and before judging a picture. graph set_lut does it itself. A name from GetLUT does not prove that the file exists: look for the file.
+- **Tags:** color, lut, dctl, cache, silent-failure
 
 ### Graph.SetLUT (master-LUT-dir-only resolution)
 

@@ -2,6 +2,22 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.12.2 — an edited LUT shows its new look
+
+### Fixed
+
+- **`graph set_lut` and `graph_set_lut` have Resolve read its LUT files again first.** Resolve keeps LUT and DCTL files in memory. When a file was edited and set again, the call reported success, but the picture and new renders kept the old look. Now they show the new one. Every node that uses the same file changes too.
+
+### Changed
+
+- Replacing a LUT or a DCTL with `overwrite=true` now says that nodes using it keep the old look until `project_settings refresh_luts`.
+- `lut remove` now says that nodes using the removed LUT still name it, and keep drawing it in this session.
+
+### For maintainers
+
+- Checked in a running Resolve Studio 19.1.3.7 on macOS with a `.cube` and a `.dctl` that each output one known color, read back from an exported still and from a render.
+- New entries in the API notes: LUT files are kept in memory, Fusion's action list holds only Fusion's own actions, and the timecode of a one-frame render does not name a clip's source frame.
+
 ## What's New in v11.12.1 — patched versions of the MCP SDK's dependencies
 
 ### Security

@@ -25,6 +25,16 @@ def graph_get_num_nodes(item_index: int = 0, track_type: str = "video", track_in
     return {"num_nodes": graph.GetNumNodes()}
 
 
+def _refresh_lut_list() -> None:
+    """Have Resolve read its LUT files again. A refusal is logged: SetLUT gives the answer."""
+    try:
+        project = current_project_of(resolve)
+        if project and not _write(project, "RefreshLUTList")["success"]:
+            logger.warning("RefreshLUTList failed; Resolve may not see new or edited LUT files yet")
+    except Exception as exc:
+        logger.warning("RefreshLUTList raised before SetLUT: %s", exc)
+
+
 @mcp.tool()
 @granular_destructive_op()
 def graph_set_lut(node_index: int, lut_path: str, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
@@ -43,18 +53,15 @@ def graph_set_lut(node_index: int, lut_path: str, item_index: int = 0, track_typ
     graph = item.GetNodeGraph()
     if not graph:
         return {"error": "No node graph available"}
+    if lut_path:
+        _refresh_lut_list()  # or a file edited since the last scan is drawn with its old content
     result = _write(graph, "SetLUT", node_index, lut_path)
     if not result["success"]:
         # SetLUT resolves LUTs only against the master LUT dir, not the per-user
         # dir dctl installs to. Relocate into the master dir and retry.
         relocated = ensure_lut_in_master(lut_path)
         if relocated:
-            try:
-                project = current_project_of(resolve)
-                if project and not _write(project, "RefreshLUTList")["success"]:
-                    logger.warning("RefreshLUTList failed; the relocated LUT may not be visible to SetLUT yet")
-            except Exception:
-                pass
+            _refresh_lut_list()
             result = _write(graph, "SetLUT", node_index, relocated)
             if result["success"]:
                 return {**result, "resolved_lut": relocated,

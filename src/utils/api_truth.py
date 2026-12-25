@@ -1718,7 +1718,9 @@ API_TRUTH: List[Dict[str, Any]] = [
         "object": "MediaPool",
         "reality": "Only AddSubFolder (a regular bin) exists. Smart Bins (rule-"
                    "based) and Power Bins (cross-project) cannot be created or "
-                   "configured. Verified via MediaPool dir() (21.0.0).",
+                   "configured. Verified via MediaPool dir() (21.0.0). On disk a "
+                   "Smart Bin is a row of Sm2MpSmartFolder whose rule is the "
+                   "binary field SearchFilter; its format is not known here.",
         "recommended": "Create Smart/Power Bins in the Resolve UI; only regular "
                        "bins are scriptable.",
         "tags": ["missing-method", "media-pool", "bins"],
@@ -2886,6 +2888,27 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "current folder if it matters.",
         "tags": ["media-pool", "import"],
         "submit": "missing",
+    },
+    {
+        "symbol": "Project.RefreshLUTList (an edited LUT file is drawn with its old content until it is called)",
+        "object": "Project",
+        "signature": "() -> bool",
+        "reality": "Resolve keeps LUT and DCTL files in memory. Measured 2026-12-25 "
+                   "on Studio 19.1.3.7 with a .cube and a .dctl that output one "
+                   "known color: after the file was rewritten, both an exported "
+                   "still and a new render still showed the OLD color. "
+                   "RefreshLUTList() alone corrected both, with no new SetLUT. "
+                   "After the .cube was deleted and the list refreshed, GetLUT "
+                   "still returned its name and both pictures still showed its "
+                   "color. What a restart then draws was not measured.",
+        "recommended": "Call RefreshLUTList after writing any LUT or DCTL file and "
+                       "before judging a picture. graph set_lut does it itself. A "
+                       "name from GetLUT does not prove that the file exists: look "
+                       "for the file.",
+        "tags": ["color", "lut", "dctl", "cache", "silent-failure"],
+        "submit": "bug",
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_refresh_lut_list"],
     },
     {
         "symbol": "Graph.SetLUT (master-LUT-dir-only resolution)",
