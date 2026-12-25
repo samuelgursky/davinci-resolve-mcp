@@ -22970,6 +22970,9 @@ def _control_panel_stranger_error(host: str, port: int, pid: Optional[int]) -> D
     )
 
 
+#: How long a panel that is still running may take to answer. It takes about a second, but
+#: 4 s was too short on a busy Mac, and the panel was ended while it was starting.
+_CONTROL_PANEL_START_SECONDS = 20.0
 _CONTROL_PANEL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -23378,8 +23381,8 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     # failures, etc. would otherwise leave us reporting "launched" while the
     # child has already died. Poll until the child is serving or we time out.
     serving = False
-    deadline = _t.monotonic() + 10
-    for _ in range(40):  # ~4 seconds, longer only if something on the port stalls
+    deadline = _t.monotonic() + _CONTROL_PANEL_START_SECONDS
+    while True:
         rc = proc.poll()
         if rc is not None:
             # Child already exited — capture the tail of the log for diagnostics.

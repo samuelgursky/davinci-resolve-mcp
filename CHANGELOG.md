@@ -8,6 +8,10 @@ Release history for the DaVinci Resolve MCP Server. The latest release is summar
 
 - **`resolve_control close_dialog` cancels an open Resolve dialog (macOS).** While a dialog is open, Resolve answers no scripting call. `ui_state` already says which dialog it is. Now `{title: "Project Settings"}` clicks its Cancel button and checks that the dialog is gone. It works for New Timeline Properties, Preferences, Project Settings and Smart Bin.
 
+### Fixed
+
+- **The control panel gets up to 20 seconds to start.** It got about 4, so on a busy computer the server could end a panel that was still starting and report that it did not answer. A panel that exits is still reported at once.
+
 ### Limits
 
 - Anything typed in the dialog is lost, so the assistant is told to call it only when you ask.
