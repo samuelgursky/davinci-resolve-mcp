@@ -7,6 +7,7 @@ when a call never comes back.
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import json
 import os
@@ -20,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from src import server
-from src.utils import frame_math, offline_fallback, resolve_edit_history, resolve_focus, resolve_isolated, resolve_runtime, timeline_brain_db
+from src.utils import frame_math, offline_fallback, resolve_edit_history, resolve_focus, resolve_isolated, resolve_runtime, resolve_dialog_close, resolve_smart_bin, resolve_ui_state, timeline_brain_db
 from tests import _speed_map, fake_resolve, live_safety_round as live
 from tests._analysis_folder import analysis_folder
 from tests.fake_resolve import FakeItem, FakePool, FakeProject, FakeResolve, FakeTimeline
@@ -159,6 +160,41 @@ def _export_project(manager, name, path, with_stills):
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("project.xml", "<project/>")
     return True
+
+
+def _make_smart_bin(resolve, bins, name, contains):
+    """The dialog: on the Media page only, and it keeps no name with a slash."""
+    got = {"created": False, "error": None, "dialog_open": False, "may_exist": False}
+    if resolve.page != "media":
+        return {**got, "error": "the New Smart Bin dialog did not open."}
+    if "/" in name:
+        return {**got, "error": "the dialog did not take the name or the text as given, so it was cancelled."}
+    bins.append({"id": str(len(bins)), "name": name, "file_name_contains": contains})
+    return {**got, "created": True}
+
+
+class _Dialogs:
+    """Resolve's window: a menu item opens a dialog, and the script cancels the one it names."""
+
+    def __init__(self):
+        self.open, self.front = [], False
+
+    def put_in_front(self, resolve_too):
+        self.front = resolve_too
+        return True
+
+    def open_dialog(self, menu, item, typed=None):
+        self.open = [{"New Smart Bin": "Smart Bin", "New Timeline": "New Timeline Properties"}.get(item, item)]
+        return list(self.open)
+
+    def read(self):
+        return {"status": "ok", "windows": 1 + len(self.open), "dialogs": [{"title": t} for t in self.open]}
+
+    def osascript(self, script, pid, title, other):
+        answer = "in_front" if self.front else "none" if not self.open else "other" if self.open != [title] else "clicked"
+        if answer == "clicked":
+            self.open = []
+        return subprocess.CompletedProcess([], 0, answer + "\n", "")
 
 
 def _luma_at(timeline, frame):
@@ -329,6 +365,8 @@ class LiveRoundTest(unittest.TestCase):
 
     def setUp(self):
         self.resolve = resolve = FakeResolve("Feature", "Reel 1", page="color")
+        dialogs = _Dialogs()
+        smart_bins = []  # of the round's project: [{id, name, file_name_contains}]
         item = resolve.timeline.add_item("shot", 86400, 500)
         item.markers[3] = {"color": "Red", "duration": 1, "note": "", "name": "keep", "customData": ""}
         resolve.timeline.markers[10] = {"color": "Red", "duration": 1, "note": "", "name": "keep", "customData": ""}
@@ -361,6 +399,12 @@ class LiveRoundTest(unittest.TestCase):
             mock.patch.object(resolve_focus, "_osascript",
                               return_value=subprocess.CompletedProcess([], 0, "sent\n", "")),
             mock.patch.object(resolve_edit_history, "_osascript", HISTORY),
+            mock.patch.object(resolve_smart_bin, "create", functools.partial(_make_smart_bin, resolve, smart_bins)),
+            mock.patch.object(live, "open_dialog", dialogs.open_dialog),
+            mock.patch.object(live, "put_in_front", dialogs.put_in_front),
+            mock.patch.object(resolve_ui_state, "read", dialogs.read),
+            mock.patch.object(resolve_dialog_close, "_osascript", dialogs.osascript),
+            mock.patch.object(resolve_smart_bin, "in_project_file", lambda path: list(smart_bins)),
         ):
             patch.start()
             self.addCleanup(patch.stop)

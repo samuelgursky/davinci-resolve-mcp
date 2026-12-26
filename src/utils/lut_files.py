@@ -244,7 +244,9 @@ def install_lut(name: str, *, source: Optional[str] = None,
         # pre-state, not the permission.
         "overwritten": existed,
         "note": ("Call project_settings(action='refresh_luts') so Resolve picks up "
-                 "the new file before applying it."),
+                 "the new file before applying it."
+                 + (" Until then, nodes that use this LUT keep drawing its old "
+                    "version." if existed else "")),
     }
 
 
@@ -260,7 +262,10 @@ def remove_lut(name: str) -> Dict[str, Any]:
             "removes LUTs it can install; stock and vendor LUTs are left alone."
         )
     os.remove(absolute)
-    return {"success": True, "removed": set_lut_path, "path": absolute}
+    return {"success": True, "removed": set_lut_path, "path": absolute,
+            "note": ("Nodes that use this LUT still name it, and in this session "
+                     "they keep drawing it. Clear those nodes with graph "
+                     "set_lut and an empty lut_path if the look should go.")}
 
 
 def read_lut_summary(name: str) -> Dict[str, Any]:

@@ -63,6 +63,13 @@ class TestRead(unittest.TestCase):
         self.assertEqual(dialog["buttons"], ["Cancel", "Create"])
         self.assertIn("New Timeline Properties", out["summary"])
         self.assertIn("return None", out["summary"])
+        self.assertIn("close_dialog can do that", out["summary"])
+
+    def test_only_a_dialog_on_the_list_is_said_to_be_closable(self):
+        for title in ("Dialog", "Keyboard Customization", "project settings", ""):
+            out, _ = _read(_answer(("front", "false"), ("windows", "2"), ("modal", title), ("button", "Cancel")))
+            self.assertIn("does not close it", out["summary"], title)
+        out, _ = _read(_answer(("front", "false"), ("windows", "3"), ("modal", "Preferences"), ("modal", "Dialog")))
         self.assertIn("does not close it", out["summary"])
 
     def test_texts_are_capped_in_number_and_length(self):

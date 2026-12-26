@@ -1718,11 +1718,19 @@ API_TRUTH: List[Dict[str, Any]] = [
         "object": "MediaPool",
         "reality": "Only AddSubFolder (a regular bin) exists. Smart Bins (rule-"
                    "based) and Power Bins (cross-project) cannot be created or "
-                   "configured. Verified via MediaPool dir() (21.0.0).",
-        "recommended": "Create Smart/Power Bins in the Resolve UI; only regular "
-                       "bins are scriptable.",
+                   "configured. Verified via MediaPool dir() (21.0.0). On disk a "
+                   "Smart Bin is a row of Sm2MpSmartFolder whose rule is the "
+                   "binary field SearchFilter, a Qt map (19.1.3.7). A Smart Bin "
+                   "written into a .drb or .drt is ignored on import; in a .drp it "
+                   "arrives and filters, as part of a new project.",
+        "recommended": "On macOS, media_pool create_smart_bin fills in Resolve's own "
+                       "dialog for a 'file name contains' rule and proves the bin "
+                       "from an export; list_smart_bins reads them on every "
+                       "system. Make other Smart Bins, and Power Bins, in the "
+                       "Resolve UI.",
         "tags": ["missing-method", "media-pool", "bins"],
         "submit": "missing",
+        "mitigation": ["_create_smart_bin", "_smart_bins"],
     },
     {
         "symbol": "Per-subtitle text content and timing editing",
@@ -2888,6 +2896,27 @@ API_TRUTH: List[Dict[str, Any]] = [
         "submit": "missing",
     },
     {
+        "symbol": "Project.RefreshLUTList (an edited LUT file is drawn with its old content until it is called)",
+        "object": "Project",
+        "signature": "() -> bool",
+        "reality": "Resolve keeps LUT and DCTL files in memory. Measured 2026-12-25 "
+                   "on Studio 19.1.3.7 with a .cube and a .dctl that output one "
+                   "known color: after the file was rewritten, both an exported "
+                   "still and a new render still showed the OLD color. "
+                   "RefreshLUTList() alone corrected both, with no new SetLUT. "
+                   "After the .cube was deleted and the list refreshed, GetLUT "
+                   "still returned its name and both pictures still showed its "
+                   "color. What a restart then draws was not measured.",
+        "recommended": "Call RefreshLUTList after writing any LUT or DCTL file and "
+                       "before judging a picture. graph set_lut does it itself. A "
+                       "name from GetLUT does not prove that the file exists: look "
+                       "for the file.",
+        "tags": ["color", "lut", "dctl", "cache", "silent-failure"],
+        "submit": "bug",
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_refresh_lut_list"],
+    },
+    {
         "symbol": "Graph.SetLUT (master-LUT-dir-only resolution)",
         "object": "Graph",
         "signature": "(nodeIndex, lutPath) -> bool",
@@ -3208,6 +3237,40 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "LoadLayoutPreset, which do exist. Probe with "
                        "resolve_probe.has_method, never hasattr.",
         "tags": ["ui", "unsupported", "dialog"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+    },
+    {
+        "symbol": "Fusion.ActionManager / DoAction (Fusion's own actions, not Resolve's menus)",
+        "object": "Fusion",
+        "reality": "Fusion's action list is not a way to press Resolve's menus. "
+                   "Measured 2026-12-23 on Studio 19.1.3.7: "
+                   "ActionManager.GetActions() returns 1,893 actions with 194 "
+                   "different ids. Every id belongs to Fusion itself (its "
+                   "compositions, viewers, flow, bins, player and layouts); none "
+                   "names a Resolve edit, color, media pool or deliver command. "
+                   "The list includes RunScript and Execute, which run code. The "
+                   "actions were listed, not run.",
+        "recommended": "Do not offer DoAction as a route to Resolve commands. Never "
+                       "pass a caller's action name to DoAction or QueueAction: "
+                       "RunScript and Execute would run code the caller supplied.",
+        "tags": ["fusion", "ui", "unsupported"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+    },
+    {
+        "symbol": "Render timecode does not identify a clip's source frame",
+        "object": "Project",
+        "reality": "A one-frame render cannot tell you which source frame it shows. "
+                   "Measured 2026-12-23 on Studio 19.1.3.7: in single-clip mode the "
+                   "file carries the TIMELINE timecode of the frame. In "
+                   "individual-clips mode it carries the source timecode of the "
+                   "clip's first frame, but MarkIn and MarkOut on one frame are "
+                   "ignored and the whole clip is rendered.",
+        "recommended": "To check for the right file at the wrong moment, compare the "
+                       "picture with a frame read from the source, or work out the "
+                       "source frame from the item's readbacks. Do not read the "
+                       "rendered file's timecode as source timecode in single-clip "
+                       "mode.",
+        "tags": ["render", "timecode", "conform"],
         "verified_on": "DaVinci Resolve Studio 19.1.3.7",
     },
     {
