@@ -34,6 +34,37 @@ If Resolve gives a new clip another name, the result carries a `warning`.
 Bulk creation is tested against stand-in objects only. It has not been run in a live
 Resolve, and neither has the assumption that the `name` option becomes the clip's name.
 
+## Recover a multicam after a Start TC change
+
+Use this when a multicam still appears in the timeline but an angle shows **Media Offline**. If the source timecode was changed by mistake, restoring the previous Start TC may be enough. If the change was intentional, the actions below can build a **separate** multicam. They never replace an existing cut or change the sources' timecodes.
+
+### Check the camera links
+
+Save the project first and pause playback. Call `media_pool_item(action="multicam_inspect", params={"clip_id": "<multicam id>"})`. Each inspection exports the **entire project** once, without stills or LUTs. It compares the exported angle tracks with the current Media Pool and removes the temporary local export. It does not save the project. A snapshot may omit unsaved edits.
+
+**Allow for four more full-project exports per multicam** if you proceed with the default confirmation workflow. The preview and token request each export once. The confirmed rebuild exports once to recheck the original and once to verify the copy. A separate inspection brings the total to five. On a large project, account for that cost before processing many multicams.
+
+The export layout was verified on DaVinci Resolve Studio 21.2.2.9 for Windows. If another version stores angles differently, the inspector may refuse a layout even when the project is healthy.
+
+- `source_id` is the Media Pool reference stored on that segment. `candidate_id` is a suggestion when the reference disappeared but exactly one live clip has the same full path. A replacement at the same path can still be the wrong recording. Verify each candidate before approving it.
+- `range_matches` means the retained source start agrees with the current source start. This does not prove playback. `detached` means the reference is gone. `outside_source_range` means the retained and current frame ranges are disjoint.
+- Other statuses describe ambiguous, unavailable, unsupported or partly overlapping sources. The inspector reports what it can identify and the reasons a rebuild is blocked. The original sync method is unknown.
+
+### Make a separate copy
+
+Select the destination bin. Call `media_pool(action="rebuild_multicam", params={"clip_id": "<multicam id>", "source_ids": ["<camera A>", "<camera B>", "<recorder>"]})` to preview. Use the inspector's `input_ids` order after verifying each identity. List each input once, with a separate recorder last if present. When every reference remains, `source_ids` can be omitted. Choose an unused `name` or accept the default ` (rebuilt)` suffix.
+
+Review the proposed sources, destination, start timecode and sync markers. To proceed, pass `dry_run=false`. With confirmation enabled (the default), show the returned preview to the editor and submit the identical parameters plus its one-use `confirm_token` only after approval.
+
+The rebuild requires at least two distinct full-length video sources. Each angle must have one normal-speed clip, no existing markers or in/out marks, and an unambiguous overlap. The server places temporary markers at the same instant on each source, asks Resolve for marker sync with full clip extents, and removes only its own markers. Leave the project and bin open while it runs.
+
+- **Frame rates.** Supported clocks are 23.976, 24, 25, 29.97, 30, 50, 59.94 and 60 fps, including drop-frame labels at 29.97 and 59.94. Each source and the multicam have their own clock. Mixed-rate video requires an exact shared frame boundary. If no safe frame exists, the preview refuses the rebuild. Variable-rate material and timecode wraps are outside the verified scope.
+- **Camera audio.** Matching, untrimmed 48 kHz mono or stereo tracks can follow their cameras (`audio_mode="source"`). Audio must use the multicam rate and the original channel order. Mixed-rate audio, external links on a camera file, sample-offset edits, custom routing, effects and remapped or muted tracks are outside this workflow.
+- **Separate recorder.** A single 48 kHz recording on silent cameras can be a standalone audio angle (`source`) or the shared recording on every camera (`reference`). These are different layouts. The rebuild follows the exported track associations. It does not run a new waveform sync.
+- **Safety.** Rebuilds never request All Channels, retry creation automatically, or substitute a different routing. Adaptive and multi-track outputs that cannot be reproduced are refused.
+
+A second export checks the new clip’s identity, order, timing, source links and audio layout. If creation or cleanup fails, inspect the bin and reported markers before retrying. A created copy can still be present if verification fails. `layout_verified` confirms the structure only. Play both picture and sound before using the copy. Grades, custom angle names, transitions, effects, mix automation and previous angle switches are not copied. Existing timelines keep their original multicams.
+
 ## Flattening
 
 Compound `timeline_item flatten_multicam` and granular

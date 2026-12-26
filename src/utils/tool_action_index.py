@@ -90,9 +90,9 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
         "set_ai_governance",
     ],
     'media_pool': [
-        "create_multicam_clip", "create_multicam_clips", "get_root_folder", "get_current_folder",
-        "set_current_folder", "add_subfolder", "list_smart_bins", "create_smart_bin",
-        "delete_folders", "move_folders", "refresh", "create_timeline",
+        "rebuild_multicam", "create_multicam_clip", "create_multicam_clips", "get_root_folder",
+        "get_current_folder", "set_current_folder", "add_subfolder", "list_smart_bins",
+        "create_smart_bin", "delete_folders", "move_folders", "refresh", "create_timeline",
         "create_timeline_from_clips", "import_timeline", "delete_timelines", "append_to_timeline",
         "import_media", "import_bounded_media", "delete_clips", "move_clips", "relink", "unlink",
         "export_metadata", "get_unique_id", "create_stereo_clip", "auto_sync_audio", "get_selected",
@@ -106,7 +106,7 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
         "copy_clip_annotations", "media_pool_boundary_report",
     ],
     'media_pool_item': [
-        "get_name", "get_metadata", "set_metadata", "get_third_party_metadata",
+        "multicam_inspect", "get_name", "get_metadata", "set_metadata", "get_third_party_metadata",
         "set_third_party_metadata", "get_media_id", "get_clip_property", "set_clip_property",
         "get_clip_color", "set_clip_color", "clear_clip_color", "link_proxy", "unlink_proxy",
         "replace_clip", "set_name", "link_full_resolution_media", "monitor_growing_file",

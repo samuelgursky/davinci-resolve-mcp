@@ -130,6 +130,10 @@ CASES = {
     ("media_pool", "delete_clips"): ({}, []),
     ("media_pool", "delete_folders"): ({}, []),
     ("media_pool", "delete_timelines"): ({}, []),
+    ("media_pool", "rebuild_multicam"): ({}, [
+        lambda tmp: mock.patch.object(s._multicam_recovery, "prepare", return_value=
+                                      s._multicam_recovery.Plan({"clip_id": "clip-1"}, [], {})),
+    ]),
     ("media_pool", "relink"): ({}, []),
     ("media_pool", "unlink"): ({}, []),
     ("media_pool", "safe_relink"): ({}, []),

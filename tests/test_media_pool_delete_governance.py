@@ -41,10 +41,12 @@ class GatingWiringEX3Test(unittest.TestCase):
             self.assertTrue(s._action_will_gate_pending_confirm("media_pool", "delete_clips", {"clip_ids": ["x"], "confirm_token": "t"}))
 
     def test_gated_deletes_are_also_in_destructive_registry(self):
-        # Consistency: anything token-gated for media_pool must also be archived.
+        # Check the write itself. Some actions default to a read-only preview.
         for tool, action in s._TOKEN_GATED_DESTRUCTIVE_ACTIONS:
             if tool == "media_pool":
-                self.assertTrue(is_destructive(tool, action), f"{tool}.{action} gated but not in registry")
+                self.assertIn(action, DESTRUCTIVE_ACTIONS_BY_TOOL[tool])
+                self.assertTrue(is_destructive(tool, action, {"dry_run": False}),
+                                f"{tool}.{action} gated but not in registry")
 
 
 class DeleteClipsIssueTokenTest(unittest.TestCase):
