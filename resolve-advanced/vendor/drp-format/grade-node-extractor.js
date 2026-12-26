@@ -338,7 +338,7 @@ async function parseGradeBody(hexData) {
  */
 async function extractGradesFromDRP(drpPath) {
   const { entries, read } = openArchiveSync(drpPath);
-  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
+  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', parseTagValue: false /* a Body made only of digits must stay hex */ });
 
   const results = [];
 

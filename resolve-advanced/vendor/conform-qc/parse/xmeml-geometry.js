@@ -27,7 +27,8 @@ const PREMIERE_TICKS_PER_SECOND = 254016000000;
 const PARSER = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
-  parseTagValue: true,
+  parseTagValue: false, // a clip named 0012 or 12.10 must keep its name; num() reads the numbers
+  htmlEntities: true, // Caf&#233; is Café
   trimValues: true,
 });
 
