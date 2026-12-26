@@ -828,6 +828,8 @@ class LuaMailboxTransport(BridgeTransport):
         self.mailbox = Path(config["mailbox"])
         self._config = config
         self._thread_lock = threading.Lock()
+        #: Per loop session, the number after the last request it answered.
+        self._reached: Dict[str, int] = {}
         #: (seconds, served by the loop) of the last exchanges, for `bench`.
         self.last_exchange_s: Optional[float] = None
 
@@ -841,7 +843,9 @@ class LuaMailboxTransport(BridgeTransport):
     def _aside(self, seconds: Optional[float]) -> "LuaMailboxTransport":
         # One mailbox, one loop: a second "connection" would queue behind the
         # first anyway, so `control` waits for its turn under the same lock.
-        return LuaMailboxTransport(self._config, timeout=seconds)
+        aside = LuaMailboxTransport(self._config, timeout=seconds)
+        aside._reached = self._reached  # one loop, so what either learns holds for both
+        return aside
 
     def _unavailable(self, exc: Exception) -> BridgeUnavailable:
         return BridgeUnavailable(
@@ -868,8 +872,13 @@ class LuaMailboxTransport(BridgeTransport):
         heartbeat: requests abandoned on timeout are deleted unseen, and a
         number the loop will never reach would wedge every later call. Half the
         look-ahead leaves room for the files the scan below steps over.
+
+        The loop writes a reply before the heartbeat that counts it, so right
+        after a reply the heartbeat is still behind. The cap measured from there
+        could give out the number just answered, which the loop never looks at
+        again; an answered number is proof the loop is past it.
         """
-        seq = max(1, int(expected))
+        seq = max(1, int(expected), self._reached.get(session, 1))
         try:
             noted = (self.mailbox / SEQUENCE_FILE).read_text(encoding="ascii").split()
             if len(noted) == 2 and noted[0] == session:
@@ -945,6 +954,7 @@ class LuaMailboxTransport(BridgeTransport):
                 except OSError as exc:
                     raise MailboxError("mailbox_unwritable", f"cannot write to the mailbox: {exc}") from exc
                 reply = self._await_reply(reply_path, payload, session, seq, deadline)
+                self._reached[session] = max(self._reached.get(session, 1), seq + 1)
                 self.last_exchange_s = time.monotonic() - started
             finally:
                 # Answered, refused or abandoned, nothing of this request stays:

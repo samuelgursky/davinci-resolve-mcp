@@ -953,6 +953,7 @@ class LoopHarness:
         self.token = token or secrets.token_urlsafe(32)
         self.timelines = list(timelines)
         self.saves = 0
+        self.status_delay = 0.0  # seconds a heartbeat takes to land
         (self.dir / lua.CONFIG_JSON).write_text(json.dumps({"token": self.token, "auth_clock_skew_seconds": 60}),
                                                 encoding="utf-8")
         (self.dir / lua.CONFIG_LUA).write_text(lua.render_config_lua(self.token, 60), encoding="utf-8")
@@ -980,6 +981,8 @@ class LoopHarness:
 
     def _save_prefs(self, path, value) -> None:
         self.saves += 1
+        if self.status_delay and os.path.basename(path) == lua.STATUS_FILE:
+            time.sleep(self.status_delay)
         text = ('{\n\tGlobal = {\n\t\tResolveMCPLuaBridge = {\n\t\t\tReply = "%s"\n\t\t},\n'
                 '\t\tPaths = { Map = { ["Temp:"] = "C:\\\\Users\\\\me\\\\AppData" } }\n\t}\n}\n') % value
         temp = path + ".writing"
@@ -1132,6 +1135,16 @@ class EndToEndTests(unittest.TestCase):
         (self.loop.dir / lua.SEQUENCE_FILE).write_text(f"{status['session']} {status['next'] + 3}\n", encoding="ascii")
         self.assertEqual(self.client.get_project()["name"], "Demo Project")
         self.assertEqual(self.client.get_project()["name"], "Demo Project")
+
+    def test_an_answered_number_is_not_reused_while_the_heartbeat_lags(self) -> None:
+        # The reply lands before the heartbeat that counts it. After a gap, a
+        # quick second call used to get the answered number again and time out.
+        self.client.transport.timeout = 3
+        status = lua.read_status(self.loop.dir, self.loop.token)
+        (self.loop.dir / lua.SEQUENCE_FILE).write_text(f"{status['session']} {status['next'] + 3}\n", encoding="ascii")
+        self.loop.status_delay = 0.5
+        for _ in range(3):
+            self.assertEqual(self.client.get_project()["name"], "Demo Project")
 
     def test_leftovers_of_other_sessions_are_swept(self) -> None:
         stale = self.loop.dir / "rep-0123456789abcdef-4.prefs"
@@ -1454,6 +1467,27 @@ class ClientSequenceAndLockTests(unittest.TestCase):
                 self.assertEqual(seq, expected)
                 if noted >= 5:
                     self.assertNotEqual(seq, 5, "5 may be the request the loop is still working on")
+
+    def test_an_answered_number_is_never_given_out_again(self) -> None:
+        # The heartbeat still says 2 after request 6 was answered: the cap
+        # measured from 2 would hand out 6 again, which the loop has passed.
+        heartbeat = {"session": "abcd1234", "next": 2, "state": "running", "time": time.time()}
+        sent = []
+
+        def reply(path, request, session, seq, deadline):
+            sent.append(seq)
+            return {"ok": True}
+
+        line = json.dumps({"signature": "x"}).encode("utf-8")
+        self.note(5)
+        aside = self.transport._aside(0.3)
+        with mock.patch.object(lua, "read_status", return_value=heartbeat), \
+                mock.patch.object(lua._bridge, "canonical_request", return_value=b"{}"):
+            for transport in (self.transport, self.transport, aside, self.transport):
+                with mock.patch.object(transport, "_await_reply", side_effect=reply):
+                    transport._exchange(line, 0.3)
+        self.assertEqual(sent, [6, 7, 8, 9])
+        self.assertEqual(self.transport._next_seq("another1", 2), 2, "a new loop session starts over")
 
     def test_a_held_lock_is_reported_as_busy_and_nothing_is_sent(self) -> None:
         holder = lua._MailboxLock(self.folder / lua.LOCK_FILE)
