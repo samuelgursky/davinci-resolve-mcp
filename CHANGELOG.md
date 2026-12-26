@@ -2,6 +2,17 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.15.1 — a multicam audio mode that can crash Resolve is refused
+
+### Fixed
+
+- **Creating a multicam with All Channels audio now refuses a separate audio file.** On Resolve Studio 21.2.2.9 for Windows, two silent video clips and a mono WAV with `MULTICAM_AUDIO_ALL` made Resolve open its problem reporter and exit. The same clips worked with Source and Reference audio, so choose one of those for a separate recorder. This covers single and batch creation, on every system. Thanks to @ByteGath ([#477](https://github.com/samuelgursky/davinci-resolve-mcp/pull/477)).
+- In a batch, only the affected multicams are refused. The clips are checked again right before each one is created.
+
+### Limits
+
+- The crash was seen once, on Windows, and its cause is not confirmed. All Channels is also refused when Resolve does not report an input as video.
+
 ## What's New in v11.15.0 — repair a multicam after its cameras' timecode changed
 
 ### New
