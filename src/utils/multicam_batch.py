@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from src.utils.clip_data import index_pool
-from src.utils.resolve211_multicam import normalize_options
+from src.utils.resolve211_multicam import creation_refusal, normalize_options
 
 FIELDS = {"name", "clip_ids", "options"}
 MATCHED_BY_NAME = (
@@ -74,14 +74,15 @@ def plan(resolve: Any, root: Any, multicams: List[Any], shared: Dict[str, Any]) 
         row["name"] = entry["name"].strip()
         row["clip_ids"] = list(entry["clip_ids"])
         names[row["name"]] = names.get(row["name"], 0) + 1
+    all_modes = {3}
     for row, entry in zip(rows, multicams):
         if "error" in row:
             continue
         if names[row["name"]] > 1:
             row["error"] = f"{names[row['name']]} entries have this name; each multicam needs its own"
             continue
-        options, error = normalize_options(
-            resolve, {**shared, **(entry.get("options") or {}), "name": row["name"]})
+        raw_options = {**shared, **(entry.get("options") or {}), "name": row["name"]}
+        options, error = normalize_options(resolve, raw_options, all_modes=all_modes)
         if error:
             row["error"] = error
             continue
@@ -94,10 +95,27 @@ def plan(resolve: Any, root: Any, multicams: List[Any], shared: Dict[str, Any]) 
             continue
         row["_clips"] = [by_id[clip_id] for clip_id in row["clip_ids"]]
         row["_options"] = options
+
+    # A later row can reveal that an earlier numeric mode also means ALL.
+    for row in rows:
+        if "_options" not in row or row["_options"].get("multicamAudioMode") not in all_modes:
+            continue
+        refusal = creation_refusal(row["_clips"])
+        if refusal:
+            row["error"] = refusal
+            del row["_clips"], row["_options"]
+        else:
+            row["_all_channels"] = True
     return rows
 
 
 def _create(mp: Any, row: Dict[str, Any]) -> None:
+    # A previous row may have taken time. Check the live inputs again before writing.
+    if row.get("_all_channels"):
+        refusal = creation_refusal(row["_clips"])
+        if refusal:
+            row["error"] = refusal
+            return
     try:
         created = mp.CreateMulticamClip(row["_clips"], row["_options"])
         if not isinstance(created, (list, tuple)) or not created or any(not clip for clip in created):

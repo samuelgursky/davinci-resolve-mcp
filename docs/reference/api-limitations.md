@@ -12,7 +12,7 @@ that none exists).
 
 **Verified on:** DaVinci Resolve Studio 21.0.2
 
-**Totals:** 43 missing capabilities, 63 bugs / unreliable behaviors.
+**Totals:** 43 missing capabilities, 64 bugs / unreliable behaviors.
 
 The authoritative source is the runtime-queryable `api_truth` ledger
 (`resolve_control api_truth "<query>"`); this document is generated from
@@ -534,6 +534,13 @@ values, or automation-hostile modal prompts.
 - **Behavior:** Returns None and pops a modal 'Save Current Project' dialog when the current unsaved/Untitled project blocks the switch. SaveProject() on an Untitled project re-triggers the same modal. BROADER THAN 'UNTITLED', measured on Studio 21.0.4.5 (2026-08-12): with a NAMED project current (a conform project left open on the Deliver page), CreateProject returned None for a brand-new name and SaveProject returned False — with NO modal on screen, confirmed by screenshot, so the dialog is not the only mechanism. The connection was healthy throughout: OpenPage('edit') returned True in the same session, and moving to the Edit page did not help. Loading ANY clean project immediately unblocked it — CreateProject succeeded on the very next call. So the trigger is the current project, not the 'Untitled' name, and a bare False/None is the only signal.
 - **Workaround / current handling:** Get the current project saved before anything else: ProjectManager.SaveProject() must return True. When it returns False, or the project is an 'Untitled Project' with content, stop and have it saved in Resolve by hand. Loading another project does unblock CreateProject, but LoadProject and CloseProject both DISCARD whatever could not be saved, so use that way out only for a project known to be empty or disposable. project_manager create and load do these checks. Never assume a bare None here means the name is taken; check GetProjectListInCurrentFolder().
 - **Tags:** project, modal, silent-failure
+
+### MediaPool.CreateMulticamClip (All Channels with standalone audio)
+
+- **Object:** `MediaPool`
+- **Behavior:** On Studio 21.2.2.9 for Windows, creating a timecode-synced multicam from two silent video clips and a standalone mono WAV with MULTICAM_AUDIO_ALL opened Resolve's problem reporter and Resolve exited. Observed once in an isolated project. The precise cause is unconfirmed. SOURCE and REFERENCE created multicams with the same inputs.
+- **Workaround / current handling:** Refuse All Channels with standalone audio. Choose the desired source or reference routing explicitly and verify the exported tracks.
+- **Tags:** multicam, audio, windows
 
 ### TimelineItem.GetSourceStartFrame
 

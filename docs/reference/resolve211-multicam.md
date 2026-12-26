@@ -18,6 +18,11 @@ frame rates are refused. Omitted options stay omitted. Resolve controls native
 defaults, including createBinForSourceClips=true, which can reorganize source
 clips in the media pool. No source files are modified by this wrapper.
 
+All Channels is an exception. A standalone audio file in this mode has
+coincided with a Resolve crash on Windows. For both single and batch creation,
+use All Channels only with verified video inputs. For a separate recorder,
+choose Source or Reference. The guard applies on every platform.
+
 ## Many at once
 
 Compound `media_pool create_multicam_clips` takes `multicams`, a list of
