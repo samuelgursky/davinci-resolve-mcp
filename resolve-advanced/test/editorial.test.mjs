@@ -628,3 +628,12 @@ test('parseOTIO keeps the media path of a verbatim Resolve export', () => {
     assert.ok(e.sourcePath.startsWith('/Users/') && e.sourcePath.endsWith(`/${e.source}`), e.sourcePath);
   }
 });
+
+test('FCP7 XML names are read as written, not as numbers', () => {
+  const names = ['12.10', '12.1', '0012', '1e5', 'Caf&#233; &amp; Bar'];
+  const items = names.map((n, i) => `<clipitem><name>${n}</name><start>${i * 24}</start><end>${(i + 1) * 24}</end><in>0</in><out>24</out></clipitem>`);
+  const xml = `<xmeml version="4"><sequence><name>007</name><rate><timebase>24</timebase></rate><media><video><track>${items.join('')}</track></video></media></sequence></xmeml>`;
+  const events = parseInterchange('xml', xml, { sequenceName: '007' });
+  assert.deepEqual(events.map((e) => e.source), ['12.10', '12.1', '0012', '1e5', 'Café & Bar']);
+  assert.deepEqual(events.map((e) => [e.recIn, e.recOut]), names.map((_, i) => [i * 24, (i + 1) * 24]));
+});

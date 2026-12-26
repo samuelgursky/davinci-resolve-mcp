@@ -538,7 +538,9 @@ export function parseXMEMLEvents(xml, opts = {}) {
 
 function parseXmemlSequences(xml, opts) {
   const { XMLParser } = require('fast-xml-parser');
-  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
+  // Text stays as written: read as a number, a clip named 12.10 became 12.1 and 0012 became 12.
+  // Numeric fields are converted where they are used. htmlEntities decodes references like &#233;.
+  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', parseTagValue: false, htmlEntities: true });
   const doc = parser.parse(xml);
   if (doc.fcpxml !== undefined) {
     throw new Error('this is an FCPXML (Final Cut Pro X) document, which is a different format from FCP7 XML and is not read here. Export an FCP7 XML, OTIO, AAF or EDL instead.');
