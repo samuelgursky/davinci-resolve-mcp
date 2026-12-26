@@ -2,6 +2,26 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.15.5 — on Node 24 the advanced server uses Node's own SQLite
+
+### Changed
+
+- **On Node 24 and later, the advanced server no longer loads `better-sqlite3`.** Every feature that opens a database (`project_db`, `project_read`, `fairlight`, `pipeline`, conform lineage) now uses the SQLite built into Node, so none of them needs an extra install there. Version 11 of `better-sqlite3` was reported to abort the whole process on Node 24.21, and a native abort cannot be caught. Reported by @Zniiwax ([#482](https://github.com/samuelgursky/davinci-resolve-mcp/issues/482)).
+- Node 20 and 22 still use `better-sqlite3` where it is installed.
+
+### Fixed
+
+- **The built-in SQLite now behaves like `better-sqlite3`.** On Node 22 it is the fallback when the add-on is missing. It now waits up to 5 seconds for a locked file, reads very large integers instead of failing, and deletes dependent rows in a Resolve project the way the add-on does.
+
+### Tests
+
+- The advanced suite also runs on Node 24 in CI.
+
+### Limits
+
+- The abort did not reproduce here in 160 runs, so its cause is not confirmed. The fix is that the add-on is not loaded.
+- `npm install` may still install `better-sqlite3` on Node 24, because it is an optional dependency for Node 20 and 22. The server does not load it.
+
 ## What's New in v11.15.4 — a renamed clip is still recognised when another clip overlaps it
 
 ### Fixed
