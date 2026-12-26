@@ -30,7 +30,16 @@ function readInserts(model) {
   const tail = runs.at(-1);
   check(tail?.length === 3 && tail.every((r, i) => r.count === 100 && r.id === [1112, 1324, 1326][i]) &&
     tail[2].end === model.length - 8 && model.readBigUInt64LE(tail[2].end) === 2n);
-  if (!presets && contextCount === 5 && context.end - context.start === 44) return [];
+  if (!presets) {
+    // A preset transfer can archive a dry timeline with the sixth
+    // context already registered, but with no parameter assignments.
+    const size = context.end - context.start;
+    check((contextCount === 5 && size === 44) ||
+      (contextCount === 6 && size === 52 && model.readUInt32LE(context.start + 44) === 32 &&
+        model.readUInt32LE(context.start + 48) === 0));
+    checkPlacement(model, runs, []);
+    return [];
+  }
   check(presets?.version === 2 && contextCount === 6 && context.end - context.start === 76);
   check(model.readUInt32LE(context.start + 44) === 32 && model.readUInt32LE(context.start + 48) === 6);
   // The observed context assigns six consecutive controls to this insert.
@@ -77,18 +86,39 @@ function readInserts(model) {
     at = next;
   }
   check(at === end);
+  checkPlacement(model, runs, inserts);
+  return inserts;
+}
+
+function checkPlacement(model, runs, inserts) {
   // Independent placement evidence on the one-track stereo layout.
   // A track insert sets property 0x1d on both channels. A bus insert
   // sets it on the bus only. Reject a stale preset or a mismatched owner.
+  // A VCA or folder can also have a strip. An assigned ID must have
+  // exactly one owner in the model. 0xffffffff means unassigned.
+  const owners = new Map();
+  for (const run of runs) {
+    for (const r of run) {
+      if (r.id !== 0x458) continue;
+      for (let i = 0; i < r.count; i++) {
+        const id = model.readUInt32LE(r.dataStart + 4 * i);
+        if (id !== 0xffffffff) owners.set(id, (owners.get(id) || 0) + 1);
+      }
+    }
+  }
   for (const [target, length, channels] of [['track', 494, 2], ['bus', 313, 1]]) {
     const matches = runs.filter((r) => r.length === length && r[0].count === channels);
     check(matches.length === 1);
     const props = matches[0].filter((r) => r.id === 0x1d && r.count === channels);
-    check(props.length === 1);
+    const strips = matches[0].filter((r) => r.id === 0x458);
+    check(props.length === 1 && strips.length === 1 && strips[0].count === channels);
+    // One active strip per stereo track or bus. Ignore unassigned slots.
+    const active = Array.from({ length: channels }, (_, i) => model.readUInt32LE(strips[0].dataStart + 4 * i))
+      .filter((id) => id !== 0xffffffff);
+    check(active.length === 1 && owners.get(active[0]) === 1);
     const expected = inserts.some((x) => x.target === target) ? 1 : 0;
     for (let i = 0; i < channels; i++) check(model.readUInt32LE(props[0].dataStart + i * 4) === expected);
   }
-  return inserts;
 }
 
 function inspectLimiters(model) {

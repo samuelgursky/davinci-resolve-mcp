@@ -26,7 +26,7 @@ const { inspectBuses } = require('../../vendor/fairlight/mixer-layout.js');
 const { inspectProject, changeProject } = require('../../vendor/fairlight/limiter-project.js');
 
 const drp = z.string().regex(/\.drp$/i);
-const projectSchema = z.object({ inputPath: drp }).strict();
+const projectSchema = z.object({ inputPath: drp, timelineId: z.string().min(1).optional() }).strict();
 const ceilingSchema = projectSchema.extend({
   target: z.enum(['bus', 'track']),
   expectedCeilingDbtp: z.number(),
@@ -91,10 +91,11 @@ export const fairlightTool = {
     'import_template', 'backup', 'restore', 'inspect_limiters', 'set_limiter_ceiling',
   ],
   description:
-    'Fairlight audio bus routing — patches the FLStudioModelBA blob (no scripting API exists for buses). Actions: read_buses_from_blob (offline codec); read_buses_from_db, expand_buses, export_template, import_template, backup, restore (DB path; needs optional better-sqlite3). The writes (expand_buses, import_template, restore) need iConfirmProjectClosed: true with Resolve fully quit, and take a snapshot of the Project.db first; restore reads only a .blob that backup wrote for that same timeline. export_template / import_template need timeline when several timelines have a mixer; expand_buses from another timeline needs replaceTargetMixer: true, because the whole mixer of the target is replaced. For an exported 21.2.2.9 .drp with one stereo track and one stereo bus, inspect_limiters({inputPath}) reads native Limiter inserts. set_limiter_ceiling({inputPath,target: bus or track,expectedCeilingDbtp,ceilingDbtp}) previews a change to an existing insert. Set dryRun:false with a fresh outputPath to write a copy. Check the mix after importing it.',
+    'Fairlight audio bus routing — patches the FLStudioModelBA blob (no scripting API exists for buses). Actions: read_buses_from_blob (offline codec); read_buses_from_db, expand_buses, export_template, import_template, backup, restore (DB path; needs optional better-sqlite3). The writes (expand_buses, import_template, restore) need iConfirmProjectClosed: true with Resolve fully quit, and take a snapshot of the Project.db first; restore reads only a .blob that backup wrote for that same timeline. export_template / import_template need timeline when several timelines have a mixer; expand_buses from another timeline needs replaceTargetMixer: true, because the whole mixer of the target is replaced. On an exported 21.2.2.9 .drp, inspect_limiters({inputPath}) reads native Limiter inserts or lists timelines when selection is required. For multiple timelines pass the returned timelineId to both actions. set_limiter_ceiling({inputPath,timelineId,target: bus or track,expectedCeilingDbtp,ceilingDbtp}) previews an edit to an existing insert on a timeline with one stereo track and one stereo bus. Set dryRun:false with a fresh outputPath to write a copy. Check the mix after importing it.',
   async handler({ action, args }) {
     if (action === 'inspect_limiters') {
-      return inspectProject(projectSchema.parse(args).inputPath);
+      const p = projectSchema.parse(args);
+      return inspectProject(p.inputPath, p.timelineId);
     }
     if (action === 'set_limiter_ceiling') {
       const p = ceilingSchema.parse(args);
