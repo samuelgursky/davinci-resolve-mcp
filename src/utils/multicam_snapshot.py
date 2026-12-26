@@ -12,6 +12,7 @@ import re
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 
 from src.utils.input_limits import BoundedZipFile, check_regular_file
 from src.utils.output_paths import native_export
@@ -83,18 +84,23 @@ def _read(archive, clip_id, project_id):
         raise ValueError("The export contains duplicate entries.")
     if project_id and _xml(archive, "project.xml").get("DbId") != project_id:
         raise ValueError("The export is from a different project.")
-    matches = []
+    sequence = None
+    owners = Counter()
     for name in names:
         if _FOLDER.search(name):
             for item in _xml(archive, name).iter("Sm2MpMulticamClip"):
+                sequences = item.findall("Sequence/Sm2Sequence")
+                owners.update(s.get("DbId") for s in sequences)
                 if item.get("DbId") == clip_id:
-                    matches.extend(item.findall("Sequence/Sm2Sequence"))
-    if len(matches) != 1 or not matches[0].get("DbId"):
+                    if sequence is not None or len(item.findall("Sequence")) != 1 or len(sequences) != 1:
+                        raise ValueError("Ambiguous multicam sequence.")
+                    sequence = sequences[0]
+    sequence_id = sequence.get("DbId") if sequence is not None else None
+    if not sequence_id or owners[sequence_id] != 1:
         raise ValueError("Could not identify one multicam sequence. Save the project and try again.")
-    sequence_id = matches[0].get("DbId")
-    if len(matches[0].findall("FrameRate")) != 1:
+    if len(sequence.findall("FrameRate")) != 1:
         raise ValueError("Ambiguous multicam clock.")
-    frame_rate = matches[0].findtext("FrameRate", "")
+    frame_rate = sequence.findtext("FrameRate", "")
     timeline_fps = archive_rate(frame_rate)
     angles = []
     for name in names:

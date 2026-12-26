@@ -516,6 +516,42 @@ class Recovery(unittest.TestCase):
         with patch.dict(self.tracks[0]["segments"][0], media_start=0, drop_frame=True):
             self.assertIn("error", self.call())
 
+    def test_audio_mapping_runtime_error_preserves_inspection_and_blocks_rebuild(self):
+        detail = "mapping failed at /private/audio-map"
+        for label, clip, expected_channels in (("camera", self.a, [None, 0]), ("target", self.mc, [0, 0])):
+            with self.subTest(target=label):
+                with (
+                    patch.object(clip, "GetAudioMapping", side_effect=RuntimeError(detail)) as read,
+                    patch.object(Clip, "AddMarker") as add,
+                    patch.object(Clip, "DeleteMarkerByCustomData") as remove,
+                    self.assertLogs(recovery.__name__, level="ERROR") as logs,
+                ):
+                    inspected = self.inspect()
+                    read.assert_called_once_with()
+                    self.assertIn(detail, "\n".join(logs.output))
+                    self.assertTrue(inspected.get("success"), inspected)
+                    self.assertEqual([r["segments"][0]["status"] for r in inspected["angles"]], ["detached"] * 2)
+                    self.assertEqual([r["segments"][0]["channels"] for r in inspected["angles"]], expected_channels)
+                    self.assertIn("audio mapping", " ".join(inspected["blockers"]))
+                    self.assertIsNone(inspected["audio_mode"])
+                    rebuilt = self.call(dry_run=False)
+                    self.assertIn("error", rebuilt)
+                    self.assertNotIn("confirm_token", rebuilt)
+                    responses = json.dumps([inspected, rebuilt])
+                    self.assertNotIn("mapping failed", responses)
+                    self.assertNotIn("/private/", responses)
+                    add.assert_not_called()
+                    remove.assert_not_called()
+                self.mp.CreateMulticamClip.assert_not_called()
+
+    def test_inspect_binds_the_output_mapping_it_verified(self):
+        output = self.mc.GetAudioMapping()
+        with patch.object(self.mc, "GetAudioMapping", side_effect=[output, {}]) as read:
+            plan = recovery.inspect(self.pm, self.project, "mc", None)
+        self.assertEqual(plan.preview["audio_mode"], "silent")
+        self.assertEqual(plan.binding["output"], output)
+        read.assert_called_once_with()
+
     def test_risk_registration(self):
         write = ("media_pool", "rebuild_multicam")
         self.assertFalse(destructive_hook.is_destructive(*write, {}))

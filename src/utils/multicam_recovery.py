@@ -6,6 +6,7 @@ No caller-controlled paths are opened. The private snapshot stays local.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import uuid
 from dataclasses import dataclass
@@ -80,27 +81,29 @@ def _frames(meta, fps):
 def _mapping(clip):
     try:
         mapping = clip.GetAudioMapping()
+    except Exception:
+        logging.getLogger(__name__).exception("Resolve could not read the multicam audio mapping.")
+        return {}
+    try:
         if isinstance(mapping, str):
             mapping = json.loads(mapping)
         if isinstance(mapping, dict) and mapping.get("linked_audio") == {}:
             return mapping
-    except (AttributeError, ValueError, TypeError):
+    except ValueError:
         pass
     return {}
 
 
-def _silent_output(target):
+def _silent_output(mapping):
     # Resolve supplies an empty adaptive stereo bus even for silent video.
-    mapping = _mapping(target)
     return (mapping.get("embedded_audio_channels") == 2 and
             mapping.get("track_mapping") == {
                 "1": {"channel_idx": [1, 2], "mute": False, "type": "adaptive_2"}})
 
 
-def _channels(clip, meta):
+def _channels(mapping, meta):
     """Recognize a single, unmixed embedded mono/stereo track. Never expose linked paths."""
     channels = _number(meta.get("Audio Ch"))
-    mapping = _mapping(clip)
     if mapping.get("embedded_audio_channels") != channels:
         return None
     if meta.get("Type") == "Video":
@@ -129,7 +132,7 @@ def _segment(entry, clips, by_path, timeline_fps):
         result["status"] = "source_mismatch"
         return result, None
     result.update(source_name=source.GetName(), source_start_tc=meta.get("Start TC"),
-                  kind=meta.get("Type"), channels=_channels(source, meta))
+                  kind=meta.get("Type"), channels=_channels(_mapping(source), meta))
     if meta.get("Online Status") != "Online":
         result["status"] = "source_unavailable"
         return result, None
@@ -188,13 +191,13 @@ def _inputs(angles):
     return list(ordered.values())
 
 
-def _audio_mode(rows, target, fps):
+def _audio_mode(rows, target, output, fps):
     """Infer only the two unambiguous layouts. Never try ALL as a fallback."""
     videos = [a["segments"][0] for a in rows if a["segments"]]
     sounds = [a["audio"][0] for a in rows if a["audio"]]
     if not sounds:
-        return "silent" if all(v["channels"] == 0 for v in videos) and _silent_output(target) else None
-    channels = _channels(target, target.GetClipProperty())
+        return "silent" if all(v["channels"] == 0 for v in videos) and _silent_output(output) else None
+    channels = _channels(output, target.GetClipProperty())
     if not channels or {s["channel_layout"] for s in sounds} != {("mono" if channels == 1 else "stereo")}:
         return None
     if any(s["channels"] != channels or s["fps"] != fps or
@@ -260,8 +263,10 @@ def inspect(pm, project, clip_id, base):
         for kind in ("segments", "audio"):
             for entry in t[kind]:
                 part, source = _segment(entry, clips, by_path, fps)
-                if source is None or part.get("channels") is None:
+                if source is None:
                     blockers.append("Check source identities, time ranges, frame rates and channel mappings.")
+                elif part["channels"] is None:
+                    blockers.append("A source audio mapping is unavailable or unsupported.")
                 else:
                     # Bind the path just matched against the export. A later read can
                     # already describe another file if the source was relinked.
@@ -280,7 +285,10 @@ def inspect(pm, project, clip_id, base):
         blockers.append("Need at least two distinct video sources.")
     if any(s.get("kind") == "Audio" for s in videos):
         blockers.append("A video angle points to an audio-only source.")
-    mode = None if blockers else _audio_mode(rows, target, fps)
+    output = _mapping(target)
+    if not output:
+        blockers.append("The multicam output audio mapping is unavailable or unsupported.")
+    mode = None if blockers else _audio_mode(rows, target, output, fps)
     if not mode and not blockers:
         blockers.append("The original audio routing is not a verified mono/stereo source or reference layout.")
     length = _number(target.GetClipProperty("Frames"))
@@ -304,7 +312,7 @@ def inspect(pm, project, clip_id, base):
               "angles": rows, "blockers": list(dict.fromkeys(blockers)), "sync_mode": None}
     # The same IDs can point at different files after a relink.
     binding = {"project": _identity(project), "report": report,
-               "output": _mapping(target), "parents": parents, "clip_bins": clip_bins,
+               "output": output, "parents": parents, "clip_bins": clip_bins,
                "paths": [verified_paths[_identity(c)] for c in sources]}
     return Plan(report, sources, binding)
 
@@ -387,7 +395,7 @@ def _check_source(c, part, path, tag):
              and _frames(meta, part["fps"]) == part["frames"] and meta.get("Online Status") == "Online"
              and meta.get("Type") == part["kind"] and rate(meta.get("FPS")) == part["fps"]
              and clock(meta.get("Start TC"), meta.get("FPS")) is not None
-             and _channels(c, meta) == part["channels"] and _clear_bounds(c),
+             and _channels(_mapping(c), meta) == part["channels"] and _clear_bounds(c),
              "A camera source changed during the rebuild.")
     # Check markers last, immediately before AddMarker on the write path.
     markers = c.GetMarkers()

@@ -130,6 +130,15 @@ class TestMulticamSnapshot(unittest.TestCase):
         cases = (
             ("missing_clip", _mp_folder(_clip_entry("other", "seq")), "mc"),
             ("duplicate_identity", _mp_folder(_clip_entry("mc", "seq-1"), _clip_entry("mc", "seq-2")), "mc"),
+            ("duplicate_sequence_wrapper", _mp_folder(_clip_entry().replace("<Sequence>", "<Sequence/><Sequence>")), "mc"),
+            ("duplicate_owner_missing_sequence", _mp_folder(
+                _clip_entry("mc", "seq"),
+                '<Element><Sm2MpMulticamClip DbId="mc"><Name>Duplicate</Name></Sm2MpMulticamClip></Element>',
+            ), "mc"),
+            ("shared_sequence_id", _mp_folder(
+                _clip_entry("mc", "seq", "Pair"),
+                _clip_entry("other-mc", "seq", "OtherPair"),
+            ), "mc"),
             ("wrong_clip_type", _mp_folder(_clip_entry("mc", "seq", tag="Sm2MpTimelineClip")), "mc"),
         )
         for label, folder_xml, target_id in cases:
