@@ -64,6 +64,11 @@ can use live UI; direct DB maintenance remains offline. See
   patches. Pass `timeline` when several timelines have a mixer; `expand_buses`
   from another timeline replaces the target's whole mixer and needs
   `replaceTargetMixer:true`.
+- For an exported Studio 21.2.2.9 project, start with `fairlight`
+  `inspect_limiters`. If it lists several timelines, select by `timelineId`.
+  `set_limiter_ceiling` previews a change to an existing Limiter on a single
+  stereo track or its stereo bus. Write only to a new project copy and
+  check the mix after import.
 - **`audio`** — offline ffmpeg: `split` (silence/TC/intervals), `trim`,
   `convert` (needs ffmpeg on PATH — GPL, not bundled). Align/loudness-measure not
   yet vendored.
@@ -89,11 +94,10 @@ can use live UI; direct DB maintenance remains offline. See
 
 - Timeline audio `SetProperty` (e.g. `Volume`) can return false for some
   generated item types; `AutoSyncAudio` depends on media + Resolve's sync engine.
-- The public API does not expose Fairlight mix automation curves or plugin graphs
-  — use `fairlight` for bus structure, not automation.
-- **The whole-mix preset workaround is version-gated, and it is the only write
-  path there is.** Per-parameter Fairlight control does not exist at any version;
-  what exists is `GetFairlightPresets` + `ApplyFairlightPresetToCurrentTimeline`,
+- The public API does not expose Fairlight mix automation curves or plugin graphs.
+  The offline limiter editor works on a project export.
+- **Live preset application is version-gated.** The public scripting API offers
+  `GetFairlightPresets` and `ApplyFairlightPresetToCurrentTimeline`,
   which apply a saved mix wholesale. Both require **Resolve 20.2.2+** and are
   absent on 19.1.3 (confirmed live). So on an older build the per-parameter gap
   is the entire story and there is no workaround to offer — check with

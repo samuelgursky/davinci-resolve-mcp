@@ -12,9 +12,9 @@
  *   - FLStudioModelBA lives in Sm2Sequence.FieldsBlob (KV type-12 blob)
  *   - Raw blob: 4-byte u32BE decompressed size + zlib body
  *   - Decompressed: ~400-550KB AdrDatabase format with 7 sections
- *   - Sections 0-5 are FIXED SIZE across all projects (281,839 bytes total)
- *   - Section 6 (offset 281,839+) contains all bus/track configuration
- *   - Bus definition table at offset 281,907: u32LE count + per-bus records
+ *   - The writer requires the tested layout with UserViews marker at 281,839
+ *     and bus table at 281,907 (u32LE count + per-bus records).
+ *   - Saved view lengths vary. For offline reads see mixer-layout.js.
  *   - Bus names stored as id=0xBC records near end of Section 6
  *   - Per-bus property records surround the bus names; bus-records.js finds and resizes them
  *
