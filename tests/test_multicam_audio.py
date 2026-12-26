@@ -144,6 +144,36 @@ class RecorderTests(unittest.TestCase):
         self.ctx.pool.append(result)
         return [result]
 
+    def test_output_metadata_changes_around_creation(self):
+        other = fixture.Clip("other", "Other")
+        self.ctx.pool.append(other)
+        create = self.ctx.mp.CreateMulticamClip
+        for stage in ("before", "original", "copy"):
+            for key, value in (("Sample Rate", "44100"), ("Audio Ch", "2")):
+                with self.subTest(stage=stage, key=key):
+                    def during_name_check():
+                        if self.ctx.a.markers and stage == "before":
+                            self.ctx.mc.meta[key] = value
+                        elif create.called and stage != "before":
+                            clip = self.ctx.mc if stage == "original" else self.ctx.pool[-1]
+                            clip.meta[key] = value
+                        return other.name
+
+                    create.reset_mock()
+                    with patch.object(other, "GetName", during_name_check), patch.dict(self.ctx.mc.meta):
+                        result = self.ctx.apply()
+                    self.assertEqual(result["status"], "incomplete")
+                    self.assertIn("output routing changed", result["error"])
+                    self.assertFalse(result.get("layout_verified"))
+                    self.assertFalse(self.ctx.a.markers or self.ctx.b.markers or self.wav.markers)
+                    if stage == "before":
+                        create.assert_not_called()
+                        self.assertNotIn("clip_id", result)
+                    else:
+                        self.assertEqual(result["clip_id"], "copy")
+                        self.assertIn("Inspect it before retrying.", result["error"])
+                        self.ctx.pool.pop()
+
     def test_one_recorder_shared_by_all_angles(self):
         preview = self.ctx.call()
         self.assertEqual(preview["input_ids"], ["a", "b", "wav"])

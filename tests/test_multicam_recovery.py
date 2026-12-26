@@ -40,7 +40,7 @@ class Clip:
         return self.marks
 
     def AddMarker(self, frame, color, name, note, duration, tag):
-        self.markers[frame] = {"customData": tag}
+        self.markers[frame] = dict(color=color, name=name, note=note, duration=duration, customData=tag)
         return True
 
     def DeleteMarkerByCustomData(self, tag):
@@ -235,6 +235,160 @@ class Recovery(unittest.TestCase):
         self.assertFalse(self.apply()["success"])
         self.assertEqual(self.mp.CreateMulticamClip.call_count, 1)
         self.assertFalse(self.a.markers or self.b.markers)
+
+    def test_cleanup_preserves_moved_edited_or_duplicated_sync_markers(self):
+        self.a.DeleteMarkerByCustomData = Mock(wraps=self.a.DeleteMarkerByCustomData)
+        for change in ("move", "duplicate", "color", "name", "note", "duration"):
+            with self.subTest(change=change):
+                def edit(*args):
+                    result = self.create(*args)
+                    marker = self.a.markers[54]
+                    if change == "move":
+                        self.a.markers[12] = self.a.markers.pop(54)
+                    elif change == "duplicate":
+                        self.a.markers[12] = marker.copy()
+                    else:
+                        marker[change] = 5 if change == "duration" else "editor"
+                    self.edited = copy.deepcopy(self.a.markers)
+                    return result
+
+                self.mp.CreateMulticamClip.side_effect = edit
+                result = self.apply()
+                self.pool.pop()
+                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(result["marker_cleanup_failed"], [{"source_id": "a", "frame": 54}])
+                self.assertEqual(self.a.markers, self.edited)
+                self.a.DeleteMarkerByCustomData.assert_not_called()
+                self.assertFalse(self.b.markers)
+                self.a.markers.clear()
+
+    def test_marker_cleanup_needs_the_same_source_and_complete_marker(self):
+        for changed in ("source", "unreadable", "incomplete"):
+            with self.subTest(changed=changed):
+                def create(*args):
+                    result = self.create(*args)
+                    if changed == "incomplete":
+                        self.a.markers[54]["note"] = "keep"
+                        self.a.GetMarkers = lambda: {54: {"customData": self.a.markers[54]["customData"]}}
+                    else:
+                        self.a.key = "another" if changed == "source" else None
+                    return result
+
+                self.mp.CreateMulticamClip.side_effect = create
+                with (patch.object(self.a, "key", "a"), patch.object(self.a, "GetMarkers", self.a.GetMarkers),
+                      patch.object(self.a, "DeleteMarkerByCustomData", wraps=self.a.DeleteMarkerByCustomData) as delete):
+                    result = self.apply()
+                    self.pool.pop()
+                    delete.assert_not_called()
+                    self.assertEqual(result["status"], "incomplete")
+                    self.assertEqual(result["marker_cleanup_failed"], [{"source_id": "a", "frame": 54}])
+                    self.assertIn(54, self.a.markers)
+                    self.assertFalse(self.b.markers)
+                self.a.markers.clear()
+
+    def test_silent_copy_with_different_reported_audio_metadata_is_not_verified(self):
+        for field, value in (("Audio Ch", "8"), ("Sample Rate", "44100"), ("Audio Ch", None)):
+            with self.subTest(field=field, value=value):
+                def drift(*args):
+                    copy = self.create(*args)
+                    if value is None:
+                        del copy[0].meta[field]
+                    else:
+                        copy[0].meta[field] = value
+                    return copy
+
+                self.mp.CreateMulticamClip.side_effect = drift
+                result = self.apply()
+                self.pool.pop()
+                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(result["clip_id"], "copy")
+                self.assertFalse(result.get("layout_verified"))
+                self.assertFalse(self.a.markers or self.b.markers)
+
+    def test_unreadable_multicam_properties_block_before_markers(self):
+        original = self.mc.GetClipProperty
+        self.mc.GetClipProperty = lambda key=None: {} if key is None else original(key)
+        self.a.AddMarker = Mock(wraps=self.a.AddMarker)
+        self.assertIn("error", self.call())
+        self.a.AddMarker.assert_not_called()
+        self.mp.CreateMulticamClip.assert_not_called()
+
+    def test_cleanup_skips_a_marker_if_another_tag_is_unreadable(self):
+        def create(*args):
+            result = self.create(*args)
+            self.a.markers[12] = {"note": "editor"}
+            return result
+
+        self.a.DeleteMarkerByCustomData = Mock(wraps=self.a.DeleteMarkerByCustomData)
+        self.mp.CreateMulticamClip.side_effect = create
+        result = self.apply()
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["marker_cleanup_failed"], [{"source_id": "a", "frame": 54}])
+        self.a.DeleteMarkerByCustomData.assert_not_called()
+        self.assertFalse(self.b.markers)
+
+    def test_unchanged_full_marker_readback_can_be_removed(self):
+        def add(frame, color, name, note, duration, tag):
+            self.a.markers[float(frame)] = dict(color=color, name=name, note=note,
+                                                duration=float(duration), customData=tag)
+            return True
+
+        self.a.AddMarker = add
+        self.assertTrue(self.apply()["success"])
+        self.assertFalse(self.a.markers or self.b.markers)
+
+    def test_marker_edit_before_creation_blocks_sync_and_preserves_edit(self):
+        add = self.b.AddMarker
+
+        def edit(*args):
+            self.a.markers[54]["note"] = "keep"
+            return add(*args)
+
+        self.b.AddMarker = edit
+        result = self.apply()
+        self.mp.CreateMulticamClip.assert_not_called()
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(self.a.markers[54]["note"], "keep")
+        self.assertFalse(self.b.markers)
+
+    def test_final_name_scan_cannot_hide_late_changes(self):
+        prior = Clip("prior", "Prior")
+        self.pool.append(prior)
+        for change in ("copy_clock", "copy_output", "copy_channels", "original_rate",
+                       "original", "source", "marker", "bounds", "folder"):
+            with self.subTest(change=change):
+                def during_names():
+                    if self.mp.CreateMulticamClip.called:
+                        if change == "copy_clock":
+                            self.pool[-1].meta["Start TC"] = "05:00:00:00"
+                        elif change == "copy_output":
+                            self.pool[-1].GetAudioMapping = lambda: {}
+                        elif change == "copy_channels":
+                            self.pool[-1].meta["Audio Ch"] = "8"
+                        elif change == "original_rate":
+                            self.mc.meta["Sample Rate"] = "44100"
+                        elif change == "original":
+                            self.mc.meta["Frames"] = "99"
+                        elif change == "source":
+                            self.a.meta["File Path"] = "/private/replacement"
+                        elif change == "marker":
+                            self.a.markers[5] = {"customData": "editor"}
+                        elif change == "bounds":
+                            self.a.marks["video"] = {"in": 5}
+                        else:
+                            self.mp.GetCurrentFolder = lambda: SimpleNamespace(GetUniqueId=lambda: "other")
+                    return prior.name
+
+                self.mp.CreateMulticamClip.reset_mock()
+                with (patch.object(prior, "GetName", during_names), patch.dict(self.mc.meta),
+                      patch.dict(self.a.meta), patch.object(self.a, "markers", {}), patch.dict(self.a.marks),
+                      patch.object(self.mp, "GetCurrentFolder", self.mp.GetCurrentFolder)):
+                    result = self.apply()
+                self.pool.pop()
+                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(result["clip_id"], "copy")
+                self.assertNotIn("layout_verified", result)
+                self.assertNotIn("/private/", json.dumps(result))
 
     def test_failed_cleanup_reports_copy_and_does_not_claim_success(self):
         self.a.DeleteMarkerByCustomData = lambda tag: False

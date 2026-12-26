@@ -17,6 +17,7 @@ from src.utils.multicam_snapshot import snapshot
 from src.utils.resolve211_multicam import normalize_options
 
 REBUILD_LOCK = threading.Lock()
+SYNC_MARKER = {"color": "Blue", "name": "Multicam sync", "note": "", "duration": 1}
 LAYOUT_NOTE = "Multicam export layout verified on DaVinci Resolve Studio 21.2.2.9 for Windows."
 
 
@@ -191,13 +192,18 @@ def _inputs(angles):
     return list(ordered.values())
 
 
-def _audio_mode(rows, target, output, fps):
+def _audio_properties(meta):
+    # Silent outputs can omit these fields. Bind what Resolve actually reported.
+    return [meta.get("Audio Ch"), meta.get("Sample Rate")]
+
+
+def _audio_mode(rows, meta, output, fps):
     """Infer only the two unambiguous layouts. Never try ALL as a fallback."""
     videos = [a["segments"][0] for a in rows if a["segments"]]
     sounds = [a["audio"][0] for a in rows if a["audio"]]
     if not sounds:
         return "silent" if all(v["channels"] == 0 for v in videos) and _silent_output(output) else None
-    channels = _channels(output, target.GetClipProperty())
+    channels = _channels(output, meta)
     if not channels or {s["channel_layout"] for s in sounds} != {("mono" if channels == 1 else "stereo")}:
         return None
     if any(s["channels"] != channels or s["fps"] != fps or
@@ -288,7 +294,12 @@ def inspect(pm, project, clip_id, base):
     output = _mapping(target)
     if not output:
         blockers.append("The multicam output audio mapping is unavailable or unsupported.")
-    mode = None if blockers else _audio_mode(rows, target, output, fps)
+    output_meta = target.GetClipProperty() if not blockers else {}
+    if not blockers and (not isinstance(output_meta, dict) or output_meta.get("Type") != "Multicam" or
+                         any(not output_meta.get(key) for key in ("FPS", "Frames", "Start TC"))):
+        output_meta = {}
+        blockers.append("The multicam output properties could not be read.")
+    mode = None if blockers else _audio_mode(rows, output_meta, output, fps)
     if not mode and not blockers:
         blockers.append("The original audio routing is not a verified mono/stereo source or reference layout.")
     length = _number(target.GetClipProperty("Frames"))
@@ -312,7 +323,8 @@ def inspect(pm, project, clip_id, base):
               "angles": rows, "blockers": list(dict.fromkeys(blockers)), "sync_mode": None}
     # The same IDs can point at different files after a relink.
     binding = {"project": _identity(project), "report": report,
-               "output": output, "parents": parents, "clip_bins": clip_bins,
+               "output": output, "audio_properties": _audio_properties(output_meta),
+               "parents": parents, "clip_bins": clip_bins,
                "paths": [verified_paths[_identity(c)] for c in sources]}
     return Plan(report, sources, binding)
 
@@ -375,17 +387,25 @@ def _check_context(pm, project, plan):
              "The current project or destination bin changed.")
 
 
-def _check_original(clips, plan):
+def _check_multicam(clips, plan):
     before = plan.preview
-    original = clips.get(before["clip_id"])
-    _require(original and original.GetClipProperty("Type") == "Multicam"
-             and original.GetName() == before["name"]
-             and original.GetClipProperty("Start TC") == before["start_tc"]
-             and rate(original.GetClipProperty("FPS")) == before["fps"]
-             and clock(before["start_tc"], original.GetClipProperty("FPS")) is not None
-             and _number(original.GetClipProperty("Frames")) == before["frames"]
-             and _mapping(original) == plan.binding["output"],
-             "The original multicam or its output routing changed.")
+    clip = clips.get(before["clip_id"])
+    _require(clip and _identity(clip) == before["clip_id"] and clip.GetName() == before["name"],
+             "A multicam changed identity or name during the rebuild.")
+    meta = clip.GetClipProperty()
+    _require(meta.get("Type") == "Multicam" and meta.get("Start TC") == before["start_tc"]
+             and rate(meta.get("FPS")) == before["fps"]
+             and clock(before["start_tc"], meta.get("FPS")) is not None
+             and _number(meta.get("Frames")) == before["frames"]
+             and _mapping(clip) == plan.binding["output"]
+             and _audio_properties(meta) == plan.binding["audio_properties"],
+             "A multicam's timing or output routing changed during the rebuild.")
+
+
+def _sync_marker(marker, tag):
+    # The editor can change a marker without changing its customData.
+    return (isinstance(marker, dict) and marker.get("customData") == tag
+            and all(marker.get(key) == value for key, value in SYNC_MARKER.items()))
 
 
 def _check_source(c, part, path, tag):
@@ -403,7 +423,7 @@ def _check_source(c, part, path, tag):
         _require(markers == {}, "The source markers changed.")
     else:
         _require(isinstance(markers, dict) and len(markers) == 1
-                 and markers.get(part["marker_frame"], {}).get("customData") == tag,
+                 and _sync_marker(markers.get(part["marker_frame"]), tag),
                  "A temporary sync marker could not be verified.")
 
 
@@ -439,8 +459,14 @@ def _cleanup(touched, tag):
     for clip, key, frame in touched:
         try:
             markers = _cleanup_markers(clip)
-            if any(m.get("customData") == tag for m in markers.values()):
-                if clip.DeleteMarkerByCustomData(tag) is not True:
+            tagged = [f for f, m in markers.items() if m.get("customData") == tag]
+            _require(_identity(clip) == key, "The source changed before marker cleanup.")
+            if tagged:
+                # DeleteMarkerByCustomData can select a duplicate. Leave any
+                # ambiguous, moved or edited cue for the editor to review.
+                if (tagged != [frame] or not _sync_marker(markers[frame], tag)
+                        or any(not isinstance(m.get("customData"), str) for m in markers.values())
+                        or clip.DeleteMarkerByCustomData(tag) is not True):
                     failed.append({"source_id": key, "frame": frame})
                     continue
             # An AddMarker that lost its tag cannot be undone safely by frame.
@@ -482,14 +508,15 @@ def apply(resolve, pm, project, plan, base):
             _check_source(c, part, path, None)
             frame = part["marker_frame"]
             touched.append((c, _key(part), frame))
-            _require(c.AddMarker(frame, "Blue", "Multicam sync", "", 1, tag) is True,
+            _require(c.AddMarker(frame, SYNC_MARKER["color"], SYNC_MARKER["name"], SYNC_MARKER["note"],
+                                 SYNC_MARKER["duration"], tag) is True,
                      "Resolve refused a temporary sync marker.")
         mp = project.GetMediaPool()
         existing, parents, clip_bins = _pool(mp)
         _require(not _named(existing, result["name"]) and parents == plan.binding["parents"]
                  and clip_bins == plan.binding["clip_bins"],
                  "The Media Pool changed. Inspect the current clips before trying again.")
-        _check_original(existing, plan)
+        _check_multicam(existing, plan)
         _check_sources(plan, tag)
         _check_writable(pm, project, plan)
         new = mp.CreateMulticamClip(plan.sources, options)
@@ -512,15 +539,14 @@ def apply(resolve, pm, project, plan, base):
         fresh = inspect(pm, project, result["clip_id"], base)
         after = fresh.preview
         _check_context(pm, project, plan)
-        _check_sources(plan, None)
         confirmed, parents, clip_bins = _pool(mp)
-        _check_original(confirmed, plan)
         before = plan.binding["clip_bins"]
         expected = {**before, result["clip_id"]: plan.binding["folder"]}
         if result["clip_id"] in before or parents != plan.binding["parents"] or clip_bins != expected:
             return {**result, "error": "The Media Pool changed beyond the expected new copy. "
                     "Check the bin and the returned clip ID before trying again."}
         _require(fresh.binding["output"] == plan.binding["output"]
+                 and fresh.binding["audio_properties"] == plan.binding["audio_properties"]
                  and _named(confirmed, result["name"]) == {result["clip_id"]}
                  and fresh.binding["paths"] == plan.binding["paths"],
                  "Could not verify the new clip in the intended folder.")
@@ -530,6 +556,15 @@ def apply(resolve, pm, project, plan, base):
                  and _layout(after) == _layout(preview)
                  and all(s["status"] == "range_matches" for a in after["angles"] for s in a["segments"] + a["audio"]),
                  "The new multicam's source order, timing or links could not be verified.")
+        # Walking every bin and comparing all names can take time. Recheck
+        # the current handles after that scan, including the new copy.
+        for _, part, path in _source_rows(plan):
+            _check_source(confirmed[_key(part)], part, path, None)
+        _check_multicam(confirmed, plan)
+        _check_multicam(confirmed, fresh)
+        _check_context(pm, project, plan)
+    except Refusal as exc:
+        return {**result, "error": f"A copy was created. {exc} Inspect it before retrying."}
     except Exception:
         return {**result, "error": "A copy was created but its layout could not be verified. "
                 "Save and inspect it before trying again."}
