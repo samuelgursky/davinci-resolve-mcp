@@ -8,9 +8,8 @@
  * DB. Requires the OPTIONAL native dep `better-sqlite3` — lazy-loaded so the
  * core server never depends on it.
  *
- * NOTE: the offline .drp-ZIP path (extract Sm2Sequence FieldsBlob → patch → re-zip)
- * is the remaining net-new adapter (A0 spike confirmed the surface exists; needs a
- * Fairlight-configured .drp fixture to validate). DB path is wired here meanwhile.
+ * Native Limiter inspection and ceiling changes use only exported .drp copies.
+ * They do not need SQLite or a running Resolve session.
  */
 
 import { z } from 'zod';
@@ -19,9 +18,22 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { withProjectDbWrite } from '../db-patch.mjs';
 import { optionalDepMessage } from '../capabilities.mjs';
+import { writeToolOutput } from '../output-root.mjs';
 
 const require = createRequire(import.meta.url);
 const patcher = require('../../vendor/fairlight/index.js');
+const { inspectBuses } = require('../../vendor/fairlight/mixer-layout.js');
+const { inspectProject, changeProject } = require('../../vendor/fairlight/limiter-project.js');
+
+const drp = z.string().regex(/\.drp$/i);
+const projectSchema = z.object({ inputPath: drp, timelineId: z.string().min(1).optional() }).strict();
+const ceilingSchema = projectSchema.extend({
+  target: z.enum(['bus', 'track']),
+  expectedCeilingDbtp: z.number(),
+  ceilingDbtp: z.number().min(-24).max(0),
+  dryRun: z.boolean().default(true),
+  outputPath: drp.optional(),
+}).strict();
 
 function openDb(dbPath) {
   let Database;
@@ -76,16 +88,29 @@ export const fairlightTool = {
   // to the dispatch below.
   actions: [
     'read_buses_from_blob', 'read_buses_from_db', 'expand_buses', 'export_template',
-    'import_template', 'backup', 'restore',
+    'import_template', 'backup', 'restore', 'inspect_limiters', 'set_limiter_ceiling',
   ],
   description:
-    'Fairlight audio bus routing — patches the FLStudioModelBA blob (no scripting API exists for buses). Actions: read_buses_from_blob (offline codec); read_buses_from_db, expand_buses, export_template, import_template, backup, restore (DB path; needs optional better-sqlite3). The writes (expand_buses, import_template, restore) need iConfirmProjectClosed: true with Resolve fully quit, and take a snapshot of the Project.db first; restore reads only a .blob that backup wrote for that same timeline. export_template / import_template need timeline when several timelines have a mixer; expand_buses from another timeline needs replaceTargetMixer: true, because the whole mixer of the target is replaced. The .drp-zip offline path is in progress.',
+    'Fairlight audio bus routing — patches the FLStudioModelBA blob (no scripting API exists for buses). Actions: read_buses_from_blob (offline codec); read_buses_from_db, expand_buses, export_template, import_template, backup, restore (DB path; needs optional better-sqlite3). The writes (expand_buses, import_template, restore) need iConfirmProjectClosed: true with Resolve fully quit, and take a snapshot of the Project.db first; restore reads only a .blob that backup wrote for that same timeline. export_template / import_template need timeline when several timelines have a mixer; expand_buses from another timeline needs replaceTargetMixer: true, because the whole mixer of the target is replaced. On an exported 21.2.2.9 .drp, inspect_limiters({inputPath}) reads native Limiter inserts or lists timelines when selection is required. For multiple timelines pass the returned timelineId to both actions. set_limiter_ceiling({inputPath,timelineId,target: bus or track,expectedCeilingDbtp,ceilingDbtp}) previews an edit to an existing insert on a timeline with one stereo track and one stereo bus. Set dryRun:false with a fresh outputPath to write a copy. Check the mix after importing it.',
   async handler({ action, args }) {
+    if (action === 'inspect_limiters') {
+      const p = projectSchema.parse(args);
+      return inspectProject(p.inputPath, p.timelineId);
+    }
+    if (action === 'set_limiter_ceiling') {
+      const p = ceilingSchema.parse(args);
+      if (!p.dryRun && !p.outputPath) throw new Error('Choose a new .drp outputPath for the copy.');
+      const { buffer, report } = await changeProject(p.inputPath, p);
+      if (p.dryRun) return { dryRun: true, ...report };
+      const outputPath = await writeToolOutput(p.outputPath, buffer);
+      return { dryRun: false, ...report, outputPath };
+    }
     if (action === 'read_buses_from_blob') {
       const p = readBlobSchema.parse(args);
       const raw = Buffer.from(p.blobHex, 'hex');
       const data = patcher.decompressFLModel(raw);
-      return { buses: patcher.readBusConfig(data) };
+      // Do not extend the live database writer to a new layout by implication.
+      return { buses: inspectBuses(data) };
     }
     if (action === 'read_buses_from_db') {
       const p = dbReadSchema.parse(args);

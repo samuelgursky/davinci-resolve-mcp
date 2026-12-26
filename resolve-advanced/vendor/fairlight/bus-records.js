@@ -45,10 +45,10 @@ function namesEnd(data, offset, count) {
 }
 
 /** Every record after the bus table, whole, as runs of adjacent records. */
-function recordRuns(data, busCount) {
+function recordRuns(data, busCount, table = BUS_TABLE_OFFSET) {
   const runs = [];
   let end = -1;
-  let at = BUS_TABLE_OFFSET + 4 + busCount * 8;
+  let at = table + 4 + busCount * 8;
   while (at + 12 <= data.length) {
     const id = data.readUInt32LE(at + 4);
     const count = data.readUInt32LE(at + 8);
@@ -210,5 +210,5 @@ function assertModel(data) {
 
 module.exports = {
   SECTION_6_OFFSET, BUS_TABLE_OFFSET, FORMAT_CHANNELS, MODEL_MARKER,
-  assertModel, busName, encodeNames, expandBuses, findBusRecords, resolveBusSpecs, splice,
+  assertModel, busName, encodeNames, expandBuses, findBusRecords, recordRuns, resolveBusSpecs, splice,
 };

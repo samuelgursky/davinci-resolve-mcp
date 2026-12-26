@@ -912,7 +912,10 @@ return false, and 'Pan' is the video transform, so the audio actions refuse it; 
 public API exposes no Fairlight faders or automation curves. safe_set_audio_properties
 and timeline_item set_audio return a `known_limitation` block pointing at the
 fix: bake the gain into a rendered copy of the source, or apply a saved
-Fairlight preset. Use fairlight for bus structure only. The offline audio ops
+Fairlight preset. On a Studio 21.2.2.9 project export, offline fairlight
+inspect_limiters and set_limiter_ceiling can preview an existing limiter's
+ceiling change on a one-track stereo timeline. Write to a new project copy
+and verify the mix after import. The offline audio ops
 write NEW files to scratch, never over source (AGENTS.md).
 
 Depth: docs/kernels/audio-fairlight-kernel.md."""

@@ -126,9 +126,67 @@ patches audio **offline, no Resolve running**:
   DB patches; relaunch afterwards. Pass `timeline` when several timelines have
   a mixer; `expand_buses` from another timeline replaces the target's whole mixer
   and needs `replaceTargetMixer:true`.
+  The offline `read_buses_from_blob` reader follows the named sections in the
+  decompressed mixer. Their sizes vary with the saved views and Resolve version.
+  A successful read only identifies buses. It does not authorize a database
+  write or establish which effects are active on a bus.
+- **Native limiter on a project export.** The advanced `fairlight` tool can
+  inspect an existing Fairlight FX Limiter and change its ceiling in a new
+  project copy. Use a saved Studio 21.2.2.9 export. The selected timeline
+  needs one stereo audio track and one stereo main bus. Single-timeline
+  renders were verified on Windows. For projects with a backup timeline,
+  offline tests compared both mixes before and after the edit.
+  This first implementation supports the observed layout with at most one
+  native Limiter per target. Projects with additional sequences such as
+  compound clips or inconsistent timeline and bin links can be refused.
+  Other effects, custom routing, automation and
+  other builds are outside the verified scope. Do not assume the reported
+  ceiling is a measured output peak or loudness.
 - **`audio`** — offline ffmpeg ops: `split` (silence/TC/intervals), `trim`,
   `convert` (needs ffmpeg on PATH — GPL, not bundled). Align/loudness-measure are
   not yet vendored.
+
+### Check a limiter and preview a new ceiling
+
+1. Call `fairlight` with action `inspect_limiters` and `args: {inputPath}` on a
+   local .drp export. If the project includes multiple timelines, such as
+   a backup saved before applying a Fairlight preset, the reply contains
+   `selectionRequired: true` and a list of names and IDs. Choose the intended
+   timeline and repeat the inspection with its `timelineId`. Use that same
+   ID in both the preview and the write. Names can repeat, and an ID from
+   another export may no longer match.
+
+   The result lists the target (`bus` or `track`), the individual plug-in
+   bypass flag and the ceiling in dBTP. The mixer can still bypass a whole
+   group of effects.
+2. Use the returned ceiling for `expectedCeilingDbtp`. For example, to
+   preview lowering the bus limiter from -1 to -6 dBTP in a project
+   with one timeline, send
+
+   ```json
+   {
+     "action": "set_limiter_ceiling",
+     "args": {
+       "inputPath": "/projects/mix.drp",
+       "target": "bus",
+       "expectedCeilingDbtp": -1,
+       "ceilingDbtp": -6
+     }
+   }
+   ```
+
+3. To create the copy, add `dryRun: false` and a new absolute `outputPath`
+   ending in `.drp` under an allowed output root. The tool refuses existing
+   files, bypassed inserts and stale ceilings. The range is -24 to 0 dBTP
+   in 0.1 dB steps. Import the copy as a separate project and measure a
+   render before relying on it. The tool checks the other timelines and
+   entries against the original before saving. It refuses missing or
+   ambiguous sequence links. No live project or database is edited.
+
+For a mix without a limiter, add one in Fairlight or try a saved Fairlight
+Configuration Preset on a test timeline using `project_settings` with
+`apply_fairlight_preset`. A configuration may change other mixer settings.
+Check the result before using it elsewhere.
 
 Rule of thumb: plan/measure offline, apply mix/track changes live; use
 `fairlight` for bus work the scripting API can't reach. See the `resolve-audio`
