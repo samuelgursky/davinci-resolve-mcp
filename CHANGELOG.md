@@ -2,6 +2,23 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.16.0 — change a Fairlight limiter's ceiling in an exported project
+
+### New
+
+- **`fairlight` `inspect_limiters` and `set_limiter_ceiling` (advanced server) read and change the ceiling of a limiter that is already in an exported `.drp`.** The scripting API has no call for this. The change always goes into a new copy: your export and the open project are not touched. It previews by default, and it refuses if the limiter's current ceiling is not the one you expected. Thanks to @ByteGath ([#479](https://github.com/samuelgursky/davinci-resolve-mcp/pull/479)).
+
+### Fixed
+
+- **Conform QC keeps clip and sequence names as written.** Its own FCP7 XML reader still turned `0012` into `12` and `12.10` into `12.1`, and left `Caf&#233;` undecoded. This is the fix from 11.15.3, in the one reader it did not cover. Pointed out by @SanderYaz.
+- **Lua bridge (free Resolve 21.1): a quick call after several timed-out ones no longer times out too.** The client could reuse a request number that Resolve's side had already passed, so the call was never seen and ended in "Resolve did not answer in time". Nothing had run in the project.
+
+### Limits
+
+- The limiter actions accept only exports from Resolve Studio 21.2.2.9 with one stereo track and one stereo bus on the timeline, and at most one Limiter on each. Any other layout is refused.
+- They do not add a limiter, set a compressor or match loudness. To put a limiter on many timelines, save it in a Fairlight preset and use `project_settings` `apply_fairlight_preset`.
+- @ByteGath checked seven edited copies by importing, rendering and exporting them again on Windows. We could not import one here, because this Mac has 19.1.3.7.
+
 ## What's New in v11.15.5 — on Node 24 the advanced server uses Node's own SQLite
 
 ### Changed
