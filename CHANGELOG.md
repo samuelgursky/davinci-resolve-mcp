@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.15.3 — clip names that look like numbers stay as written
+
+### Fixed
+
+- **FCP7 XML and Premiere project files: a clip or sequence name that looks like a number is kept as written.** `12.10` was read as `12.1`, `0012` as `12` and `1e5` as `100000`, so two different clips could look the same in a changelist, and a sequence named `007` was not found. Characters written as codes are decoded too: `Caf&#233;` is now `Café`. Thanks to @SanderYaz ([#481](https://github.com/samuelgursky/davinci-resolve-mcp/pull/481)).
+
 ## What's New in v11.15.2 — EDL dissolves start where the timeline starts them
 
 ### Fixed
