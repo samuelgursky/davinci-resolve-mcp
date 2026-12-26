@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.15.2 — EDL dissolves start where the timeline starts them
+
+### Fixed
+
+- **A dissolve that begins before the cut is no longer written late in an EDL.** An EDL dissolve starts at its event's record-in, and the writer always put that at the cut. A 24-frame dissolve centred on a cut at frame 100 came out at 100 to 124 instead of 88 to 112, and nothing was reported. Dissolves that start at the cut are written as before. Thanks to @agerescue ([#480](https://github.com/samuelgursky/davinci-resolve-mcp/pull/480)).
+- When there are not enough frames before the cut, the dissolve is shortened and still ends where it did. Each one is named in the new `shortenedTransitions` field, with the reason.
+
+### Limits
+
+- The writer knows only that source frames cannot go below 0. If a file's timecode starts at 01:00:00:00, it cannot tell that a dissolve needs frames from before the file starts.
+- When a timeline opens with a fade in from black that starts before the clip's edge, `verify_roundtrip` can report a record mismatch although the EDL is right.
+
 ## What's New in v11.15.1 — a multicam audio mode that can crash Resolve is refused
 
 ### Fixed
