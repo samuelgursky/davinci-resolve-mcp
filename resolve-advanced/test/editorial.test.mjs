@@ -559,6 +559,18 @@ test('turnover_changelist infers a rename from overlapping windows under clearly
   assert.ok(r.counts.gone >= 1 || r.counts.replaced >= 1, JSON.stringify(r.counts));
 });
 
+test('turnover_changelist: an overlapping new clip does not cancel a tier-1 exact-window rename alias', () => {
+  const old = [cut('V', 'A001_4K-2K_clip.mov', 0, 0, 100)];
+  const nu = [cut('V', 'A001_4K_clip.mov', 0, 0, 100), cut('V', 'A001_4K_clipB.mov', 0, 90, 100)];
+  const d = diffChangelist(old, nu);
+  assert.equal(d.sourceAliases.length, 1, JSON.stringify(d.sourceAliases));
+  assert.equal(d.sourceAliases[0].from, 'A001_4K-2K_clip.mov');
+  assert.equal(d.sourceAliases[0].to, 'A001_4K_clip.mov');
+  assert.equal(d.sourceAliases[0].byOverlap, undefined);
+  assert.deepEqual(d.counts, { new: 1 }, JSON.stringify(d.changes));
+  assert.equal(d.changes[0].source, 'A001_4K_clipB.mov');
+});
+
 // ── E150: a one-frame source rounding on a RETIMED pair is the same window ──
 test('turnover_changelist tolerates one source frame on a retimed pair and none on a 100% pair (E150)', () => {
   const r80 = (srcIn, srcOut) => ({ ...cut('V3', 'R.mov', srcIn, 100, 41), srcOut, speed: 80 });

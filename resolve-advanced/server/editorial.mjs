@@ -1189,6 +1189,7 @@ function sameFrames(cuts) {
 function inferSourceAliases(P, recTol) {
   const cands = new Map(); // from -> Map(to -> {count, overlapOnly})
   const usedNew = new Set();
+  const claimedOld = new Set();
   const tally = (oe, ne, overlapOnly) => {
     const from = String(oe.source ?? ''), to = String(ne.source ?? '');
     if (!cands.has(from)) cands.set(from, new Map());
@@ -1201,7 +1202,7 @@ function inferSourceAliases(P, recTol) {
     const hit = P.unmatchedNew.find((ne) => !usedNew.has(ne) && ne.track === oe.track
       && Math.abs((ne.recIn ?? 0) - (oe.recIn ?? 0)) <= recTol && Math.abs((ne.recOut ?? 0) - (oe.recOut ?? 0)) <= recTol);
     if (!hit) continue;
-    usedNew.add(hit);
+    usedNew.add(hit); claimedOld.add(oe);
     const from = String(oe.source ?? ''), to = String(hit.source ?? '');
     if (from === to) continue;
     tally(oe, hit, false);
@@ -1212,7 +1213,6 @@ function inferSourceAliases(P, recTol) {
   // cut reads as gone + new + a dropped and an added dissolve (3 such
   // junctions on a real reel). Here the name carries the evidence the window
   // cannot: the same track, overlapping windows, LCS similarity ≥ 0.8.
-  const claimedOld = new Set();
   for (const oe of P.unmatchedOld) {
     if (claimedOld.has(oe)) continue;
     const from = String(oe.source ?? '');
