@@ -9,8 +9,8 @@
  * fidelity; per-clip effects/color do NOT (the Premiere→Resolve semantic gap, flagged not faked).
  */
 import { drt } from './libs.mjs';
-import { diffChangelist, listTransitions, pairEvents } from './editorial.mjs';
-import { drop, onePictureTrack, own, placeable, settledLanes, unplaceable } from './interchange-common.mjs';
+import { diffChangelist, listTransitions, pairEvents, transitionSpan } from './editorial.mjs';
+import { drop, onePictureTrack, own, placeable, settledLanes, trimSource, unplaceable } from './interchange-common.mjs';
 
 const COLOR_MAP = {
   blue: 'Blue', cyan: 'Cyan', green: 'Green', yellow: 'Yellow', red: 'Red',
@@ -800,35 +800,97 @@ function reelNames() {
   };
 }
 
+const isBlack = (e) => /^(BL|BLACK)$/i.test(String(e.source || '').trim());
+/** Where an event ends on the record side; a zero-length black carrier lasts as long as its fade. */
+const recordEnd = (e) => {
+  const recIn = e.recIn ?? 0;
+  const recOut = e.recOut ?? 0;
+  return recIn === recOut && e.transition ? recIn + Math.round(Number(e.transition.duration) || 0) : recOut;
+};
+
+/**
+ * The picture track with every dissolve starting at its event's record-in, the only place CMX3600
+ * can start one. The part of a dissolve before the cut moves the cut: the outgoing clip ends that
+ * much earlier and the incoming one starts that much earlier, so the span on screen stays the same.
+ *
+ * The incoming clip cannot start before source frame 0, or before the outgoing clip (or the
+ * timeline) does. There it starts as early as it can and the dissolve still ends where it ended;
+ * the frames it lost are named in `shortened`. A transition that does not say where it lies
+ * (no alignment, inOffset or recStart) starts at the cut.
+ *
+ * @returns {Array<{event: object, outgoing: object|null}>} in record order
+ */
+function dissolvesAtRecordIn(vids, shortened) {
+  const list = vids.map((event) => ({ event, outgoing: null }));
+  vids.forEach((e, i) => {
+    const t = e.transition;
+    const duration = Math.round(Number(t?.duration) || 0);
+    if (duration <= 0) return;
+    const cut = e.recIn ?? 0;
+    const isCarrier = cut === (e.recOut ?? 0);
+    const from = vids.findIndex((o) => o !== e && (o.recOut ?? 0) === cut && (o.recIn ?? 0) < cut);
+    const prev = from < 0 ? null : list[from].event;
+    // The outgoing clip has to last through its own dissolve; without one, black runs from the last clip.
+    const free = prev
+      ? (prev.recIn ?? 0) + (Number(prev.transition?.duration) || 0)
+      : Math.max(0, ...list.map((l) => l.event).filter((o) => o !== e && (o.recIn ?? 0) < cut).map(recordEnd));
+    const rate = Math.abs(e.speed ?? 100) / 100;
+    const head = isBlack(e) || e.reverse || rate === 0 ? Infinity : Math.floor((e.srcIn ?? 0) / rate);
+    const placed = t.alignment != null || t.inOffset != null || t.recStart != null;
+    const want = placed ? Math.round(transitionSpan(e).pre) : 0;
+    const pre = Math.max(0, Math.min(want, cut - free, head));
+    const written = duration - (want - pre);
+    if (pre < want) {
+      shortened.push({
+        source: e.source || '', track: e.track, recIn: cut, duration, written,
+        reason: head < cut - free
+          ? `it starts ${want} frames before the cut and the incoming source has only ${pre} there`
+          : `it starts ${want} frames before the cut and the record side has only ${pre} free there`,
+      });
+    }
+    const recIn = cut - pre;
+    const source = isBlack(e) || !pre ? {} : trimSource(e, -pre, 0);
+    const event = {
+      ...e, ...source, recIn, recOut: isCarrier ? recIn + written : e.recOut,
+      transition: written > 0 ? { ...t, duration: written } : null,
+    };
+    if (prev && pre) {
+      // In proportion, because not every reader puts a retimed clip's real source end in srcOut.
+      const used = ((prev.srcOut ?? 0) - (prev.srcIn ?? 0)) * ((recIn - prev.recIn) / (prev.recOut - prev.recIn));
+      const kept = prev.reverse ? { srcIn: prev.srcOut - used } : { srcOut: (prev.srcIn ?? 0) + used };
+      list[from] = { ...list[from], event: { ...prev, recOut: recIn, ...kept } };
+    }
+    list[i] = { event, outgoing: prev && list[from].event };
+  });
+  return list;
+}
+
 function buildEDL(events, opts) {
   const fps = opts.fps || events.find((e) => e.fps)?.fps || 24;
   const lanes = settledLanes(events, { fps, dropped: opts.dropped });
   for (const e of lanes.A.flat()) {
     drop(opts.dropped, { kind: 'audio', name: e.source || '', track: e.track, recIn: e.recIn ?? null, recOut: e.recOut ?? null, reason: 'this EDL holds picture only' });
   }
-  const vids = onePictureTrack(lanes, opts.dropped);
+  const shortenedTransitions = [];
+  const vids = dissolvesAtRecordIn(onePictureTrack(lanes, opts.dropped), shortenedTransitions);
   const lines = [`TITLE: ${opts.name || 'CONFORMED'}`, 'FCM: NON-DROP FRAME'];
   const reels = reelNames();
   const reelOf = (e) => reels.of(String(e.source || ''));
   let num = 0;
-  vids.forEach((e, i) => {
+  vids.forEach(({ event: e, outgoing: prev }) => {
     const reel = reelOf(e);
     // Transitions write the CMX pair (E101 — the OTIO writer carried them
     // since day one, this writer silently dropped them): a zero-length cut
     // of the OUTGOING at the junction, then the D line with the duration.
     // Fades work identically with the BL reel on the black side.
     if (e.transition && (e.transition.duration || 0) > 0) {
-      const prev = vids.find((o) => o !== e && (o.recOut ?? 0) === (e.recIn ?? 0) && (o.recIn ?? 0) < (o.recOut ?? 0));
       const outReel = prev ? reelOf(prev) : 'BL';
       const outSrc = prev ? framesToTc(prev.srcOut, fps) : framesToTc(0, fps);
       lines.push(
         `${pad(++num, 3)}  ${outReel} V     C        ${outSrc} ${outSrc} ${framesToTc(e.recIn, fps)} ${framesToTc(e.recIn, fps)}`,
       );
-      // A zero-length BL carrier (OTIO/AAF fade-out shape) gets the fade's
-      // own record extent — the CMX fade-out convention.
-      const recOut = (e.recIn ?? 0) === (e.recOut ?? 0) ? (e.recIn ?? 0) + Math.round(e.transition.duration) : e.recOut;
       lines.push(
-        `${pad(++num, 3)}  ${reel} V     D    ${String(Math.round(e.transition.duration)).padStart(3, '0')} ${framesToTc(e.srcIn, fps)} ${framesToTc(e.srcOut, fps)} ${framesToTc(e.recIn, fps)} ${framesToTc(recOut, fps)}`,
+        `${pad(++num, 3)}  ${reel} V     D    ${String(Math.round(e.transition.duration)).padStart(3, '0')} ${framesToTc(e.srcIn, fps)} ${framesToTc(e.srcOut, fps)} ${framesToTc(e.recIn, fps)} ${framesToTc(e.recOut, fps)}`,
       );
     } else {
       if ((e.recIn ?? 0) === (e.recOut ?? 0)) return; // zero-length markers are emitted by the transition pair itself
@@ -841,7 +903,7 @@ function buildEDL(events, opts) {
       lines.push(`M2   ${reel}       ${play.toFixed(1)}             ${framesToTc(e.srcIn, fps)}`);
     }
   });
-  return { content: lines.join('\n') + '\n', reels: reels.table() };
+  return { content: lines.join('\n') + '\n', reels: reels.table(), shortenedTransitions };
 }
 
 const isRetimed = (e) => (e.speed ?? 100) !== 100 || Boolean(e.reverse);
@@ -905,7 +967,8 @@ export function eventsToDrtSpec(events, opts = {}) {
  * Author `events` into `target` interchange. Returns { target, content?, spec?, bytes? }.
  * For 'drt', when outputPath is given the .drt bytes are written; otherwise the spec is returned.
  * `dropped` names every event the file does not carry, with the reason; empty when it carries all.
- * An EDL's `reels` maps each reel name back to its source.
+ * An EDL's `reels` maps each reel name back to its source, and its `shortenedTransitions` names the
+ * dissolves that had no room to start as early as they should; empty when all of them had.
  * The 'drt' target additionally returns `flattened` — ALWAYS an array, empty when the cut
  * carries no retimes, so a caller can tell "none to lose" from "this build is too old to say".
  */
