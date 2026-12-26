@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from src.utils.clip_data import index_pool
-from src.utils.resolve211_multicam import creation_refusal, normalize_options
+from src.utils.resolve211_multicam import creation_refusal, normalize_options, uses_all_channels
 
 FIELDS = {"name", "clip_ids", "options"}
 MATCHED_BY_NAME = (
@@ -93,16 +93,24 @@ def plan(resolve: Any, root: Any, multicams: List[Any], shared: Dict[str, Any]) 
             row["error"] = f"Clip(s) not found: {', '.join(missing)}"
             continue
         clips = [by_id[clip_id] for clip_id in row["clip_ids"]]
-        refusal = creation_refusal(resolve, clips, options)
-        if refusal:
-            row["error"] = refusal
-            continue
+        if uses_all_channels(resolve, options):
+            refusal = creation_refusal(clips)
+            if refusal:
+                row["error"] = refusal
+                continue
+            row["_all_channels"] = True
         row["_clips"] = clips
         row["_options"] = options
     return rows
 
 
 def _create(mp: Any, row: Dict[str, Any]) -> None:
+    # A previous row may have taken time. Check the live inputs again before writing.
+    if row.get("_all_channels"):
+        refusal = creation_refusal(row["_clips"])
+        if refusal:
+            row["error"] = refusal
+            return
     try:
         created = mp.CreateMulticamClip(row["_clips"], row["_options"])
         if not isinstance(created, (list, tuple)) or not created or any(not clip for clip in created):

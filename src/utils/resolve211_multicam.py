@@ -58,26 +58,24 @@ def normalize_options(r, options):
     return normalized, None
 
 
-def creation_refusal(resolve, clips, options):
-    """Studio 21.2.2.9 on Windows exited during ALL with a standalone WAV.
-
-    Check native values after option normalization, including the numeric API
-    spelling. Never silently change the caller's audio routing.
-    """
+def uses_all_channels(resolve, options):
+    """Check the effective mode, including the numeric fallback on older bindings."""
     mode = options.get("multicamAudioMode")
-    if mode is None:  # documented default is SOURCE
-        return None
-    # Numeric callers can supply 3 even if the binding lacks the named constant.
-    all_channels = getattr(resolve, "MULTICAM_AUDIO_ALL", None)
-    if mode != all_channels and mode != 3:
-        return None
-    for clip in clips:
+    return mode is not None and (mode == 3 or mode == getattr(resolve, "MULTICAM_AUDIO_ALL", None))
+
+
+def creation_refusal(clips):
+    """Studio 21.2.2.9 on Windows exited during ALL with a standalone WAV."""
+    for index, clip in enumerate(clips, 1):
         try:
-            known_video = clip.GetClipProperty("Type") in ("Video", "Video + Audio")
+            kind = clip.GetClipProperty("Type")
         except Exception:
-            known_video = False
-        if not known_video:
-            return ("All Channels with standalone audio or an unknown input can crash Resolve. "
+            kind = None
+        if kind == "Audio":
+            return (f"Input {index} is standalone audio. All Channels with standalone audio can crash Resolve. "
+                    "Choose a supported audio mode explicitly.")
+        if kind not in ("Video", "Video + Audio"):
+            return (f"Input {index} could not be verified as video. All Channels requires known video inputs. "
                     "Choose a supported audio mode explicitly.")
     return None
 
@@ -94,9 +92,10 @@ def create_multicam(r, mp, clip_ids, options, find_clip):
     clips=[find_clip(root,i) for i in clip_ids]
     if any(c is None for c in clips):
         return {'error':'One or more clip_ids were not found; no multicam was created'}
-    refusal = creation_refusal(r, clips, normalized)
-    if refusal:
-        return {"success": False, "error": refusal}
+    if uses_all_channels(r, normalized):
+        refusal = creation_refusal(clips)
+        if refusal:
+            return {"success": False, "error": refusal}
     created=mp.CreateMulticamClip(clips,normalized)
     if not created:
         return {'success':False,'clips':[]}

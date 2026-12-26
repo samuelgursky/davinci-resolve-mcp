@@ -159,6 +159,36 @@ class CreateMulticamClipsTest(unittest.TestCase):
         self.assertTrue(allowed["success"])
         self.assertEqual(self.pool.calls[-1][1]["multicamAudioMode"], 2)
 
+    def test_later_all_channels_row_rechecks_clip_types_after_the_first_create(self):
+        for changed in ("Audio", None, RuntimeError("type unavailable")):
+            with self.subTest(changed=changed):
+                self.pool = _Pool()
+                self.pool.MULTICAM_AUDIO_ALL = 17.0
+                last = self.pool.clips[3]
+
+                def first_create(name):
+                    last.GetClipProperty = mock.Mock(side_effect=[changed])
+                    return [_clip("new", name, "Multicam")]
+
+                self.pool.answer = first_create
+                result = self.call([ONE, TWO], options={"multicamAudioMode": "MULTICAM_AUDIO_ALL"})
+                self.assertEqual(len(self.pool.calls), 1)
+                self.assertEqual([r["status"] for r in result["results"]], ["created", "failed"])
+                message = result["results"][1]["error"]
+                self.assertIn("All Channels", message)
+                self.assertIn("Input 2", message)
+                self.assertNotIn("type unavailable", message)
+
+    def test_all_channels_preview_and_source_override_only_read_types_when_needed(self):
+        self.pool.clips[1].GetClipProperty = mock.Mock(return_value="Video")
+        self.pool.clips[2].GetClipProperty = mock.Mock(return_value="Audio")
+        rows = [ONE, {**TWO, "options": {"multicamAudioMode": 1}}]
+        result = self.call(rows, options={"multicamAudioMode": 3}, dry_run=True)
+        self.assertTrue(result["success"])
+        self.assertEqual(self.pool.calls, [])
+        self.pool.clips[1].GetClipProperty.assert_called_once_with("Type")
+        self.pool.clips[2].GetClipProperty.assert_not_called()
+
     def test_bad_arguments_and_an_older_resolve(self):
         for bad in (None, [], {}, "x"):
             self.assertEqual(self.call(bad)["error"]["category"], "invalid_input")
