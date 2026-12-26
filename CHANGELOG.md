@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.15.4 — a renamed clip is still recognised when another clip overlaps it
+
+### Fixed
+
+- **`editorial` `turnover_changelist`: a clip renamed without moving is reported as a rename again when a similarly named clip overlaps it.** The overlapping clip made the match look ambiguous, so the rename was dropped and the cut read as replaced. A match on the exact same frames now settles both cuts before overlaps are considered. Thanks to @hunar2006 ([#483](https://github.com/samuelgursky/davinci-resolve-mcp/pull/483)).
+
 ## What's New in v11.15.3 — clip names that look like numbers stay as written
 
 ### Fixed
