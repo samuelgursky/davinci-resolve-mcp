@@ -159,6 +159,76 @@ class CreateMulticamClipsTest(unittest.TestCase):
         self.assertTrue(allowed["success"])
         self.assertEqual(self.pool.calls[-1][1]["multicamAudioMode"], 2)
 
+    def test_named_all_channels_override_survives_a_disappearing_constant(self):
+        self.pool.clips[1] = _clip("id-b", "Recorder", "Audio")
+        row = {**ONE, "options": {"multicamAudioMode": "MULTICAM_AUDIO_ALL"}}
+        binding = mock.PropertyMock(side_effect=[17, None])
+        with mock.patch.object(_Pool, "MULTICAM_AUDIO_ALL", binding, create=True):
+            result = self.call([row], options={"multicamAudioMode": 1})
+        self.assertEqual(self.pool.calls, [])
+        self.assertIn("All Channels", result["results"][0]["error"])
+
+    def test_observed_all_channels_value_is_guarded_across_rows_in_both_orders(self):
+        one = {**ONE, "options": {"multicamAudioMode": "MULTICAM_AUDIO_ALL"}}
+        two = {**TWO, "options": {"multicamAudioMode": 17}}
+        cases = (
+            ("named_first", [one, two], [17, None]),
+            ("numeric_first", [two, one], [None, 17]),
+        )
+        for label, rows, side_effect in cases:
+            for dry_run in (True, False):
+                with self.subTest(order=label, dry_run=dry_run):
+                    self.pool = _Pool()
+                    self.pool.clips[1] = _clip("id-b", "b.wav", "Audio")
+                    self.pool.clips[3] = _clip("id-d", "d.wav", "Audio")
+                    binding = mock.PropertyMock(side_effect=side_effect)
+                    with mock.patch.object(_Pool, "MULTICAM_AUDIO_ALL", binding, create=True):
+                        result = self.call(rows, dry_run=dry_run)
+                    self.assertFalse(result["success"])
+                    self.assertEqual(self.pool.calls, [])
+                    self.assertEqual([r["status"] for r in result["results"]], ["failed", "failed"])
+                    for row in result["results"]:
+                        self.assertIn("All Channels", row["error"])
+
+    def test_retroactive_all_channels_guard_rechecks_video_inputs_at_apply(self):
+        self.pool.clips = [_clip(f"id-{n}", f"{n}.mp4", "Video") for n in "abcd"]
+        last = self.pool.clips[3]
+
+        def first_create(name):
+            last.GetClipProperty = mock.Mock(return_value="Audio")
+            return [_clip("new", name, "Multicam")]
+
+        self.pool.answer = first_create
+        rows = [
+            {"name": "199A-0", "clip_ids": ["id-a", "id-c"]},
+            {**TWO, "options": {"multicamAudioMode": 17}},
+            {**ONE, "options": {"multicamAudioMode": "MULTICAM_AUDIO_ALL"}},
+        ]
+        binding = mock.PropertyMock(side_effect=[None, 17])
+        with mock.patch.object(_Pool, "MULTICAM_AUDIO_ALL", binding, create=True):
+            result = self.call(rows)
+        self.assertEqual([r["status"] for r in result["results"]], ["created", "failed", "created"])
+        self.assertEqual([ids for ids, _ in self.pool.calls], [["id-a", "id-c"], ["id-a", "id-b"]])
+        self.assertIn("All Channels", result["results"][1]["error"])
+
+    def test_unavailable_all_lookup_does_not_abort_an_unrelated_row(self):
+        self.pool.MULTICAM_AUDIO_SOURCE = 1
+        for mode in (1, "MULTICAM_AUDIO_SOURCE", "MULTICAM_AUDIO_ALL"):
+            with self.subTest(mode=mode):
+                self.pool.calls.clear()
+                self.pool.clips = [_clip(f"id-{n}", f"{n}.mp4") for n in "abcd"]
+                self.pool.clips[1] = _clip("id-b", "b.wav", "Audio")
+                rows = [{**ONE, "options": {"multicamAudioMode": mode}}, TWO]
+                binding = mock.PropertyMock(side_effect=RuntimeError("not available"))
+                with mock.patch.object(_Pool, "MULTICAM_AUDIO_ALL", binding, create=True):
+                    result = self.call(rows)
+                self.assertEqual(result["results"][1]["status"], "created")
+                if mode == "MULTICAM_AUDIO_ALL":
+                    self.assertIn("Constant unavailable", result["results"][0]["error"])
+                    self.assertEqual([c[0] for c in self.pool.calls], [TWO["clip_ids"]])
+                else:
+                    self.assertEqual(result["counts"]["created"], 2)
+
     def test_later_all_channels_row_rechecks_clip_types_after_the_first_create(self):
         for changed in ("Audio", None, RuntimeError("type unavailable")):
             with self.subTest(changed=changed):

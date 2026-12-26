@@ -41,6 +41,29 @@ class MulticamTests(unittest.TestCase):
                     self.assertEqual(calls, [])
                     self.assertIn("All Channels", result["error"])
 
+    def test_named_all_channels_survives_a_disappearing_constant(self):
+        values = iter([17, None])
+
+        class Native(SimpleNamespace):
+            MULTICAM_AUDIO_ALL = property(lambda self: next(values))
+
+        native, clip, calls = self.fixture()
+        clip.GetClipProperty = lambda key: "Audio"
+        result = self.create("compound", Native(**vars(native)), clip, ["wav"],
+                             {"multicamAudioMode": "MULTICAM_AUDIO_ALL"})
+        self.assertEqual(calls, [])
+        self.assertIn("All Channels", result["error"])
+
+    def test_named_mode_aliasing_all_channels_is_also_guarded(self):
+        for mode in (3, 17):
+            native, clip, calls = self.fixture()
+            native.MULTICAM_AUDIO_ALL = 17
+            native.MULTICAM_AUDIO_SOURCE = mode
+            clip.GetClipProperty = lambda key: "Audio"
+            result = self.create("compound", native, clip, ["wav"], {"multicamAudioMode": "MULTICAM_AUDIO_SOURCE"})
+            self.assertEqual(calls, [])
+            self.assertIn("All Channels", result["error"])
+
     def test_all_channels_numeric_fallback_and_runtime_value(self):
         native, clip, calls = self.fixture()
         clip.GetClipProperty = lambda key: "Audio"

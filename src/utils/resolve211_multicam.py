@@ -13,12 +13,23 @@ STRINGS = {'name','startTimecode'}
 GRADES = ('FLATTEN_MULTICAM_COPY_GRADE','FLATTEN_MULTICAM_RETAIN_GRADE_FROM_ANGLE')
 
 
+def _native_constant(resolve, name):
+    # An older or disconnected binding can raise instead of returning None.
+    try:
+        value = getattr(resolve, name, None)
+        if type(value) in (int, float) and math.isfinite(value):
+            return value
+    except Exception:
+        pass
+    return None
+
+
 def resolve_constant(r, value, names):
     if isinstance(value,str):
         if value not in names:
             return None, 'Unknown constant: '+value
-        native=getattr(r,value,None)
-        if type(native) not in (int,float) or not math.isfinite(native):
+        native = _native_constant(r, value)
+        if native is None:
             return None, 'Constant unavailable: '+value
         return native,None
     if type(value) in (int,float):
@@ -30,7 +41,7 @@ def resolve_constant(r, value, names):
     return None,'Use a documented constant name or integral native constant value'
 
 
-def normalize_options(r, options):
+def normalize_options(r, options, *, all_modes=None):
     """The options with named constants resolved, or (None, what is wrong)."""
     if not isinstance(options,dict):
         return None, 'options must be a dictionary'
@@ -55,13 +66,12 @@ def normalize_options(r, options):
             normalized[key],error=resolve_constant(r,value,ENUMS[key])
             if error:
                 return None, key+': '+error
+            if key == "multicamAudioMode" and all_modes is not None and normalized[key] not in all_modes:
+                # Remember ALL when the binding supplies it, even if a later read fails.
+                native = normalized[key] if value == "MULTICAM_AUDIO_ALL" else _native_constant(r, "MULTICAM_AUDIO_ALL")
+                if native is not None:
+                    all_modes.add(native)
     return normalized, None
-
-
-def uses_all_channels(resolve, options):
-    """Check the effective mode, including the numeric fallback on older bindings."""
-    mode = options.get("multicamAudioMode")
-    return mode is not None and (mode == 3 or mode == getattr(resolve, "MULTICAM_AUDIO_ALL", None))
 
 
 def creation_refusal(clips):
@@ -85,14 +95,15 @@ def create_multicam(r, mp, clip_ids, options, find_clip):
         return {'error':'clip_ids must be a non-empty list of media-pool unique IDs'}
     if len(set(clip_ids))!=len(clip_ids):
         return {'error':'clip_ids must not contain duplicates'}
-    normalized,error=normalize_options(r,options)
+    all_modes = {3}
+    normalized,error=normalize_options(r,options,all_modes=all_modes)
     if error:
         return {'error':error}
     root=mp.GetRootFolder()
     clips=[find_clip(root,i) for i in clip_ids]
     if any(c is None for c in clips):
         return {'error':'One or more clip_ids were not found; no multicam was created'}
-    if uses_all_channels(r, normalized):
+    if normalized.get('multicamAudioMode') in all_modes:
         refusal = creation_refusal(clips)
         if refusal:
             return {"success": False, "error": refusal}
