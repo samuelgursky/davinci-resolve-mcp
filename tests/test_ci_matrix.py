@@ -66,10 +66,15 @@ class CiMatrixTest(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertRegex(head, r"(?m)^    timeout-minutes: \d+", f"job {name} has no timeout")
 
-    def test_the_node_matrix_keeps_the_engines_floor(self):
+    def test_the_node_matrix_keeps_the_floor_and_both_sqlite_backends(self):
         block = self.text.split("  advanced-node:", 1)[1].split("    steps:", 1)[0]
-        self.assertRegex(block, r'node-version: \["20", "22"\]',
-                         "Node 20 is the engines floor; code needing 22 passed CI without it (#312)")
+        match = re.search(r"(?m)^\s+node-version: \[([^\]]+)\]", block)
+        self.assertIsNotNone(match, "the advanced suite has no Node version matrix")
+        versions = re.findall(r'"([0-9.]+)"', match.group(1))
+        for needed, why in (("20", "the engines floor; code needing 22 passed CI without it (#312)"),
+                            ("22", "the current LTS line"),
+                            ("24", "opens databases with node:sqlite, not better-sqlite3 (#482)")):
+            self.assertIn(needed, versions, f"Node {needed}: {why}")
 
     def test_the_install_from_tarball_check_runs_on_all_three_platforms(self):
         self.assertGreaterEqual(self.text.count("python scripts/packed_install_smoke.py"), 3)

@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { loadSqlite } from '../server/db-patch.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -262,7 +263,7 @@ test('YAML aliases that multiply are refused; a spec that shares a block is not'
 
 test('a database query stops counting rows that never end, and counts ordinary ones exactly', async (t) => {
   let Database;
-  try { Database = require('better-sqlite3'); new Database(':memory:').close(); } catch { return t.skip('better-sqlite3 is not usable here'); }
+  try { Database = loadSqlite(); new Database(':memory:').close(); } catch { return t.skip('better-sqlite3 is not usable here'); }
   const { projectReadTool } = await import('../server/tools/project_read.mjs');
   const file = path.join(TMP, 'Project.db');
   const db = new Database(file);

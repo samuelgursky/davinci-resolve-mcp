@@ -304,8 +304,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        # 20 = the engines.node floor, 22 = current LTS.
-        node-version: ["20", "22"]
+        # 20 = the engines.node floor, 22 = current LTS, 24 = built-in SQLite
+        # instead of better-sqlite3 (#482).
+        node-version: ["20", "22", "24"]
         include:
           - os: windows-latest
             node-version: "22"

@@ -24,6 +24,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { drxTool } from '../server/tools/drx.mjs';
 import { projectDbTool } from '../server/tools/project_db.mjs';
+import { loadSqlite } from '../server/db-patch.mjs';
 
 const require = createRequire(import.meta.url);
 const layout = require('../vendor/drx-codec/node-layout.js');
@@ -126,7 +127,7 @@ test('drx.relayout writes outPath', async () => {
 function makeDb(dbPath, bodies) {
   let Database;
   try {
-    Database = require('better-sqlite3');
+    Database = loadSqlite();
   } catch {
     return null; // optional native dep absent — DB tests skip
   }
@@ -187,7 +188,7 @@ test('project_db.relayout_node_graphs: dry-run, write, verify, idempotence, skip
   ]);
 
   // Untouched rows really untouched; patched row decodes to the clean row.
-  const Database = require('better-sqlite3');
+  const Database = loadSqlite();
   const db = new Database(dbPath, { readonly: true });
   const get = db.prepare('SELECT Body FROM "ListMgt::LmVersion" WHERE "ListMgt::LmVersion_id" = ?');
   assert.equal(get.get('row-garbage').Body.toString('hex'), 'deadbeef');

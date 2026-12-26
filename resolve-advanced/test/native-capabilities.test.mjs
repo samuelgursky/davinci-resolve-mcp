@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import Module from 'node:module';
+import { prefersBuiltinSqlite } from '../server/sqlite.mjs';
 import { capabilities, hasBetterSqlite3, hasSharp, requireBetterSqlite3 } from '../server/capabilities.mjs';
 
 // Both fail the way a build for another Node does: sharp while loading, better-sqlite3 only
@@ -25,7 +26,9 @@ test('a native build that cannot load is not available', () => {
 
 test('the listing says installed but not loading, and how to rebuild', { skip: !installed('sharp') || !installed('better-sqlite3') }, () => {
   const { optional } = capabilities();
-  for (const name of ['sharp', 'better-sqlite3']) {
+  // Node 24+ uses its built-in SQLite, so a broken better-sqlite3 build changes nothing there.
+  if (prefersBuiltinSqlite()) assert.equal(optional['better-sqlite3'].available, true);
+  for (const name of prefersBuiltinSqlite() ? ['sharp'] : ['sharp', 'better-sqlite3']) {
     assert.equal(optional[name].available, false);
     assert.match(optional[name].problem, /installed but does not load/);
     assert.match(optional[name].problem, new RegExp(`npm rebuild .*${name}`));

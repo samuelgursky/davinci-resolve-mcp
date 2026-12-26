@@ -13,11 +13,12 @@ import { fileURLToPath } from 'node:url';
 
 import { createRequire } from 'node:module';
 import { openStore, ingestXml, ingestLiveTimeline, listSnapshots, getSnapshot, diffSnapshots, rollbackPlan } from '../server/lineage-db.mjs';
+import { loadSqlite } from '../server/db-patch.mjs';
 
 const require2 = createRequire(import.meta.url);
 // A tiny SQLite "project DB" with one timeline: a forward clip + a reversed clip.
 function makeProjectDb() {
-  const Database = require2('better-sqlite3');
+  const Database = loadSqlite();
   const p = path.join(os.tmpdir(), `proj-${process.pid}-${Math.floor(performance.now())}.db`);
   const db = new Database(p);
   db.exec(`CREATE TABLE Sm2Timeline ("Sm2Timeline_id" TEXT, "Sequence" TEXT);
@@ -247,7 +248,7 @@ test('ingest resolves Resolve-written -1 edges to junctions and records transiti
 
 test('a pre-E107 sidecar without cuts.speed migrates in place (E107)', () => {
   const db = tmpDb();
-  const Database = require2('better-sqlite3');
+  const Database = loadSqlite();
   const d = new Database(db);
   d.exec('CREATE TABLE cuts (snapshot_id TEXT, cut_index INTEGER, record_start INTEGER, record_end INTEGER, source_basename TEXT, source_path TEXT, xml_in INTEGER, xml_out INTEGER, ppro_ticks_in INTEGER, oracle_source_frame INTEGER, is_subclip INTEGER, subclip_startoffset INTEGER, subclip_endoffset INTEGER, reverse INTEGER, scale_corrected REAL, pan_h REAL, pan_v REAL, rotation REAL, transition TEXT, cut_hash TEXT)');
   d.close();

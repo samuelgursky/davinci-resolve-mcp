@@ -365,6 +365,7 @@ test('only the shared write path opens a Resolve database for writing', () => {
     'db-patch.mjs': 'the shared write path',
     'lineage-db.mjs': 'openStore: its own sidecar, checked first',
     'project-db.mjs': 'openProjectDb: its own pipeline database, checked first',
+    'sqlite.mjs': 'the built-in backend the three above open through',
   };
   const found = new Set();
   const opens = [];

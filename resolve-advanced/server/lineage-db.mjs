@@ -15,7 +15,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-import { requireBetterSqlite3, optionalDepMessage } from './capabilities.mjs';
+import { sqliteBackend, optionalDepMessage } from './capabilities.mjs';
 import { hostBasename } from './host-path.mjs';
 import { pgConfig } from './pg-config.mjs';
 const V = '../vendor/conform-qc';
@@ -25,7 +25,7 @@ const resolveTarget = require(`${V}/oracle/resolve.js`);
 const TICKS_PER_SEC = 254016000000;
 
 function loadSqlite() {
-  return requireBetterSqlite3('The lineage DB');
+  return sqliteBackend('The lineage DB');
 }
 
 const SCHEMA = `

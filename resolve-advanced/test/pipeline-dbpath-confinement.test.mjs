@@ -13,9 +13,10 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pipelineTool } from '../server/tools/pipeline.mjs';
 import { OUTPUT_ROOT_ENV } from '../server/output-root.mjs';
+import { loadSqlite } from '../server/db-patch.mjs';
 
 const require = createRequire(import.meta.url);
-const Database = require('better-sqlite3');
+const Database = loadSqlite();
 const call = (action, args) => pipelineTool.handler({ action, args });
 const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 

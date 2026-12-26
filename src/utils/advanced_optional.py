@@ -18,7 +18,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 ENABLES = {
     "sharp": "drx grading catalog, conform.verify and conform.qc frame compare, deliverable reframe check",
-    "better-sqlite3": "pipeline project DB, project_db and fairlight live Project.db paths, conform lineage DB",
+    "better-sqlite3": "pipeline project DB, project_db and fairlight live Project.db paths, conform lineage DB (not needed on Node 24+)",
     "js-yaml": "pipeline compile from a YAML directory",
     "pg": "Postgres project-library paths",
 }

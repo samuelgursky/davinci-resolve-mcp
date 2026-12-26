@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 
 import { locateReverseClip, writeReverseClip, calibrateK, inForTarget } from '../server/reverse-clip-db.mjs';
 import { conformTool } from '../server/tools/conform.mjs';
+import { loadSqlite } from '../server/db-patch.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -31,7 +32,7 @@ const quit = (t) => t.mock.method(childProcess, 'spawnSync', () => ({ status: 0,
 
 // ---- real temp SQLite project DB ----
 function makeSqliteDb() {
-  const Database = require('better-sqlite3');
+  const Database = loadSqlite();
   const p = path.join(os.tmpdir(), `revclip-${process.pid}-${Math.floor(performance.now())}.db`);
   const db = new Database(p);
   db.exec(`
@@ -77,7 +78,7 @@ test('sqlite: fix restores the reverse blob + sets In, with backup', async (t) =
   assert.equal(res.after.tmlen, 660); // reverse blob restored
   assert.equal(res.after.inv, '12419'); // mirrored In set
   // backup captured the pre-state
-  const bak = new (require('better-sqlite3'))(res.backup, { readonly: true });
+  const bak = new (loadSqlite())(res.backup, { readonly: true });
   const old = bak.prepare('SELECT "In" AS inv, LENGTH(MediaTimemapBA) AS tmlen FROM Sm2TiItem WHERE Sm2TiItem_id = ?').get('item1');
   bak.close();
   assert.deepEqual(old, { inv: '35414', tmlen: 9 });

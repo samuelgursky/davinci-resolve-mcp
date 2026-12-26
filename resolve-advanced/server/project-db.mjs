@@ -15,9 +15,9 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-import { requireBetterSqlite3 } from './capabilities.mjs';
+import { sqliteBackend } from './capabilities.mjs';
 function loadSqlite() {
-  return requireBetterSqlite3('Project.db access');
+  return sqliteBackend('Project.db access');
 }
 
 export const ENTITY_KINDS = ['type', 'series', 'episode', 'sequence', 'group', 'deliverable'];

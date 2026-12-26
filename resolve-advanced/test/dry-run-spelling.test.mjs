@@ -20,9 +20,10 @@ import { TOOLS, callTool } from '../server/index.mjs';
 import { normaliseDryRun } from '../server/dry-run.mjs';
 import { subtitleSchemas } from '../server/subtitle-db.mjs';
 import { retimeSchemas } from '../server/retime-db.mjs';
+import { loadSqlite } from '../server/db-patch.mjs';
 
 const require = createRequire(import.meta.url);
-const Database = require('better-sqlite3');
+const Database = loadSqlite();
 const tool = (name) => TOOLS.find((t) => t.name === name);
 const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const quit = (t) => t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));

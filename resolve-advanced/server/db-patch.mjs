@@ -6,7 +6,7 @@
  * verify. The schema map is Resolve 21 / ProjectVersion 17 (the design notes design notes);
  * the column guard refuses rather than corrupting if the schema differs.
  *
- * Uses optional better-sqlite3 or node:sqlite (lazy, compatible adapter).
+ * Uses node:sqlite on Node 24+, else optional better-sqlite3 (see sqlite.mjs).
  */
 
 import fs from 'node:fs';
@@ -17,7 +17,8 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-import { requireBetterSqlite3 } from './capabilities.mjs';
+import { sqliteBackend } from './capabilities.mjs';
+import { BuiltinSqlite, builtinSqlite } from './sqlite.mjs';
 
 export const DISK_DB_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Disk Database/Resolve Projects');
 
@@ -101,52 +102,23 @@ export async function responsiveRoots(roots = DB_ROOTS, deadlineMs = 3000) {
   };
 }
 
+export { BuiltinSqlite };
+
 export function loadSqlite() {
   // A successful require alone doesn't detect a native ABI mismatch: the
   // bindings are loaded by the constructor. Probe before selecting a backend.
   try {
-    const Database = requireBetterSqlite3('Project.db patching');
+    const Database = sqliteBackend('Project.db patching');
+    if (Database === BuiltinSqlite) return Database;
     const probe = new Database(':memory:');
     probe.close();
     return Database;
   } catch (nativeError) {
-    // DatabaseSync shipped in 22.13, but snapshotBackup needs sqlite.backup(),
-    // added in 22.16 (23.8 on the 23 line). Without it a write would fail only
-    // after opening the database, with "backup is not a function".
-    let builtin;
-    try { builtin = require('node:sqlite'); } catch { builtin = null; }
-    if (typeof builtin?.backup !== 'function') {
+    if (!builtinSqlite()) {
       throw new Error(`${nativeError.message} Alternatively use Node 22.16+ (or 23.8+), whose node:sqlite provides backup().`);
     }
     return BuiltinSqlite;
   }
-}
-
-// Small better-sqlite3-compatible surface used by Project.db consumers. Keep
-// rows as ordinary objects and blobs as Buffers on either backend.
-export class BuiltinSqlite {
-  constructor(filename, { readonly = false } = {}) {
-    const { DatabaseSync } = require('node:sqlite');
-    this.db = new DatabaseSync(filename, { readOnly: readonly, enableForeignKeyConstraints: false });
-    this.name = filename; // better-sqlite3 exposes the path as .name; the Fairlight patcher reads it
-  }
-  exec(sql) { this.db.exec(sql); return this; }
-  close() { this.db.close(); }
-  prepare(sql) {
-    const stmt = this.db.prepare(sql);
-    const row = (r) => r && Object.fromEntries(Object.entries(r)
-      .map(([k, v]) => [k, v instanceof Uint8Array ? Buffer.from(v) : v]));
-    return { get: (...args) => row(stmt.get(...args)),
-      all: (...args) => stmt.all(...args).map(row), run: (...args) => stmt.run(...args) };
-  }
-  transaction(fn) {
-    return (...args) => {
-      this.exec('BEGIN IMMEDIATE');
-      try { const result = fn(...args); this.exec('COMMIT'); return result; }
-      catch (error) { this.exec('ROLLBACK'); throw error; }
-    };
-  }
-  backup(filename) { return require('node:sqlite').backup(this.db, filename); }
 }
 
 /** Verify the process is gone; a caller assertion alone is not sufficient. */

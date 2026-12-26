@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import { loadSqlite } from '../server/db-patch.mjs';
 
 const require2 = createRequire(import.meta.url);
 const { readFromDatabase, applyTemplate } = require2('../vendor/fairlight/index.js');
@@ -23,7 +24,7 @@ const modelBlob = Buffer.from(fs.readFileSync(new URL('./fixtures-r19-flmodel-se
 const compoundBlob = Buffer.from(fs.readFileSync(new URL('./fixtures-r19-compound-seq-blob.hex', import.meta.url), 'utf8').trim(), 'hex');
 
 function makeDb(rows) {
-  const Database = require2('better-sqlite3');
+  const Database = loadSqlite();
   const p = path.join(os.tmpdir(), `flrow-${process.pid}-${Math.floor(performance.now() * 1000)}.db`);
   const db = new Database(p);
   db.exec('CREATE TABLE Sm2Sequence ("Sm2Sequence_id" TEXT, "FieldsBlob" BLOB)');

@@ -18,9 +18,10 @@ import { createRequire } from 'node:module';
 import { projectDbTool } from '../server/tools/project_db.mjs';
 import { fairlightTool } from '../server/tools/fairlight.mjs';
 import { linkInProject } from '../server/offline-ref-db.mjs';
+import { loadSqlite } from '../server/db-patch.mjs';
 
 const require = createRequire(import.meta.url);
-const Database = require('better-sqlite3');
+const Database = loadSqlite();
 const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const RUNNING = process.platform === 'win32' ? '"Resolve.exe","123"\n' : '/opt/resolve/bin/resolve\n';
 const quit = (t) => t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '' }));

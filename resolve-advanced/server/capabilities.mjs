@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BuiltinSqlite, prefersBuiltinSqlite } from './sqlite.mjs';
 
 const require = createRequire(import.meta.url);
 const cache = new Map();
@@ -88,7 +89,7 @@ export const OPTIONAL_DEPS = {
       'project_db and fairlight live Project.db paths',
       'conform lineage, reversed-clip and live offline-reference DB paths',
     ],
-    without: 'Project.db patching also runs on Node 22.16+ (or 23.8+) through node:sqlite. The .drp-zip Fairlight path needs neither.',
+    without: 'Node 24+ has SQLite built in and needs nothing. Project.db patching also runs on Node 22.16+ (or 23.8+) through node:sqlite. The .drp-zip Fairlight path needs neither.',
   },
   'js-yaml': { enables: ['pipeline compile from a YAML directory'], without: 'JSON specs need nothing.' },
   pg: { enables: ['Postgres project-library paths (lineage ingest, reversed-clip, offline_ref)'], without: 'Disk project libraries need nothing.' },
@@ -159,6 +160,11 @@ export function requireBetterSqlite3(featureLabel = 'This feature') {
   }
 }
 
+/** The SQLite class to open databases with: built into Node 24+, else better-sqlite3. */
+export function sqliteBackend(featureLabel) {
+  return prefersBuiltinSqlite() ? BuiltinSqlite : requireBetterSqlite3(featureLabel);
+}
+
 /** Throw a clear, actionable error if ffmpeg/ffprobe aren't on PATH. */
 export function requireFfmpeg() {
   if (!hasFfmpeg() || !hasFfprobe()) {
@@ -172,11 +178,16 @@ export function requireFfmpeg() {
 /** Capability snapshot — what's available + how to enable what isn't. */
 export function capabilities() {
   const ff = hasFfmpeg() && hasFfprobe();
-  const available = { sharp: hasSharp(), 'better-sqlite3': hasBetterSqlite3(), 'js-yaml': hasJsYaml(), pg: hasPg() };
+  const available = { sharp: hasSharp(), 'better-sqlite3': prefersBuiltinSqlite() || hasBetterSqlite3(), 'js-yaml': hasJsYaml(), pg: hasPg() };
   const optional = {
     ffmpeg: { available: ff, enables: 'audio (split/trim/convert)', install: 'brew install ffmpeg / apt install ffmpeg / choco install ffmpeg' },
   };
   for (const [name, spec] of Object.entries(OPTIONAL_DEPS)) {
+    if (name === 'better-sqlite3' && prefersBuiltinSqlite()) {
+      // Not even probed: the probe itself would load the native module.
+      optional[name] = { available: true, provided_by: `node:sqlite, built into Node ${process.version}`, enables: spec.enables.join('; '), install: installCommand(name), without: 'Not needed on this Node: SQLite is built in, and better-sqlite3 is not loaded.' };
+      continue;
+    }
     const problem = moduleProblem(name);
     optional[name] = {
       available: available[name],

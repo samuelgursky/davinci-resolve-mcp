@@ -5,8 +5,8 @@
  * Two surfaces:
  * - codec (offline, pure Node): decode/read a FLStudioModelBA blob you already have.
  * - DB path (validated, case-study 007): operate on a live Resolve project SQLite
- * DB. Requires the OPTIONAL native dep `better-sqlite3` — lazy-loaded so the
- * core server never depends on it.
+ * DB. Uses SQLite built into Node 24+, else the OPTIONAL native dep
+ * `better-sqlite3`, lazy-loaded so the core server never depends on it.
  *
  * NOTE: the offline .drp-ZIP path (extract Sm2Sequence FieldsBlob → patch → re-zip)
  * is the remaining net-new adapter (A0 spike confirmed the surface exists; needs a
@@ -18,18 +18,13 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { withProjectDbWrite } from '../db-patch.mjs';
-import { optionalDepMessage } from '../capabilities.mjs';
+import { sqliteBackend } from '../capabilities.mjs';
 
 const require = createRequire(import.meta.url);
 const patcher = require('../../vendor/fairlight/index.js');
 
 function openDb(dbPath) {
-  let Database;
-  try {
-    Database = require('better-sqlite3');
-  } catch {
-    throw new Error(optionalDepMessage('better-sqlite3', 'Fairlight DB path'));
-  }
+  const Database = sqliteBackend('Fairlight DB path');
   return new Database(dbPath, { readonly: true });
 }
 
