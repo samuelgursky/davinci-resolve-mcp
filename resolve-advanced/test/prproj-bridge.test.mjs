@@ -604,3 +604,10 @@ test('prproj: events carry raw source ticks so mixed-rate media convert at the M
   assert.equal(clip.srcInTicks, 2296728000000);
   assert.equal(clip.srcOutTicks, 2804760000000);
 });
+
+test('parsePrprojDoc reads names as written, not as numbers', () => {
+  const xml = PRPROJ_XML.replace('<Name>EP01 CUT</Name>', '<Name>007</Name>').replace('<Name>M1</Name>', '<Name>12.10</Name>');
+  const seq = parsePrprojDoc(Buffer.from(xml)).sequences[0];
+  assert.equal(seq.name, '007');
+  assert.equal(seq.markers[0].name, '12.10');
+});
