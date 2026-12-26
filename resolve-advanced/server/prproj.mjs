@@ -95,7 +95,9 @@ function deriveFps(seqNode, byId) {
 /** Parse the XML into an ObjectID → {tag, node} index. Objects are flat children of PremiereData. */
 function indexObjects(xml) {
   const { XMLParser } = require('fast-xml-parser');
-  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
+  // Text stays as written: read as a number, a clip named 12.10 became 12.1 and 0012 became 12.
+  // Numeric fields are converted where they are used. htmlEntities decodes references like &#233;.
+  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', parseTagValue: false, htmlEntities: true });
   const doc = parser.parse(xml);
   const pd = doc.PremiereData;
   if (!pd) throw new Error('Not a .prproj: missing <PremiereData> root.');
