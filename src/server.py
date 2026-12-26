@@ -11,7 +11,7 @@ Usage:
     python src/server.py --full       # Start the 390-tool granular server instead
 """
 
-VERSION = "11.12.1"
+VERSION = "11.14.0"
 
 import base64
 import collections
@@ -21727,6 +21727,13 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           (permission required on macOS). No connection needed. Never clicks, types or
           closes anything. Dialog labels are capped and can include project or file names.
           A dialog can outlast its job. Use job_status to check completion.
+      close_dialog(title) -> {closed, title}
+        — Cancel an open dialog so scripting calls answer again (macOS). Only when the user
+          asked for it: anything typed in the dialog is lost. title is the exact title
+          ui_state gave, one of New Timeline Properties, Preferences, Project Settings,
+          Smart Bin. Clicks Cancel and nothing else, then checks that the dialog is gone.
+          Refused for any other dialog (DIALOG_NOT_KNOWN), while Resolve is the app in
+          front (RESOLVE_IN_FRONT), and with the screen locked (NO_WINDOW). No connection needed.
       get_version() -> {product, version, version_string, mcp: {version, update, update_decision}}
         — mcp.update_decision piggybacks the cached update check: if its action is
           "notify" or "prompt", mention the available MCP update to the user ONCE
@@ -22185,6 +22192,21 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         from src.utils import resolve_ui_state
         return _ok(**resolve_ui_state.read())
 
+    if action == "close_dialog":
+        if sys.platform != "darwin":
+            return _err("close_dialog works through System Events: macOS only.",
+                        code="UNSUPPORTED_PLATFORM", category="unsupported")
+        title = p.get("title")
+        if not isinstance(title, str) or not title:
+            return _err("title is required: the open dialog's title, as ui_state gives it.",
+                        code="INVALID_PARAMETER", category="invalid_input")
+        from src.utils import resolve_dialog_close
+        got = resolve_dialog_close.cancel(title)
+        if not got["closed"]:
+            return _err(got["error"], code=got["code"], category="precondition", retryable=False,
+                        state={k: got[k] for k in ("clicked", "dialogs") if k in got})
+        return _ok(closed=True, title=title)
+
     if action in ("get_edit_history", "undo_last_edit"):
         if sys.platform != "darwin":
             return _err(f"{action} reads Resolve's Edit menu through System Events: macOS only.",
@@ -22468,7 +22490,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             return _err(err)
         return {"success": _native_export(
             p, "path", lambda staged: r.ExportUserPreferencesPreset(clean["name"], staged))}
-    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","observe","ui_state","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state","get_edit_history","undo_last_edit"])
+    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","observe","ui_state","close_dialog","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state","get_edit_history","undo_last_edit"])
 
 
 # ─── V2 C4: Per-field corrections with provenance + changelog ────────────────
@@ -22948,6 +22970,9 @@ def _control_panel_stranger_error(host: str, port: int, pid: Optional[int]) -> D
     )
 
 
+#: How long a panel that is still running may take to answer. It takes about a second, but
+#: 4 s was too short on a busy Mac, and the panel was ended while it was starting.
+_CONTROL_PANEL_START_SECONDS = 20.0
 _CONTROL_PANEL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -23356,8 +23381,8 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     # failures, etc. would otherwise leave us reporting "launched" while the
     # child has already died. Poll until the child is serving or we time out.
     serving = False
-    deadline = _t.monotonic() + 10
-    for _ in range(40):  # ~4 seconds, longer only if something on the port stalls
+    deadline = _t.monotonic() + _CONTROL_PANEL_START_SECONDS
+    while True:
         rc = proc.poll()
         if rc is not None:
             # Child already exited — capture the tail of the log for diagnostics.
@@ -26984,6 +27009,77 @@ def media_storage(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
 # TOOL 11: media_pool
 # ═══════════════════════════════════════════════════════════════════════════════
 
+_SMART_BIN_WAIT = 10.0
+
+
+def _smart_bins(proj) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """(the open project's Smart Bins, None), or (None, why they cannot be read)."""
+    from src.utils import resolve_smart_bin
+    with tempfile.TemporaryDirectory(prefix="mcp_smart_bins_") as folder:
+        path = os.path.join(folder, "project.drp")
+        try:
+            if not get_resolve().GetProjectManager().ExportProject(proj.GetName(), path, False):
+                return None, ("Resolve would not export the open project, so its Smart Bins cannot be read. "
+                              "Save the project under a name first.")
+            return resolve_smart_bin.in_project_file(path), None
+        except Exception as exc:
+            return None, f"The exported project could not be read: {type(exc).__name__}: {exc}"
+
+
+def _scripting_is_blocked(app, wait: float = 3.0) -> bool:
+    """Whether Resolve answers nothing, as while a dialog is open. This holds with the screen
+    locked too, when the windows themselves cannot be seen."""
+    until = time.monotonic() + wait
+    while app.GetCurrentPage() is None:
+        if time.monotonic() > until:
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def _create_smart_bin(proj, name: Any, contains: Any) -> Dict[str, Any]:
+    from src.utils import page_lock, resolve_smart_bin
+    if sys.platform != "darwin":
+        return _err("create_smart_bin works Resolve's own dialog through System Events: macOS only.",
+                    code="UNSUPPORTED_PLATFORM", category="unsupported")
+    problem = resolve_smart_bin.problem(name, contains)
+    if problem:
+        return _err(problem, code="INVALID_PARAMETER", category="invalid_input")
+    before, why = _smart_bins(proj)
+    if before is None:  # nothing could be proved afterwards either
+        return _err(why, code="SMART_BINS_UNREADABLE", category="precondition")
+    if any(each["name"] == name for each in before):
+        return _err(f"A Smart Bin named {name!r} exists already.", code="SMART_BIN_EXISTS", category="precondition")
+    app = get_resolve()
+    with page_lock.restoring_page(app, what="making a Smart Bin", moved_to=("media",)):
+        page_lock.open_page_serialized(app, "media")
+        if app.GetCurrentPage() != "media":
+            return _err("Resolve did not open the Media page, which this needs. Nothing was made.",
+                        code="PAGE_NOT_OPENED", category="precondition")
+        time.sleep(0.5)
+        done = resolve_smart_bin.create(name, contains)
+    if done["dialog_open"] or _scripting_is_blocked(app):
+        return _err(f"{done['error'] or ''} The dialog may still be open in Resolve, and nothing else works until "
+                    "someone clicks Cancel in it.", code="DIALOG_LEFT_OPEN", category="precondition", retryable=False)
+    if done["error"] and not done["may_exist"]:
+        return _err(f"No Smart Bin was made: {done['error']}", code="SMART_BIN_NOT_MADE", category="precondition")
+    known = {each["id"] for each in before}
+    until = time.monotonic() + _SMART_BIN_WAIT
+    while True:  # Resolve saves a new bin by itself about 2.5 s later, and an export holds what is saved
+        after, why = _smart_bins(proj)
+        new = [each for each in after or [] if each["id"] not in known]
+        if new or time.monotonic() > until:
+            break
+        time.sleep(0.5)
+    if len(new) == 1 and (new[0]["name"], new[0]["file_name_contains"]) == (name, contains):
+        return _ok(smart_bin=new[0])
+    if not new:
+        why = why or f"an export did not show it within {_SMART_BIN_WAIT:g} s (is Live Save off?)"
+    return _err(f"Whether the Smart Bin was made as asked is not known: {why or 'the new one reads differently'}. "
+                "Look under Smart Bins in the Media Pool.", code="SMART_BIN_UNCONFIRMED",
+                category="precondition", retryable=False, state={"new": new})
+
+
 @mcp.tool()
 @_guard_missing_params
 @_destructive_op("media_pool")
@@ -27003,6 +27099,13 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
       get_current_folder() -> {name, id}
       set_current_folder(path) -> {success}  — path like "Master/SubFolder"
       add_subfolder(name, parent_path?) -> {success, name, id}
+      list_smart_bins() -> {smart_bins: [{id, name, file_name_contains}]}
+        Read from a temporary export of the open project, which must have been saved once.
+        file_name_contains is null for any other kind of rule.
+      create_smart_bin(name, contains) -> {success, smart_bin}
+        macOS only. A bin that always shows the clips whose file name contains this text.
+        Fills in Resolve's own dialog on the Media page, puts the page back, and reads the
+        bin from an export before it answers success. No other rules yet.
       delete_folders(folder_ids) -> {success}
         DESTRUCTIVE. Deletes folders + every clip they contain.
         folder_ids resolve at ANY depth; an id matching nothing fails the whole
@@ -27148,6 +27251,13 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
             return folder_err
         f = mp.AddSubFolder(parent, p["name"])
         return _ok(name=f.GetName(), id=f.GetUniqueId()) if f else _err("Failed to create subfolder")
+    elif action == "list_smart_bins":
+        bins, why = _smart_bins(proj)
+        if bins is None:
+            return _err(why, code="SMART_BINS_UNREADABLE", category="precondition")
+        return {"smart_bins": bins}
+    elif action == "create_smart_bin":
+        return _create_smart_bin(proj, p.get("name"), p.get("contains"))
     elif action == "delete_folders":
         folders, folders_err = _folders_from_ids(root, p["folder_ids"], verb="deleted")
         if folders_err:
@@ -27642,7 +27752,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         return _copy_clip_annotations(root, p)
     elif action == "media_pool_boundary_report":
         return _media_pool_boundary_report(mp, p)
-    return _unknown(action, ["create_multicam_clip","create_multicam_clips","get_root_folder","get_current_folder","set_current_folder","add_subfolder","delete_folders","move_folders","refresh","create_timeline","create_timeline_from_clips","import_timeline","delete_timelines","append_to_timeline","import_media","import_bounded_media","delete_clips","move_clips","relink","unlink","export_metadata","get_unique_id","create_stereo_clip","auto_sync_audio","get_selected","set_selected","get_clip_mattes","get_timeline_mattes","delete_clip_mattes","import_folder",*_MEDIA_POOL_KERNEL_ACTIONS])
+    return _unknown(action, ["create_multicam_clip","create_multicam_clips","get_root_folder","get_current_folder","set_current_folder","add_subfolder","list_smart_bins","create_smart_bin","delete_folders","move_folders","refresh","create_timeline","create_timeline_from_clips","import_timeline","delete_timelines","append_to_timeline","import_media","import_bounded_media","delete_clips","move_clips","relink","unlink","export_metadata","get_unique_id","create_stereo_clip","auto_sync_audio","get_selected","set_selected","get_clip_mattes","get_timeline_mattes","delete_clip_mattes","import_folder",*_MEDIA_POOL_KERNEL_ACTIONS])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -36469,6 +36579,16 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
     return _unknown(action, ["get_stills","get_label","set_label","import_stills","export_stills","grab_and_export","delete_stills"])
 
 
+def _refresh_lut_list() -> None:
+    """Have Resolve read its LUT files again. A refusal is logged: SetLUT gives the answer."""
+    try:
+        _, proj, _ = _check()
+        if proj and not _took(proj, "RefreshLUTList"):
+            logger.warning("RefreshLUTList returned False; Resolve may not see new or edited LUT files yet")
+    except Exception as exc:
+        logger.warning("RefreshLUTList raised before SetLUT: %s", exc)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # TOOL 25: graph
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -36559,6 +36679,8 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     elif action == "set_lut":
         node_index = p["node_index"]
         lut_path = p["lut_path"]
+        if lut_path:
+            _refresh_lut_list()  # or a file edited since the last scan is drawn with its old content
         ok = _took(g, "SetLUT", node_index, lut_path)
         if not ok:
             # Resolve resolves LUTs for SetLUT only against the master LUT dir,
@@ -36568,17 +36690,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                 # The retry below only works if Resolve re-scanned the master
                 # LUT dir. A discarded False here turns the retry into a second
                 # identical failure with no explanation.
-                refreshed = None
-                try:
-                    _, proj, _lut_err = _check()
-                    if proj:
-                        refreshed = _took(proj, "RefreshLUTList")
-                except Exception as exc:
-                    logger.warning("RefreshLUTList raised before the SetLUT retry: %s", exc)
-                if refreshed is False:
-                    logger.warning(
-                        "RefreshLUTList returned False; the relocated LUT may not be "
-                        "visible to SetLUT yet")
+                _refresh_lut_list()
                 ok = _took(g, "SetLUT", node_index, relocated)
                 if ok:
                     return {"success": True, "resolved_lut": relocated,
@@ -39320,7 +39432,8 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
             return _err(f"Failed to write DCTL: {e}")
         if cat == "lut":
             note = ("Call project_settings(action='refresh_luts') to make "
-                    "Resolve pick up the new DCTL.")
+                    "Resolve pick up the new DCTL. Until then, nodes that use a "
+                    "replaced DCTL keep drawing its old version.")
         else:
             note = ("ACES DCTLs are scanned only at Resolve startup. "
                     "Restart Resolve before this transform appears.")

@@ -2,6 +2,58 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.14.0 — closing a dialog that blocks chat
+
+### New
+
+- **`resolve_control close_dialog` cancels an open Resolve dialog (macOS).** While a dialog is open, Resolve answers no scripting call. `ui_state` already says which dialog it is. Now `{title: "Project Settings"}` clicks its Cancel button and checks that the dialog is gone. It works for New Timeline Properties, Preferences, Project Settings and Smart Bin.
+
+### Fixed
+
+- **The control panel gets up to 20 seconds to start.** It got about 4, so on a busy computer the server could end a panel that was still starting and report that it did not answer. A panel that exits is still reported at once.
+
+### Limits
+
+- Anything typed in the dialog is lost, so the assistant is told to call it only when you ask.
+- It clicks Cancel and nothing else. It refuses any other dialog, a dialog while Resolve is the app in front, and a locked screen.
+- Resolve must be in English, and the app that runs the server needs the Accessibility permission.
+
+### For maintainers
+
+- Each dialog was measured in a running Resolve Studio 19.1.3.7 on macOS. The live round has a `close_dialog` section.
+
+## What's New in v11.13.0 — Smart Bins from chat
+
+### New
+
+- **`media_pool create_smart_bin` makes a Smart Bin in the open project (macOS).** Resolve's scripting API cannot. `{name: "Drone", contains: "DJI_"}` makes a bin that always shows the clips whose file name contains the text. The action fills in Resolve's own New Smart Bin dialog, puts the page back, and answers success only when an export of the project shows the bin with that name and rule. It refuses a name that is taken, a name Resolve does not accept, and a start while another dialog is open.
+- **`media_pool list_smart_bins` lists the open project's Smart Bins**, on every system. The rule is shown when it is "file name contains".
+
+### Limits
+
+- Only the rule "file name contains" can be made. Resolve's menus must be in English, and the app that runs the server needs the Accessibility permission.
+- The project must have been saved under a name once, and the screen must not be locked.
+
+### For maintainers
+
+- Checked in a running Resolve Studio 19.1.3.7 on macOS: the live round has a `smart_bin` section.
+
+## What's New in v11.12.2 — an edited LUT shows its new look
+
+### Fixed
+
+- **`graph set_lut` and `graph_set_lut` have Resolve read its LUT files again first.** Resolve keeps LUT and DCTL files in memory. When a file was edited and set again, the call reported success, but the picture and new renders kept the old look. Now they show the new one. Every node that uses the same file changes too.
+
+### Changed
+
+- Replacing a LUT or a DCTL with `overwrite=true` now says that nodes using it keep the old look until `project_settings refresh_luts`.
+- `lut remove` now says that nodes using the removed LUT still name it, and keep drawing it in this session.
+
+### For maintainers
+
+- Checked in a running Resolve Studio 19.1.3.7 on macOS with a `.cube` and a `.dctl` that each output one known color, read back from an exported still and from a render.
+- New entries in the API notes: LUT files are kept in memory, Fusion's action list holds only Fusion's own actions, and the timecode of a one-frame render does not name a clip's source frame.
+
 ## What's New in v11.12.1 — patched versions of the MCP SDK's dependencies
 
 ### Security

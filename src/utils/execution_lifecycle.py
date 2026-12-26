@@ -114,6 +114,8 @@ CONNECTION_FREE_ACTIONS: frozenset = frozenset({
         # the panel's own Resolve reads.
         "open_control_panel", "close_control_panel", "control_panel_status",
         "connected_clients", "observe", "ui_state",
+        # Resolve answers nothing while a dialog is open, so this must not wait for it.
+        "close_dialog",
         "job_status", "list_jobs",
         "search_api", "describe_api", "api_surface", "api_truth", "check_version_support",
         "verification_stats", "report_issue",
@@ -514,6 +516,7 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline", "import_timeline_checked"),
         # Adds to the pool: media, folders, image sequences, timelines, bins.
         ("media_pool", "add_subfolder"),
+        ("media_pool", "create_smart_bin"),
         ("media_pool", "import_media"),
         ("media_pool", "import_folder"),
         ("media_pool", "import_timeline"),
@@ -633,6 +636,8 @@ class RiskClassificationHook(LifecycleHook):
         # Takes back one step of Resolve's undo list, only the caller's own (checked by the
         # Edit > History steps before and after). Redo puts it back; content changes.
         ("resolve_control", "undo_last_edit"),
+        # Cancels a dialog: what was typed in it is lost, the project is not touched.
+        ("resolve_control", "close_dialog"),
         # 21.0 AI deblur renders NEW media and never touches the source (it is
         # confirm-token gated for that reason). The `remove_` prefix rule rated
         # it HIGH on its name alone, which would make safe mode block a create.

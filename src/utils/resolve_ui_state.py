@@ -34,6 +34,18 @@ MAX_BUTTONS = 20
 MAX_CHARS = 200
 TIMEOUT_SECONDS = 6.0
 
+#: Dialogs `resolve_control close_dialog` can cancel on macOS: title -> the button beside
+#: Cancel. Measured one by one (see resolve_dialog_close); add none without measuring it.
+CANCELS = {
+    "New Timeline Properties": "Create",
+    "Preferences": "Save",
+    "Project Settings": "Save",
+    "Smart Bin": "Create",
+}
+
+NO_PERMISSION = ("The app that runs this server does not have the Accessibility permission "
+                 "(System Settings > Privacy & Security > Accessibility), so Resolve's "
+                 "window cannot be read.")
 _PERMISSION_MARKERS = ("-1719", "-25211", "-1743", "assistive access", "not allowed", "not authorized")
 
 
@@ -98,6 +110,10 @@ def script(pid: int) -> str:
         '    return out\n'
         'end tell'
     )
+
+
+def permission_missing(error: str) -> bool:
+    return any(marker in error.lower() for marker in _PERMISSION_MARKERS)
 
 
 def _clean(text: str) -> str:
@@ -212,7 +228,7 @@ def _unknown(reason: str, source: str = SOURCE) -> Dict[str, Any]:
     return {"status": "unknown", "reason": reason, "source": source, "age_seconds": None}
 
 
-def _sentence(facts: Dict[str, Any]) -> str:
+def _sentence(facts: Dict[str, Any], source: str) -> str:
     dialogs: List[Dict[str, Any]] = facts["dialogs"]
     if facts["windows"] == 0:
         return ("DaVinci Resolve shows no window right now; it may be minimized or redrawing "
@@ -221,8 +237,12 @@ def _sentence(facts: Dict[str, Any]) -> str:
         first = dialogs[0]
         named = f" ({first['title']!r})" if first["title"] else ""
         buttons = f" Its buttons: {', '.join(first['buttons'])}." if first["buttons"] else ""
+        end = "This server does not close it."
+        if source == SOURCE and len(dialogs) == 1 and first["title"] in CANCELS:
+            end = ("If the user wants it cancelled, resolve_control close_dialog can do that; "
+                   "anything typed in it is lost.")
         return (f"A dialog is open in DaVinci Resolve{named}. While it is open, scripting calls "
-                f"can return None.{buttons} Check it in Resolve. This server does not close it.")
+                f"can return None.{buttons} Check it in Resolve. {end}")
     return "No dialog is open in DaVinci Resolve's window."
 
 
@@ -248,10 +268,8 @@ def read(pids_reader: Optional[Callable[[], Optional[set]]] = None,
         return _unknown(f"osascript could not be run: {exc}")
     if proc.returncode != 0:
         error = (proc.stderr or "").strip() or "osascript failed"
-        if any(marker in error.lower() for marker in _PERMISSION_MARKERS):
-            return _unknown("The app that runs this server does not have the Accessibility permission "
-                            "(System Settings > Privacy & Security > Accessibility), so Resolve's "
-                            f"window cannot be read. osascript said: {error}")
+        if permission_missing(error):
+            return _unknown(f"{NO_PERMISSION} osascript said: {error}")
         return _unknown(f"Resolve's window could not be read: {error}")
     facts = parse(proc.stdout or "")
     if facts["windows"] is None:
@@ -264,4 +282,4 @@ def _result(facts: Dict[str, Any], pid: int, source: str, started: float) -> Dic
             "read_seconds": round(time.monotonic() - started, 2),
             "frontmost": facts["frontmost"], "windows": facts["windows"],
             "focus_role": facts["focus_role"], "dialog_open": bool(facts["dialogs"]),
-            "dialogs": facts["dialogs"], "summary": _sentence(facts)}
+            "dialogs": facts["dialogs"], "summary": _sentence(facts, source)}

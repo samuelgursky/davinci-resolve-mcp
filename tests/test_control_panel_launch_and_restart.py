@@ -453,6 +453,38 @@ class UnknownPortOwner(_Sandbox):
         self.assertEqual(result.get("status"), "launched", result)
 
 
+class SlowStart(_Sandbox):
+    """A busy computer: the panel runs, and answers late or never."""
+
+    def test_a_panel_that_answers_after_five_seconds_is_not_ended(self) -> None:
+        real, first = server._control_panel_reported_token_id, []
+
+        def late(*args):
+            first.append(time.monotonic())
+            return real(*args) if first[-1] - first[0] > 5 else None
+
+        with mock.patch.object(server, "_control_panel_reported_token_id", side_effect=late):
+            result = self._launch()
+        self.assertEqual(result.get("status"), "launched", result)
+
+    def test_a_panel_that_never_answers_is_ended_and_said_so(self) -> None:
+        started, real = [], subprocess.Popen
+
+        def popen(*args, **kwargs):
+            child = real(*args, **kwargs)
+            started.append(child)
+            return child
+
+        with mock.patch.object(server, "_control_panel_reported_token_id", return_value=None), \
+                mock.patch.object(server, "_CONTROL_PANEL_START_SECONDS", 0.5), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=popen):
+            result = self._launch()
+        self.assertIn("did not start answering", result["error"]["message"])
+        panel = [child for child in started if str(child.pid) in result["error"]["message"]]
+        self.assertEqual(len(panel), 1)
+        self.assertTrue(_wait_exit(panel[0], 10.0), "the panel that never answered was left running")
+
+
 class CloseOnlyEndsOurPanel(_Sandbox):
     def test_close_leaves_a_reused_pid_alone(self) -> None:
         listener = _start_listener(self, self.port)

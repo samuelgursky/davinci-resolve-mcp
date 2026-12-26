@@ -32,6 +32,7 @@ PARAMS = {
     ("timeline", "action_help"): {"timeline_id": "id-2"},
     ("timeline_item_color", "action_help"): {"name": "set_cdl"},
     ("graph", "action_help"): {"name": "set_lut"},
+    ("resolve_control", "close_dialog"): {"title": "Preferences"},
     ("resolve_control", "search_api"): {"pattern": "GetName"},
     ("resolve_control", "describe_api"): {"symbol": "Timeline.GetName"},
     ("resolve_control", "api_truth"): {"query": "OpenPage"},
@@ -93,6 +94,9 @@ class _Base(unittest.TestCase):
             mock.patch.object(server, "get_resolve", connect),
             # The ui_state action would inspect the operator's open dialogs.
             mock.patch("src.utils.resolve_ui_state.resolve_focus.target_pid", return_value=(None, "No test window.")),
+            # The close_dialog action would click Cancel in the operator's open dialog.
+            mock.patch("src.utils.resolve_dialog_close.cancel",
+                       return_value={"closed": False, "code": "NO_DIALOG", "error": "No test dialog."}),
             # The panel actions would start or stop a real process.
             mock.patch.object(server, "_open_control_panel", lambda p: {"success": True}),
             mock.patch.object(server, "_close_control_panel", lambda: {"success": True}),

@@ -1889,6 +1889,167 @@ def copy_speed_sound(r: Round) -> None:
 
 
 @section
+def smart_bin(r: Round) -> None:
+    """media_pool create_smart_bin makes one through Resolve's dialog; a name it has or refuses makes none."""
+    if sys.platform != "darwin":
+        raise Skip("the dialog is worked through System Events: macOS only")
+    r.page("edit")
+    name, text = "Round Prøbe & 1", "film & <1> \"x\""
+
+    def bins() -> List[List[Optional[str]]]:
+        listed = r.tool("media_pool", "list_smart_bins")["smart_bins"]
+        return [[each["name"], each["file_name_contains"]] for each in listed]
+
+    r.check("smart_bin: a new project has none", bins, [])
+    r.check("smart_bin: made as asked, and the page is put back",
+            lambda: [r.tool("media_pool", "create_smart_bin", {"name": name, "contains": text})
+                     ["smart_bin"]["file_name_contains"], r.resolve.GetCurrentPage()], [text, "edit"], limit=SLOW)
+    r.check("smart_bin: a name that is taken is refused",
+            lambda: r.says("media_pool", "create_smart_bin", {"name": name, "contains": "b"})[0], "SMART_BIN_EXISTS")
+    r.check("smart_bin: a name Resolve refuses is refused first",
+            lambda: r.says("media_pool", "create_smart_bin", {"name": "a/b", "contains": "b"})[0], "INVALID_PARAMETER")
+
+    def past_the_check() -> List[Any]:
+        # The dialog's own refusal, with the check before it left out.
+        from src.utils import resolve_smart_bin
+        r.page("media")
+        got = resolve_smart_bin.create("a/b", "b")
+        return [got["created"], got["dialog_open"], got["may_exist"], "did not take" in (got["error"] or "")]
+
+    r.check("smart_bin: a name the dialog does not take is cancelled", past_the_check, [False, False, False, True],
+            limit=SLOW)
+
+    def elsewhere() -> List[Any]:
+        from src.utils import resolve_smart_bin
+        r.page("deliver")
+        got = resolve_smart_bin.create("Round elsewhere", "b")
+        return [got["created"], got["dialog_open"], got["may_exist"], bool(got["error"])]  # disabled, or nothing opens
+
+    r.check("smart_bin: no dialog on the Deliver page is reported", elsewhere, [False, False, False, True], limit=SLOW)
+    r.page("edit")
+    r.check("smart_bin: one bin at the end", bins, [[name, text]])
+
+
+_OPEN_DIALOG = """on run argv
+  tell application "System Events"
+    set p to first process whose unix id is (item 1 of argv as integer)
+    set i to first menu item of menu 1 of menu bar item (item 2 of argv) of menu bar 1 of p whose name starts with (item 3 of argv)
+    if enabled of i is false then return "disabled"
+    click i
+    if (count of argv) > 3 then
+      repeat 40 times
+        delay 0.2
+        set ds to (windows of p whose name is "Smart Bin")
+        if (count of ds) > 0 then
+          repeat with f in (text fields of item 1 of ds)
+            set value of f to (item 4 of argv)
+            if (value of f as text) is (item 4 of argv) then return "typed"
+          end repeat
+          return "not typed"
+        end if
+      end repeat
+    end if
+    return "clicked"
+  end tell
+end run"""
+
+
+def open_dialog(menu: str, item: str, typed: Optional[str] = None) -> List[str]:
+    """Open a dialog from Resolve's menu; for Smart Bin, with a text in its first field when given
+    (New Timeline Properties keeps no text set this way).
+    The titles of the dialogs open then."""
+    from src.utils import resolve_focus, resolve_ui_state
+
+    pid, why = resolve_focus.target_pid()
+    if pid is None:
+        raise RuntimeError(why)
+    done = subprocess.run(["osascript", "-e", _OPEN_DIALOG, str(pid), menu, item, *([typed] if typed else [])],
+                          capture_output=True, text=True, timeout=20)
+    said = done.stdout.strip()
+    if said != ("typed" if typed else "clicked"):
+        raise RuntimeError(f"{menu} > {item}: {said or done.stderr.strip()}")
+    deadline = time.monotonic() + 10
+    while True:
+        titles = [each["title"] for each in resolve_ui_state.read().get("dialogs", [])]
+        if titles or time.monotonic() > deadline:
+            return titles
+        time.sleep(0.3)
+
+
+def put_in_front(resolve_too: bool) -> bool:
+    """Resolve in front, or Finder, which leaves Resolve behind it. True once it is so."""
+    from src.utils import resolve_focus, resolve_ui_state
+
+    if resolve_too:
+        resolve_focus.activate()
+    else:
+        subprocess.run(["osascript", "-e", 'tell application "System Events" to set frontmost of '
+                        '(first process whose name is "Finder") to true'], capture_output=True, timeout=10)
+    deadline = time.monotonic() + 5
+    while resolve_ui_state.read().get("frontmost") is not resolve_too:
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+@section
+def close_dialog(r: Round) -> None:
+    """resolve_control close_dialog cancels a dialog on its list, and Resolve answers again; no other is touched."""
+    if sys.platform != "darwin":
+        raise Skip("the dialogs are worked through System Events: macOS only")
+    from src.utils import resolve_dialog_close, resolve_ui_state
+
+    if not resolve_ui_state.read().get("windows"):
+        raise Skip("Resolve's window cannot be seen: the screen may be locked")
+    count = r.project.GetTimelineCount()
+
+    def close(title: str) -> str:
+        return r.says("resolve_control", "close_dialog", {"title": title})[0]
+
+    def round_trip(page: str, menu: str, item: str, title: str, typed: Optional[str] = None) -> List[Any]:
+        # Resolve can come to the front by itself here, and close_dialog refuses then.
+        r.page(page)
+        put_in_front(False)
+        opened = open_dialog(menu, item, typed)
+        put_in_front(False)
+        return [opened, close(title), bool(r.resolve.GetCurrentPage()), r.project.GetTimelineCount()]
+
+    def smart_bins() -> List[Optional[str]]:
+        return [each["name"] for each in r.tool("media_pool", "list_smart_bins")["smart_bins"]]
+
+    bins = smart_bins()  # the whole round has made one by now
+    r.check("close_dialog: none is open", lambda: close("Preferences"), "NO_DIALOG")
+    try:
+        for page, menu, item, title in (("media", "File", "New Smart Bin", "Smart Bin"),
+                                        ("edit", "File", "Project Settings", "Project Settings"),
+                                        ("edit", "File", "New Timeline", "New Timeline Properties"),
+                                        ("edit", "DaVinci Resolve", "Preferences", "Preferences")):
+            r.check(f"close_dialog: {title}", lambda: round_trip(page, menu, item, title), [[title], "ok", True, count],
+                    limit=SLOW)
+        r.check("close_dialog: one with something typed in it",
+                lambda: round_trip("media", "File", "New Smart Bin", "Smart Bin", "Round typed"),
+                [["Smart Bin"], "ok", True, count], limit=SLOW)
+        r.check("close_dialog: no Smart Bin was made", smart_bins, bins, limit=SLOW)
+
+        def refusals() -> List[Any]:
+            opened = open_dialog("DaVinci Resolve", "Preferences")
+            put_in_front(True)
+            in_front = close("Preferences")
+            put_in_front(False)
+            other = close("Project Settings")
+            still = [each["title"] for each in resolve_ui_state.read()["dialogs"]]
+            return [opened, in_front, other, still, close("Preferences")]
+
+        r.check("close_dialog: with Resolve in front, or another title than the open one, nothing is clicked", refusals,
+                [["Preferences"], "RESOLVE_IN_FRONT", "DIALOG_NOT_KNOWN", ["Preferences"], "ok"], limit=SLOW)
+    finally:
+        put_in_front(False)
+        for each in resolve_ui_state.read().get("dialogs", []):
+            resolve_dialog_close.cancel(each["title"])
+
+
+@section
 def isolated(r: Round) -> None:
     """The connection in a process of its own: same answers, its cost, and what is left of it after its end."""
     from src.utils import resolve_isolated
