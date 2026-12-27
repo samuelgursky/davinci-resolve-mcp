@@ -83,6 +83,33 @@ class CheckProgress(unittest.TestCase):
         self.r.write("a00086401.dpx", 10)
         self.assertEqual(self.check()["state"], "progressing")
 
+    def test_a_shared_output_folder_is_scanned_once_per_read(self):
+        self.r.status["b"] = {"JobStatus": "Ready", "CompletionPercentage": 0}
+        self.r.write("frame001.dpx", 10)
+        with mock.patch.object(render_progress, "_output_signature",
+                               wraps=render_progress._output_signature) as scan:
+            first = self.check()
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual([job["output_folder_bytes"] for job in first["jobs"]], [10, 10])
+
+            self.r.write("frame002.dpx", 15)
+            second = self.check()
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(second["state"], "progressing")
+            self.assertEqual([job["output_folder_bytes"] for job in second["jobs"]], [25, 25])
+
+    def test_different_folders_keep_their_own_output_sizes(self):
+        self.r.status["b"] = {"JobStatus": "Ready", "CompletionPercentage": 0}
+        self.r.write("a.mov", 10)
+        with tempfile.TemporaryDirectory() as other:
+            with open(os.path.join(other, "b.mov"), "wb") as handle:
+                handle.write(b"other")
+            jobs = self.r.GetRenderJobList()
+            jobs[1]["TargetDir"] = other
+            with mock.patch.object(self.r, "GetRenderJobList", return_value=jobs):
+                result = self.check()
+        self.assertEqual([job["output_folder_bytes"] for job in result["jobs"]], [10, 5])
+
     def test_a_queued_job_is_not_stalled_while_another_one_moves(self):
         self.r.status["b"] = {"JobStatus": "Ready", "CompletionPercentage": 0}
         self.check(job_id="b")
