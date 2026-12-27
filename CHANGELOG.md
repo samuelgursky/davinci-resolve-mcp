@@ -2,6 +2,21 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.2 — Resolve on NixOS is recognised as running
+
+### Fixed
+
+- **`resolve_control` `runtime_mode` recognises Resolve on NixOS.** NixOS installs it under `/nix/store`, where the server did not look, so it said nothing was running while other tools were talking to Resolve.
+- **On Linux, Resolve's `resolve monitor` process is no longer counted as a second Resolve.** It has the same path as the application.
+- **When Resolve on this computer answers but its process is not recognised, `runtime_mode` now says it is running**, with the mode and the number of instances unknown.
+
+Reported by @Kitt3120 ([#484](https://github.com/samuelgursky/davinci-resolve-mcp/issues/484)).
+
+### Limits
+
+- Tested with the process list from the report, not on a NixOS machine.
+- On NixOS the server does not start or restart Resolve itself; start it by hand.
+
 ## What's New in v11.18.1 — piped JSON keeps non-English names on Windows
 
 ### Fixed
