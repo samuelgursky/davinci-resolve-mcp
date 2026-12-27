@@ -36,7 +36,7 @@ import time
 import zlib
 import contextlib
 import contextvars
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # ─── Path Setup ───────────────────────────────────────────────────────────────
 
@@ -61,6 +61,7 @@ from src.utils import clip_data as _clip_data
 from src.utils import multicam_batch as _multicam_batch
 from src.utils import multicam_recovery as _multicam_recovery
 from src.utils import offline_rebuild as _offline_rebuild
+from src.utils import replace_settings_check as _replace_settings_check
 from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
 from src.utils.resolve211_blanking import validate_blanking
@@ -28039,6 +28040,23 @@ def _with_media_identity(result: Any, before: List[Dict[str, Any]], clips: List[
     return result
 
 
+def _replace_media(clip: Any, replace: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+    """Run `replace` on the clip, and warn about each of the clip's settings that changed with its media.
+
+    Reports only: no setting is put back. See utils/replace_settings_check.
+    """
+    before, settings = [_clip_identity(clip)], _replace_settings_check.snapshot(clip)
+    result = _with_media_identity(replace(), before, [clip])
+    if not result.get("success") and "verified" not in result:
+        return result  # refused by Resolve, so nothing was replaced
+    result.update(_replace_settings_check.compare(settings, _replace_settings_check.snapshot(clip)))
+    changed = result["clip_settings"]["changed"]
+    if changed:  # media_identity is what media_pool_changes records, so the old values outlive this answer
+        for when in ("before", "after"):
+            result["media_identity"][when][0]["settings"] = {row["property"]: row[when] for row in changed}
+    return result
+
+
 _REPLACE_WARNING = ("Points this clip at a different file. Every timeline use of the clip "
                     "shows the new file; the old path is recorded in media_pool_changes.")
 
@@ -28086,9 +28104,7 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
                                     warning=_REPLACE_WARNING, new_path=replacement_path)
         if gate:
             return gate
-        before = [_clip_identity(clip)]
-        return _with_media_identity(
-            _write(clip, "ReplaceClipPreserveSubClip", replacement_path), before, [clip])
+        return _replace_media(clip, lambda: _write(clip, "ReplaceClipPreserveSubClip", replacement_path))
     return _err(f"not a shared clip action: {action}")
 
 
@@ -28167,11 +28183,13 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
       clear_clip_color(clip_id) -> {success}
       link_proxy(clip_id, proxy_path) -> {success}
       unlink_proxy(clip_id) -> {success}
-      replace_clip(clip_id, path) -> {success}
+      replace_clip(clip_id, path) -> {success, clip_settings, warning?}
+        — warning names each clip setting (IDT, Input LUT, flags, ...) that changed with
+          the media, old and new value, or could not be checked. Nothing is put back.
       set_name(clip_id, name) -> {success}
       link_full_resolution_media(clip_id, path) -> {success}
       monitor_growing_file(clip_id) -> {success}
-      replace_clip_preserve_sub_clip(clip_id, path) -> {success}
+      replace_clip_preserve_sub_clip(clip_id, path) -> {success, clip_settings, warning?}  — warning as for replace_clip
       get_unique_id(clip_id) -> {id}
       transcribe_audio(clip_id, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status), done when Resolve itself reports the job finished (21.2+)
       clear_transcription(clip_id) -> {success}
@@ -28392,8 +28410,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
                                     warning=_REPLACE_WARNING, new_path=p["path"])
         if gate:
             return gate
-        before = [_clip_identity(clip)]
-        return _with_media_identity(_write(clip, "ReplaceClip", p["path"]), before, [clip])
+        return _replace_media(clip, lambda: _write(clip, "ReplaceClip", p["path"]))
     elif action in ("get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
                     "replace_clip_preserve_sub_clip"):
         return _media_pool_item_shared_action(clip, action, p)

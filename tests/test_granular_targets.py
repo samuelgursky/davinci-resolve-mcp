@@ -268,6 +268,18 @@ class ReadbackTest(OnStubResolve):
             self.assertEqual(stale.call_args.kwargs["source_file"], "/media/old.mov", tool)
             self.assertEqual(stale.call_args.kwargs["media_id"], "id of /media/old.mov", tool)
 
+    def test_both_replace_tools_pass_on_a_changed_clip_setting(self):
+        clip = self.world.clips[0]
+        for tool, arguments in (("replace_clip", {"clip_name": "A001.mov", "replacement_path": TMP + "/in.mov"}),
+                                ("replace_media_pool_clip", {"clip_id": "clip-1", "new_file_path": TMP + "/in.mov"})):
+            for idt_after, warns in (("", True), ("ACEScct - CSC", False)):
+                now = {"File Path": "/media/old.mov", "IDT": "ACEScct - CSC"}
+                clip.answers["GetClipProperty"] = lambda key="", now=now: now.get(key) if key else dict(now)
+                clip.answers["ReplaceClip"] = (
+                    lambda new, now=now, idt=idt_after: now.update({"File Path": new, "IDT": idt}) or True)
+                answer = str(self.call(tool, arguments))
+                self.assertEqual("IDT was 'ACEScct - CSC', now blank" in answer, warns, (tool, answer))
+
 
 class ValuesTest(OnStubResolve):
     def properties(self):

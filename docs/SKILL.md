@@ -1482,6 +1482,18 @@ identity write records the clip's paths before and after in
 `timeline_versioning(action="media_pool_changes")`; Resolve itself keeps no
 record of the old path.
 
+After a replace: Resolve can change the clip's own settings along with its media
+and still answer True (on 19.1.3 the input transform, `IDT`, has come back blank).
+`replace_clip` and `replace_clip_preserve_sub_clip` read the clip before and after,
+and `warning` names each setting that changed, with its old and new value, or that
+could not be checked. Tell the user; the tool never puts a setting back.
+`clip_settings` has the details: `changed` (`may_come_from_file` marks one the new
+file may have brought, like Start TC or PAR), `not_checked`, `not_offered` (settings
+this Resolve does not list for the clip), `file_changes` (path, codec, size, dates
+and other facts of the new file) and `other_changes`. No warning means no clip setting
+changed. It says nothing about the timeline: compare the source range and field
+position of items that use the clip yourself.
+
 Start TC: `set_clip_property` with `key="Start TC"` on a clip that is in use
 returns a `confirm_token` and the timelines that use it, because items already
 cut keep their old source timecode and go offline (issue #447). Setting the old

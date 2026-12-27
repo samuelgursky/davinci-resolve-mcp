@@ -140,7 +140,8 @@ def replace_clip(clip_name: str, replacement_path: str,
     
     answer = _replace(current_project, target_clip, "replace_clip", replacement_path, "replace_clip", confirm_token)
     if answer.get("success"):
-        return _sentence(answer, f"Successfully replaced clip '{clip_name}' with '{replacement_path}'", "")
+        done = _sentence(answer, f"Successfully replaced clip '{clip_name}' with '{replacement_path}'", "")
+        return f"{done.rstrip('.')}. {answer['warning']}" if answer.get("warning") else done
     if "status" in answer:
         return answer
     return f"Failed to replace clip '{clip_name}'" + (f": {answer['error']}" if answer.get("error") else "")
