@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.8 — beat cuts exactly one minimum shot apart are kept
+
+### Fixed
+
+- **Beat cuts that are exactly the minimum shot length apart are no longer dropped.** A rounding error made some gaps look slightly too short: at 100 bpm with a 0.6 s minimum, 32 beats gave 21 cuts instead of 32. A cut that really is too close is still dropped. Thanks to @ByteGath ([#490](https://github.com/samuelgursky/davinci-resolve-mcp/pull/490)).
+
 ## What's New in v11.18.7 — faster transcript searches for common words
 
 ### Changed
