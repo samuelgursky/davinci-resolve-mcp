@@ -70,6 +70,18 @@ class CutPlanTests(unittest.TestCase):
     def test_snapping_is_correct_at_a_fractional_rate(self) -> None:
         self.assertEqual(bd.snap_to_frames([1.0], 23.976), [24])
 
+    def test_cuts_exactly_one_minimum_shot_apart_stay_on_the_grid(self) -> None:
+        # 100 bpm at 25 fps: every beat is exactly 15 frames after the last.
+        beats = [round(i * 0.6, 4) for i in range(32)]
+        plan = bd.plan_beat_cuts(beats, fps=25, mode="beat", min_shot_seconds=0.6)
+        self.assertEqual(plan["cut_frames"], list(range(0, 480, 15)))
+        self.assertEqual(plan["dropped_for_min_shot"], 0)
+
+    def test_a_cut_just_short_of_the_minimum_is_still_dropped(self) -> None:
+        plan = bd.plan_beat_cuts([1.8, 2.3999, 2.4], fps=25, mode="beat", min_shot_seconds=0.6)
+        self.assertEqual(plan["cut_times"], [1.8, 2.4])
+        self.assertEqual(plan["dropped_for_min_shot"], 1)
+
     def test_min_shot_drops_cuts_and_says_how_many(self) -> None:
         """Silent truncation would read as 'that is the whole grid'."""
         out = bd.plan_beat_cuts(GRID, fps=24, mode="beat", min_shot_seconds=1.0)
