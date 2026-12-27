@@ -246,9 +246,54 @@ class BatchCliSpecCommandTests(unittest.TestCase):
     def test_spec_error_envelope_exit_fatal(self):
         result = {"error": {"message": "bad spec", "category": "invalid_input"}}
         with patch.object(batch_cli, "_run_spec_action", return_value=result):
-            with redirect_stdout(io.StringIO()):
+            with redirect_stdout(io.StringIO()) as buf:
                 rc = batch_cli.main(["plan-spec", "/tmp/spec.json"])
         self.assertEqual(rc, batch_cli.EXIT_FATAL)
+        self.assertEqual(buf.getvalue().strip(), "Spec error: bad spec")
+
+    def test_spec_json_mode_emits_only_json_and_preserves_exit_codes(self):
+        cases = [
+            (
+                ["--json", "plan-spec", "/tmp/spec.json"],
+                {
+                    "project": "Show",
+                    "change_count": 1,
+                    "actions": [{"op": "create", "target": "project:Show", "detail": ""}],
+                    "diff": {},
+                },
+                batch_cli.EXIT_OK,
+            ),
+            (
+                ["apply", "/tmp/spec.json", "--json"],
+                {"success": True, "applied_count": 3, "applied": [], "failures": []},
+                batch_cli.EXIT_OK,
+            ),
+            (
+                ["--json", "apply", "/tmp/spec.json"],
+                {
+                    "success": False,
+                    "applied_count": 1,
+                    "applied": [],
+                    "failures": [{"target": "timeline:A"}],
+                },
+                batch_cli.EXIT_PARTIAL,
+            ),
+            (
+                ["plan-spec", "/tmp/spec.json", "--json"],
+                {"error": {"message": "bad spec", "category": "invalid_input"}},
+                batch_cli.EXIT_FATAL,
+            ),
+        ]
+        for argv, expected, expected_rc in cases:
+            with self.subTest(argv=argv):
+                buf = io.StringIO()
+                with patch.object(batch_cli, "_run_spec_action", return_value=expected):
+                    with redirect_stdout(buf):
+                        rc = batch_cli.main(argv)
+                self.assertEqual(rc, expected_rc)
+                lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(json.loads(buf.getvalue()), expected)
 
 
 if __name__ == "__main__":

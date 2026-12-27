@@ -344,11 +344,17 @@ def _emit_spec_result(result, *, json_mode: bool) -> int:
               json_mode=json_mode,
               payload={"success": False, "error": "not_connected"})
         return EXIT_FATAL
+    err = result.get("error")
     if json_mode:
         _emit("", json_mode=True, payload=result)
-    err = result.get("error")
+        if err:
+            return EXIT_FATAL
+        if "actions" in result:
+            return EXIT_OK
+        return EXIT_PARTIAL if result.get("failures") else EXIT_OK
     if err:
-        _emit(f"Spec error: {err.get('message')}", json_mode=False)
+        msg = err.get("message") if isinstance(err, dict) else err
+        _emit(f"Spec error: {msg}", json_mode=False)
         return EXIT_FATAL
     if "actions" in result:  # plan / diff
         changed = result.get("change_count", 0)
