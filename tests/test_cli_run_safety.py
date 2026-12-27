@@ -21,11 +21,17 @@ from src.utils import analysis_runs, destructive_hook, project_spec
 from src.utils.tool_action_index import TOOL_ACTIONS
 
 
+def _windows_pipe(data):
+    """A piped stdin as Python opens it on Windows: text in the ANSI code page."""
+    return io.TextIOWrapper(io.BytesIO(data), encoding="cp1252", errors="replace")
+
+
 def _run(*argv, stdin=None):
     out = io.StringIO()
     patches = [contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO())]
     if stdin is not None:
-        patches.append(mock.patch("sys.stdin", io.StringIO(stdin)))
+        fake = _windows_pipe(stdin) if isinstance(stdin, bytes) else io.StringIO(stdin)
+        patches.append(mock.patch("sys.stdin", fake))
     with contextlib.ExitStack() as stack:
         for patch in patches:
             stack.enter_context(patch)
@@ -67,6 +73,47 @@ class _Case(unittest.TestCase):
 
 ARCHIVE = ("timeline_versioning", "archive_current")
 ITEMS = {("timeline", "get_items_in_track"): {"items": [{"name": "a"}, {"name": "b"}]}}
+
+
+class JsonInputEncodingTest(_Case):
+    NAME = "R\u00e9union \u2014 \u6771\u4eac"
+    PARAMS = {"frame": 0, "color": "Blue", "name": NAME}
+    BOM = b"\xef\xbb\xbf"
+
+    def _json(self, value):
+        return json.dumps(value, ensure_ascii=False).encode("utf-8")
+
+    def _sent_name(self, *argv, stdin=None):
+        code, payload, calls = self.run_cli(*argv, stdin=stdin)
+        self.assertEqual(code, cli.EXIT_OK, payload)
+        return calls.made[-1][2]["name"]
+
+    def test_batch_reads_stdin_as_utf8(self):
+        steps = self._json([{"tool": "timeline_markers", "action": "add", "params": self.PARAMS}])
+        for prefix in (b"", self.BOM):
+            with self.subTest(bom=bool(prefix)):
+                self.assertEqual(self._sent_name("batch", "--stdin", stdin=prefix + steps), self.NAME)
+
+    def test_params_dash_reads_stdin_as_utf8(self):
+        for prefix in (b"", self.BOM):
+            with self.subTest(bom=bool(prefix)):
+                name = self._sent_name("timeline_markers", "add", "--params", "-",
+                                       stdin=prefix + self._json(self.PARAMS))
+                self.assertEqual(name, self.NAME)
+
+    def test_batch_file_may_start_with_a_bom(self):
+        steps = self._json([{"tool": "timeline_markers", "action": "add", "params": self.PARAMS}])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "steps.json"
+            path.write_bytes(self.BOM + steps)
+            self.assertEqual(self._sent_name("batch", "--file", str(path)), self.NAME)
+
+    def test_stdin_that_is_not_utf8_is_refused(self):
+        steps = json.dumps([{"tool": "timeline_markers", "action": "add", "params": self.PARAMS}],
+                           ensure_ascii=False)
+        code, payload, calls = self.run_cli("batch", "--stdin", stdin=steps.encode("utf-16"))
+        self.assertEqual(code, cli.EXIT_USAGE, payload)
+        self.assertEqual(calls.made, [])
 
 
 class SnapshotTest(_Case):

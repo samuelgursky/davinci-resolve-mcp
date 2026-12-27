@@ -455,7 +455,7 @@ def _parse_action_flags(tokens: List[str]) -> Tuple[Dict[str, Any], Dict[str, An
             if "=" not in tok:
                 i += 1
             if raw_json == "-":
-                raw_json = sys.stdin.read()
+                raw_json = _read_stdin()
             loaded = json.loads(raw_json)
             if not isinstance(loaded, dict):
                 raise ValueError("--params must decode to a JSON object")
@@ -480,6 +480,13 @@ def _parse_action_flags(tokens: List[str]) -> Tuple[Dict[str, Any], Dict[str, An
             raise UsageError(f"Unexpected positional argument: {tok!r}. Use --flag value or --params '{{...}}'.")
         i += 1
     return meta, params
+
+
+def _read_stdin() -> str:
+    # JSON is UTF-8. On Windows `sys.stdin` decodes a pipe with the ANSI code page,
+    # which garbles every non-ASCII name without an error.
+    raw = getattr(sys.stdin, "buffer", None)
+    return sys.stdin.read() if raw is None else raw.read().decode("utf-8-sig")
 
 
 def _next_val(tokens: List[str], idx: int, flag: str) -> str:
@@ -1265,9 +1272,9 @@ def _cmd_batch(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) 
 
     try:
         if file_path:
-            raw_input = Path(file_path).read_text(encoding="utf-8")
+            raw_input = Path(file_path).read_text(encoding="utf-8-sig")
         elif use_stdin or not sys.stdin.isatty():
-            raw_input = sys.stdin.read()
+            raw_input = _read_stdin()
         else:
             raise ValueError("Provide --file PATH or pipe JSON/NDJSON with --stdin")
         raw_steps = _parse_batch_payload(raw_input)
