@@ -190,6 +190,19 @@ class ConnectionTest(unittest.TestCase):
                     mock.patch.object(server, "resolve", fake):
                 self.assertIn("WEDGED", server.resolve_control("runtime_mode", {})["guidance"])
 
+    def test_an_answer_from_resolve_outranks_a_process_list_without_it(self):
+        described = {"running": False, "determinable": True, "headless": None, "instances": 0, "guidance": "g"}
+        with mock.patch.object(server._resolve_runtime, "describe", side_effect=lambda: dict(described)), \
+                mock.patch.object(server, "resolve", FakeResolve()):
+            for connected, remote, running in ((True, None, True), (None, None, False), (True, "10.0.0.5", False)):
+                with self.subTest(connected=connected, remote=remote), \
+                        mock.patch.object(server, "_try_connect", return_value=connected), \
+                        mock.patch.object(server, "configured_remote_host", return_value=remote):
+                    result = server.resolve_control("runtime_mode", {})
+                    self.assertIs(result["running"], running)
+                    self.assertEqual(result["instances"], None if running else 0)
+                    self.assertIs(result["determinable"], not running)
+
     def test_a_window_that_was_not_activated_is_said_so(self):
         for answer, wanted in (("False\r\n", False), ("True\r\n", True)):
             with mock.patch.object(server.sys, "platform", "win32"), \

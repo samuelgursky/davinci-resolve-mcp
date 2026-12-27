@@ -22297,6 +22297,14 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         # CreateProject and LoadProject return False forever and SaveProject
         # returns None. Observed after an unclean shutdown, and it does not
         # recover on its own — only a restart clears it.
+        #
+        # An installation the process list does not recognise can still answer (#484).
+        # A connection to this computer proves one is running; how many, and in which
+        # mode, stays unknown.
+        if payload.get("running") is False and not configured_remote_host() and _try_connect():
+            payload.update(determinable=False, running=True, headless=None, instances=None,
+                           guidance="Resolve answers, but its process was not recognised, so the mode and "
+                                    "the number of instances are unknown. " + _resolve_runtime.MODE_GUIDANCE[None])
         if payload.get("running"):
             r = database = None
             try:

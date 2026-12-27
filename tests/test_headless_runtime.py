@@ -137,6 +137,58 @@ class ProcessTableTests(unittest.TestCase):
         self.assertIsNone(mode["headless"])
 
 
+class LinuxInstallTests(unittest.TestCase):
+    """#484: Studio 21.2.1 on NixOS was reported as not running. The rows are from the report."""
+    NIX = "/nix/store/n67gz1grzqr81bqq4bm26r0b81wq4m9g-davinci-resolve-studio-21.2.1/bin/resolve"
+    STOCK = "/opt/resolve/bin/resolve"
+
+    def _mode(self, *processes):
+        comm = "".join(f"{pid} {name}\n" for pid, name, _ in processes)
+        args = "".join(f"{pid} {line}\n" for pid, _, line in processes)
+        with mock.patch.object(rr.platform, "system", return_value="Linux"), \
+                mock.patch.object(rr.subprocess, "run", side_effect=_ps_table(comm, args)):
+            return rr.runtime_mode(), rr.running_pids()
+
+    def test_the_application_and_its_monitor_are_one_instance(self) -> None:
+        for path in (self.NIX, self.STOCK):
+            for flag, headless in (("", False), (" -nogui", True)):
+                with self.subTest(path=path, headless=headless):
+                    mode, pids = self._mode((414576, "GUI Thread", path + flag),
+                                            (414578, "resolve monitor", path + flag))
+                    self.assertEqual((mode["running"], mode["instances"], mode["headless"]), (True, 1, headless))
+                    self.assertEqual(pids, {414576})
+
+    def test_two_applications_are_still_two(self) -> None:
+        mode, pids = self._mode((10, "GUI Thread", self.NIX), (11, "resolve monitor", self.NIX),
+                                (20, "GUI Thread", self.NIX), (21, "resolve monitor", self.NIX))
+        self.assertEqual((mode["instances"], pids), (2, {10, 20}))
+
+    def test_a_monitor_on_its_own_is_not_nothing_running(self) -> None:
+        mode, _ = self._mode((11, "resolve monitor", self.NIX))
+        self.assertTrue(mode["running"])
+
+    def test_a_project_file_after_the_path(self) -> None:
+        mode, _ = self._mode((10, "GUI Thread", self.NIX + " /home/a/Show.drp -nogui"))
+        self.assertEqual((mode["instances"], mode["headless"]), (1, True))
+
+    def test_other_store_programs_are_not_resolve(self) -> None:
+        for line in ("/nix/store/abc-openresolv-3.13/bin/resolve",
+                     "/nix/store/abc-bash-5.2/bin/bash " + self.NIX,
+                     "/nix/store/abc-bash-5.2/bin/bash -c " + self.NIX,
+                     self.NIX + "-helper",
+                     "/home/a" + self.NIX + "r"):
+            with self.subTest(line=line):
+                mode, _ = self._mode((10, "x", line))
+                self.assertIs(mode["running"], False)
+
+    def test_nixos_is_not_restarted_from_the_inner_program(self) -> None:
+        with mock.patch.object(rr, "_resolve_rows", return_value=[{"pid": 1, "comm": "GUI Thread", "args": self.NIX}]), \
+                mock.patch.object(rr, "_our_rows", side_effect=lambda rows: rows), \
+                mock.patch.object(rr.os.path, "exists", return_value=True), \
+                mock.patch.object(rr, "distrust_reason", return_value=None):
+            self.assertIsNone(rr.relaunch_command())
+
+
 class RuntimeModeTests(unittest.TestCase):
     GUI = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/MacOS/Resolve"
     HEADLESS = GUI + " -nogui"

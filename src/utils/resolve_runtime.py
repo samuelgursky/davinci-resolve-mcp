@@ -50,6 +50,15 @@ RESOLVE_PROCESS_PATTERNS = (
     "/resolve/bin/resolve",                               # Linux, in a folder of the user's choice
 )
 
+#: NixOS keeps each version in a store folder of its own, `/nix/store/<hash>-davinci-
+#: resolve-studio-21.2.1/bin/resolve` (#484). The folder name has to say Resolve: every
+#: package in the store has a `bin`.
+_NIX_EXECUTABLE = re.compile(r"/nix/store/[^/\s]*davinci-resolve[^/\s]*/bin/resolve(?=\s|$)")
+
+#: Resolve on Linux runs a second process with the same path and arguments as the
+#: application. Only the short process name tells them apart (#484).
+_LINUX_MONITOR = "resolve monitor"
+
 #: The documented headless switch. Blackmagic spells it exactly this way on all
 #: three platforms.
 HEADLESS_FLAG = "-nogui"
@@ -269,6 +278,8 @@ def _process_lines() -> Optional[List[str]]:
 
 def _matches_pattern(executable: str) -> bool:
     """Does this bare executable path name a Resolve application?"""
+    if _NIX_EXECUTABLE.fullmatch(executable):
+        return True
     return _fold(executable).endswith(tuple(_fold(pattern) for pattern in RESOLVE_PROCESS_PATTERNS))
 
 
@@ -325,6 +336,9 @@ def _executable_from_line(line: str) -> str:
         close = text.find('"', 1)
         if close > 1:
             return text[1:close]
+    nix = _NIX_EXECUTABLE.match(text)
+    if nix:
+        return nix.group(0)
     # A launch ARGUMENT after the path — a project file, most likely — is not a
     # flag, so the flag-stripping loop below leaves it attached and the suffix
     # test fails. If the line STARTS with a path that ends in a Resolve pattern
@@ -377,7 +391,10 @@ def _resolve_rows() -> Optional[List[Dict[str, Optional[str]]]]:
         by_comm = comm is not None and _matches_pattern(comm.strip())
         if by_args or by_comm:
             matched.append(row)
-    return matched
+    # On its own the monitor still counts: Resolve may be starting or quitting, and
+    # "nothing is running" is the answer that launches a second one.
+    applications = [row for row in matched if (row.get("comm") or "").strip() != _LINUX_MONITOR]
+    return applications or matched
 
 
 def resolve_processes() -> Optional[List[str]]:
@@ -527,6 +544,9 @@ def relaunch_command() -> Optional[List[str]]:
     arguments, and it belongs to the current user: guessing could start another
     edition, or a window instead of a headless Resolve. Any account can run something
     called Resolve, so the file must also pass the owner check in `install_trust`.
+
+    None on NixOS too: Resolve starts there through a wrapper that sets up its file
+    system, and the running process shows only the program inside it.
     """
     rows = _resolve_rows()
     if not rows or len(rows) != 1 or not _our_rows(rows):
@@ -535,6 +555,8 @@ def relaunch_command() -> Optional[List[str]]:
     if _argv_unreadable(line):
         return None
     executable = _executable_from_line(line or "")
+    if _NIX_EXECUTABLE.fullmatch(executable):
+        return None
     if not os.path.isabs(executable) or not os.path.exists(executable) or distrust_reason(executable):
         return None
     if _headless_flag(line or ""):
