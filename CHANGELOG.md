@@ -2,6 +2,16 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.10 — a render status check reads a shared output folder once
+
+### Changed
+
+- **Checking render progress is faster when several unfinished jobs write to the same folder.** The folder was scanned once per job; it is now scanned once per check. The next check still reads it afresh, so stalls are detected as before. Thanks to @ByteGath ([#492](https://github.com/samuelgursky/davinci-resolve-mcp/pull/492)).
+
+### Limits
+
+- Tested with simulated render queues, not with a real render.
+
 ## What's New in v11.18.9 — a take too short to measure is never named most fluent
 
 ### Fixed
