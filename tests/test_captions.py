@@ -34,6 +34,16 @@ class BlockRuleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.blocks = captions.build_blocks(speak(LONG))
 
+    def test_space_replaced_by_a_line_break_does_not_force_a_new_block(self) -> None:
+        first = "The editor checked every title on the reel"
+        second = "and tested each one on the studio monitor."
+        blocks = captions.build_blocks(speak(f"{first} {second}"))
+        self.assertEqual([block["lines"] for block in blocks], [[first, second]])
+
+    def test_one_more_visible_character_still_starts_a_new_block(self) -> None:
+        blocks = captions.build_blocks(speak("one four two seven"), max_chars_per_line=8)
+        self.assertEqual([block["lines"] for block in blocks], [["one four", "two"], ["seven"]])
+
     def test_no_line_exceeds_the_character_cap(self) -> None:
         for block in self.blocks:
             for line in block["lines"]:
