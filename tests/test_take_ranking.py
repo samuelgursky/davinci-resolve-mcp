@@ -85,6 +85,24 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(stub["rank"], 2, "unmeasurable sorts last, but is still listed")
         self.assertIn("stub", out["unreliable_takes"])
 
+    def test_unmeasurable_take_stays_last_even_when_a_measured_take_scores_zero(self) -> None:
+        tokens = "um we we uh keep keep trying trying uh go go here here".split()
+        read = words(*((token, i * 0.3, i * 0.3 + 0.2) for i, token in enumerate(tokens)))
+        out = tr.rank_takes(
+            [{"label": "stub", "words": STUB}, {"label": "read", "words": read}],
+            script="Please stay seated.",
+        )
+        self.assertEqual([take["fluency_score"] for take in out["takes"]], [0.0, 0.0])
+        self.assertEqual([take["label"] for take in out["takes"]], ["read", "stub"])
+        self.assertEqual(out["most_fluent"], "read")
+
+    def test_no_take_is_named_most_fluent_when_all_are_too_short(self) -> None:
+        out = tr.rank_takes([{"label": "stub", "words": STUB}])
+        self.assertIsNone(out["most_fluent"])
+        self.assertEqual(out["unreliable_takes"], ["stub"])
+        self.assertNotIn("Ranked", out["note"])
+        self.assertNotIn("top entry is the most fluent", out["note"])
+
     def test_script_coverage_is_measured_when_a_script_is_given(self) -> None:
         take = tr.score_take(CLEAN, label="A", script=SCRIPT)
         self.assertEqual(take["script_coverage"]["ratio"], 1.0)

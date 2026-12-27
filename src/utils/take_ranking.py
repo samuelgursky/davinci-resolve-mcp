@@ -201,7 +201,9 @@ def rank_takes(
         if report["count"]:
             take["possible_swallowed_retakes"] = report
         scored.append(take)
-    scored.sort(key=lambda s: (-s["fluency_score"], -s["longest_fluent_run_seconds"]))
+    # A measured take can score zero too. A short sample must not win that tie.
+    scored.sort(key=lambda s: (not s["reliable"], -s["fluency_score"], -s["longest_fluent_run_seconds"]))
+    leader = scored[0]["label"] if scored and scored[0]["reliable"] else None
     for position, take in enumerate(scored, start=1):
         take["rank"] = position
 
@@ -218,12 +220,13 @@ def rank_takes(
         "ranked_by": "fluency",
         "take_count": len(scored),
         "takes": scored,
-        "most_fluent": scored[0]["label"] if scored else None,
+        "most_fluent": leader,
         "script_supplied": bool(script and script.strip()),
         "unreliable_takes": unreliable,
         "possible_swallowed_retakes": swallowed,
         "caveat": RANKING_CAVEAT,
         "note": (
+            "All takes are too short to score reliably." if leader is None else
             f"Ranked {len(scored)} takes by fluency. "
             + (f"{len(unreliable)} {'take was' if len(unreliable) == 1 else 'takes were'} "
                "too short to score reliably and sit at the bottom — not necessarily "
