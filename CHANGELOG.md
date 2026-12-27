@@ -2,6 +2,16 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.9 — a take too short to measure is never named most fluent
+
+### Fixed
+
+- **A take too short to score no longer ranks above a measured take that also scored zero.** Takes that can be measured now always come first. Thanks to @ByteGath ([#491](https://github.com/samuelgursky/davinci-resolve-mcp/pull/491)).
+
+### Changed
+
+- When every take is too short to score, `most_fluent` is now `null` and the note says why. Before, it named one of them. All the takes are still listed.
+
 ## What's New in v11.18.8 — beat cuts exactly one minimum shot apart are kept
 
 ### Fixed
