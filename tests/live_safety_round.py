@@ -1353,8 +1353,7 @@ def undo_probe(r: Round) -> None:
         said = resolve_focus.activate()
         time.sleep(0.6)
         pid, _ = resolve_focus.target_pid()
-        proc = subprocess.run(["osascript", "-e", resolve_focus.key_script(pid, 6, "command down")],
-                              capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+        proc = resolve_focus._osascript(resolve_focus.key_script(pid, 6, "command down"))
         time.sleep(1.0)
         return {"activated": said.get("activated"), "key": (proc.stdout or proc.stderr).strip()}
 
@@ -1366,8 +1365,7 @@ def undo_probe(r: Round) -> None:
                   f'  set p to first process whose unix id is {pid}\n'
                   '  return name of every menu item of menu 1 of menu bar item "Edit" of menu bar 1 of p\n'
                   'end tell')
-        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5,
-                              stdin=subprocess.DEVNULL)
+        proc = resolve_focus._osascript(script)
         return (proc.stdout or proc.stderr).strip()[:300]
 
     item = items_of(timeline)[0]

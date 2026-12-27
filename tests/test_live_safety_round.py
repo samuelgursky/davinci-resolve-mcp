@@ -379,7 +379,10 @@ class LiveRoundTest(unittest.TestCase):
         root = self.enterContext(analysis_folder()) if hasattr(self, "enterContext") else self._enter(analysis_folder())
         self.out = Path(root) / "round.jsonl"
         self.connections = []
+        commands = mock.Mock(name="subprocess")
+        self.addCleanup(self.assert_no_command_ran, commands)
         for patch in (
+            mock.patch.object(live, "subprocess", commands),
             *(mock.patch.object(cls, name, function, create=True) for cls, name, function in MODELLED),
             mock.patch.dict(os.environ),
             mock.patch.object(server, "get_resolve", return_value=resolve),
@@ -409,6 +412,11 @@ class LiveRoundTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.addCleanup(self.let_late_calls_end)
+
+    def assert_no_command_ran(self, commands):
+        """Whatever the round asks of the desktop goes through a helper the setup replaces (issue #486)."""
+        self.assertEqual([call.args[0] for call in commands.run.call_args_list], [],
+                         "the offline round ran a real command")
 
     def let_late_calls_end(self):
         """A thread that was given up still uses the stand-in and the databases once its call is let go."""
