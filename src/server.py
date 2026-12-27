@@ -3847,13 +3847,11 @@ def _copy_annotations(tl, p: Dict[str, Any], *, move: bool = False):
     target, err = _annotation_target(target_scope, target_p, tl=tl)
     if err:
         return err
-    markers = source.GetMarkers() if _has_method(source, "GetMarkers") else {}
-    if not markers:
-        return {"success": True, "copied": 0, "warnings": ["Source has no markers"]}
-    warnings = []
+    markers = (source.GetMarkers() if _has_method(source, "GetMarkers") else None) or {}
+    warnings = [] if markers else ["Source has no markers; only flags and clip color can be copied"]
     copied = 0
     pairs = []
-    for frame, data in (markers or {}).items():
+    for frame, data in markers.items():
         marker = _marker_from_existing(frame, data)
         result = _add_marker(target, marker)
         pairs.append((marker["frame"], marker["frame"], bool(result.get("success")), marker["color"]))
