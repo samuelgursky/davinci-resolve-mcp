@@ -8,6 +8,7 @@ from src.server import (
     _normalize_marker_payload_action,
     _probe_annotations,
     _sync_marker_custom_data,
+    timeline_markers,
 )
 
 
@@ -136,6 +137,38 @@ class ReviewAnnotationProbeTest(unittest.TestCase):
         self.assertEqual(result["copied"], 1)
         self.assertEqual(target.markers[12]["customData"], "review-12")
         self.assertIn("Blue", target.flags)
+
+    def _copy_from_item_without_markers(self, action="copy_annotations", **params):
+        """The current item, flagged and colored but without markers, onto its media pool clip."""
+        timeline, item, media = TimelineStub(), AnnotationTargetStub("Item"), AnnotationTargetStub("Media")
+        item.markers, item.flags, item.clip_color = {}, ["Red", "Green"], "Orange"
+        media.markers, media.flags, media.clip_color = {}, [], ""
+        item.GetMediaPoolItem = lambda: media
+        timeline.current_item = item
+        with patch("src.server._get_tl", return_value=(None, timeline, None)), \
+             patch("src.server._get_mp", return_value=(None, None, None, None)), \
+             patch("src.server.get_resolve", return_value=None):
+            result = timeline_markers(action, {
+                "source": {"scope": "timeline_item", "current": True},
+                "target": {"scope": "media_pool_item"},
+                **params,
+            })
+        return result, item, media
+
+    def test_flags_and_clip_color_are_copied_from_a_source_without_markers(self):
+        for action in ("copy_annotations", "move_annotations"):
+            with self.subTest(action=action):
+                result, item, media = self._copy_from_item_without_markers(action)
+                self.assertEqual((media.flags, media.clip_color), (["Red", "Green"], "Orange"))
+                self.assertEqual((item.flags, item.clip_color), (["Red", "Green"], "Orange"))
+                self.assertTrue(result["success"], result)
+                self.assertEqual(result["copied"], 0)
+                self.assertIn("only flags and clip color", result["warnings"][0])
+
+    def test_a_source_without_markers_still_honours_the_include_switches(self):
+        result, _, media = self._copy_from_item_without_markers(include_flags=False, include_clip_color=False)
+        self.assertEqual((media.flags, media.clip_color), ([], ""))
+        self.assertTrue(result["success"], result)
 
     def test_probe_annotations_includes_current_item_and_media_pool_item(self):
         timeline = TimelineStub()
