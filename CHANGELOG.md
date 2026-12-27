@@ -2,6 +2,17 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.3 — several clients starting at once on Windows
+
+### Fixed
+
+- **On Windows, starting several clients at once no longer makes one of them stop with `EPERM: operation not permitted, rename`.** Windows refuses to replace a file another process has open, and one launcher could be reading the managed install's marker while another replaced it. The launcher now tries again for up to 1.5 seconds. A refusal that lasts longer is still reported with its original message.
+- A launcher that cannot write the marker no longer leaves its temporary `.sync-staging-marker-*` file behind.
+
+### Limits
+
+- Seen once, in Windows CI. The fix was tested by simulating the refused rename, not on a Windows machine.
+
 ## What's New in v11.18.2 — Resolve on NixOS is recognised as running
 
 ### Fixed
