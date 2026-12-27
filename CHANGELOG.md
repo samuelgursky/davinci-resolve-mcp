@@ -2,6 +2,14 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.4 — the offline tests leave the Mac's desktop alone
+
+### Fixed
+
+- **Running the offline test suite on macOS no longer sends AppleScript to the desktop.** The undo probe in the live safety round ran `osascript` directly five times, even against the simulated Resolve, so `test_the_whole_round_passes_and_leaves_the_open_project_as_it_was` could fail depending on the Mac it ran on. Those calls now go through the helper the offline tests replace, and the tests fail if the round runs a system command directly. Reported by @ruixingshi (#486).
+
+Only tests changed; the server behaves as it did in v11.18.3.
+
 ## What's New in v11.18.3 — several clients starting at once on Windows
 
 ### Fixed
