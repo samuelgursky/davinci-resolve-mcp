@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.16.2 — transcript search reads correctly in Chinese, Japanese and Thai
+
+### Fixed
+
+- **Transcript search results, their context, and repeated-phrase reports no longer put spaces between Chinese, Japanese and Thai words.** Captions were fixed in 11.11.1; these now join words the same way. Korean and mixed text keep their spaces.
+
 ## What's New in v11.16.1 — custom curves no longer crash the Color page
 
 ### Fixed
