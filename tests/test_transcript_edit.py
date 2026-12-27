@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import unittest
+from unittest.mock import patch
 
 from src.utils import transcript_edit as te
 
@@ -288,6 +289,23 @@ class SearchTests(unittest.TestCase):
     def test_search_is_case_and_punctuation_insensitive(self) -> None:
         stream = words(("Sunset,", 0.0, 0.4), ("faded", 0.5, 0.9))
         self.assertEqual(len(te.search_words(stream, "sunset", mode="phrase")), 1)
+
+    def test_a_common_match_does_not_reread_the_whole_transcript_per_hit(self) -> None:
+        stream = words(*(("yes", i, i + 0.5) for i in range(60)))
+        for mode in te.SEARCH_MODES:
+            with self.subTest(mode=mode), patch.object(te, "_word_span", wraps=te._word_span) as span:
+                hits = te.search_words(stream, "yes", mode=mode, context_seconds=0)
+                self.assertEqual([hit["start_seconds"] for hit in hits], list(range(60)))
+                # A hit and its immediate neighbours suffice for a zero-width context.
+                self.assertLessEqual(span.call_count, 4 * len(stream))
+
+    def test_untimed_neighbours_stop_the_context_on_each_side(self) -> None:
+        stream = words(("one", 0, 0.5), ("two", 1, 1.5), ("three", 2, 2.5))
+        stream[0] = {"word": "one"}
+        stream[2] = {"word": "three"}
+        hit, = te.search_words(stream, "two")
+        self.assertEqual(hit["context"], "two")
+        self.assertEqual((hit["context_start_seconds"], hit["context_end_seconds"]), (1.0, 1.5))
 
     def test_context_widens_beyond_the_hit(self) -> None:
         hit = te.search_words(self.STREAM, "sunset", mode="phrase", context_seconds=1.5)[0]

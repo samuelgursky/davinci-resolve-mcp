@@ -473,21 +473,29 @@ def plan_transcript_cuts(
 
 
 def _context(words: Sequence[Dict[str, Any]], lo: int, hi: int, context_s: float) -> Dict[str, Any]:
-    spans = [_word_span(w) for w in words]
-    hit_start = spans[lo][0] if spans[lo] else 0.0
-    hit_end = spans[hi][1] if spans[hi] else hit_start
+    # Read only the hit and its neighbours. Scanning the whole clip for every
+    # match makes a search for a common word quadratic in transcript length.
+    first = _word_span(words[lo])
+    last = first if lo == hi else _word_span(words[hi])
+    hit_start = first[0] if first else 0.0
+    hit_end = last[1] if last else hit_start
     ctx_lo, ctx_hi = lo, hi
-    while ctx_lo > 0 and spans[ctx_lo - 1] and hit_start - spans[ctx_lo - 1][0] <= context_s:
+    ctx_start, ctx_end = hit_start, hit_end
+    while (ctx_lo > 0 and (previous := _word_span(words[ctx_lo - 1])) is not None
+           and hit_start - previous[0] <= context_s):
         ctx_lo -= 1
-    while ctx_hi < len(words) - 1 and spans[ctx_hi + 1] and spans[ctx_hi + 1][1] - hit_end <= context_s:
+        ctx_start = previous[0]
+    while (ctx_hi + 1 < len(words) and (following := _word_span(words[ctx_hi + 1])) is not None
+           and following[1] - hit_end <= context_s):
         ctx_hi += 1
+        ctx_end = following[1]
     return {
         "start_seconds": round(hit_start, 3),
         "end_seconds": round(hit_end, 3),
         "text": join_words(words[lo : hi + 1]),
         "context": join_words(words[ctx_lo : ctx_hi + 1]),
-        "context_start_seconds": round(spans[ctx_lo][0] if spans[ctx_lo] else hit_start, 3),
-        "context_end_seconds": round(spans[ctx_hi][1] if spans[ctx_hi] else hit_end, 3),
+        "context_start_seconds": round(ctx_start, 3),
+        "context_end_seconds": round(ctx_end, 3),
     }
 
 
