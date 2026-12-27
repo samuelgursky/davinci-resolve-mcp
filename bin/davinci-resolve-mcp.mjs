@@ -19,6 +19,9 @@ const SYNC_LOCK_STALE_MS = 90 * 1000;
 // How long "permission denied, and no lock file" must last before it is the
 // directory and not a lock that is part-way through being deleted.
 const SYNC_LOCK_REFUSED_MS = 1500;
+// The same allowance for a rename Windows refuses: long enough for another
+// process to close the file, short enough that a real refusal is still prompt.
+const RENAME_REFUSED_MS = 1500;
 // Longer than the stale threshold, so a lock whose dead holder's pid has been
 // reused by an unrelated live process is still taken over inside one wait.
 const SYNC_LOCK_WAIT_MS = envMilliseconds("DAVINCI_RESOLVE_MCP_SYNC_LOCK_WAIT_MS", 120 * 1000);
@@ -276,24 +279,57 @@ function readMarker(root) {
   }
 }
 
+/**
+ * Rename a file over `to`, waiting out a reader on Windows.
+ *
+ * Windows refuses to replace a file while another process has it open, and
+ * launchers read the marker without holding the lock. That lasts an instant,
+ * so it is tried again for a moment; a refusal that persists is a real one and
+ * is thrown as it came. Elsewhere a refusal never means this.
+ */
+function renameOver(from, to) {
+  const started = performance.now(); // unlike Date.now(), never set backwards
+  for (;;) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error.code) ||
+          performance.now() - started >= RENAME_REFUSED_MS) {
+        throw error;
+      }
+      sleepMs(20);
+    }
+  }
+}
+
 function writeMarker(root, complete) {
   // Renamed into place: a reader never meets half a marker, and a link left
   // under this name is replaced rather than written through.
   const staged = path.join(root, `.sync-staging-marker-${process.pid}`);
   fs.rmSync(staged, { recursive: true, force: true });
-  fs.writeFileSync(
-    staged,
-    `${JSON.stringify({
-      name: APP_NAME,
-      version: VERSION,
-      managed: true,
-      complete,
-      ...(packageIsCheckout() ? { checkout: true } : {}),
-      updatedAt: new Date().toISOString(),
-    }, null, 2)}\n`,
-    { encoding: "utf8", flag: "wx" }
-  );
-  fs.renameSync(staged, path.join(root, MANAGED_MARKER));
+  try {
+    fs.writeFileSync(
+      staged,
+      `${JSON.stringify({
+        name: APP_NAME,
+        version: VERSION,
+        managed: true,
+        complete,
+        ...(packageIsCheckout() ? { checkout: true } : {}),
+        updatedAt: new Date().toISOString(),
+      }, null, 2)}\n`,
+      { encoding: "utf8", flag: "wx" }
+    );
+    renameOver(staged, path.join(root, MANAGED_MARKER));
+  } catch (error) {
+    try {
+      fs.rmSync(staged, { force: true });
+    } catch {
+      // The next sync clears it; the error worth reporting is the first one.
+    }
+    throw error;
+  }
 }
 
 function parseVersion(value) {

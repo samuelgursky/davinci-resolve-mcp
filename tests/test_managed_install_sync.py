@@ -605,6 +605,125 @@ class SyncDecisionTest(unittest.TestCase):
             self.assertIs(self.marker()["complete"], True)
 
 
+# Loaded into the launcher before it runs. Refuses renames the way Windows does
+# when another process has the file open, and says which platform it is.
+_REFUSE_RENAMES = """
+const fs = require("node:fs");
+const path = require("node:path");
+const plan = JSON.parse(process.env.TEST_REFUSE_RENAMES);
+Object.defineProperty(process, "platform", { value: plan.platform });
+const rename = fs.renameSync;
+let refused = 0;
+fs.renameSync = (from, to) => {
+  const isMarker = path.basename(to) === ".davinci-resolve-mcp-managed.json";
+  if (isMarker !== (plan.which === "marker")) {
+    return rename(from, to);
+  }
+  const refuse = plan.times === null || refused < plan.times;
+  fs.appendFileSync(plan.log, refuse ? "refused\\n" : "renamed\\n");
+  if (refuse) {
+    refused += 1;
+    const error = new Error(`${plan.code}: simulated refusal, rename '${from}' -> '${to}'`);
+    error.code = plan.code;
+    throw error;
+  }
+  refused = 0; // the next marker write is refused as often again
+  return rename(from, to);
+};
+"""
+
+
+@requires_node
+class RefusedRenameTest(unittest.TestCase):
+    """A rename Windows refuses for a moment does not end the launcher.
+
+    Simulated, so it runs everywhere: Windows answers EPERM (or EACCES, EBUSY)
+    to a rename onto a file another process has open, and another launcher
+    reads the marker without holding the lock.
+    """
+
+    MARKER = ".davinci-resolve-mcp-managed.json"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.root = self.tmp / "managed"
+        self.package = _make_package(self.tmp, "1.0.0")
+        self.shim = self.tmp / "refuse-renames.cjs"
+        self.shim.write_text(_REFUSE_RENAMES, encoding="utf-8")
+
+    def sync(self, code="EPERM", times=None, platform="win32", which="marker"):
+        """Run `sync`; `times` is refusals per rename, None for every time."""
+        log = self.tmp / "renames.log"
+        log.write_text("", encoding="utf-8")
+        env = dict(os.environ)
+        env["DAVINCI_RESOLVE_MCP_INSTALL_ROOT"] = str(self.root)
+        env["TEST_REFUSE_RENAMES"] = json.dumps({
+            "code": code, "times": times, "platform": platform, "which": which, "log": str(log)})
+        proc = subprocess.run(
+            [NODE, "--require", str(self.shim), str(self.package / "bin" / BOOTSTRAP.name),
+             "sync", "--no-deps"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=120, check=False)
+        return proc, log.read_text(encoding="utf-8").split()
+
+    def assert_no_scratch(self):
+        self.assertEqual([entry.name for entry in self.root.iterdir()
+                          if entry.name.startswith(".sync-")], [])
+
+    def assert_whole_install(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        marker = json.loads((self.root / self.MARKER).read_text(encoding="utf-8"))
+        self.assertIs(marker["complete"], True)
+        self.assertTrue((self.root / "src" / "server.py").is_file())
+        self.assert_no_scratch()
+
+    def test_a_marker_another_process_has_open_is_tried_again(self):
+        for code in ("EPERM", "EACCES", "EBUSY"):
+            with self.subTest(code=code):
+                shutil.rmtree(self.root, ignore_errors=True)
+                proc, renames = self.sync(code=code, times=3)
+                self.assert_whole_install(proc)
+                # Both writes: "started" before the copy, "complete" after it.
+                self.assertEqual(renames, (["refused"] * 3 + ["renamed"]) * 2)
+
+    def test_a_refusal_that_persists_is_reported_as_it_was(self):
+        import time
+        started = time.monotonic()
+        proc, renames = self.sync()
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("EPERM: simulated refusal, rename '", proc.stderr)
+        self.assertGreater(len(renames), 1, "never tried again")
+        self.assertLess(elapsed, 15, "kept trying a rename that was never going to work")
+        self.assertFalse((self.root / self.MARKER).exists())
+        self.assert_no_scratch()
+
+    def test_other_platforms_and_other_errors_fail_on_the_first_try(self):
+        for platform, code in (("linux", "EPERM"), ("darwin", "EACCES"), ("win32", "ENOSPC")):
+            with self.subTest(platform=platform, code=code):
+                shutil.rmtree(self.root, ignore_errors=True)
+                proc, renames = self.sync(code=code, platform=platform)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(f"{code}: simulated refusal, rename '", proc.stderr)
+                self.assertEqual(renames, ["refused"])
+                self.assert_no_scratch()
+
+    def test_refused_swaps_are_copied_instead(self):
+        # The renames that swap items in need no retry: a refusal there is
+        # already answered by copying in place.
+        first, _ = self.sync(times=0)
+        self.assert_whole_install(first)
+        sentinel = self.root / "src" / "SENTINEL"
+        sentinel.write_text("left by the test", encoding="utf-8")
+        proc, renames = self.sync(which="swap")
+        self.assert_whole_install(proc)
+        self.assertIn("refused", renames)
+        self.assertNotIn("renamed", renames)
+        self.assertFalse(sentinel.exists(), "the refused swap left the old tree in place")
+
+
 @requires_node
 class CheckoutAlwaysSyncsTest(unittest.TestCase):
     """A development checkout is re-copied on every launch, version or not."""
