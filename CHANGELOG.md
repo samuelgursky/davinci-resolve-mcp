@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.5 — a caption that fits exactly stays in one cue
+
+### Fixed
+
+- **A caption's last word is no longer pushed into a cue of its own when both lines fit.** The space where a line breaks was counted as a character, so two full 42-character lines came to 85 and were split. The fit is now checked on the wrapped lines. This affects SRT and WebVTT files made with `edit_engine`; line length and line count limits are unchanged. Thanks to @ByteGath ([#488](https://github.com/samuelgursky/davinci-resolve-mcp/pull/488)).
+
 ## What's New in v11.18.4 — the offline tests leave the Mac's desktop alone
 
 ### Fixed
