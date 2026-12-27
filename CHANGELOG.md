@@ -2,6 +2,20 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.6 — flags and clip color are copied without markers too
+
+### Fixed
+
+- **`timeline_markers` `copy_annotations` and `move_annotations` copy flags and clip color when the source has no markers.** They stopped early, so nothing was copied and the call still reported success. Thanks to @kabiirmathur ([#487](https://github.com/samuelgursky/davinci-resolve-mcp/pull/487)).
+
+### Changed
+
+- Copying from a source that has a clip color but no markers now replaces the target's clip color, as it already did when the source had a marker. Pass `include_clip_color=false` or `include_flags=false` to leave them alone.
+
+### Limits
+
+- Tested with simulated clips, not in a running Resolve.
+
 ## What's New in v11.18.5 — a caption that fits exactly stays in one cue
 
 ### Fixed
