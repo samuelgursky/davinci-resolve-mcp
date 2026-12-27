@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.16.1 — custom curves no longer crash the Color page
+
+### Fixed
+
+- **A generated grade with custom curves (`drx`, `customCurves`) no longer makes Resolve quit when the Color page draws the curve.** The curve was stored with the wrong number of points, and Resolve stops when the count is off. Rendered frames looked right, so nothing showed it until the Color page was opened.
+- **The curve you get is the curve you asked for.** Even when the count happened to fit, Resolve read some of your points as curve handles.
+- Reading curves back returns your points only, without the handles. A lowered or raised end point is kept.
+
+### Changed
+
+- Two points at the same x with different y are now refused, because a curve has one value at each x.
+
+### Limits
+
+- Grades and projects made with an earlier version keep the old curves. Generate them again to fix them.
+- Checked on Studio 19.1.3.7 with 1, 5 and 13 middle points. The shape between points is measured from a curve Resolve saved with one middle point; with more, the same rule is applied at each.
+- The Hue vs Hue and other HSL curves were not examined.
+
 ## What's New in v11.16.0 — change a Fairlight limiter's ceiling in an exported project
 
 ### New
