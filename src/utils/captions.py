@@ -187,7 +187,6 @@ def build_blocks(
     if not timed:
         return []
 
-    capacity = max_chars_per_line * max_lines
     blocks: List[Dict[str, Any]] = []
     current: List[Dict[str, Any]] = []
 
@@ -233,10 +232,8 @@ def build_blocks(
         # block on screen until then, not merely until it starts.
         next_end = _word_time(following, "end_seconds", "end") or next_start
         would_be_long = ((next_end or 0.0) - block_start) > max_block_seconds
-        would_not_fit = (
-            len(_text(tokens_next)) > capacity
-            or _wrap(tokens_next, max_chars_per_line, max_lines) is None
-        )
+        # A space between words can become a line break and take no room on either line.
+        would_not_fit = _wrap(tokens_next, max_chars_per_line, max_lines) is None
 
         score = _break_score(word, has_pause)
         # Sentence ends and real pauses always break. A block that spans a
