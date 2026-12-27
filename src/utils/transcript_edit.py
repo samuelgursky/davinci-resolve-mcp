@@ -46,6 +46,7 @@ from bisect import bisect_left, bisect_right
 from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
 
 from .caller_regex import find_spans
+from .captions import join_words
 
 #: Filler words. Shared with the strata analyzer's set so the two agree; kept as
 #: a local import to avoid a heavy module-level dependency.
@@ -135,8 +136,8 @@ def detect_false_starts(words: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]
             found.append({
                 "start_seconds": round(span_a[0], 3),
                 "end_seconds": round(end_of_first, 3),
-                "words": " ".join(words[j].get("word", "") for j in idx_first).strip(),
-                "repeated_as": " ".join(words[j].get("word", "") for j in idx_second).strip(),
+                "words": join_words([words[j] for j in idx_first]),
+                "repeated_as": join_words([words[j] for j in idx_second]),
                 "gap_seconds": round(gap, 3),
                 "confidence": "low" if size == 1 else "medium",
                 "word_indexes": list(idx_first),
@@ -483,8 +484,8 @@ def _context(words: Sequence[Dict[str, Any]], lo: int, hi: int, context_s: float
     return {
         "start_seconds": round(hit_start, 3),
         "end_seconds": round(hit_end, 3),
-        "text": " ".join(str(w.get("word") or "").strip() for w in words[lo : hi + 1]).strip(),
-        "context": " ".join(str(w.get("word") or "").strip() for w in words[ctx_lo : ctx_hi + 1]).strip(),
+        "text": join_words(words[lo : hi + 1]),
+        "context": join_words(words[ctx_lo : ctx_hi + 1]),
         "context_start_seconds": round(spans[ctx_lo][0] if spans[ctx_lo] else hit_start, 3),
         "context_end_seconds": round(spans[ctx_hi][1] if spans[ctx_hi] else hit_end, 3),
     }

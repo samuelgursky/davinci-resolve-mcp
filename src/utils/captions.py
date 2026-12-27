@@ -96,6 +96,11 @@ def _text(tokens: Sequence[str]) -> str:
     return reduce(_join, tokens, "")
 
 
+def join_words(words: Sequence[Dict[str, Any]]) -> str:
+    """The words as running text, spaced the way their script is written. See `_join`."""
+    return _text(_tokens(words))
+
+
 def _wrap(tokens: Sequence[str], max_chars: int, max_lines: int) -> Optional[List[str]]:
     """Greedy wrap; None when it will not fit in `max_lines`.
 

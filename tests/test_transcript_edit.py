@@ -29,6 +29,14 @@ class FalseStartTests(unittest.TestCase):
         stream = words(("no", 0.0, 0.4), ("no", 1.2, 1.6), ("no", 2.4, 2.8))
         self.assertEqual(te.detect_false_starts(stream), [])
 
+    def test_restart_in_chinese_is_reported_without_spaces(self) -> None:
+        stream = words(
+            ("我", 0.0, 0.1), ("觉得", 0.1, 0.3),
+            ("我", 0.35, 0.45), ("觉得", 0.45, 0.65), ("可以", 0.7, 0.9),
+        )
+        hits = te.detect_false_starts(stream)
+        self.assertEqual([(h["words"], h["repeated_as"]) for h in hits], [("我觉得", "我觉得")])
+
     def test_multi_word_restart_is_one_hit_not_three(self) -> None:
         stream = words(
             ("I", 0.0, 0.1), ("think", 0.1, 0.3), ("that", 0.3, 0.45),
@@ -285,6 +293,22 @@ class SearchTests(unittest.TestCase):
         hit = te.search_words(self.STREAM, "sunset", mode="phrase", context_seconds=1.5)[0]
         self.assertLess(hit["context_start_seconds"], hit["start_seconds"])
         self.assertIn("shot", hit["context"])
+
+    def test_scripts_without_word_spaces_read_as_running_text(self) -> None:
+        for pieces, running in (
+            (("今天", "天气", "很好", "。"), "今天天气很好。"),
+            (("今日", "は", "晴れ", "です"), "今日は晴れです"),
+            (("วันนี้", "อากาศ", "ดี"), "วันนี้อากาศดี"),
+        ):
+            stream = words(*((piece, i * 0.3, i * 0.3 + 0.2) for i, piece in enumerate(pieces)))
+            hit = te.search_words(stream, " ".join(pieces[:2]), mode="phrase")[0]
+            self.assertEqual(hit["text"], "".join(pieces[:2]))
+            self.assertEqual(hit["context"], running)
+
+    def test_korean_and_mixed_text_keep_their_spaces(self) -> None:
+        stream = words(("오늘", 0.0, 0.2), ("날씨가", 0.3, 0.5), ("Resolve", 0.6, 0.9), ("中文", 1.0, 1.2))
+        hit = te.search_words(stream, "날씨가", mode="phrase")[0]
+        self.assertEqual(hit["context"], "오늘 날씨가 Resolve 中文")
 
     def test_unknown_mode_is_refused(self) -> None:
         with self.assertRaises(ValueError):
