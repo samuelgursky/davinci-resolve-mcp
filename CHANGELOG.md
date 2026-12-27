@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.7 — faster transcript searches for common words
+
+### Changed
+
+- **Searching a long transcript for a common word is much faster.** Every match re-read the timing of every word in the clip; now only the words around the match are read. Results are the same. In the contributor's example, 1,000 matches in 4,000 words went from 765 ms to 10 ms. Thanks to @ByteGath ([#489](https://github.com/samuelgursky/davinci-resolve-mcp/pull/489)).
+
 ## What's New in v11.18.6 — flags and clip color are copied without markers too
 
 ### Fixed
