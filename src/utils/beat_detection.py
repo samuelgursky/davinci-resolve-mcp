@@ -43,6 +43,7 @@ than degrading into a guess. Install with `pip install librosa`.
 from __future__ import annotations
 
 import importlib.util
+import math
 from typing import Any, Dict, List, Sequence
 
 #: Beats per bar. 4/4 covers the overwhelming majority of cuttable music; the
@@ -226,7 +227,11 @@ def plan_beat_cuts(
     if min_shot_seconds > 0 and times:
         kept = [times[0]]
         for time in times[1:]:
-            if time - kept[-1] >= min_shot_seconds:
+            # 2.4 - 1.8 falls just short of 0.6. Allow one floating-point
+            # step at the scale of the timestamps, never a whole frame.
+            gap = time - kept[-1]
+            tolerance = max(math.ulp(time), math.ulp(kept[-1]))
+            if gap >= min_shot_seconds or (gap > 0 and min_shot_seconds - gap <= tolerance):
                 kept.append(time)
             else:
                 dropped += 1
