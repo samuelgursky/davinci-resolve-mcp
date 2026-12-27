@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.17.0 — replacing a clip tells you when its settings changed
+
+### New
+
+- **`media_pool_item` `replace_clip` and `replace_clip_preserve_sub_clip` warn when the clip's own settings changed with its media.** Resolve can answer success and still blank the input transform (IDT). The warning names each changed setting with its old and new value, and names any setting that could not be checked. `clip_settings` has the full comparison.
+- The old and new values are also kept in `timeline_versioning` `media_pool_changes`.
+
+### Limits
+
+- Nothing is put back; set the value again yourself.
+- Only clip settings are compared. Check the source range of timeline items that use the clip.
+- Checked on Studio 19.1.3.7, where `replace_clip` did blank the IDT. `replace_clip_preserve_sub_clip` needs Resolve 20 or later and was not run live.
+
 ## What's New in v11.16.2 — transcript search reads correctly in Chinese, Japanese and Thai
 
 ### Fixed
