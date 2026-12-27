@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.0 — keep pictures out of what the model sees
+
+### New
+
+- **`RESOLVE_MCP_FRAMES=off` keeps frames, thumbnails and exported stills out of tool results.** The rest of each result is still sent, with a note that says why the picture is missing. `RESOLVE_MCP_MODEL_PROVIDER` instead limits pictures to named providers. See [Keep pictures out of results](https://github.com/samuelgursky/davinci-resolve-mcp/blob/main/docs/install.md#keep-pictures-out-of-results).
+- With neither set, nothing changes.
+
+### Limits
+
+- The server goes by the provider name you give it; it cannot check which one your client uses.
+- This covers pictures inside results. An agent that can read files on the same machine can still open a frame from its path.
+
 ## What's New in v11.17.0 — replacing a clip tells you when its settings changed
 
 ### New
