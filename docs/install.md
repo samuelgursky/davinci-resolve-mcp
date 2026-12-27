@@ -426,6 +426,30 @@ includes the local MCP version, the last update-check status, and the current
 update decision under the `mcp` key. `resolve_control(action="mcp_update_status",
 params={"force_check": true})` performs an explicit foreground check.
 
+### Keep pictures out of results
+
+A tool result goes to whichever model provider your MCP client uses, and so do the
+frames, thumbnails and exported stills in it. To keep pictures out of results, set this
+in the server's environment:
+
+```bash
+RESOLVE_MCP_FRAMES=off
+```
+
+To allow pictures only for certain providers, name the one your client uses. Pictures are
+sent for `anthropic`, `openai`, `google-vertex` and `google`, and held back for any other
+name:
+
+```bash
+RESOLVE_MCP_MODEL_PROVIDER=anthropic
+```
+
+The rest of the result is still sent, with a note that says why the picture is missing.
+The server cannot check which provider your client really uses, and a consumer plan can
+have different training terms from the same company's API, so check your own. With neither
+set, pictures are sent. This covers pictures inside results only: an agent that can read
+files on the same machine can still open a frame from its path.
+
 ### MCP Update Policy
 
 The server keeps update checks non-interactive so MCP stdio startup remains safe

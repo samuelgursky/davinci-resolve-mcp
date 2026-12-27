@@ -95,7 +95,14 @@ class ErrorFlaggingFastMCP(FastMCP):
         refused = refuse_unknown_arguments(self, name, arguments)
         if refused is not None:
             return refused
-        return flag_tool_error(await super().call_tool(name, arguments))
+        result = flag_tool_error(await super().call_tool(name, arguments))
+        # The operator can keep pictures out of results (src/utils/frame_gate.py). Off unless set.
+        from src.utils.frame_gate import gate_tool_result
+
+        gated, withheld = gate_tool_result(result)
+        if withheld:
+            logger.info("Withheld %d picture(s) from the %s result (blocked by the operator's settings)", withheld, name)
+        return gated
 
 
 def refuse_unknown_arguments(server: Any, name: str, arguments: Any) -> Any:
