@@ -2,16 +2,14 @@
  * Decode CUSTOM_CURVES (YRGB) corrector params back to the spec shape
  * generator's buildCustomCurveParams accepts (P1.1).
  *
- * Encoding (per drx-generator.js encodeCurveSpline):
+ * Encoding (as Resolve saves it, and as drx-generator.js encodeCurveSpline writes it since 2026-12):
  *   - splineId param's F2 contains a wrapped protobuf in field 8
  *   - Field 8 is a nested message containing repeated F1 entries
- *   - Each F1 entry holds { F1: x_scaled_float32, F2: y_scaled_float32 }
- *   - First point is the sentinel (-1024, -1024)
- *   - Then an empty F1 (separator)
- *   - Then user-supplied points scaled by 1023
- *   - Then end point (1023, 1023)
+ *   - Each F1 entry holds { F1: x_float32, F2: y_float32 } in 0–1023 code values; a zero is left out
+ *   - First entry is the marker (-1024, -1024)
+ *   - Then the cubic Bezier path: knot, then handle, handle, knot per segment (3·knots − 2 points)
  *
- * Decoded points come back in normalized 0–1 space, sorted by x.
+ * Decoded points are the knots in normalized 0–1 space, without the default ends (0,0) and (1,1).
  *
  * @module drx-codec/extract-custom-curves
  */
@@ -135,36 +133,54 @@ function decodeSpline(splineValue) {
   return [];
 }
 
+/**
+ * The stored entries after the marker, in order, as code values. An empty entry is (0,0): Resolve leaves a zero
+ * coordinate out.
+ */
+function storedPath(entries) {
+  const path = [];
+  for (const pt of entries) {
+    if (pt.x === SENTINEL_X && pt.y === SENTINEL_X && path.length === 0) continue;
+    path.push(pt);
+  }
+  return path;
+}
+
+/**
+ * Knots from a stored path. Resolve stores knot, handle, handle, knot per segment (3·knots − 2 points), so the
+ * knots are every third point. A list of any other length is not something Resolve wrote: files from this codec
+ * before the 2026-12 fix held separator, the caller's points, end, and those points are returned as they were given.
+ */
+function knotsOf(path) {
+  if (path.length >= 4 && path.length % 3 === 1) {
+    return { knots: path.filter((_, i) => i % 3 === 0), malformed: false };
+  }
+  return { knots: path.slice(1), malformed: true };
+}
+
+function toUserPoints(entries) {
+  const { knots } = knotsOf(storedPath(entries));
+  return knots.map((p) => ({ x: p.x / SCALE, y: p.y / SCALE }));
+}
+
 function decodeInnerBuf(innerBuf) {
   if (!Buffer.isBuffer(innerBuf)) return [];
-  const innerFields = readAllFields(innerBuf);
-  const points = [];
-  for (const f of innerFields) {
+  const entries = [];
+  for (const f of readAllFields(innerBuf)) {
     if (f.fieldNum !== 1 || f.wireType !== 2) continue;
-    if (f.value.length === 0) continue; // empty separator
-    const pt = decodePoint(f.value);
-    if (pt.x === SENTINEL_X) continue;
-    points.push({ x: pt.x / SCALE, y: pt.y / SCALE });
+    entries.push(f.value.length === 0 ? { x: 0, y: 0 } : decodePoint(f.value));
   }
-  points.sort((a, b) => a.x - b.x);
-  return points;
+  return toUserPoints(entries);
 }
 
 function decodeInnerFromParsed(innerFields) {
-  const points = [];
+  const entries = [];
   for (const f of innerFields) {
     if (f.fieldNum !== 1 || f.wireType !== 2) continue;
-    // Empty separators come through as zero-length buffers / empty
-    // objects depending on the parser path.
-    if (Buffer.isBuffer(f.value) && f.value.length === 0) continue;
-    if (!Buffer.isBuffer(f.value) && (!f.value || !f.value._fields || f.value._fields.length === 0)) continue;
-    const pt = decodePoint(f.value);
-    if (pt.x === SENTINEL_X) continue;
-    if (pt.x === 0 && pt.y === 0) continue; // empty separator surfaces as (0,0) sometimes
-    points.push({ x: pt.x / SCALE, y: pt.y / SCALE });
+    const empty = Buffer.isBuffer(f.value) ? f.value.length === 0 : !f.value || !f.value._fields || f.value._fields.length === 0;
+    entries.push(empty ? { x: 0, y: 0 } : decodePoint(f.value));
   }
-  points.sort((a, b) => a.x - b.x);
-  return points;
+  return toUserPoints(entries);
 }
 
 /**
@@ -188,9 +204,10 @@ function extractCustomCurves(parameters) {
     const [channel] = splineChannel;
     if (param.value == null) continue;
     const points = decodeSpline(param.value);
-    // Identity curves end at (1, 1) only. Strip the endpoint sentinel
-    // from the user-visible result.
-    const userPoints = points.filter((p) => !(p.x === 1 && p.y === 1));
+    // The default ends, (0,0) and (1,1), are not the caller's points: strip them, so an untouched curve is [] and
+    // a moved end (a lowered ceiling) is kept.
+    const near = (p, x, y) => Math.abs(p.x - x) < 1e-6 && Math.abs(p.y - y) < 1e-6;
+    const userPoints = points.filter((p, i) => !(i === 0 && near(p, 0, 0)) && !(i === points.length - 1 && near(p, 1, 1)));
     if (userPoints.length > 0) anyFound = true;
     out[channel] = userPoints;
   }
@@ -200,5 +217,5 @@ function extractCustomCurves(parameters) {
 module.exports = {
   extractCustomCurves,
   // Exposed for testing only.
-  _internals: { decodeSpline, decodePoint, readAllFields, SPLINE_IDS },
+  _internals: { decodeSpline, decodePoint, readAllFields, SPLINE_IDS, storedPath, knotsOf },
 };

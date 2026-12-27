@@ -444,23 +444,86 @@ function createCurvePoint(x, y) {
 }
 
 /**
- * Encode a YRGB curve spline as nested protobuf for DRX.
- * Coordinate space: 0–1023. Sentinel: (-1024, -1024). End: (1023, 1023).
- * @param {Array<{x: number, y: number}>} points - Control points in 0–1 normalized space
+ * The knots of a YRGB curve from the caller's control points (0–1 space): sorted by x, with (0,0) and (1,1) added
+ * as the ends unless the caller gave a point at x = 0 or x = 1 (which moves that end, e.g. a lowered ceiling).
+ * Two points at one x with different y are refused: a curve has one value per x.
+ */
+function curveKnots(points) {
+  const pts = [];
+  for (const p of points || []) {
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) throw new Error('customCurves: every point needs a finite x and y');
+    pts.push({ x: Math.max(0, Math.min(1, p.x)), y: Math.max(0, Math.min(1, p.y)) });
+  }
+  pts.sort((m, n) => m.x - n.x);
+  const knots = [];
+  for (const p of pts) {
+    const last = knots[knots.length - 1];
+    if (last && Math.abs(last.x - p.x) < 1e-6) {
+      if (Math.abs(last.y - p.y) > 1e-6) throw new Error(`customCurves: two points at x = ${p.x} with different y`);
+      continue;
+    }
+    knots.push(p);
+  }
+  if (!knots.length || knots[0].x > 0) knots.unshift({ x: 0, y: 0 });
+  if (knots[knots.length - 1].x < 1) knots.push({ x: 1, y: 1 });
+  return knots;
+}
+
+/**
+ * The cubic Bezier path Resolve stores for a curve through `knots`: knot, then handle, handle, knot per segment,
+ * so 3·knots − 2 points. This is the count the Color page asserts (UiMultiCurveWidget GetCurvePath:
+ * splinePoints == 3·ctrlPoints − 2); a list of any other length makes Resolve abort when the curve is drawn.
+ *
+ * Handle rule, measured on a curve Resolve itself saved (test/fixtures/custom-curve-y.drx, one middle knot, every
+ * stored value reproduced within 0.001 of a code value):
+ *   - each handle lies one third of its segment's straight length from its knot;
+ *   - at an end knot it points along the segment;
+ *   - at a middle knot it points along the average of the two segments' angles, weighted by segment length.
+ * Not measured: a Resolve-saved curve with two or more middle knots (the same rule is applied to each).
+ */
+function curveBezierPath(knots) {
+  const n = knots.length;
+  const seg = [];
+  for (let i = 0; i < n - 1; i++) {
+    const dx = knots[i + 1].x - knots[i].x;
+    const dy = knots[i + 1].y - knots[i].y;
+    seg.push({ len: Math.hypot(dx, dy), angle: Math.atan2(dy, dx) });
+  }
+  const angleAt = (i) => {
+    if (i === 0) return seg[0].angle;
+    if (i === n - 1) return seg[n - 2].angle;
+    const a = seg[i - 1];
+    const b = seg[i];
+    return (a.angle * a.len + b.angle * b.len) / (a.len + b.len);
+  };
+  const path = [knots[0]];
+  for (let i = 0; i < n - 1; i++) {
+    const third = seg[i].len / 3;
+    const out = angleAt(i);
+    const inn = angleAt(i + 1);
+    path.push({ x: knots[i].x + Math.cos(out) * third, y: knots[i].y + Math.sin(out) * third });
+    path.push({ x: knots[i + 1].x - Math.cos(inn) * third, y: knots[i + 1].y - Math.sin(inn) * third });
+    path.push(knots[i + 1]);
+  }
+  return path;
+}
+
+/**
+ * Encode a YRGB curve as Resolve stores it: the (-1024, -1024) marker, then the Bezier path in 0–1023 code values.
+ * With no points it is the untouched curve exactly as Resolve writes it (both handles on their knots).
+ * @param {Array<{x: number, y: number}>} points - Control points in 0–1 normalized space; [] = untouched
  * @returns {Buffer} Encoded spline data
  */
 function encodeCurveSpline(points) {
   const SCALE = 1023;
-  const bufs = [];
-  bufs.push(createCurvePoint(-1024, -1024)); // sentinel
-  bufs.push(protoBytes(1, Buffer.alloc(0))); // empty separator
-  for (const pt of points) {
-    bufs.push(createCurvePoint(
-      Math.max(0, Math.min(SCALE, pt.x * SCALE)),
-      Math.max(0, Math.min(SCALE, pt.y * SCALE)),
-    ));
+  // Resolve leaves a zero coordinate out, so (0,0) is an empty message.
+  const stored = (x, y) => (x === 0 && y === 0 ? protoBytes(1, Buffer.alloc(0)) : createCurvePoint(x, y));
+  const bufs = [createCurvePoint(-1024, -1024)];
+  if (!points || points.length === 0) {
+    bufs.push(stored(0, 0), stored(0, 0), stored(SCALE, SCALE), stored(SCALE, SCALE));
+  } else {
+    for (const p of curveBezierPath(curveKnots(points))) bufs.push(stored(p.x * SCALE, p.y * SCALE));
   }
-  bufs.push(createCurvePoint(SCALE, SCALE)); // end
   return protoBytes(8, Buffer.concat(bufs));
 }
 
@@ -516,15 +579,13 @@ function buildCustomCurveParams(colorParams) {
   const hasAny = channels.some(({ key }) => curves[key]?.length > 0);
   if (!hasAny) return entries;
 
-  // Identity curve: two points at (0,0) and (1,1) in normalized space → (0,0) and (1023,1023) after scaling
-  const IDENTITY_POINTS = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
-
   for (const { key, metaId, splineId } of channels) {
-    const pts = curves[key]?.length > 0 ? curves[key] : IDENTITY_POINTS;
-    // Metadata entry — F2 value = point count including sentinel + endpoint
+    const pts = curves[key]?.length > 0 ? curves[key] : [];
+    // Metadata entry. Resolve itself writes 2 here beside both untouched and edited curves (measured on its own
+    // saves); it is not a point count, and Resolve opens files where it disagrees with the list.
     entries.push(protoBytes(3, Buffer.concat([
       protoVarint(1, metaId),
-      protoBytes(2, encodeCurveMeta(pts.length + 2)),
+      protoBytes(2, encodeCurveMeta(2)),
     ])));
     // Spline data entry
     entries.push(protoBytes(3, Buffer.concat([
@@ -4299,6 +4360,10 @@ const cdlExporter = require('./cdl-exporter');
 
 module.exports = {
   generateDRX,
+  // Custom curve path (knot, handle, handle, knot), exported for tests
+  curveKnots,
+  curveBezierPath,
+  encodeCurveSpline,
   // OFX node encoder (F7.F10), exported for round-trip tests and single-plugin grades
   buildOFXToolEntry,
   generateDRXBody,
