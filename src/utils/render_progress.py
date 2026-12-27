@@ -74,11 +74,19 @@ class RenderWatch:
         rendering = bool(project.IsRenderingInProgress())
         jobs: List[Dict[str, Any]] = []
         signature = []
+        # Queued jobs often share an image sequence folder. Take one snapshot
+        # per folder for this read and refresh it on the very next poll.
+        by_folder: Dict[str, Optional[Tuple[int, int, int]]] = {}
         for job in project.GetRenderJobList() or []:
             job_id = job.get("JobId")
             status = dict(project.GetRenderJobStatus(job_id) or {})
             done = completed(status)
-            output = None if done or status.get("Error") else _output_signature(job)
+            output = None
+            if not done and not status.get("Error") and job.get("TargetDir"):
+                folder = str(job["TargetDir"])
+                if folder not in by_folder:
+                    by_folder[folder] = _output_signature(job)
+                output = by_folder[folder]
             signature.append((job_id, status.get("CompletionPercentage"), str(status.get("Error") or ""), output))
             jobs.append({"job_id": job_id, "status": status, "completed": done, "output": output})
         return {"rendering": rendering, "jobs": jobs, "signature": tuple(signature)}
