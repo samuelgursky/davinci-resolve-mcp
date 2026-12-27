@@ -2,6 +2,16 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.1 — piped JSON keeps non-English names on Windows
+
+### Fixed
+
+- **The command-line tool reads piped JSON as UTF-8 on Windows (`batch --stdin` and `--params -`).** Windows decoded the pipe with its own code page, so a marker, timeline or path name such as `Réunion — 東京` was garbled without an error. A byte-order mark at the start is accepted too, also in `batch --file`. Thanks to @kresnapandu ([#485](https://github.com/samuelgursky/davinci-resolve-mcp/pull/485)).
+
+### Changed
+
+- Piped input that is not UTF-8 is now refused. Before, Windows accepted input in its own code page.
+
 ## What's New in v11.18.0 — keep pictures out of what the model sees
 
 ### New
