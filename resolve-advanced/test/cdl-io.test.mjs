@@ -122,3 +122,21 @@ test('importCDL ignores corrections and values that are commented out', async ()
   const r = await importCDL(ccc, { outDir: dir });
   assert.deepEqual(r.grades.map((g) => g.id), ['A001']);
 });
+
+test('parseCDL reads elements prefixed with the CDL namespace, and a single-quoted id', () => {
+  const xml = (p, id, ns = 'urn:ASC:CDL:v1.01') => {
+    const t = (name, body) => `<${p}${name}>${body}</${p}${name}>`;
+    const xmlns = p ? ` xmlns:${p.slice(0, -1)}="${ns}"` : '';
+    return `<${p}ColorCorrection${xmlns} id=${id}>${t('SOPNode', t('Slope', '1.2 1 0.8') + t('Offset', '0 0 0') + t('Power', '1 1 1'))}${t('SatNode', t('Saturation', '0.5'))}</${p}ColorCorrection>`;
+  };
+  const read = (doc) => drxCdl().parseCDL(doc);
+  const want = read(xml('', '"shot_010"'));
+  assert.equal(want[0].cdlValues.slope.r, 1.2);
+  assert.deepEqual(read(xml('cdl:', '"shot_010"')), want);
+  assert.deepEqual(read(xml('', "'shot_010'")), want);
+  // Only the values carry the prefix: these used to import as a neutral grade.
+  const mixed = xml('cdl:', '"shot_010"').replace(/cdl:ColorCorrection/g, 'ColorCorrection');
+  assert.deepEqual(read(mixed), want);
+  // A prefix of some other namespace is not CDL.
+  assert.deepEqual(read(xml('x:', '"shot_010"', 'urn:example:other')), []);
+});
