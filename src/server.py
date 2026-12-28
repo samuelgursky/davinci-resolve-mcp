@@ -3859,14 +3859,34 @@ def _copy_annotations(tl, p: Dict[str, Any], *, move: bool = False):
             copied += 1
         else:
             warnings.append({"frame": frame, "result": result})
+
+    metadata = []
     if _coerce_bool(p.get("include_flags"), True) and _has_method(source, "GetFlagList") and _has_method(target, "AddFlag"):
-        for flag in source.GetFlagList() or []:
-            if not _took(target, "AddFlag", flag):
-                warnings.append({"flag": flag, "result": "AddFlag returned false"})
+        metadata.extend(("flag", "AddFlag", flag) for flag in source.GetFlagList() or [])
     if _coerce_bool(p.get("include_clip_color"), True) and _has_method(source, "GetClipColor") and _has_method(target, "SetClipColor"):
         color = source.GetClipColor()
-        if color and not _took(target, "SetClipColor", color):
-            warnings.append({"clip_color": color, "result": "SetClipColor returned false"})
+        if color:
+            metadata.append(("clip_color", "SetClipColor", color))
+
+    failed_metadata = []
+    for key, method, value in metadata:
+        write = _verified_write(target, method, value)
+        if write["success"]:
+            continue
+        if write.get("verified") is False:
+            failed_metadata.append({key: value, "result": f"{method} did not take effect",
+                                    "requested": write["requested"], "observed": write["observed"]})
+            continue
+        # Flags can already be shared with a linked Media Pool clip. A refused
+        # duplicate needs no correction if the target shows the requested value.
+        if key == "flag":
+            flags = _replace_item.read(target, "GetFlagList")
+            if isinstance(flags, (list, tuple)) and value in flags:
+                continue
+        elif _replace_item.read(target, "GetClipColor") == value:
+            continue
+        failed_metadata.append({key: value, "result": f"{method} returned false"})
+
     cleared = None
     not_moved = []
     if move:
@@ -3879,16 +3899,27 @@ def _copy_annotations(tl, p: Dict[str, Any], *, move: bool = False):
                 if outcome["copy_removed"]:
                     copied -= 1
         cleared = bool(moving) and not not_moved
-    return {
-        "success": copied == len(markers) and not not_moved,
+    result = {
+        "success": copied == len(markers) and not not_moved and not failed_metadata,
         "copied": copied,
         "source_scope": source_scope,
         "target_scope": target_scope,
         "frame_mapping": "direct",
-        "warnings": warnings,
+        "warnings": warnings + failed_metadata,
         "cleared_source": cleared,
         **({"not_moved": not_moved} if not_moved else {}),
     }
+    if failed_metadata:
+        contradicted = any("observed" in failure for failure in failed_metadata)
+        result["partial"] = copied > 0 or len(failed_metadata) < len(metadata)
+        result["not_applied"] = failed_metadata
+        result.update(_err(
+            "Resolve did not apply one or more flags or the clip color.",
+            code="WRITE_NOT_APPLIED" if contradicted else "ANNOTATION_WRITE_FAILED",
+            category="resolve_api_failed", retryable=False,
+            remediation="Check the warnings and the target before retrying. Other annotations may already have been copied.",
+        ))
+    return result
 
 
 def _sync_marker_custom_data(tl, p: Dict[str, Any]):

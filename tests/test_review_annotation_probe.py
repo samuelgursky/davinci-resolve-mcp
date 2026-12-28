@@ -170,6 +170,69 @@ class ReviewAnnotationProbeTest(unittest.TestCase):
         self.assertEqual((media.flags, media.clip_color), ([], ""))
         self.assertTrue(result["success"], result)
 
+    def test_flag_or_color_refusal_is_not_a_successful_copy_or_move(self):
+        for action in ("copy_annotations", "move_annotations"):
+            for method in ("AddFlag", "SetClipColor"):
+                with self.subTest(action=action, method=method), patch.object(
+                    AnnotationTargetStub, method, return_value=False
+                ):
+                    result, item, media = self._copy_from_item_without_markers(action)
+                    self.assertFalse(result["success"], result)
+                    self.assertTrue(result["partial"])
+                    self.assertFalse(result["error"]["retryable"])
+                    self.assertEqual(result["copied"], 0)
+                    self.assertEqual((item.flags, item.clip_color), (["Red", "Green"], "Orange"))
+                    # A failed write must not skip the remaining annotations.
+                    self.assertEqual(media.flags, [] if method == "AddFlag" else item.flags)
+                    self.assertEqual(media.clip_color, "" if method == "SetClipColor" else "Orange")
+
+    def test_no_marker_and_no_successful_writes_reports_each_failure(self):
+        with patch.object(AnnotationTargetStub, "AddFlag", return_value=False), \
+             patch.object(AnnotationTargetStub, "SetClipColor", return_value=False):
+            result, _, media = self._copy_from_item_without_markers()
+        self.assertFalse(result["success"], result)
+        self.assertEqual((media.flags, media.clip_color), ([], ""))
+        self.assertFalse(result.get("partial"))
+        self.assertEqual(result["error"]["code"], "ANNOTATION_WRITE_FAILED")
+        failures = [w for w in result["warnings"] if isinstance(w, dict)]
+        self.assertEqual([w.get("flag") or w.get("clip_color") for w in failures], ["Red", "Green", "Orange"])
+
+    def test_clip_color_not_applied_keeps_the_successful_marker_count(self):
+        source, target = TimelineStub(), AnnotationTargetStub("Item")
+        source.clip_color, target.clip_color = "Orange", "Blue"
+        target.markers = {}
+        with patch("src.server._get_item", return_value=(source, target, None)), \
+             patch.object(target, "SetClipColor", return_value=True):
+            result = _copy_annotations(source, {})
+        self.assertFalse(result["success"], result)
+        self.assertEqual(result["copied"], 1)
+        self.assertEqual(target.markers[12]["customData"], "review-12")
+        self.assertEqual(target.clip_color, "Blue")
+        self.assertEqual(result["error"]["code"], "WRITE_NOT_APPLIED")
+        self.assertEqual(result["warnings"][0]["clip_color"], "Orange")
+        self.assertEqual(result["warnings"][0]["observed"], "Blue")
+        self.assertTrue(result["partial"])
+
+    def test_an_accepted_flag_write_missing_on_readback_is_not_applied(self):
+        with patch.object(AnnotationTargetStub, "AddFlag", return_value=True):
+            result, _, media = self._copy_from_item_without_markers()
+        self.assertFalse(result["success"], result)
+        self.assertEqual(result["error"]["code"], "WRITE_NOT_APPLIED")
+        self.assertEqual([f["flag"] for f in result["not_applied"]], ["Red", "Green"])
+        self.assertEqual((media.flags, media.clip_color), ([], "Orange"))
+
+    def test_already_present_values_do_not_hide_a_missing_flag(self):
+        source, target = TimelineStub(), AnnotationTargetStub("Item")
+        source.flags = ["Blue", "Green"]
+        target.markers = {}
+        with patch("src.server._get_item", return_value=(source, target, None)), \
+             patch.object(target, "AddFlag", return_value=False), \
+             patch.object(target, "SetClipColor", return_value=False):
+            result = _copy_annotations(source, {})
+        self.assertFalse(result["success"], result)
+        self.assertTrue(result["partial"])
+        self.assertEqual([w["flag"] for w in result["warnings"]], ["Green"])
+
     def test_probe_annotations_includes_current_item_and_media_pool_item(self):
         timeline = TimelineStub()
         item = AnnotationTargetStub("Item")
