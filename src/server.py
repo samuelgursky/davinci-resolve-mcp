@@ -95,6 +95,7 @@ from src.utils import render_progress as _render_progress
 from src.utils.render_target import missing_target_dir_error as _missing_target_dir_error
 from src.utils.render_target import quick_export_upload_preview as _quick_export_upload_preview
 from src.utils import quick_export as _quick_export, render_check as _render_check, render_settings as _render_settings
+from src.utils import render_sequence as _render_sequence
 from src.utils.render_start import StartRefused as _RenderStartRefused, TargetMissing as _RenderTargetMissing, start_render as _start_render
 from src.utils import clip_info_tracks as _clip_info_tracks
 from src.utils.input_limits import BoundedZipFile, LimitError, read_zip_xml, read_text as read_text_bounded
@@ -26501,7 +26502,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       delete_all_jobs() -> {success}
       list_jobs() -> {jobs}
       get_job_status(job_id) -> {status}
-      verify_output(job_id, expected_frames?, expected_duration_seconds?) -> {verdict, checks, verified, status, output_path, output_exists, output_size_bytes, output_probe, mark_range_frames, timeline_item_extent_frames, expected_duration_seconds, duration_ratio, warnings}
+      verify_output(job_id, expected_frames?, expected_duration_seconds?, sequence_mode?, sequence_start_frame?, expected_width?, expected_height?, sequence_budget_seconds?, sequence_resume_token?) -> {verdict, checks, verified, status, output_path, output_exists, output_size_bytes, output_probe, mark_range_frames, timeline_item_extent_frames, expected_duration_seconds, duration_ratio, warnings}
         JobStatus reports Complete even when the render produced a near-empty
         stub (content before the timeline start, issue #164), and Resolve
         rewrites the job's own MarkIn/MarkOut down to the collapsed extent, so
@@ -26519,6 +26520,13 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         an older file of the same name. unverified means one could not be made
         (no ffmpeg, a render started in Resolve's window): not a pass, and not
         proof of a bad file. checks gives the reason for each.
+        For numbered images, sequence_mode="full" checks each expected frame.
+        Supply sequence_start_frame for a plain basename
+        whose numbering differs from MarkIn, and expected_width/expected_height
+        together for an explicit raster. Otherwise compare with the first image.
+        sequence_budget_seconds is at most 30 per call. If interrupted, repeat
+        with checks.sequence_integrity.resume_token as sequence_resume_token.
+        Stale checkpoints and unsupported inputs cannot verify a delivery.
       start(job_ids?, all?, interactive?) -> {success}
         job_ids lists the jobs to render. all=true renders the WHOLE queue, and
         has to be said: without either, nothing starts and the refusal lists
@@ -26647,6 +26655,10 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 "(deleted jobs cannot be verified — verify before deleting)",
                 code="JOB_NOT_FOUND", category="invalid_input",
             )
+        try:
+            sequence_request = _render_sequence.request(job, p)
+        except ValueError as exc:
+            return _err(str(exc), code="INVALID_SEQUENCE_OPTIONS", category="invalid_input")
         result: Dict[str, Any] = {"job_id": job_id, "status": status}
         job_status = str(status.get("JobStatus") or "")
         target_dir = job.get("TargetDir")
@@ -26669,7 +26681,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         fps = parse_frame_rate(job.get("FrameRate"))
         try:
             mark_frames = int(job.get("MarkOut")) - int(job.get("MarkIn")) + 1
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             mark_frames = None
         result["mark_range_frames"] = mark_frames
         expected_frames = expected_seconds = timeline_fps = None
@@ -26742,6 +26754,10 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 result["timeline_item_extent_frames"] = (
                     None if extent_lo is None else extent_hi - extent_lo
                 )
+            except Exception:
+                pass
+            # Reading the frame rate does not require the item list to be available.
+            try:
                 timeline_fps = parse_frame_rate(tl_for_job.GetSetting("timelineFrameRate"))
             except Exception:
                 pass
@@ -26750,8 +26766,16 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 f"Timeline {job.get('TimelineName')!r} was not found in the "
                 "project, so item-extent cross-checks were skipped."
             )
-        sequence = _render_check.image_sequence(output_path) if output_path else None
-        if sequence:
+        # Only infer an exact sequence length when both clocks are known.
+        # The default sampler still accepts the job's marks as a fallback.
+        if sequence_request and not (fps and timeline_fps):
+            mark_frames = None
+        expected_output = _render_check.Expected(expected_frames, expected_seconds, mark_frames, fps, timeline_fps)
+        sequence = _render_check.image_sequence(output_path) if output_path and not sequence_request else None
+        if sequence_request:
+            checked = _render_sequence.verify(job, _render_sequence.completed(status),
+                                              expected_output, sequence_request)
+        elif sequence:
             # One file per frame: OutputFilename is the first of them at most, and
             # its size and duration say nothing about the render.
             result["output_exists"] = True
@@ -26808,8 +26832,8 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 f"{status.get('CompletionPercentage')}%, not complete"
                 + (f": {status.get('Error')}" if status.get("Error") else "")
             )
-        checked = _render_check.check_output(job, _render_job_completed(status), _render_check.Expected(
-            expected_frames, expected_seconds, mark_frames, fps, timeline_fps))
+        if not sequence_request:
+            checked = _render_check.check_output(job, _render_job_completed(status), expected_output)
         warnings.extend(f"{name}: {check['detail']}" for name, check in checked["checks"].items()
                         if check["status"] != _render_check.PASSED)
         if checked["verdict"] == "verified" and warnings:

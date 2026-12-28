@@ -125,8 +125,13 @@ def file_signature(path: str) -> Optional[List[int]]:
 def _newest(folder: str, ext: str) -> Dict[str, Any]:
     """The newest file of this type in the folder. Compared with other files on the
     same volume only, so a file server whose clock is off does not matter."""
-    newest = None
+    newest = directory_id = None
     try:
+        # Record this once per output folder. Later verification must not
+        # resolve the paths of other jobs to detect two names for one folder.
+        info = os.stat(folder)
+        if info.st_ino:
+            directory_id = [info.st_dev, info.st_ino]
         with os.scandir(folder) as entries:
             for index, entry in enumerate(entries):
                 if index >= _MAX_SCAN:
@@ -138,7 +143,7 @@ def _newest(folder: str, ext: str) -> Dict[str, Any]:
         pass
     except OSError:
         return {"scanned": False}
-    return {"scanned": True, "newest": newest}
+    return {"scanned": True, "newest": newest, "directory_id": directory_id}
 
 
 def _snapshot(jobs: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
