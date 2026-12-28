@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.12 — `--json` prints only JSON for spec commands
+
+### Fixed
+
+- **`batch plan-spec --json` and `batch apply --json` print only the JSON object.** They also printed the human-readable summary after it, so `jq` and `json.loads` failed. Exit codes and the output without `--json` are unchanged. Thanks to @daTuzzo ([#494](https://github.com/samuelgursky/davinci-resolve-mcp/pull/494)).
+
 ## What's New in v11.18.11 — a flag or clip color that was not copied is reported
 
 ### Fixed
