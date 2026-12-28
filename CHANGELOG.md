@@ -2,6 +2,16 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.11 — a flag or clip color that was not copied is reported
+
+### Fixed
+
+- **`timeline_markers` `copy_annotations` and `move_annotations` no longer report success when Resolve did not apply a flag or the clip color.** The result now has `success: false`, an error, and `not_applied` listing each one; `partial` is true when something else was copied. The other annotations are still copied. A flag or color the target already has is not a failure. Thanks to @ByteGath ([#493](https://github.com/samuelgursky/davinci-resolve-mcp/pull/493)).
+
+### Validation
+
+- The contributor ran both actions in Resolve Studio 21.2.2.9 on Windows. Refused writes were simulated.
+
 ## What's New in v11.18.10 — a render status check reads a shared output folder once
 
 ### Changed
