@@ -20,12 +20,15 @@ COLOR_HINT = ". Pass a marker color, or 'All' for every marker"
 
 
 def find_by_custom_data(target: Any, custom_data: str) -> Optional[Tuple[int, Dict[str, Any]]]:
-    """(frame, data) of the marker carrying `custom_data`, or None."""
+    """Return a unique match only. Several frames can carry identical custom data."""
     markers = replace_item.read(target, "GetMarkers")
+    found = None
     for frame, data in (markers.items() if isinstance(markers, dict) else ()):
         if isinstance(data, dict) and (data.get("customData") or data.get("custom_data")) == custom_data:
-            return int(frame), data
-    return None
+            if found is not None:
+                return None
+            found = int(frame), data
+    return found
 
 
 def move_markers(source: Any, target: Any, pairs: Sequence[Tuple[int, int, bool]],
@@ -84,7 +87,7 @@ def replace_by_custom_data(target: Any, marker: Dict[str, Any],
     found = find_by_custom_data(target, marker["custom_data"])
     if found is None:
         return {"success": False,
-                "reason": "the marker to replace was not found in GetMarkers; nothing was changed"}
+                "reason": "GetMarkers did not return exactly one marker with this custom data. Nothing was changed."}
     frame, data = found
     old = {"frame": frame, "color": data.get("color", "Blue"), "name": data.get("name", ""),
            "note": data.get("note", ""), "duration": data.get("duration", 1),
