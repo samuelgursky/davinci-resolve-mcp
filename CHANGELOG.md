@@ -2,6 +2,12 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.13 — fast-xml-parser 5.12.2
+
+### Changed
+
+- **`fast-xml-parser` 5.12.1 → 5.12.2** in the root package and in `resolve-advanced`, along with three packages it depends on: `fast-xml-builder` 1.3.4, `is-unsafe` 2.0.4 and `xml-naming` 0.3.1. All are patch releases, and no server code changed. From Dependabot ([#495](https://github.com/samuelgursky/davinci-resolve-mcp/pull/495)).
+
 ## What's New in v11.18.12 — `--json` prints only JSON for spec commands
 
 ### Fixed
