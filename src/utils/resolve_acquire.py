@@ -88,6 +88,9 @@ def decide(host: Any) -> Tuple[Optional[Any], bool]:
     current = host.resolve
     if current is not None and host._is_resolve_handle_live(current):
         return current, False
+    if current is not None:
+        from src.utils import render_target
+        render_target.forget_targets()
     host.resolve = None
 
     if host._try_connect():

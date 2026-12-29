@@ -15,7 +15,7 @@ import sys
 import platform
 from typing import Any, Callable, Dict
 
-from src.utils import project_switch, resolve_runtime
+from src.utils import project_switch, render_target, resolve_runtime
 from src.utils.resolve_connection import configured_remote_host
 from src.utils.resolve_probe import has_method
 from src.utils.proc import launch_detached
@@ -95,6 +95,8 @@ def quit_resolve_app(resolve_obj, force: bool = False, save_project: bool = True
             f"Resolve was asked to quit but is still running after {wait_seconds:.0f}s.{quit_error} "
             "Nothing was killed.", "Resolve is probably showing a dialog: answer it in Resolve.",
             exited=False, **left.note())
+    # Restart can reconnect directly, without encountering a dead handle first.
+    render_target.forget_targets()
     return {"success": True, "exited": True, **said}
 
 

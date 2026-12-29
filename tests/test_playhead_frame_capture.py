@@ -740,6 +740,15 @@ class CaptureOutputSettingsTest(_RenderCapture, unittest.TestCase):
         self.assertIsInstance(out, Image)
         self.assertEqual(proj.render_state["TargetDir"], USER_TARGET)
 
+    def test_the_capture_can_reveal_a_change_to_the_render_folder(self):
+        for remembered in (USER_TARGET, "/previous"):
+            with self.subTest(remembered=remembered), \
+                    mock.patch.object(s._render_target, "_project_key", return_value="project"), \
+                    mock.patch.dict(s._render_target._target_dirs, {"project": remembered}, clear=True) as folders:
+                _, proj, _ = self._capture({"frame": 86424})
+                self.assertEqual(proj.render_state["TargetDir"], USER_TARGET)
+                self.assertEqual(folders.get("project"), USER_TARGET if remembered == USER_TARGET else None)
+
     def test_the_file_name_is_never_written(self):
         out, proj, calls = self._capture({"frame": 86424})
         self.assertIsInstance(out, Image)
@@ -799,8 +808,9 @@ class CaptureOutputSettingsTest(_RenderCapture, unittest.TestCase):
         self.assertEqual(proj.render_state["jobs"], {})
 
     def test_an_output_folder_that_is_not_put_back_is_reported(self):
-        with mock.patch.object(s.logger, "warning"):
+        with mock.patch.object(s.logger, "warning"), mock.patch.object(s._render_target, "forget_target") as forget:
             out, proj, calls = self._capture({"frame": 86424}, target_restore_ok=False)
+        forget.assert_called_once_with(proj)
         self.assertIsInstance(out, list)
         self.assertIsInstance(out[0], Image)
         self.assertEqual(len(out[1]["warnings"]), 1)

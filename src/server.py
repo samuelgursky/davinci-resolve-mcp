@@ -1053,6 +1053,7 @@ def _try_connect():
     """Attempt to connect to Resolve once. Returns resolve object or None."""
     global resolve, _connected_build_seen
     with _resolve_lock:
+        previous = resolve
         # `dvr_script` is Blackmagic's module, and it ships with the *installer*,
         # not the App Store build — a free-edition-only machine has no
         # Developer/Scripting/Modules tree at all, so the import fails. Bailing
@@ -1083,6 +1084,10 @@ def _try_connect():
             logger.error(f"Connection error: {e}")
             resolve = None
             return None
+        finally:
+            # runtime_mode can replace or lose a handle without going through decide().
+            if previous is not None and (resolve is None or not _is_resolve_handle_live(previous)):
+                _render_target.forget_targets()
 
 def _get_resolve_lifecycle_state() -> Optional[Dict[str, Any]]:
     """Project and timeline metadata for the lifecycle hooks; None when it cannot be read now.
@@ -19261,6 +19266,7 @@ def _render_target_dir(proj, teardown: List[str], inherited: Optional[Dict[str, 
         for entry in proj.GetRenderJobList() or []:
             if isinstance(entry, dict) and entry.get("JobId") == job:
                 target = entry.get("TargetDir")
+                _render_target.observe_target(proj, target)
                 if inherited is not None:
                     inherited.update(entry)
                 break
@@ -19753,7 +19759,9 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
                 "Set a render path with render(action='set_settings', "
                 "params={'settings': {'TargetDir': ...}})."
             )
-        if target_moved or not range_pinned:
+        if range_pinned and not target_moved:
+            _render_target.forget_target(proj)
+        else:
             _discard_still_staging(folder)
         try:
             os.rmdir(base)  # only ever succeeds when nothing else is using it
@@ -25840,7 +25848,7 @@ def _probe_render_matrix(proj, p: Dict[str, Any]):
 
 def _render_settings_snapshot(proj):
     if _has_method(proj, "GetRenderSettings"):
-        settings = _ser(proj.GetRenderSettings())
+        settings = _ser(_render_target.read_settings(proj))
     else:
         settings = {"error": "GetRenderSettings unavailable"}
     snapshot = {
@@ -26037,7 +26045,10 @@ def _safe_set_render_settings(proj, p: Dict[str, Any]):
             state={"before": before},
         )
     success = _took(proj, "SetRenderSettings", settings)
-    after_settings = _ser(proj.GetRenderSettings()) if _has_method(proj, "GetRenderSettings") else {}
+    if success and "TargetDir" in settings:
+        # Do not keep a stale folder if readback or restore fails.
+        _render_target.forget_target(proj)
+    after_settings = _ser(_render_target.read_settings(proj)) if _has_method(proj, "GetRenderSettings") else {}
     result = {
         "success": success,
         "validation": validation,
@@ -26048,7 +26059,7 @@ def _safe_set_render_settings(proj, p: Dict[str, Any]):
     if restore:
         result.update(_render_settings.restore_settings(proj, settings, before["settings"]))
     elif success:
-        _render_target.note_settings_applied(proj, settings)
+        _render_target.note_settings_applied(proj, settings, readback=after_settings)
     return result
 
 
@@ -26494,9 +26505,11 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       get_audio_formats() -> {formats} — documented on Resolve 21.1+.
       get_audio_codecs(format) -> {codecs} — documented on Resolve 21.1+. Audio file extension, e.g. wav.
       add_job() -> {job_id, target_dir?, warnings?}
-        After load_preset the job's folder is read back and checked like a
-        TargetDir you pass: outside the output folders the job is removed
-        and refused. A folder that cannot be read is said in warnings.
+        Takes no parameters. Use load_preset(name) first if needed, then
+        set_settings with an existing TargetDir. An unknown folder stops
+        the call before queuing. Preset folders are checked again on the
+        queued job. An outside folder removes the job, and a failed readback
+        is reported in warnings.
       delete_job(job_id) -> {success}
       delete_all_jobs() -> {success}
       list_jobs() -> {jobs}
@@ -26621,7 +26634,13 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         return err
 
     if action == "add_job":
-        queued = _render_target.queue_job(proj)
+        try:
+            queued = _render_target.queue_job(proj)
+        except _render_target.TargetDirRequired as exc:
+            return _err(str(exc), code="TARGET_DIR_REQUIRED", category="precondition",
+                        remediation="Set an existing TargetDir with set_settings after loading any preset, "
+                                    "then retry add_job. Or use prepare_render_job with target_dir "
+                                    "(require_temp_target=false for approved non-temp folders).")
         return queued if queued["job_id"] else _err("Failed to add render job")
     elif action == "delete_job":
         return _write(proj, "DeleteRenderJob", p["job_id"])
@@ -26917,7 +26936,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         missing = _requires_method(proj, "GetRenderSettings", "unknown")
         if missing:
             return missing
-        return {"settings": _ser(proj.GetRenderSettings())}
+        return {"settings": _ser(_render_target.read_settings(proj))}
     elif action == "set_settings":
         if "settings" not in p or not isinstance(p["settings"], dict):
             return _err("set_settings requires a settings object")

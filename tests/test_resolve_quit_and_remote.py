@@ -96,6 +96,11 @@ class QuitTest(_Processes):
             self.assertLess(self.pm.log.index("SaveProject"), self.pm.log.index("Quit"))
         self.each(lambda: None, check)
 
+    def test_restart_discards_the_previous_render_folder(self):
+        with mock.patch.object(app_control.render_target, "forget_targets") as forget:
+            self.assertTrue(_ok(resolve_control.restart_app()))
+        forget.assert_called_once()
+
     def test_it_does_not_quit_when_the_work_cannot_be_saved(self):
         for key, answer in (("SaveProject", False), ("SaveProject", None), ("SaveProject", RuntimeError("gone")),
                             ("GetCurrentProject", RuntimeError("gone")), ("Project.GetName", None),

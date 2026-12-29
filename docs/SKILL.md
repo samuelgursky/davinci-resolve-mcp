@@ -1204,9 +1204,9 @@ restart. It is a list separated by `:` (`;` on Windows) and it **replaces** the 
 above. Put the word `default` in it to keep them: `default:/Volumes/Renders` adds one
 folder, `/Volumes/Renders` alone allows nothing else. Tell the user; do not work around it.
 
-- Rendering to an external drive: a `TargetDir` there is refused until its folder is
-  approved. A project whose render folder was already chosen in Resolve keeps rendering
-  there, as long as the call names no `TargetDir`.
+- Rendering to an external drive requires an approved folder when passing `TargetDir`.
+  A folder chosen in Resolve is left alone. To queue with `add_job`, the server must
+  be able to read that folder or have set it in this session.
 - An existing file is replaced only with `overwrite=true`, never if it has a second hard
   link, and never if the same call reads it. A link at the destination is refused. Stills
   exported to a folder never replace: a taken name becomes `name_1.ext`.
@@ -2975,10 +2975,19 @@ Key actions: `add_job`, `list_jobs`, `delete_job(job_id)`, `delete_all_jobs`,
 `list_presets`, `load_preset(name)`, `save_preset(name)`,
 `quick_export_presets`, `quick_export(preset, params?)`
 
-A render preset can carry a target folder of its own. After `load_preset`, `add_job`
-reads the folder off the queued job: outside the output folders the job is taken out
-again and refused (`OUTPUT_PATH_REFUSED`), and a folder that cannot be read is said in
-`warnings`. Pass a `TargetDir` with `set_settings` after loading to choose it yourself.
+Before `add_job`, load any preset first, then pass an existing `TargetDir` with
+`set_settings`. On builds without `GetRenderSettings`, only a folder set for that
+project in this server session is known. Loading a preset invalidates it. A folder
+chosen in Resolve or inherited from a preset may be invisible to the server.
+If the folder is unknown or no longer accessible, `TARGET_DIR_REQUIRED` stops the
+call before Resolve can open a blocking dialog. For a single call, including from
+the CLI, use `prepare_render_job` with `target_dir`. For an approved folder outside
+the system temp directory, also pass `require_temp_target=false`.
+
+When a preset's folder is readable, `add_job` checks it against the approved output
+folders, then checks the queued job again. It refuses an outside folder
+(`OUTPUT_PATH_REFUSED`) and removes the job if it was already queued. If it
+cannot read the folder on the queued job, the reply carries a warning.
 
 `start` needs `job_ids`, or `all: true` for the whole queue. Without either it
 starts nothing and the refusal (`RENDER_JOBS_NOT_NAMED`) lists the queued jobs.

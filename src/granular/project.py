@@ -12,6 +12,7 @@ from src.utils.quick_export import run_quick_export
 from src.utils.render_settings import coerce_bools
 from src.utils.render_start import StartRefused, TargetMissing, start_render
 from src.utils.render_target import (
+    TargetDirRequired,
     confine_render_output,
     missing_target_dir,
     missing_target_dir_message,
@@ -1703,9 +1704,9 @@ def add_render_job() -> Dict[str, Any]:
     """Add a render job based on current render settings to the render queue.
 
     Returns the unique job ID string for the new render job.
-    Configure render settings first with set_render_settings, set_render_format_and_codec, etc.
-    After load_render_preset the job's folder is checked: outside the output folders the job is
-    removed and refused.
+    Set an existing TargetDir with set_render_settings after loading any preset.
+    If the current folder cannot be verified, no job is queued.
+    Preset folders are checked before queuing and again on the queued job.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -1715,6 +1716,9 @@ def add_render_job() -> Dict[str, Any]:
         return {"error": "No project currently open"}
     try:
         queued = queue_job(project)
+    except TargetDirRequired as exc:
+        return {"success": False, "code": "TARGET_DIR_REQUIRED",
+                "error": f"{exc} Set an existing TargetDir with set_render_settings after loading any preset, then retry."}
     except OutputPathRefused as exc:
         return {"success": False, "error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
     if queued["job_id"]:
