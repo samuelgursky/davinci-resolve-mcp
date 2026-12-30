@@ -2,6 +2,19 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.14 — CDL files with a namespace prefix are read
+
+### Fixed
+
+- **CDL import reads elements that carry a prefix for the ASC CDL namespace, such as `<cdl:Slope>`.** A fully prefixed file was refused as having no corrections. A file with only its values prefixed imported as a neutral grade, with no warning. A prefix bound to any other namespace is still ignored.
+- **A correction's `id` can be in single quotes.** It was dropped before, and the grade was named by its position instead.
+
+Thanks to @SanderYaz ([#497](https://github.com/samuelgursky/davinci-resolve-mcp/pull/497)).
+
+### Limits
+
+- Tested with hand-written CDL files, not with exports from a particular tool.
+
 ## What's New in v11.18.13 — fast-xml-parser 5.12.2
 
 ### Changed
