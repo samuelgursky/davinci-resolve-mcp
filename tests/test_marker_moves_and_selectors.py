@@ -275,6 +275,20 @@ class ReplacingAnalysisMarkers(unittest.TestCase):
         self.assertEqual(clip.markers[10]["name"], "old")
         self.assertFalse(out["success"])
 
+    def test_duplicate_custom_data_never_selects_an_arbitrary_marker(self):
+        def duplicate(clip):
+            clip.markers[20] = _marker("other", custom="mcp:1")
+            clip.AddMarker = mock.Mock(wraps=clip.AddMarker)
+
+        for frame in (10, 20, 25):
+            with self.subTest(frame=frame):
+                clip, out = self._replace(frame, duplicate)
+                self.assertEqual(clip.deletes, [])
+                clip.AddMarker.assert_not_called()
+                self.assertEqual({f: m["name"] for f, m in clip.markers.items()},
+                                 {10: "old", 20: "other", 40: "mine"})
+                self.assertFalse(out["success"], out)
+
     def test_a_replacement_replaces(self):
         for frame in (10, 25):
             with self.subTest(frame=frame):
