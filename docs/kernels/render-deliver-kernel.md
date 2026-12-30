@@ -40,6 +40,97 @@ All actions are under `render(action=...)`.
 - Bit depth is part of a delivery target: the 12-bit DNxHR 444 target is
   unavailable where only 10-bit is offered, rather than rendering that.
 
+## Checking every image in a sequence
+
+`render(action="verify_output")` uses the existing three-point sample by default.
+For a final image delivery, keep the completed job in the queue and request a
+full check. Start the job through this server so its output history is available.
+
+```json
+{
+  "action": "verify_output",
+  "params": {
+    "job_id": "my-job",
+    "sequence_mode": "full",
+    "expected_frames": 96,
+    "expected_width": 1920,
+    "expected_height": 1080
+  }
+}
+```
+
+A numbered output such as `shot.00086400.exr` identifies the first frame.
+For a plain output such as `shot.exr`, the check looks for the job's Mark In
+number. If numbering starts elsewhere, supply `sequence_start_frame`, including
+zero when appropriate. A missing first image must never shift the expected range
+forward. Use a dedicated output folder, consistent padding and a separator
+between a numeric shot name and its frame counter. For example, Resolve Studio
+21.2.2.9 on Windows produced `cut2_00086405.png` for `cut2` at frame 86405.
+
+Supply `expected_frames` for deliberate excerpts or when either the timeline
+or output frame rate is unavailable. Full mode needs both rates to infer a
+length from the marks. Full verification requires 100% progress, no reported
+error and a completed job's `TimeTakenToRenderInMs`. A build that omits that
+field will return `unverified`. The check works independently of the display
+language of `JobStatus`.
+
+The check reads existing files only. It checks for holes, empty files, stale
+outputs, unreadable images and changes in dimensions. FFmpeg receives only
+selected local files, up to eight at once. A failed batch is retried in smaller
+groups to isolate the affected frames. Supply both dimensions
+to require a specific delivery size. Otherwise the first successfully decoded
+image sets a consistency reference. A consistent but incorrect size can pass
+without explicit dimensions. Identical images are allowed. This does not compare
+content, color, alpha, or pixel accuracy against the timeline.
+
+Read `checks.sequence_integrity`. The checked count includes definite failures. A complete directory scan
+can report missing and empty frames even if decoding stops before them.
+An unsupported decoder or a frame that could not be checked is counted as
+unchecked. Up to 12 runs of problems include the first and last frame
+numbers, both inclusive. For example, the 18th frame of a sequence starting at
+86400 is frame 86417. The result can help locate repairs but never starts them.
+
+The default time budget is 30 seconds per call. Use `sequence_budget_seconds`
+to ask for less. When a response contains `checks.sequence_integrity.resume_token`,
+repeat the same request with that value as `sequence_resume_token`. Tokens
+are single-use and live in that server process for up to ten minutes, with at
+most 32 saved checks. Reuse a token only with the same job and expectations.
+A changed file or another render invalidates previous evidence. Restart a check
+without a token if the server restarted or the checkpoint expired.
+
+Run the full check on the same host as Resolve. It accepts one numbered
+image sequence in a local directory. On Windows, use a local drive without
+directory junctions. On POSIX, a mounted volume must already be accessible.
+Movies and individual-clip exports still use the default checks. Full mode examines at most
+100,000 expected images and 200,000 directory entries. An incomplete inventory
+or missing start evidence cannot verify a delivery. The time budget is shared
+by discovery, decoding and file checks. The verifier re-reads the checked
+files on resume and at completion to catch changes to their contents. A large
+sequence can exceed the budget even for these reads alone. An individual
+filesystem operation can block on a slow volume. Check a finished render
+while the files are idle. These checks do not lock them against other writers.
+
+A read failure keeps the earlier findings. Fix the access problem and resume
+if a token is available. Changes to the files require a fresh check.
+
+The existing start snapshot stops after 20,000 directory entries. A larger
+folder at start cannot establish origin. The snapshot now records the folder
+identity for competing jobs. Images dated more than two seconds before the job
+are flagged even if the folder was empty. This allows for coarse file clocks.
+
+Resuming checks the previously visited files against a content digest. The
+folder, frame identities and render record must also remain stable. If the
+inventory or prefix check cannot finish in the budget, allow more time or
+verify a smaller delivery. A checkpoint is not a permanent certificate.
+
+The decoder limits each input to 40 million pixels. An unsupported format,
+a link, ambiguous numbering or a decoder warning can leave the result
+unverified. FFmpeg can accept a truncated OpenEXR, so the check also confirms
+the block coordinates and extents of single-part scanline images, including
+the byte count of uncompressed rows. Tiled, deep, subsampled and multipart
+EXRs remain unverified. This is a check of structure
+and decodability, not proof that the content matches the edit.
+
 ## Delivery Targets
 
 A delivery target is a **named render intent** (`prores422hq_master`,
