@@ -2,6 +2,24 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.19.0 — check every frame of a rendered image sequence
+
+### Added
+
+- **`render` `verify_output` takes `sequence_mode: "full"` for numbered image sequences.** It checks the expected frame range, decodes every image, compares dimensions, and names the frames that are missing, empty or damaged. A long check stops at its time limit and continues with `sequence_resume_token`. The default is still the quick check of three frames. Thanks to @ByteGath ([#496](https://github.com/samuelgursky/davinci-resolve-mcp/pull/496)).
+
+### Changed
+
+- `verify_output` now refuses unknown parameters that start with `sequence` or `expected`, so a misspelled option cannot pass as a quick check.
+
+### Limits
+
+- Full mode needs a local sequence, a completed job, and a render that was started from this server. A frame it cannot judge is reported as unverified, never as passed.
+
+### Validation
+
+- The contributor ran it in Resolve Studio 21.2.2.9 on Windows. On macOS it was run on PNG, TIFF, DPX, EXR and JPEG files made with ffmpeg, not on a Resolve render.
+
 ## What's New in v11.18.15 — replacing a marker never picks one of several
 
 ### Fixed
