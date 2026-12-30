@@ -2,6 +2,16 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.18.15 — replacing a marker never picks one of several
+
+### Fixed
+
+- **A clip marker is replaced only when exactly one marker carries its custom data.** When several did, whichever came first in Resolve's list was deleted. The replacement is now refused and nothing is changed. Thanks to @ByteGath ([#498](https://github.com/samuelgursky/davinci-resolve-mcp/pull/498)).
+
+### Limits
+
+- Tested with simulated clips, not in a live Resolve session.
+
 ## What's New in v11.18.14 — CDL files with a namespace prefix are read
 
 ### Fixed
