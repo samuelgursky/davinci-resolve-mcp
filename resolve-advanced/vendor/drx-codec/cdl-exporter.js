@@ -317,6 +317,10 @@ function parseCDL(cdlContent) {
   // A commented-out correction or value is not part of the look. CDATA and processing
   // instructions are matched first and kept, since a `<!--` inside them opens nothing.
   cdlContent = cdlContent.replace(/(<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>)|<!--[\s\S]*?-->/g, (all, keep) => keep || '');
+  // Elements may carry a prefix bound to the CDL namespace (<cdl:Slope>); read them as unprefixed.
+  for (const [, prefix] of cdlContent.matchAll(/\sxmlns:([\w.-]+)\s*=\s*["']urn:ASC:CDL:/g)) {
+    cdlContent = cdlContent.split(`<${prefix}:`).join('<').split(`</${prefix}:`).join('</');
+  }
   const results = [];
 
   // Simple XML parsing for CDL (avoid external dependencies)
@@ -325,8 +329,8 @@ function parseCDL(cdlContent) {
   let match;
 
   while ((match = correctionRegex.exec(cdlContent)) !== null) {
-    const idMatch = (match[1] || '').match(/(?:^|\s)id\s*=\s*"([^"]*)"/);
-    const id = idMatch ? idMatch[1] : '';
+    const idMatch = (match[1] || '').match(/(?:^|\s)id\s*=\s*(["'])(.*?)\1/);
+    const id = idMatch ? idMatch[2] : '';
     const content = match[2];
 
     const cdlValues = neutralCDL();
