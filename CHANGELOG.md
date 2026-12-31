@@ -2,6 +2,16 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.19.1 — opening a clip says when its marks stayed
+
+### Fixed
+
+- **`media_pool_item` `open_in_viewer` with `clear_marks` reports `mark_set.cleared: true` only when the requested marks are gone.** It said so even when Resolve refused, or left a video or audio range in place. The control panel now shows its "marks did not change" message in those cases. Clearing a clip that has no marks counts as cleared. Thanks to @daTuzzo ([#507](https://github.com/samuelgursky/davinci-resolve-mcp/pull/507)).
+
+### Limits
+
+- Tested with simulated clips, not in a live Resolve session.
+
 ## What's New in v11.19.0 — check every frame of a rendered image sequence
 
 ### Added
