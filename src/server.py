@@ -28169,6 +28169,15 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
     return _err(f"not a shared clip action: {action}")
 
 
+def _clear_viewer_marks(clip, kind: str) -> bool:
+    """True when the requested marks are gone, including when there were none and Resolve answers False."""
+    if _took(clip, "ClearMarkInOut", kind):
+        return True
+    kinds = {"all": ("video", "audio"), "video": ("video",), "audio": ("audio",)}.get(kind)
+    marks = clip.GetMarkInOut()
+    return kinds is not None and marks is not None and not any(marks.get(name) for name in kinds)
+
+
 def _set_viewer_marks(clip, in_seconds: Optional[float], out_seconds: Optional[float],
                       mark_type: str) -> Dict[str, Any]:
     """Mark a clip from seconds. Without an out it runs to the mark already there, else to the last frame."""
@@ -28327,8 +28336,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         mark_set: Optional[Dict[str, Any]] = None
         if _coerce_bool(p.get("clear_marks")) or _coerce_bool(p.get("clearMarks")):
             try:
-                cleared = _took(clip, "ClearMarkInOut", p.get("mark_type") or "all")
-                mark_set = {"cleared": cleared}
+                mark_set = {"cleared": _clear_viewer_marks(clip, p.get("mark_type") or "all")}
             except Exception as exc:
                 mark_set = {"cleared": False, "error": str(exc)}
         else:

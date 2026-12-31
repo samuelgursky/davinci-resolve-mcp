@@ -280,10 +280,24 @@ class OpenInViewerTest(World):
             return server.media_pool_item("open_in_viewer", {"clip_id": self.shot.uid, "focus_app": False, **params})
 
     def test_refused_clear_does_not_report_marks_cleared(self):
+        self.resolve.answer("MediaPoolItem.GetMarkInOut", {"video": {"in": 24, "out": 30}})
         self.resolve.answer("MediaPoolItem.ClearMarkInOut", False)
         out = self.marks(clear_marks=True)
         self.assertTrue(out["success"])
         self.assertFalse(out["mark_set"]["cleared"])
+
+    def test_a_refused_clear_with_no_marks_left_counts_as_cleared(self):
+        self.resolve.answer("MediaPoolItem.ClearMarkInOut", False)
+        self.assertTrue(self.marks(clear_marks=True)["mark_set"]["cleared"])
+        self.resolve.answer("MediaPoolItem.GetMarkInOut", {"audio": {"in": 24, "out": 30}})
+        self.assertTrue(self.marks(clear_marks=True, mark_type="video")["mark_set"]["cleared"])
+        self.assertFalse(self.marks(clear_marks=True)["mark_set"]["cleared"])
+        self.assertFalse(self.marks(clear_marks=True, mark_type="bogus")["mark_set"]["cleared"])
+
+    def test_a_refused_clear_with_unreadable_marks_is_not_cleared(self):
+        self.resolve.answer("MediaPoolItem.ClearMarkInOut", False)
+        self.resolve.answer("MediaPoolItem.GetMarkInOut", None)
+        self.assertFalse(self.marks(clear_marks=True)["mark_set"]["cleared"])
 
     def test_clearing_marks_checks_the_requested_kind(self):
         # My brother cleared the video marks on my jump shot but kept the sound of the rim.
