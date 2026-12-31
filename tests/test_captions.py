@@ -242,6 +242,16 @@ class SerialisationTests(unittest.TestCase):
         self.assertTrue(all(self.VTT_CUE.match(c) for c in cues), cues[:2])
         self.assertEqual(len(cues), len(self.blocks))
 
+    def test_vtt_keeps_transcript_text_literal(self) -> None:
+        text = 'Type "<b>" &amp; A --> B'
+        result = captions.generate(speak(text), fmt="vtt", with_chapters=True)
+        lines = result["text"].splitlines()
+        self.assertRegex(lines[2], self.VTT_CUE)
+        self.assertEqual(lines[3], 'Type "&lt;b&gt;" &amp;amp; A --&gt; B')
+        self.assertEqual(result["blocks"][0]["lines"], [text])
+        self.assertEqual(result["chapters"][0]["title"], text)
+        self.assertIn(text, captions.to_srt(result["blocks"]))
+
     def test_timestamp_formatting_over_an_hour(self) -> None:
         self.assertEqual(captions._timestamp(3661.5, comma=True), "01:01:01,500")
         self.assertEqual(captions._timestamp(3661.5, comma=False), "01:01:01.500")

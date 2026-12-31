@@ -29,6 +29,7 @@ in — a caption file that has been silently conformed is very hard to debug.
 
 from __future__ import annotations
 
+import html
 import math
 import re
 from functools import reduce
@@ -298,7 +299,7 @@ def to_vtt(blocks: Sequence[Dict[str, Any]]) -> str:
             f"{_timestamp(block['start_seconds'], comma=False)} --> "
             f"{_timestamp(block['end_seconds'], comma=False)}"
         )
-        out.extend(block["lines"])
+        out.extend(html.escape(line, quote=False) for line in block["lines"])
         out.append("")
     return "\n".join(out)
 
