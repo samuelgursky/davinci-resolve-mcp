@@ -8,6 +8,7 @@ tool ignoring its arguments, which is how it was reported.
 import unittest
 
 from src import server
+from src.granular.common import iter_all_media_pool_folders
 
 
 class FakeFolder:
@@ -38,6 +39,16 @@ class FakeMP:
         return self._current
 
 
+class CountingFolder(FakeFolder):
+    def __init__(self, name, uid, subs=None):
+        super().__init__(name, uid, subs)
+        self.subfolder_reads = 0
+
+    def GetSubFolderList(self):
+        self.subfolder_reads += 1
+        return super().GetSubFolderList()
+
+
 def _tree():
     june20 = FakeFolder("2026-06-20", "id-0620")
     june = FakeFolder("2026-06", "id-06", subs=[june20])
@@ -48,6 +59,20 @@ def _tree():
 
 
 class FolderAddressingTest(unittest.TestCase):
+    def test_lazy_folder_search_stops_before_later_subfolders(self):
+        later = CountingFolder("Later", "id-later")
+        target = CountingFolder("Target", "id-target")
+        root = CountingFolder("Master", "id-root", subs=[target, later])
+        mp = FakeMP(root, root)
+
+        iterator = iter_all_media_pool_folders(mp)
+        found = next(folder for folder in iterator if folder.GetName() == "Target")
+
+        self.assertIs(found, target)
+        self.assertEqual(root.subfolder_reads, 1)
+        self.assertEqual(target.subfolder_reads, 0)
+        self.assertEqual(later.subfolder_reads, 0)
+
     def test_path_wins_over_current_folder(self):
         mp, june20 = _tree()
         f, err = server._folder_from_params(mp, {"path": "Master/2026-06/2026-06-20"}, "path")

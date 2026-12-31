@@ -425,18 +425,22 @@ def get_all_media_pool_clips(media_pool):
 
 def get_all_media_pool_folders(media_pool):
     """Get all folders from media pool recursively."""
-    folders = []
+    return list(iter_all_media_pool_folders(media_pool))
+
+
+def iter_all_media_pool_folders(media_pool):
+    """Yield media-pool folders lazily in pre-order."""
     root_folder = media_pool.GetRootFolder()
-    
-    def process_folder(folder):
-        folders.append(folder)
-        
+    if not root_folder:
+        return
+
+    stack = [root_folder]
+    while stack:
+        folder = stack.pop()
+        yield folder
         sub_folders = folder.GetSubFolderList()
-        for sub_folder in sub_folders:
-            process_folder(sub_folder)
-    
-    process_folder(root_folder)
-    return folders
+        if sub_folders:
+            stack.extend(reversed(list(sub_folders)))
 
 def _get_mp():
     resolve = get_resolve()

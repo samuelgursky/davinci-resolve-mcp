@@ -29,8 +29,7 @@ def export_folder(folder_name: str, export_path: str, export_type: str = "DRB") 
         target_folder = root_folder
     else:
         # Search for the folder by name
-        folders = get_all_media_pool_folders(media_pool)
-        for folder in folders:
+        for folder in iter_all_media_pool_folders(media_pool):
             if folder.GetName() == folder_name:
                 target_folder = folder
                 break
@@ -85,8 +84,7 @@ def transcribe_folder_audio(folder_name: str, use_speaker_detection: Optional[bo
         target_folder = root_folder
     else:
         # Search for the folder by name
-        folders = get_all_media_pool_folders(media_pool)
-        for folder in folders:
+        for folder in iter_all_media_pool_folders(media_pool):
             if folder.GetName() == folder_name:
                 target_folder = folder
                 break
@@ -133,8 +131,7 @@ def clear_folder_transcription(folder_name: str) -> str:
         target_folder = root_folder
     else:
         # Search for the folder by name
-        folders = get_all_media_pool_folders(media_pool)
-        for folder in folders:
+        for folder in iter_all_media_pool_folders(media_pool):
             if folder.GetName() == folder_name:
                 target_folder = folder
                 break
