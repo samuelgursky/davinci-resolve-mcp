@@ -28195,7 +28195,8 @@ def _set_viewer_marks(clip, in_seconds: Optional[float], out_seconds: Optional[f
         out_frame = max(int(round(out_seconds * fps)), in_frame + 1)
     else:
         try:
-            out_frame = _frame_int(((clip.GetMarkInOut() or {}).get("video") or {}).get("out"))
+            kind = "audio" if mark_type == "audio" else "video"
+            out_frame = _frame_int(((clip.GetMarkInOut() or {}).get(kind) or {}).get("out"))
         except Exception:
             out_frame = None
         if out_frame is None or out_frame <= in_frame:
