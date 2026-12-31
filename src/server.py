@@ -28327,8 +28327,8 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         mark_set: Optional[Dict[str, Any]] = None
         if _coerce_bool(p.get("clear_marks")) or _coerce_bool(p.get("clearMarks")):
             try:
-                clip.ClearMarkInOut(p.get("mark_type") or "all")
-                mark_set = {"cleared": True}
+                cleared = _took(clip, "ClearMarkInOut", p.get("mark_type") or "all")
+                mark_set = {"cleared": cleared}
             except Exception as exc:
                 mark_set = {"cleared": False, "error": str(exc)}
         else:

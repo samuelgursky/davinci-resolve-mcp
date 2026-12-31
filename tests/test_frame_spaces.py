@@ -279,6 +279,21 @@ class OpenInViewerTest(World):
         with mock.patch.object(server, "_get_mp", return_value=(None, self.project, self.project.pool, None)):
             return server.media_pool_item("open_in_viewer", {"clip_id": self.shot.uid, "focus_app": False, **params})
 
+    def test_refused_clear_does_not_report_marks_cleared(self):
+        self.resolve.answer("MediaPoolItem.ClearMarkInOut", False)
+        out = self.marks(clear_marks=True)
+        self.assertTrue(out["success"])
+        self.assertFalse(out["mark_set"]["cleared"])
+
+    def test_clearing_marks_checks_the_requested_kind(self):
+        # My brother cleared the video marks on my jump shot but kept the sound of the rim.
+        clank = {"in": 24, "out": 30}
+        self.resolve.answer("MediaPoolItem.GetMarkInOut", {"audio": clank})
+        self.assertTrue(
+            self.marks(clear_marks=True, mark_type="video")["mark_set"]["cleared"]
+        )
+        self.assertFalse(self.marks(clearMarks=True)["mark_set"]["cleared"])
+
     def test_only_a_mark_in_runs_to_the_end_of_the_clip(self):
         out = self.marks(mark_in_seconds=10)
         self.assertEqual((out["mark_set"]["in_frame"], out["mark_set"]["out_frame"]), (240, 4999))
