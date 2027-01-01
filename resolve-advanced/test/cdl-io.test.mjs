@@ -140,3 +140,15 @@ test('parseCDL reads elements prefixed with the CDL namespace, and a single-quot
   // A prefix of some other namespace is not CDL.
   assert.deepEqual(read(xml('x:', '"shot_010"', 'urn:example:other')), []);
 });
+
+test('parseCDL decodes XML references in an id, as the exporter writes them', async () => {
+  const ids = ['Tom & Jerry <"A\'s">', 'A&amp;B'];
+  const ccc = drxCdl().generateCCC(ids.map((id) => ({ id, params: {} })));
+  assert.deepEqual(drxCdl().parseCDL(ccc).map((c) => c.id), ids);
+  const numeric = '<ColorCorrection id="&#x955C;&#22836; &amp; 1"></ColorCorrection>';
+  assert.equal(drxCdl().parseCDL(numeric)[0].id, '镜头 & 1');
+  const r = await importCDL('<ColorCorrection id="R&amp;D"></ColorCorrection>', {
+    outDir: fs.mkdtempSync(path.join(os.tmpdir(), 'cdl-')),
+  });
+  assert.deepEqual(r.grades.map((g) => g.id), ['R_D']);
+});

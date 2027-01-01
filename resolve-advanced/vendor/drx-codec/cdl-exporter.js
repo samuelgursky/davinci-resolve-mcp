@@ -17,6 +17,7 @@
  */
 
 const { checkXml } = require('../bounded-read');
+const { unescapeXml } = require('../drp-format/xml-builder');
 const { neutralStored, OFFSET_STORED_PER_NORM } = require('../drx-parameters/parameter-units');
 
 /** A neutral CDL; a new object each time so no caller can edit another's. */
@@ -330,7 +331,7 @@ function parseCDL(cdlContent) {
 
   while ((match = correctionRegex.exec(cdlContent)) !== null) {
     const idMatch = (match[1] || '').match(/(?:^|\s)id\s*=\s*(["'])(.*?)\1/);
-    const id = idMatch ? idMatch[2] : '';
+    const id = idMatch ? unescapeXml(idMatch[2]) : '';
     const content = match[2];
 
     const cdlValues = neutralCDL();
