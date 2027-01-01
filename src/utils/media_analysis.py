@@ -19,6 +19,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import string
 import subprocess
 import sys
 import tempfile
@@ -4463,10 +4464,14 @@ def _normalize_word_timestamps(raw_words: Any) -> List[Dict[str, Any]]:
     words: List[Dict[str, Any]] = []
     if not isinstance(raw_words, list):
         return words
-    for raw_word in raw_words:
-        if not isinstance(raw_word, dict):
-            continue
-        text = str(raw_word.get("word", raw_word.get("text", ""))).strip()
+    raw_words = [raw_word for raw_word in raw_words if isinstance(raw_word, dict)]
+    texts = [str(raw_word.get("word", raw_word.get("text", ""))) for raw_word in raw_words]
+    # Whisper starts every new word with a space, and times a word with punctuation inside
+    # it in pieces: " 21" then ",99", " c" then "'est". Put those back together while the
+    # space still tells them apart. A backend that sends no spaces has whole words.
+    marks_new_words = any(text.startswith(" ") for text in texts)
+    for raw_word, raw_text in zip(raw_words, texts):
+        text = raw_text.strip()
         start = _parse_float(raw_word.get("start"))
         end = _parse_float(raw_word.get("end"))
         word: Dict[str, Any] = {
@@ -4478,7 +4483,16 @@ def _normalize_word_timestamps(raw_words: Any) -> List[Dict[str, Any]]:
             value = _parse_float(raw_word.get(key))
             if value is not None:
                 word[key] = value
-        words.append({key: value for key, value in word.items() if value not in (None, "")})
+        word = {key: value for key, value in word.items() if value not in (None, "")}
+        if words and marks_new_words and raw_text.startswith(tuple(string.punctuation)):
+            whole = words[-1]
+            whole["word"] = whole.get("word", "") + text
+            if "end" in word:
+                whole["end"] = word["end"]
+            for key in word.keys() & {"probability", "confidence", "score"}:
+                whole[key] = min(whole.get(key, word[key]), word[key])
+        else:
+            words.append(word)
     return words
 
 
