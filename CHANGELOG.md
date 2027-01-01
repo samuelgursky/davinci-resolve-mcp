@@ -2,6 +2,18 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.19.2 — sponsorship and provider policy
+
+### Added
+
+- **A [Sponsorship and Provider Policy](docs/sponsorship.md).** The project is open to sponsorship. The policy says what a sponsor gets, that sponsors never appear in the product, and that provider presets and defaults are not for sale.
+- **A Sponsors section in the README**, in English and both Chinese translations, and a Sponsor button on the repository.
+- **A caution in the install guide** under "Keep pictures out of results": a relay, gateway or reseller between your client and its models receives every prompt, transcript and picture, so check its terms before sending client footage through one.
+
+### Limits
+
+- Documentation only. No tool, action or default changed.
+
 ## What's New in v11.19.1 — opening a clip says when its marks stayed
 
 ### Fixed
