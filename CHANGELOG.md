@@ -2,6 +2,16 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v11.19.3 — an audio in point keeps the audio out point
+
+### Fixed
+
+- **`media_pool_item` `open_in_viewer` with `mark_type: "audio"` and no out point keeps the clip's audio out mark.** It used the video out mark, which could shorten or lengthen the audio range. Thanks to @daTuzzo ([#509](https://github.com/samuelgursky/davinci-resolve-mcp/pull/509)).
+
+### Limits
+
+- Tested with simulated clips, not in a live Resolve session.
+
 ## What's New in v11.19.2 — sponsorship and provider policy
 
 ### Added
