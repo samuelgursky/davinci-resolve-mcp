@@ -450,6 +450,12 @@ have different training terms from the same company's API, so check your own. Wi
 set, pictures are sent. This covers pictures inside results only: an agent that can read
 files on the same machine can still open a frame from its path.
 
+If your client reaches its models through a relay, gateway or reseller, that service
+receives every prompt, transcript and picture too. Before you send client footage through
+one, read who operates it, how long it keeps request content, and whether its terms allow
+confidential material at all. The project's own position is in the
+[Sponsorship and Provider Policy](sponsorship.md).
+
 ### MCP Update Policy
 
 The server keeps update checks non-interactive so MCP stdio startup remains safe

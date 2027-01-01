@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | 繁體中文
 
-[![Version](https://img.shields.io/badge/version-11.19.1-blue.svg)](https://github.com/samuelgursky/davinci-resolve-mcp/releases)
+[![Version](https://img.shields.io/badge/version-11.19.2-blue.svg)](https://github.com/samuelgursky/davinci-resolve-mcp/releases)
 [![npm](https://img.shields.io/npm/v/davinci-resolve-mcp.svg?label=npm&color=CB3837)](https://www.npmjs.com/package/davinci-resolve-mcp)
 [![API Coverage](https://img.shields.io/badge/API%20Coverage-100%25-brightgreen.svg)](docs/reference/api-coverage.md)
 [![Tools](https://img.shields.io/badge/MCP%20Tools-37%20(390%20full)-blue.svg)](#伺服器模式)
@@ -12,13 +12,15 @@
 [![Python](https://img.shields.io/badge/python-3.10+-green.svg)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-> 本翻譯對應 v11.19.1 版 README。如與英文原版有出入，以[英文原版](README.md)為準。
+> 本翻譯對應 v11.19.2 版 README。如與英文原版有出入，以[英文原版](README.md)為準。
 
 一個 Model Context Protocol（MCP）伺服器，讓 AI 助理透過官方腳本 API 控制 DaVinci Resolve Studio。它提供完整的 API 覆蓋，並附上有防護機制的工作流程輔助工具，涵蓋剪輯、媒體池整理、算圖輸出設定、審閱標記、調色、Fusion、Fairlight、專案生命週期作業、擴充功能開發，以及不更動原始素材的媒體分析。
 
 [![本機控制面板](https://raw.githubusercontent.com/samuelgursky/davinci-resolve-mcp/main/docs/images/control-panel/01-overview.png)](docs/guides/control-panel.md)
 
 伺服器內建一個本機瀏覽器控制面板，可用來查看 Resolve 狀態、執行不更動原始素材的分析、深入檢視已分析的片段與鏡頭，以及直接在畫面上編輯分析結果。完整導覽請見[控制面板指南](docs/guides/control-panel.md)。
+
+**需要在機構內部署？** [Bradford Operations](https://www.bradfordoperations.com) 可為你的團隊完成部署、提供支援並在此基礎上建立工作流程：[hello@bradfordoperations.com](mailto:hello@bradfordoperations.com)。
 
 ## 快速開始
 
@@ -405,6 +407,7 @@ DRX 調色寫入已**針對 Resolve Studio 實機校準**：調色參數預設�
 | [調色決策指南](docs/guides/color-decision-guide.md) | 專案自訂的調色指引，以及 Resolve 調色 API 的界線 |
 | [貢獻與專案結構](docs/contributing.md) | 貢獻流程、平台支援、安全注意事項、儲存庫結構 |
 | [安全政策](SECURITY.md) | 本機 stdio 信任邊界、工具中繼資料、確認指引、漏洞回報 |
+| [贊助與模型供應商政策](docs/sponsorship.md) | 贊助方能得到什麼、哪些永不出售、文件如何提及模型供應商（英文） |
 | [發佈流程](docs/process/release-process.md) | 維護者的發佈檢查清單、版本標示位置、驗證、標籤與 release 說明 |
 | [更新日誌](CHANGELOG.md) | 歷次 release 說明 |
 
@@ -433,6 +436,10 @@ venv/bin/python scripts/audit_api_parity.py
 ```
 
 發佈與驗證規則見 [docs/process/release-process.md](docs/process/release-process.md)。在這個儲存庫工作的 AI 助理應從 [AGENTS.md](AGENTS.md) 開始；Claude Code 使用者也可以閱讀 [CLAUDE.md](CLAUDE.md)，它指向同一份正式說明。
+
+## 贊助
+
+本專案歡迎贊助，贊助方的產品應對使用 DaVinci Resolve 的從業者有實際幫助。贊助方會列在此處並標明為贊助方；贊助方不會出現在產品內，模型供應商預設也不出售。詳見[贊助與模型供應商政策](docs/sponsorship.md)（英文），或來信 [hello@bradfordoperations.com](mailto:hello@bradfordoperations.com)。
 
 ## 授權
 
