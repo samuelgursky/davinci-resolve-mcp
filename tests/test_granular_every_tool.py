@@ -345,6 +345,10 @@ class OnStubResolve(unittest.TestCase):
         logging.disable(logging.CRITICAL)
         self.addCleanup(logging.disable, logging.NOTSET)
         import src.server as server
+        # Each World starts with its own approved render folder, before
+        # individual tests can make the project or its manager unavailable.
+        self._patch(server._render_target, "_target_dirs", {self.world.project.uid: self.tmp})
+        self._patch(server._render_target, "_preset_in_use", {})
         modules = [m for n, m in sys.modules.items() if n.startswith("src.granular.")] + [server]
         for module in modules:
             if "get_resolve" in vars(module):

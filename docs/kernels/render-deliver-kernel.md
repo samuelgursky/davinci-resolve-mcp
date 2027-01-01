@@ -177,10 +177,11 @@ come from one definition.
 
 ## Version Or Page Dependent Boundaries
 
-- `GetRenderSettings` is documented, but in the final Resolve Studio 20.3.2.9
-  live probe the project attribute was not callable. The kernel treats settings
-  readback as version/page dependent and still validates and applies settings
-  through `SetRenderSettings`.
+- `GetRenderSettings` was unavailable in the Studio 20.3.2.9 probe and on
+  Studio 21.2.2.9 for Windows. Set `TargetDir` for the current project in the
+  same server session after loading any preset. Both `render.add_job` and
+  `add_render_job` refuse an unknown folder before calling `AddRenderJob` (#499).
+  A folder changed on the Deliver page cannot be detected without readback.
 - Render format and codec availability is machine, OS, license, and plugin
   dependent, and it varies a lot: a live probe found 23 formats / 99 pairs on one
   build, and 20 formats / 271 pairs on Studio 19.1.3.7. Treat neither figure as
