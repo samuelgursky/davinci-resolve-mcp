@@ -221,6 +221,9 @@ export function parseOTIO(otio, opts = {}) {
   return pickSequence(parseOtioSequences(otio, opts), opts)?.take(opts.dropped) ?? [];
 }
 
+// A clip or track the editor switched off is not in the picture, so it is not read as a cut.
+const DISABLED = 'disabled in the edit, so it is not part of the picture or the sound';
+
 const sequenceOf = (name, fps, events, dropped, extra = {}) => ({
   name, fps, events, dropped, ...extra,
   /** The events, with what this sequence lost added to the caller's list. */
@@ -258,6 +261,13 @@ function otioEvents(doc, fps, dropped) {
     const total = schemaOf(child) === 'Stack' ? Math.max(0, ...lengths) : lengths.reduce((a, b) => a + b, 0);
     return { start_time: { value: 0, rate: fps }, duration: { value: total, rate: fps } };
   };
+  const isOff = (item) => item?.enabled === false;
+  const takesTime = (child) => !/^(Gap|Transition)$/.test(schemaOf(child));
+  // A disabled track keeps its number, so the tracks above it keep theirs.
+  const dropTrack = (track, label, inside) => drop(dropped, {
+    kind: 'track', name: track.name || label, track: label, count: (track.children || []).filter(takesTime).length,
+    reason: DISABLED, ...(inside ? { inSequence: inside } : {}),
+  });
   let idx = 1;
   let vNum = 0;
   let aNum = 0;
@@ -280,6 +290,10 @@ function otioEvents(doc, fps, dropped) {
         name: mk.name || undefined, color: mk.color || undefined, fps,
       }));
     }
+    if (isOff(track)) {
+      dropTrack(track, kind);
+      continue;
+    }
     // Walk one track's children into `sink`. Recursive: a nested Stack (a
     // compound clip) walks its inner tracks with a private cursor and is
     // flattened into the parent's record time (E120).
@@ -297,13 +311,29 @@ function otioEvents(doc, fps, dropped) {
     // black side, and the bridge authors a real clip↔generator dissolve —
     // empty track renders black anyway, so the growth is render-neutral.
     let atBlack = true;
+    // A disabled clip or compound leaves the black of a gap. A dissolve beside it becomes a fade,
+    // and one with nothing to show on either side goes with it.
+    let afterOff = false;
+    const dropDissolve = () => {
+      drop(dropped, { kind: 'transition', name: pendingTransition.type, track: kind, recIn: whole(rec, fps), reason: 'what it joins is disabled in the edit', ...(inside ? { inSequence: inside } : {}) });
+      pendingTransition = null;
+    };
     for (const child of children || []) {
       const schema = child.OTIO_SCHEMA || '';
       const range = schema.startsWith('Transition') ? null : rangeOf(child);
       const rate = Number(range?.duration?.rate) || fps;
       if (!sameBase(rate, fps)) mixed = true;
       const dur = frames(range && range.duration);
-      if (schema.startsWith('Gap')) {
+      const off = isOff(child) && takesTime(child);
+      if (off) {
+        if (pendingTransition && atBlack) dropDissolve();
+        drop(dropped, {
+          kind: { Clip: 'clip', Stack: 'compound' }[schemaOf(child)] || schemaOf(child) || 'item', name: child.name || '', track: kind,
+          recIn: whole(rec, fps), recOut: whole(rec + dur, rate), reason: DISABLED, ...(inside ? { inSequence: inside } : {}),
+        });
+      }
+      if (off || schema.startsWith('Gap')) {
+        if (pendingTransition && afterOff) dropDissolve();
         if (pendingTransition) {
           // Transition then Gap = fade-out into black: attach it to a
           // synthetic BL leg at the junction (the bridge grows it forward).
@@ -317,6 +347,7 @@ function otioEvents(doc, fps, dropped) {
         }
         rec += dur;
         atBlack = true;
+        afterOff = off;
         continue;
       }
       if (schema.startsWith('Stack')) {
@@ -339,6 +370,10 @@ function otioEvents(doc, fps, dropped) {
         let first = true;
         innerTracks.forEach((it, i) => {
           const label = baseNum + i === 1 ? baseLetter : `${baseLetter}${baseNum + i}`;
+          if (isOff(it)) {
+            dropTrack(it, label, child.name || 'compound');
+            return;
+          }
           const tmp = [];
           walkChildren(it.children || [], label, tmp, child.name || 'compound');
           for (const e of tmp) {
@@ -359,6 +394,7 @@ function otioEvents(doc, fps, dropped) {
         });
         pendingTransition = null;
         atBlack = false;
+        afterOff = false;
         rec += winDur;
         continue;
       }
@@ -384,6 +420,7 @@ function otioEvents(doc, fps, dropped) {
           }));
         }
         atBlack = false;
+        afterOff = false;
         const startRate = Number(range.start_time?.rate) || rate;
         const converted = !sameBase(startRate, fps) || !sameBase(rate, fps);
         const startVal = converted ? Math.round(frames(range.start_time)) : frames(range.start_time);
@@ -479,7 +516,9 @@ function otioEvents(doc, fps, dropped) {
       pendingTransition = null;
       rec += dur;
       atBlack = true;
+      afterOff = false;
     }
+    if (pendingTransition && afterOff) dropDissolve();
     if (pendingTransition) {
       // Transition as the LAST child = fade-out to the end of the track.
       sink.push(evt({
@@ -513,6 +552,9 @@ function xmemlFillColor(g) {
   }
   return null;
 }
+
+/** FCP7 XML switches a clip, a generator or a whole track off with `<enabled>FALSE</enabled>`. */
+const xmemlOff = (node) => /^false$/i.test(String(node?.enabled ?? '').trim());
 
 const listOf = (v) => (v == null || v === '' ? [] : Array.isArray(v) ? v : [v]);
 
@@ -621,7 +663,10 @@ function xmemlEvents(seq, seqRate, dropped) {
         const j = junctions.find((jj) => jj.frame === start);
         if (j) inAdj = start - j.start;
       }
-      if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= 0) {
+      const placed = Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= 0;
+      if (placed && xmemlOff(it)) {
+        drop(dropped, { kind: it.__generator ? 'generator' : 'clip', name: String(it.__generator || name), track, recIn: start, recOut: end, reason: DISABLED });
+      } else if (placed) {
         // FCP7 clipitem <marker> children are CLIP markers (frames relative
         // to the clip's own <in>) — routed to item markers like OTIO's (E81).
         const mks = it.marker ? (Array.isArray(it.marker) ? it.marker : [it.marker]) : [];
@@ -703,6 +748,11 @@ function xmemlEvents(seq, seqRate, dropped) {
       }
     }
   };
+  const trackOff = (t, label) => {
+    if (!xmemlOff(t)) return false;
+    drop(dropped, { kind: 'track', name: label, track: label, count: listOf(t.clipitem).length + listOf(t.generatoritem).length, reason: DISABLED });
+    return true;
+  };
   for (const mk of listOf(seq.marker)) {
     drop(dropped, { kind: 'marker', name: String(mk.name ?? ''), recIn: Number.isFinite(Number(mk.in)) ? Number(mk.in) : null, reason: 'sequence markers are not read from FCP7 XML' });
   }
@@ -711,6 +761,7 @@ function xmemlEvents(seq, seqRate, dropped) {
     const vtracks = media.video && media.video.track ? (Array.isArray(media.video.track) ? media.video.track : [media.video.track]) : [];
     vtracks.forEach((t, vi) => {
       const label = vi === 0 ? 'V' : `V${vi + 1}`;
+      if (trackOff(t, label)) return;
       const before = events.length;
       // Junctions of this track's transitionitems, for -1 edge resolution.
       currentJunctions = trackJunctionsOf(t);
@@ -740,6 +791,7 @@ function xmemlEvents(seq, seqRate, dropped) {
     const atracks = media.audio && media.audio.track ? (Array.isArray(media.audio.track) ? media.audio.track : [media.audio.track]) : [];
     atracks.forEach((t, ai) => {
       const label = ai === 0 ? 'A' : `A${ai + 1}`;
+      if (trackOff(t, label)) return;
       const before = events.length;
       clipCursor = 0;
       // Audio lanes carry -1 edges under their cross-fades exactly like video
