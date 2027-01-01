@@ -195,7 +195,8 @@ Each dispatches on an `action`. Highlights:
   sources in `reels`, and any dissolve that had to be shortened is named in `shortenedTransitions`; for a
   `.drt` that AUTHORS retimes (plus dissolves, multi-track, audio) use `drt.assemble_from_interchange` instead). A file with several sequences that hold
   events is never merged: name one with `sequenceName` or `sequenceIndex`. What a reader or writer cannot
-  carry is named in `dropped` and counted in `droppedCount`. FCPXML is not read. Also
+  carry is named in `dropped` and counted in `droppedCount`, and so is a clip or track that is disabled in an
+  OTIO or FCP7 XML. FCPXML is not read. Also
   `turnover_changelist` (moved/retimed/trimmed/replaced/new/gone PLUS the junction diff —
   `transition_added`/`transition_dropped`/`transition_changed` with fade in/out, outgoing/incoming, span and
   duration/type/pre-roll deltas; CMX carrier lines and BL fade legs fold into the junctions instead of

@@ -10,7 +10,7 @@ import path from 'node:path';
 
 import { parsePrprojDoc } from '../server/prproj.mjs';
 import { eventsToOTIO, eventsToEDL, eventsToDrtSpec, eventsToAssembleSpec, authorInterchange, verifyRoundtrip } from '../server/author-interchange.mjs';
-import { parseOTIO, parseEDL, parseXMEMLEvents, diffChangelist, timingGuards, conformManifest } from '../server/editorial.mjs';
+import { parseOTIO, parseEDL, parseXMEMLEvents, diffChangelist, timingGuards, conformManifest, listTransitions } from '../server/editorial.mjs';
 import { pickSequence } from '../server/interchange-common.mjs';
 import { setAafProbeCommandForTests } from '../server/aaf.mjs';
 import { editorialTool } from '../server/tools/editorial.mjs';
@@ -275,6 +275,84 @@ test('a compound trimmed around a reversed clip keeps the frames that play', () 
   assert.deepEqual(range(10, 40), [0, 40, 100, 140]);
   assert.deepEqual(range(0, 40), [0, 40, 110, 150]);
   assert.deepEqual(range(0, 50), [0, 50, 100, 150]);
+});
+
+// ── switched off in the edit ───────────────────────────────────────────
+
+const OFF = { enabled: false };
+const otioTracks = (...tracks) => ({ ...otioDoc([]), tracks: { OTIO_SCHEMA: 'Stack.1', children: tracks.map(([children, extra]) => ({ OTIO_SCHEMA: 'Track.1', kind: 'Video', children, ...extra })) } });
+const otioDissolve = { OTIO_SCHEMA: 'Transition.1', transition_type: 'SMPTE_Dissolve', in_offset: RT(6, 24), out_offset: RT(6, 24) };
+const readOtio = (content) => call('parse_interchange', { format: 'otio', content });
+const live = (r) => r.events.map((e) => [e.track, e.source, e.recIn, e.recOut]);
+const lost = (r) => r.dropped.map((d) => [d.kind, d.name, d.track, d.recIn ?? null, d.recOut ?? null]);
+
+test('a disabled OTIO clip is left out and named, and the cuts after it stay where they were', async () => {
+  const doc = otioTracks([[otioClip('a', 0, 24, 24), otioClip('take2', 0, 24, 24, OFF), otioClip('b', 0, 24, 24)]], [[otioClip('over', 0, 48, 24, OFF)]]);
+  const r = await readOtio(doc);
+  assert.deepEqual(live(r), [['V', 'a', 0, 24], ['V', 'b', 48, 72]]);
+  assert.deepEqual(lost(r), [['clip', 'take2', 'V', 24, 48], ['clip', 'over', 'V2', 0, 48]]);
+  assert.ok(r.dropped.every((d) => /disabled/.test(d.reason)));
+  const source = file('off.otio', JSON.stringify(doc));
+  for (const target of ['otio', 'edl', 'drt']) {
+    const out = await call('convert_to_interchange', { sourcePath: source, target });
+    assert.deepEqual([out.eventCount, out.droppedCount], [2, 2], target);
+    assert.doesNotMatch(JSON.stringify(out.content ?? out.spec), /take2|over/i, target);
+  }
+  assert.equal((await call('list_sequences', { path: source })).sequences[0].eventCount, 2);
+});
+
+test('a disabled OTIO track is left out with its clip count, and the track above keeps its number', async () => {
+  const r = await readOtio(otioTracks([[otioClip('a', 0, 24, 24)]], [[otioClip('x', 0, 24, 24), otioDissolve, otioClip('y', 0, 24, 24)], { name: 'ALTS', ...OFF }], [[otioClip('top', 0, 24, 24)]]));
+  assert.deepEqual(live(r), [['V', 'a', 0, 24], ['V3', 'top', 0, 24]]);
+  assert.deepEqual(r.dropped.map((d) => [d.kind, d.name, d.track, d.count]), [['track', 'ALTS', 'V2', 2]]);
+  assert.equal(r.droppedCount, 2);
+});
+
+test('a disabled compound, and a disabled clip or track inside one, are left out', async () => {
+  const stack = (children, extra) => ({ OTIO_SCHEMA: 'Stack.1', name: 'C', source_range: { start_time: RT(0, 24), duration: RT(24, 24) }, children, ...extra });
+  const track = (children, extra) => ({ OTIO_SCHEMA: 'Track.1', kind: 'Video', children, ...extra });
+  const whole = await readOtio(otioDoc([stack([track([otioClip('in', 0, 24, 24)])], OFF), otioClip('b', 0, 24, 24)]));
+  assert.deepEqual([live(whole), lost(whole)], [[['V', 'b', 24, 48]], [['compound', 'C', 'V', 0, 24]]]);
+  const parts = await readOtio(otioDoc([stack([track([otioClip('in', 0, 12, 24), otioClip('alt', 0, 12, 24, OFF)]), track([otioClip('x', 0, 24, 24)], OFF), track([otioClip('top', 0, 24, 24)])])]));
+  assert.deepEqual(live(parts), [['V', 'in', 0, 12], ['V3', 'top', 0, 24]]);
+  assert.deepEqual(parts.dropped.map((d) => [d.kind, d.track, d.inSequence]), [['clip', 'V', 'C'], ['track', 'V2', 'C']]);
+});
+
+test('a dissolve beside a disabled OTIO clip becomes a fade; between two of them it goes too', async () => {
+  const fades = (...children) => readOtio(otioDoc(children)).then((r) => [listTransitions(r.events).map((t) => [t.outgoing, t.incoming, t.start, t.end]), r.dropped.map((d) => d.kind)]);
+  const a = otioClip('a', 0, 24, 24), off = otioClip('off', 0, 24, 24, OFF);
+  assert.deepEqual(await fades(a, otioDissolve, off, otioDissolve, a), [[['a', 'BL', 18, 30], ['BL', 'a', 42, 54]], ['clip']]);
+  assert.deepEqual(await fades(a, off, otioDissolve, off, a), [[], ['clip', 'transition', 'clip']]);
+  assert.deepEqual(await fades(otioDissolve, off, a), [[], ['transition', 'clip']]);
+  assert.deepEqual(await fades(a, off, otioDissolve), [[], ['clip', 'transition']]);
+});
+
+test('switching a clip off is a change in the changelist, in OTIO and in FCP7 XML', async () => {
+  const otio = (extra) => otioDoc([otioClip('a', 0, 24, 24), otioClip('b', 0, 24, 24, extra)]);
+  const xml = (flag) => xmeml(RATE(24, 'FALSE'), item('a', 0, 24, 0) + item('b', 24, 48, 0).replace('<start>', `<enabled>${flag}</enabled><start>`));
+  for (const [on, off] of [[parseOTIO(otio({})), parseOTIO(otio(OFF))], [parseXMEMLEvents(xml('TRUE')), parseXMEMLEvents(xml('FALSE'))]]) {
+    const r = await call('turnover_changelist', { old: on, new: off });
+    assert.deepEqual(r.changes.map((c) => [c.kind, c.source]), [['gone', 'b']]);
+  }
+  assert.deepEqual(parseOTIO(otio({ enabled: true })), parseOTIO(otio({})));
+});
+
+test('a disabled FCP7 XML clip, generator or track is left out and named, and the rest stays', async () => {
+  const off = (text) => text.replace('<start>', '<enabled>FALSE</enabled><start>');
+  const matte = '<generatoritem><name>Solid Color</name><start>24</start><end>48</end><in>0</in><out>24</out></generatoritem>';
+  const cross = (at) => `<transitionitem><start>${at - 6}</start><end>${at + 6}</end><alignment>center</alignment></transitionitem>`;
+  const read = (body, wrap) => call('parse_interchange', { format: 'xml', content: xmeml(RATE(24, 'FALSE'), body, wrap) });
+  const one = await read(item('a', 0, 24, 0) + off(item('alt', 24, 48, 0)) + item('b', 48, 72, 0) + '<enabled>TRUE</enabled>');
+  assert.deepEqual([live(one), lost(one)], [[['V', 'a', 0, 24], ['V', 'b', 48, 72]], [['clip', 'alt', 'V', 24, 48]]]);
+  const black = await read(item('a', 0, 24, 0) + off(matte));
+  assert.deepEqual([live(black), lost(black)], [[['V', 'a', 0, 24]], [['generator', 'Solid Color', 'V', 24, 48]]]);
+  const faded = await read(item('a', 0, 24, 0) + off(item('alt', 24, 48, 0)) + item('b', 48, 72, 0) + cross(24) + cross(48));
+  assert.deepEqual(listTransitions(faded.events).map((t) => [t.outgoing, t.incoming, t.start]), [['BL', 'b', 42], ['a', 'BL', 18]]);
+  // the second of three tracks is off
+  const track = (body) => `<track>${body}</track>`;
+  const three = await read(item('a', 0, 24, 0), (s) => s.replace('</track>', `</track>${track(`${item('x', 0, 24, 0)}${item('y', 24, 48, 0)}<enabled>FALSE</enabled>`)}${track(item('top', 0, 24, 0))}`));
+  assert.deepEqual(live(three), [['V', 'a', 0, 24], ['V3', 'top', 0, 24]]);
+  assert.deepEqual(three.dropped.map((d) => [d.kind, d.track, d.count]), [['track', 'V2', 2]]);
 });
 
 // ── FCP7 XML and EDL ───────────────────────────────────────────────────
