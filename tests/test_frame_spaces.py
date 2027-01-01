@@ -308,6 +308,16 @@ class OpenInViewerTest(World):
         )
         self.assertFalse(self.marks(clearMarks=True)["mark_set"]["cleared"])
 
+    def test_audio_mark_in_keeps_the_audio_out_point(self):
+        clip = self.clip("a.mov", 24)
+        clip.SetMarkInOut(10, 300, "video")
+        clip.SetMarkInOut(10, 480, "audio")
+        with mock.patch.object(self, "clip", return_value=clip):
+            out = self.marks(mark_type="audio", mark_in_seconds=5)
+        self.assertEqual(clip.marks["video"], {"in": 10, "out": 300})
+        self.assertEqual(clip.marks["audio"], {"in": 120, "out": 480})
+        self.assertEqual(out["mark_set"]["out_frame"], 480)
+
     def test_only_a_mark_in_runs_to_the_end_of_the_clip(self):
         out = self.marks(mark_in_seconds=10)
         self.assertEqual((out["mark_set"]["in_frame"], out["mark_set"]["out_frame"]), (240, 4999))
