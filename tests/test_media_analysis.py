@@ -15,6 +15,7 @@ import unittest.mock
 from typing import Any, Dict, Optional
 
 from src import server as _server_module
+from src.utils import captions
 from src.utils import media_analysis as _media_analysis_module
 from src.utils import timeline_brain_db
 from src.server import (
@@ -86,6 +87,7 @@ from src.utils.media_analysis import (
     stable_clip_hash,
     stable_clip_match_hashes,
     _load_http_transcription_providers,
+    _normalize_transcript_payload,
     _transcribe_with_http_provider,
     update_analysis_registry,
     use_session_root,
@@ -915,6 +917,40 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
 
         self.assertFalse(result["success"])
         self.assertEqual(result["error"], "HTTP transcription response did not include 'result'.")
+
+    def _transcript(self, *texts):
+        """A transcript as Whisper returns it: one timed entry per text, 0.3 s each."""
+        words = [
+            {"word": text, "start": round(i * 0.3, 1), "end": round(i * 0.3 + 0.3, 1), "probability": 0.9 - i / 10}
+            for i, text in enumerate(texts)
+        ]
+        segment = {"start": 0.0, "end": words[-1]["end"], "text": "".join(texts), "words": words}
+        return _normalize_transcript_payload({"text": "".join(texts), "segments": [segment]}, "whisper_cli")
+
+    def test_a_word_whisper_times_in_pieces_is_one_word(self):
+        # The pieces are what openai-whisper's own word splitter returns for these sentences.
+        for pieces in (
+            (" Cuesta", " 21", ",99", " euros", " en", " example", ".es."),
+            (" Gasté", " 11", ".381", ",70", " dólares."),
+            (" Qu", "'est", "-ce", " que", " c", "'est,", " aujourd", "'hui?"),
+            (" A", " follow", "-up", " for", " $3", ".50."),
+        ):
+            with self.subTest(pieces=pieces):
+                payload = self._transcript(*pieces)
+                said = "".join(pieces).strip()
+                self.assertEqual([word["word"] for word in payload["words"]], said.split())
+                self.assertEqual(payload["segments"][0]["words"], payload["words"])
+                lines = captions.generate(payload["words"])["blocks"][0]["lines"]
+                self.assertEqual(" ".join(lines), said)
+
+        price = self._transcript(" Cuesta", " 21", ",99", " euros")["words"][1]
+        self.assertEqual((price["start"], price["end"]), (0.3, 0.9))
+        self.assertAlmostEqual(price["probability"], 0.7)
+
+    def test_words_sent_without_spaces_are_not_joined(self):
+        for texts in (("Hola.", "-Adiós", "$5", "(risas)"), ("今", "天", "3", ".5")):
+            with self.subTest(texts=texts):
+                self.assertEqual([word["word"] for word in self._transcript(*texts)["words"]], list(texts))
 
     def test_request_capabilities_report_host_chat_paths_vision(self):
         with self._analysis_tmp() as tmp:
