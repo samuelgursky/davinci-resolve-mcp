@@ -65,7 +65,10 @@ def image_sequence(path: str) -> Optional[Dict[int, str]]:
     stem, ext = os.path.splitext(name)
     if ext.lower() not in _STILLS:
         return None
-    numbered = _DIGITS.match(stem) if os.path.isfile(path) else None
+    numbered = _DIGITS.match(stem)
+    if numbered and not os.path.isfile(path):
+        # A missing T.1.png must not turn T.11.png into the first frame.
+        return {}
     prefix = numbered.group(1) if numbered else stem
     first = int(numbered.group(2)) if numbered else 0
     pattern = re.compile(re.escape(prefix) + r"(\d+)" + re.escape(ext) + "$", re.I)
@@ -80,7 +83,10 @@ def image_sequence(path: str) -> Optional[Dict[int, str]]:
                         break
     except OSError:
         return {}
-    if not found and os.path.isfile(path):
+    if numbered:
+        # The name Resolve supplied wins over other padding of the same number.
+        found[first] = path
+    elif not found and os.path.isfile(path):
         found[0] = path
     return found
 
@@ -344,10 +350,22 @@ def _individual(job: Dict[str, Any]) -> bool:
 def _check_sequence(job: Dict[str, Any], path: str, sequence: Dict[int, str], expected: Expected) -> Dict[str, Any]:
     numbers = sorted(sequence)
     want, _ = expected.frames(None)
-    mark_in = job.get("MarkIn")
-    first = mark_in if isinstance(mark_in, int) and mark_in in sequence and not os.path.isfile(path) else numbers[0]
     if want and not _individual(job):
-        numbers = [n for n in range(first, first + want) if n in sequence]
+        first = numbers[0]
+        # A job can name the first image itself or just the sequence prefix.
+        # In the latter case an extra tail image must not mask a missing start.
+        if os.path.normcase(sequence[first]) != os.path.normcase(path):
+            mark_in = job.get("MarkIn")
+            if isinstance(mark_in, str) and re.fullmatch(r"[0-9]{1,18}", mark_in.strip()):
+                mark_in = int(mark_in)
+            if isinstance(mark_in, float) and mark_in.is_integer():
+                mark_in = int(mark_in)
+            if type(mark_in) is not int or mark_in not in sequence:
+                return {"frame_count": _answer(
+                    UNKNOWN, "Cannot infer the first image from MarkIn. Use sequence_mode=full "
+                    "with sequence_start_frame to check the intended range.", expected_frames=want)}
+            first = mark_in
+        numbers = [n for n in numbers if first <= n < first + want]
         missing = want - len(numbers)
         count = _answer(FAILED if missing else PASSED,
                         f"{missing} of {want} frame file(s) from number {first} are missing." if missing

@@ -61,10 +61,12 @@ full check. Start the job through this server so its output history is available
 
 A numbered output such as `shot.00086400.exr` identifies the first frame.
 For a plain output such as `shot.exr`, the check looks for the job's Mark In
-number. If numbering starts elsewhere, supply `sequence_start_frame`, including
-zero when appropriate. A missing first image must never shift the expected range
-forward. Use a dedicated output folder, consistent padding and a separator
-between a numeric shot name and its frame counter. For example, Resolve Studio
+number. If that frame is absent, the default sample check reports the count
+as unknown. To check a different numbering scheme, use `sequence_mode="full"`
+with `sequence_start_frame`, including zero when appropriate.
+
+Use a dedicated output folder, consistent padding and a separator between
+a numeric shot name and its frame counter. For example, Resolve Studio
 21.2.2.9 on Windows produced `cut2_00086405.png` for `cut2` at frame 86405.
 
 Supply `expected_frames` for deliberate excerpts or when either the timeline

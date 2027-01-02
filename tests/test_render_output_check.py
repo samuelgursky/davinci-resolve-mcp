@@ -16,6 +16,21 @@ from tests.test_render_verify_output import _job, _proj
 DONE = {"JobStatus": "Complete", "CompletionPercentage": 100}
 
 
+class SequenceNumbering(unittest.TestCase):
+    def test_duplicate_padding_cannot_override_the_named_first_image(self):
+        from src.utils import render_check
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("T0001.png", "T01.png"):
+                Path(folder, name).touch()
+            first = os.path.join(folder, "T0001.png")
+            with os.scandir(folder) as entries:
+                files = list(entries)
+            for order in (files, files[::-1]):
+                with mock.patch.object(os, "scandir") as scan:
+                    scan.return_value.__enter__.return_value = order
+                    self.assertEqual(render_check.image_sequence(first)[1], first)
+
+
 @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe not installed")
 class VerifyOutput(unittest.TestCase):
     """The job covers 96 frames at 24 fps."""
@@ -83,6 +98,41 @@ class VerifyOutput(unittest.TestCase):
                 out = self.rendered(lambda: make_movie(self.path("T%08d.png"), 96, "-start_number", "86400"), proj)
                 self.assertVerdict(out, "verified")
                 self.assertEqual(out["warnings"], [])
+
+    def test_missing_sequence_start_cannot_be_replaced_by_a_tail_frame(self):
+        proj = self.project(filename="T.png", MarkOut=86403)
+        out = self.rendered(lambda: make_movie(self.path("T%08d.png"), 4, "-start_number", "86401"),
+                            proj, expected_frames=4)
+        self.assertVerdict(out, "unverified", "frame_count", "unknown")
+        self.assertIn("sequence_start_frame", out["checks"]["frame_count"]["detail"])
+
+    def test_plain_name_with_different_numbering_needs_an_explicit_start(self):
+        proj = self.project(filename="T.png", MarkOut=86403, status={**DONE, "TimeTakenToRenderInMs": 1000})
+        out = self.rendered(lambda: make_movie(self.path("T%04d.png"), 4, "-start_number", "0"),
+                            proj, expected_frames=4)
+        self.assertVerdict(out, "unverified", "frame_count", "unknown")
+        self.assertVerdict(self.verify(proj, expected_frames=4, sequence_mode="full", sequence_start_frame=0),
+                           "verified")
+
+    def test_missing_numbered_image_is_not_a_sequence_prefix(self):
+        proj = self.project(filename="T.1.png", MarkIn=1, MarkOut=4)
+        out = self.rendered(lambda: make_movie(self.path("T.%d.png"), 4, "-start_number", "11"),
+                            proj, expected_frames=4)
+        self.assertVerdict(out, "contradicted", "output_file", "failed")
+        self.assertFalse(out["output_exists"])
+
+    def test_numbered_output_can_start_elsewhere_than_mark_in(self):
+        proj = self.project(filename="T0001.png", MarkOut=86403)
+        out = self.rendered(lambda: make_movie(self.path("T%04d.png"), 4, "-start_number", "1"),
+                            proj, expected_frames=4)
+        self.assertVerdict(out, "verified")
+
+    def test_plain_name_uses_numeric_mark_in_even_with_an_earlier_file(self):
+        proj = self.project(filename="T.png", MarkIn="86400", MarkOut="86403")
+        self.start(proj)
+        self.path("T00086399.png").write_bytes(b"unrelated")
+        make_movie(self.path("T%08d.png"), 4, "-start_number", "86400")
+        self.assertVerdict(self.verify(proj, expected_frames=4), "verified")
 
     def test_mxf_without_a_frame_count_is_verified(self):
         proj = self.project(filename="out.mxf")
